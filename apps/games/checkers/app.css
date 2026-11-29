@@ -5,7 +5,7 @@
   flex-direction: column;
   height: 100%;
   width: 100%;
-  background: var(--win-bg, #0f172a);
+  background: var(--window-bg, var(--bg-main, #0f172a));
   color: var(--text-main, #f1f5f9);
   font-family: inherit;
   overflow: hidden;
@@ -19,8 +19,8 @@
   justify-content: space-between;
   gap: 8px;
   padding: 10px 14px;
-  background: rgba(15, 23, 42, 0.55);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--header-bg, var(--bg-card, rgba(15, 23, 42, 0.55)));
+  border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
   flex-shrink: 0;
 }
 
@@ -35,9 +35,9 @@
 .checkers-btn {
   padding: 5px 10px;
   border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.06);
-  color: inherit;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.14));
+  background: var(--bg-card, rgba(255, 255, 255, 0.06));
+  color: var(--text-main, inherit);
   font-size: 0.78rem;
   font-weight: 600;
   cursor: pointer;
@@ -45,14 +45,14 @@
 }
 
 .checkers-select option {
-  background: #1e293b;
-  color: #f8fafc;
+  background: var(--bg-main, #1e293b);
+  color: var(--text-main, #f8fafc);
 }
 
 .checkers-btn:hover:not(:disabled),
 .checkers-select:hover {
-  background: rgba(255, 255, 255, 0.12);
-  border-color: rgba(255, 255, 255, 0.25);
+  background: var(--sidebar-bg, rgba(128, 128, 128, 0.14));
+  border-color: var(--border-color-hover, rgba(59, 130, 246, 0.45));
 }
 
 .checkers-btn:active:not(:disabled) {
@@ -67,7 +67,7 @@
 .checkers-btn.primary {
   background: linear-gradient(135deg, #2563eb, #0284c7);
   border-color: transparent;
-  color: #fff;
+  color: #ffffff;
 }
 
 .checkers-btn.primary:hover:not(:disabled) {
@@ -76,8 +76,8 @@
 
 .checkers-btn.companion {
   background: linear-gradient(135deg, #7c3aed, #2563eb);
-  border-color: rgba(167, 139, 250, 0.45);
-  color: #fff;
+  border-color: rgba(124, 58, 237, 0.45);
+  color: #ffffff;
 }
 
 .checkers-btn.companion:hover:not(:disabled) {
@@ -89,12 +89,13 @@
   align-items: center;
   gap: 5px;
   font-size: 0.76rem;
-  color: var(--text-muted, #94a3b8);
+  font-weight: 600;
+  color: var(--text-main, #e2e8f0);
   cursor: pointer;
-  padding: 3px 8px;
+  padding: 4px 8px;
   border-radius: 8px;
   background: rgba(124, 58, 237, 0.12);
-  border: 1px solid rgba(167, 139, 250, 0.25);
+  border: 1px solid rgba(124, 58, 237, 0.3);
 }
 
 .checkers-main {
@@ -104,6 +105,7 @@
   gap: 14px;
   padding: 14px;
   overflow: hidden;
+  background: var(--bg-main, transparent);
 }
 
 .checkers-board-stage {
@@ -125,8 +127,8 @@
   padding: 10px;
   border-radius: 14px;
   background: linear-gradient(145deg, #4b2e19, #2b190d);
-  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.18);
-  border: 1px solid rgba(217, 169, 110, 0.28);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  border: 1px solid rgba(180, 125, 70, 0.4);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -184,7 +186,7 @@
   position: absolute;
   inset: 3px;
   border-radius: 50%;
-  border: 2px dashed rgba(251, 191, 36, 0.72);
+  border: 2px dashed rgba(251, 191, 36, 0.85);
   pointer-events: none;
 }
 
@@ -194,16 +196,16 @@
   width: 30%;
   height: 30%;
   border-radius: 50%;
-  background: rgba(56, 189, 248, 0.82);
-  box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.25);
+  background: rgba(56, 189, 248, 0.88);
+  box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.28);
   pointer-events: none;
 }
 
 .checkers-cell.dark.legal-capture::after {
   width: 38%;
   height: 38%;
-  background: rgba(245, 158, 11, 0.9);
-  box-shadow: 0 0 0 5px rgba(245, 158, 11, 0.28);
+  background: rgba(245, 158, 11, 0.92);
+  box-shadow: 0 0 0 5px rgba(245, 158, 11, 0.3);
 }
 
 .checkers-sq-num {
@@ -212,7 +214,7 @@
   left: 3px;
   font-size: 0.56rem;
   font-weight: 700;
-  color: rgba(255, 244, 224, 0.45);
+  color: rgba(255, 244, 224, 0.55);
   line-height: 1;
   pointer-events: none;
 }
@@ -252,7 +254,7 @@
 }
 
 .checkers-side {
-  width: 256px;
+  width: 262px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -263,8 +265,9 @@
 .checkers-card {
   padding: 11px 12px;
   border-radius: 12px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: var(--bg-card, rgba(255, 255, 255, 0.05));
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+  color: var(--text-main, inherit);
 }
 
 .checkers-turn-banner {
@@ -273,6 +276,7 @@
   gap: 8px;
   font-weight: 700;
   font-size: 0.9rem;
+  color: var(--text-main, inherit);
 }
 
 .checkers-turn-dot {
@@ -280,15 +284,17 @@
   height: 14px;
   border-radius: 50%;
   flex-shrink: 0;
-  border: 2px solid rgba(255, 255, 255, 0.35);
+  border: 2px solid var(--border-color-hover, rgba(100, 116, 139, 0.6));
 }
 
 .checkers-turn-dot.white {
   background: #f8fafc;
+  border-color: #94a3b8;
 }
 
 .checkers-turn-dot.black {
   background: #0f172a;
+  border-color: #475569;
 }
 
 .checkers-score-row {
@@ -304,14 +310,16 @@
   flex: 1;
   padding: 5px 8px;
   border-radius: 8px;
-  background: rgba(0, 0, 0, 0.24);
+  background: var(--sidebar-bg, rgba(128, 128, 128, 0.12));
+  border: 1px solid var(--border-color, rgba(128, 128, 128, 0.16));
+  color: var(--text-main, inherit);
   text-align: center;
   font-weight: 600;
 }
 
 .checkers-companion-box {
-  background: linear-gradient(145deg, rgba(124, 58, 237, 0.16), rgba(37, 99, 235, 0.12));
-  border: 1px solid rgba(167, 139, 250, 0.32);
+  background: linear-gradient(145deg, rgba(124, 58, 237, 0.12), rgba(37, 99, 235, 0.09));
+  border: 1px solid rgba(124, 58, 237, 0.32);
 }
 
 .checkers-companion-header {
@@ -321,23 +329,23 @@
   gap: 6px;
   font-size: 0.78rem;
   font-weight: 700;
-  color: #c4b5fd;
+  color: var(--accent, #7c3aed);
   margin-bottom: 6px;
 }
 
 .checkers-companion-msg {
   font-size: 0.8rem;
-  line-height: 1.4;
-  color: var(--text-main, #e2e8f0);
+  line-height: 1.42;
+  color: var(--text-main, inherit);
   word-break: break-word;
 }
 
 .checkers-autonomy-tip {
   margin-top: 8px;
   padding-top: 8px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-top: 1px solid var(--border-color, rgba(128, 128, 128, 0.2));
   font-size: 0.73rem;
-  color: var(--text-muted, #94a3b8);
+  color: var(--text-muted, #64748b);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -357,7 +365,7 @@
   font-size: 0.78rem;
   font-weight: 700;
   margin-bottom: 6px;
-  color: var(--text-muted, #94a3b8);
+  color: var(--text-muted, #64748b);
 }
 
 .checkers-history-list {
@@ -368,6 +376,7 @@
   gap: 3px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.76rem;
+  color: var(--text-main, inherit);
 }
 
 .checkers-history-row {
@@ -376,11 +385,12 @@
   gap: 6px;
   padding: 3px 6px;
   border-radius: 6px;
-  background: rgba(255, 255, 255, 0.025);
+  background: var(--sidebar-bg, rgba(128, 128, 128, 0.08));
 }
 
 .checkers-history-row:last-child {
-  background: rgba(56, 189, 248, 0.12);
+  background: rgba(37, 99, 235, 0.16);
+  font-weight: 700;
 }
 
 .checkers-mandatory-badge {
@@ -389,9 +399,14 @@
   border-radius: 6px;
   font-size: 0.75rem;
   font-weight: 600;
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.42);
+}
+
+body[data-theme="dark-glass"] .checkers-mandatory-badge,
+body[data-theme="cyberpunk"] .checkers-mandatory-badge {
   color: #fbbf24;
-  background: rgba(245, 158, 11, 0.14);
-  border: 1px solid rgba(245, 158, 11, 0.35);
 }
 
 .checkers-victory-banner {
@@ -400,9 +415,14 @@
   border-radius: 8px;
   font-size: 0.82rem;
   font-weight: 700;
-  color: #86efac;
+  color: #15803d;
   background: rgba(34, 197, 94, 0.15);
-  border: 1px solid rgba(34, 197, 94, 0.4);
+  border: 1px solid rgba(34, 197, 94, 0.42);
+}
+
+body[data-theme="dark-glass"] .checkers-victory-banner,
+body[data-theme="cyberpunk"] .checkers-victory-banner {
+  color: #86efac;
 }
 
 @media (max-width: 720px) {
