@@ -2701,7 +2701,9 @@ HTACCESS;
 
         // SEC-A07 / SEC-A10 / SEC-A08 / SEC-A09 / SEC-A12 static & behavioral checks
         $ht_zip = $p1_root . '/storage/test_htaccess.zip';
+        $ht_benign_zip = $p1_root . '/storage/test_htaccess_benign.zip';
         $ht_blocked = false;
+        $ht_benign_stripped_ok = false;
         if (class_exists('\ZipArchive')) {
             $_SESSION['is_admin'] = true;
             $_SESSION['atelier_admin_logged'] = true;
@@ -2714,8 +2716,24 @@ HTACCESS;
                 $ht_blocked = (($ht_res['status'] ?? 0) === 400);
             }
             @unlink($ht_zip);
+
+            // Benign standalone WASM bundle .htaccess (e.g. CADCraft): install succeeds while stripping .htaccess from disk
+            $za3 = new \ZipArchive();
+            if ($za3->open($ht_benign_zip, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) === true) {
+                $za3->addFromString('cadcraft-web/index.html', '<html><head><title>CADCraft</title></head><body>ok</body></html>');
+                $za3->addFromString('cadcraft-web/.htaccess', "# WASM MIME\nAddType application/wasm .wasm\nHeader set Cross-Origin-Opener-Policy same-origin\n");
+                $za3->close();
+                $ben_res = \Atelier\Kernel\ExternalAppManager::installFromZipFile($p1_root, $ht_benign_zip, 'cadcraft-web.zip');
+                $installedDir = $p1_root . '/' . (string)($ben_res['app']['rel_dir'] ?? '');
+                $ht_benign_stripped_ok = !empty($ben_res['success'])
+                    && in_array('cadcraft-web/.htaccess', (array)($ben_res['stripped_files'] ?? []), true)
+                    && is_file($installedDir . '/index.html')
+                    && !file_exists($installedDir . '/.htaccess');
+            }
+            @unlink($ht_benign_zip);
         } else {
             $ht_blocked = true;
+            $ht_benign_stripped_ok = true;
         }
         $gd_norm_inj = \Atelier\Kernel\Storage\GoogleDriveStorageDriver::normalizeFolderId("root' or '1'='1");
         \Atelier\Kernel\Auth\AuthManager::loginUserSession($desk_b['user'], $p1_root);
@@ -2729,8 +2747,9 @@ HTACCESS;
         $nginx_src = (string)@file_get_contents(dirname(__DIR__) . '/docker/nginx.conf');
         $htaccess_src = (string)@file_get_contents(dirname(__DIR__) . '/.htaccess');
 
-        $this->assert("SEC-A06..A12: Durcissement ZIP (.htaccess), Drive q-injection, testRawConfig local (403), thumb ext:// XSS, VFS postMessage origin, OIDC & Nginx/.htaccess",
+        $this->assert("SEC-A06..A12: Durcissement ZIP (.htaccess dangereux 400 + .htaccess statique WASM strippé), Drive q-injection, testRawConfig local (403), thumb ext:// XSS, VFS postMessage origin, OIDC & Nginx/.htaccess",
             $ht_blocked &&
+            $ht_benign_stripped_ok &&
             $gd_norm_inj === 'root' &&
             ($raw_local_403['status'] ?? 0) === 403 &&
             strpos($thumb_src, '$is_active_web_mime') !== false &&

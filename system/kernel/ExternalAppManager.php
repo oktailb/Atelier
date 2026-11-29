@@ -297,9 +297,19 @@ class ExternalAppManager {
 
             if (substr($name, -1) !== '/') {
                 $bn = strtolower(basename($name));
-                if (in_array($bn, ['.user.ini', '.htaccess', '.htpasswd'], true)) {
+                if (in_array($bn, ['.user.ini', '.htpasswd'], true)) {
                     $zip->close();
                     return ['success' => false, 'status' => 400, 'error' => "Forbidden web server configuration file ({$bn}) inside archive."];
+                }
+                if ($bn === '.htaccess') {
+                    $htContent = (string)$zip->getFromIndex($i, 65536);
+                    if (self::isDangerousHtaccessContent($htContent)) {
+                        $zip->close();
+                        return ['success' => false, 'status' => 400, 'error' => 'Forbidden web server configuration file (.htaccess) inside archive.'];
+                    }
+                    // Benign standalone web bundle .htaccess (e.g. WASM MIME / SPA headers): allowed in archive,
+                    // but ALWAYS stripped during extraction so external apps never alter Atelier's Apache rules.
+                    continue;
                 }
                 $ext = strtolower(pathinfo($bn, PATHINFO_EXTENSION));
                 if (in_array($ext, self::FORBIDDEN_BUNDLE_EXTS, true) || \Atelier\Kernel\Media\FormatRegistry::hasForbiddenDoubleExtension($bn)) {
@@ -322,9 +332,14 @@ class ExternalAppManager {
 
         // Extract safely entry by entry with real-time decompressed byte accounting (never trust ZIP header sizes alone)
         $totalExtractedBytes = 0;
+        $strippedFiles = [];
         for ($i = 0; $i < $numFiles; $i++) {
             $name = str_replace('\\', '/', (string)$zip->getNameIndex($i));
             if ($name === '' || strpos($name, '__MACOSX/') === 0) continue;
+            if (substr($name, -1) !== '/' && strtolower(basename($name)) === '.htaccess') {
+                $strippedFiles[] = $name;
+                continue;
+            }
             $destPath = $stagingDir . '/' . ltrim($name, '/');
             if (substr($name, -1) === '/') {
                 @mkdir($destPath, 0755, true);
@@ -453,9 +468,10 @@ class ExternalAppManager {
         ]);
 
         return [
-            'success' => true,
-            'status'  => 200,
-            'app'     => [
+            'success'        => true,
+            'status'         => 200,
+            'stripped_files' => $strippedFiles,
+            'app'            => [
                 'id'      => $appId,
                 'name'    => (string)($synth['name'] ?? $appId),
                 'version' => $newVersion,
@@ -853,6 +869,37 @@ class ExternalAppManager {
             }
         }
         return $zips[0];
+    }
+
+    /**
+     * Checks whether a `.htaccess` file inside an external web app archive contains
+     * server-execution or proxy directives (PHP/CGI handlers, php_value, ProxyPass, etc.).
+     * Note: even benign `.htaccess` files are NEVER extracted onto disk inside `apps/external/`.
+     */
+    public static function isDangerousHtaccessContent(string $content): bool {
+        $lines = preg_split('/\r\n|\r|\n/', $content) ?: [];
+        foreach ($lines as $rawLine) {
+            $line = trim($rawLine);
+            if ($line === '' || $line[0] === '#') {
+                continue;
+            }
+            if (preg_match('/\b(ForceType|SetHandler|AddHandler|RemoveHandler|php_value|php_flag|php_admin_value|php_admin_flag|Action|ScriptAlias|SuexecUserGroup|PassEnv|Include|IncludeOptional|ProxyPass|ProxyPassMatch)\b/i', $line)) {
+                return true;
+            }
+            if (preg_match('/\b(application\/x-httpd-|server-parsed|cgi-script)\b/i', $line)) {
+                return true;
+            }
+            if (preg_match('/\bAddType\b.*\b(php|phtml|phar|cgi|pl|py|sh|exe)\b/i', $line)) {
+                return true;
+            }
+            if (preg_match('/\bOptions\b.*\bExecCGI\b/i', $line)) {
+                return true;
+            }
+            if (preg_match('/\bRewriteRule\b.*(\[[^\]]*\bP\b[^\]]*\]|https?:\/\/)/i', $line)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static function sanitizeGithubRepo(string $raw): string {
