@@ -101,11 +101,14 @@ class TribuneActions {
 
     public static function getBoardsConfig(string $base_dir): array {
         $storage_file = self::getBoardsFilePath($base_dir);
-        if (file_exists($storage_file)) {
-            $content = @file_get_contents($storage_file);
-            $decoded = @json_decode($content, true);
-            if (is_array($decoded) && !empty($decoded)) {
-                return $decoded;
+        $example_file = self::resolveStorageDir($base_dir) . '/tribune_boards.example.json';
+        foreach ([$storage_file, $example_file] as $candidate) {
+            if (file_exists($candidate)) {
+                $content = @file_get_contents($candidate);
+                $decoded = @json_decode($content, true);
+                if (is_array($decoded) && !empty($decoded)) {
+                    return $decoded;
+                }
             }
         }
 

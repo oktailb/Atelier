@@ -10,7 +10,7 @@ Ce document recense exclusivement les **chantiers techniques et produit restant 
 
 ## 1. Socle Déjà Livré *(Résumé)*
 
-Les fondations cloud, sécurité, IA et Explorateur sont en production et validées par **1 039 / 1 039 tests automatisés** (`php tests/run_tests.php` + `node tests/test_js_runtime.mjs`, incluant la remédiation complète de l'audit de sécurité `SEC-AUD-01..27` et la veille/mise à jour système 1-clic Phase I Lot 1) :
+Les fondations cloud, sécurité, IA et Explorateur sont en production et validées par **1 040 / 1 040 tests automatisés** (`php tests/run_tests.php` + `node tests/test_js_runtime.mjs`, incluant la remédiation complète de l'audit de sécurité `SEC-AUD-01..27` et la veille/mise à jour système 1-clic Phase I Lot 1) :
 
 | Phase | Périmètre livré | Statut |
 |---|---|:---:|

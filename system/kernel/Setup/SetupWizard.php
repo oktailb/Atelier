@@ -142,6 +142,14 @@ class SetupWizard {
                 ]);
             }
 
+            // Initialize local gitignored config/config.php from config/config.example.php if not yet created
+            $normRoot = rtrim(str_replace('\\', '/', $projectRoot), '/');
+            $localCfg = $normRoot . '/config/config.php';
+            $exampleCfg = $normRoot . '/config/config.example.php';
+            if (!file_exists($localCfg) && is_file($exampleCfg) && is_writable($normRoot . '/config')) {
+                @copy($exampleCfg, $localCfg);
+            }
+
             AuditLogger::log($projectRoot, 'setup_wizard_complete', 'system', 'ok', [
                 'superadmin' => $username
             ]);

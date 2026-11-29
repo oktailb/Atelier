@@ -48,8 +48,12 @@ require_once __DIR__ . '/autoloader.php';
 // 4. Project Root Detection
 $project_root = str_replace('\\', '/', dirname(dirname(__DIR__)));
 
-// 5. Load User & System Configurations
-require_once $project_root . '/config/config.php';
+// 5. Load User & System Configurations (local override config.php -> fallback to versioned config.example.php)
+if (file_exists($project_root . '/config/config.php')) {
+    require_once $project_root . '/config/config.php';
+} elseif (file_exists($project_root . '/config/config.example.php')) {
+    require_once $project_root . '/config/config.example.php';
+}
 require_once $project_root . '/config/security.php';
 require_once $project_root . '/config/mime_types.php';
 require_once $project_root . '/config/themes.php';

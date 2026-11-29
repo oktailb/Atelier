@@ -3420,6 +3420,44 @@ HTACCESS;
             strpos($htaccessSrc, 'BUILD_INFO') !== false
         );
 
+        // 9. Clean Git working tree hygiene: *.example.* templates + fallback priority + SetupWizard config init + .gitignore
+        $cfg_root = $this->temp_test_dir . '/cfg_fallback_root';
+        @mkdir($cfg_root . '/config', 0755, true);
+        @mkdir($cfg_root . '/storage/media', 0755, true);
+        file_put_contents($cfg_root . '/config/config.example.php', "<?php\n\$gallery_title = 'Example';\n");
+        file_put_contents($cfg_root . '/storage/autostart.example.json', json_encode(['source' => 'storage_example']));
+        $v1 = \Atelier\Kernel\Config\ConfigStore::get('autostart', null, $cfg_root);
+        file_put_contents($cfg_root . '/config/autostart.example.json', json_encode(['source' => 'config_example']));
+        $v2 = \Atelier\Kernel\Config\ConfigStore::get('autostart', null, $cfg_root);
+        file_put_contents($cfg_root . '/config/autostart.json', json_encode(['source' => 'config_local']));
+        $v3 = \Atelier\Kernel\Config\ConfigStore::get('autostart', null, $cfg_root);
+        file_put_contents($cfg_root . '/storage/autostart.json', json_encode(['source' => 'storage_runtime']));
+        $v4 = \Atelier\Kernel\Config\ConfigStore::get('autostart', null, $cfg_root);
+
+        $setupCfgRes = \Atelier\Kernel\Setup\SetupWizard::completeSetup($cfg_root, $cfg_root . '/storage/media', [
+            'username' => 'cfg_sa', 'password' => 'SetupConfigPass123!'
+        ]);
+        $gitignoreSrc = (string)@file_get_contents($this->base_dir . '/.gitignore');
+        $bootstrapSrc = (string)@file_get_contents($this->base_dir . '/system/boot/bootstrap.php');
+        $this->assert("Phase I Lot 1 (Git Hygiene): Templates *.example.*, fallback ConfigStore/bootstrap, init config.php par SetupWizard & .gitignore propre",
+            ($v1['source'] ?? '') === 'storage_example' &&
+            ($v2['source'] ?? '') === 'config_example' &&
+            ($v3['source'] ?? '') === 'config_local' &&
+            ($v4['source'] ?? '') === 'storage_runtime' &&
+            !empty($setupCfgRes['success']) &&
+            is_file($cfg_root . '/config/config.php') &&
+            is_file($this->base_dir . '/config/config.example.php') &&
+            is_file($this->base_dir . '/config/desktop.example.json') &&
+            is_file($this->base_dir . '/storage/autostart.example.json') &&
+            is_file($this->base_dir . '/storage/tribune_boards.example.json') &&
+            strpos($bootstrapSrc, 'config/config.example.php') !== false &&
+            strpos($gitignoreSrc, '/config/config.php') !== false &&
+            strpos($gitignoreSrc, '/config/desktop.json') !== false &&
+            strpos($gitignoreSrc, '/storage/autostart.json') !== false &&
+            strpos($gitignoreSrc, '/storage/tribune_boards.json') !== false &&
+            strpos($gitignoreSrc, '/storage/apps/') !== false
+        );
+
         $_SESSION = $saved_sess;
         $_GET = $saved_get;
         \Atelier\Kernel\Data\AtelierStore::resetCache();

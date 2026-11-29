@@ -86,8 +86,31 @@ class ConfigStore {
     }
 
     /**
+     * Get the static versioned example path for a configuration file (`config/<key>.example.json`)
+     */
+    public static function getStaticExampleFilePath(string $key, string $base_dir = ''): string {
+        $clean_key = preg_replace('/[^a-zA-Z0-9_\.-]/', '', $key);
+        if (str_ends_with($clean_key, '.json')) {
+            $clean_key = substr($clean_key, 0, -5);
+        }
+        return self::resolveRoot($base_dir) . '/config/' . $clean_key . '.example.json';
+    }
+
+    /**
+     * Get the versioned storage example path for a configuration file (`storage/<key>.example.json`)
+     */
+    public static function getStorageExampleFilePath(string $key, string $base_dir = ''): string {
+        $clean_key = preg_replace('/[^a-zA-Z0-9_\.-]/', '', $key);
+        if (str_ends_with($clean_key, '.json')) {
+            $clean_key = substr($clean_key, 0, -5);
+        }
+        return self::resolveRoot($base_dir) . '/storage/' . $clean_key . '.example.json';
+    }
+
+    /**
      * Retrieve configuration data by key: checks runtime `storage/<key>.json` first,
-     * then falls back to static admin `config/<key>.json`.
+     * then local `config/<key>.json`, then versioned templates `config/<key>.example.json`
+     * and `storage/<key>.example.json`.
      *
      * @param string $key Config key name (e.g. 'autostart', 'desktop', 'permissions')
      * @param mixed $default Fallback value if configuration file does not exist
@@ -95,26 +118,21 @@ class ConfigStore {
      * @return mixed Decoded configuration data
      */
     public static function get(string $key, $default = null, string $base_dir = '') {
-        // 1. Check runtime override in storage/
-        $storage_path = self::getFilePath($key, $base_dir);
-        if (file_exists($storage_path) && is_readable($storage_path)) {
-            $content = @file_get_contents($storage_path);
-            if ($content !== false && trim($content) !== '') {
-                $decoded = json_decode($content, true);
-                if ($decoded !== null || $content === 'null') {
-                    return $decoded;
-                }
-            }
-        }
+        $candidates = [
+            self::getFilePath($key, $base_dir),
+            self::getStaticConfigFilePath($key, $base_dir),
+            self::getStaticExampleFilePath($key, $base_dir),
+            self::getStorageExampleFilePath($key, $base_dir)
+        ];
 
-        // 2. Fallback to static default in config/
-        $config_path = self::getStaticConfigFilePath($key, $base_dir);
-        if (file_exists($config_path) && is_readable($config_path)) {
-            $content = @file_get_contents($config_path);
-            if ($content !== false && trim($content) !== '') {
-                $decoded = json_decode($content, true);
-                if ($decoded !== null || $content === 'null') {
-                    return $decoded;
+        foreach ($candidates as $path) {
+            if (file_exists($path) && is_readable($path)) {
+                $content = @file_get_contents($path);
+                if ($content !== false && trim($content) !== '') {
+                    $decoded = json_decode($content, true);
+                    if ($decoded !== null || $content === 'null') {
+                        return $decoded;
+                    }
                 }
             }
         }
@@ -154,10 +172,12 @@ class ConfigStore {
     }
 
     /**
-     * Check if a configuration exists in storage/ or config/
+     * Check if a configuration exists in storage/, config/, or versioned .example.json templates
      */
     public static function has(string $key, string $base_dir = ''): bool {
         return file_exists(self::getFilePath($key, $base_dir))
-            || file_exists(self::getStaticConfigFilePath($key, $base_dir));
+            || file_exists(self::getStaticConfigFilePath($key, $base_dir))
+            || file_exists(self::getStaticExampleFilePath($key, $base_dir))
+            || file_exists(self::getStorageExampleFilePath($key, $base_dir));
     }
 }
