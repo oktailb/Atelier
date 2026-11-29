@@ -1,0 +1,29 @@
+{
+  "id": "checkers",
+  "name": "Jeu de Dames",
+  "version": "1.0.0",
+  "icon": "⚫",
+  "author": "GallusTech",
+  "category": "game",
+  "locales": {
+    "fr": {
+      "title": "Jeu de Dames",
+      "description": "Jeu de Dames internationales (10×10) et classiques (8×8) conçu pour jouer en toute fluidité contre Compagnon ou l'IA locale"
+    },
+    "en": {
+      "title": "Checkers",
+      "description": "International (10×10) and Classic (8×8) Checkers built for seamless play against Compagnon AI or local Minimax engine"
+    },
+    "ja": {
+      "title": "チェッカー（ダーム）",
+      "description": "コンパニオンAIやローカルエンジンと滑らかに対局できる国際版（10×10）・クラシック版（8×8）チェッカー"
+    }
+  },
+  "scripts": [
+    "engine.js"
+  ],
+  "entry": {
+    "js": "app.js",
+    "css": "app.css"
+  }
+}

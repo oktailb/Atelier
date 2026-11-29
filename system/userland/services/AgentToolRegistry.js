@@ -678,6 +678,7 @@
         ['graphing-calc', window.GraphingCalcApp],
         ['hanoi', window.HanoiApp],
         ['8queens', window.EightQueensApp],
+        ['checkers', window.CheckersApp],
         ['pipe', window.PipeApp],
         ['foot', window.FootApp]
       ];

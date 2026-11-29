@@ -2966,6 +2966,103 @@ try {
     saBox.innerHTML.includes('updRollbackBtn') &&
     saBox.innerHTML.includes('atelier_backup_pre.zip')
   );
+
+  // Checkers Game (Compagnon-First): rules engine (10x10 & 8x8, majority capture, flying king), Agent contract & FR/EN/JA parity
+  const chkDir = path.join(rootDir, 'apps', 'games', 'checkers');
+  const chkEngineSrc = fs.readFileSync(path.join(chkDir, 'engine.js'), 'utf8');
+  const chkAppSrc = fs.readFileSync(path.join(chkDir, 'app.js'), 'utf8');
+  const chkFr = JSON.parse(fs.readFileSync(path.join(chkDir, 'locales', 'fr.json'), 'utf8'));
+  const chkEn = JSON.parse(fs.readFileSync(path.join(chkDir, 'locales', 'en.json'), 'utf8'));
+  const chkJa = JSON.parse(fs.readFileSync(path.join(chkDir, 'locales', 'ja.json'), 'utf8'));
+  const chkFrKeys = Object.keys(chkFr).sort();
+
+  const chkWin = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    EventBus: { on: () => () => {} },
+    WindowManager: {
+      activeWindowId: 'checkers-1',
+      windows: new Map([['checkers-1', { id: 'checkers-1', appId: 'checkers', title: 'Jeu de Dames' }]]),
+      createWindow: (cfg) => ({ id: cfg.id, appId: cfg.appId, title: cfg.title }),
+      focusWindow: () => {}
+    },
+    sys: {
+      i18n: { t: (k) => chkFr[k] || k },
+      events: { on: () => () => {} },
+      appManager: { getAppTitle: () => 'Jeu de Dames', registerInstance: () => {} }
+    }
+  };
+  const chkDoc = {
+    getElementById: () => null,
+    createElement: () => ({ className: '', dataset: {}, style: {}, appendChild: () => {}, addEventListener: () => {} }),
+    createDocumentFragment: () => ({ appendChild: () => {} })
+  };
+
+  new Function('window', chkEngineSrc)(chkWin);
+  new Function('window', 'document', chkAppSrc)(chkWin, chkDoc);
+
+  // 1. Rules validation: 10x10 opening (20 vs 20, 9 legal moves) & 8x8 opening (12 vs 12, 7 legal moves)
+  const eng10 = new chkWin.CheckersEngine('10x10');
+  const c10 = eng10.getPieceCounts();
+  const open10 = eng10.getLegalMoves();
+  const eng8 = new chkWin.CheckersEngine('8x8');
+  const c8 = eng8.getPieceCounts();
+  const open8 = eng8.getLegalMoves();
+
+  // 2. Majority capture rule (10x10): white man at 33 can capture 1 black (28->22) OR 2 blacks (29->24->13); only 2-capture must be legal
+  eng10.board = Array.from({ length: 10 }, () => new Array(10).fill(0));
+  const putSq = (eng, sq, val) => { const [r, c] = eng.manouryToRC(sq); eng.board[r][c] = val; };
+  putSq(eng10, 33, 1);  // white man
+  putSq(eng10, 28, -1); // single capture option (33x22)
+  putSq(eng10, 29, -1); // double capture step 1 (33x24)
+  putSq(eng10, 19, -1); // double capture step 2 (24x13)
+  const majMoves = eng10.getLegalMoves('white');
+
+  // 3. Flying king capture (10x10): white king on 46 captures black on 32 and can land on 28, 23, 19, 14, 10, 5
+  eng10.board = Array.from({ length: 10 }, () => new Array(10).fill(0));
+  putSq(eng10, 46, 2);  // white king (bottom-left corner)
+  putSq(eng10, 32, -1); // black man on main diagonal
+  const flyMoves = eng10.getLegalMoves('white');
+  const aiPick = eng8.computeBestMove('easy');
+
+  assert("Jeu de Dames (Engine): 10×10 (20v20, prise majoritaire, dame volante), 8×8 (12v12) & IA Minimax locale",
+    c10.white.total === 20 && c10.black.total === 20 && open10.length === 9 &&
+    c8.white.total === 12 && c8.black.total === 12 && open8.length === 7 &&
+    majMoves.length === 1 && majMoves[0].captures.length === 2 && majMoves[0].notation === '33x24x13' &&
+    flyMoves.length >= 4 && flyMoves.every(m => m.captures.includes(32)) &&
+    Boolean(aiPick && aiPick.move && aiPick.move.notation)
+  );
+
+  // 4. Compagnon Agent Contract: live context + 1-call move by ID/notation + commentary + fluent autonomy + i18n/no-fetch
+  const chkInst = chkWin.CheckersApp.open({ mode: 'vs_companion', variant: '10x10' });
+  const ctxSnap = chkWin.CheckersApp.getAgentContext();
+  const playById = chkWin.CheckersApp.executeAgentTool('play_move', { move: 'm1', commentary: 'Contrôle du centre !' });
+  const playByNotation = chkWin.CheckersApp.executeAgentTool('play_move', { move: playById.legal_moves[0].notation, commentary: 'Réponse symétrique.' });
+  const hintRes = chkWin.CheckersApp.executeAgentTool('hint', {});
+  const undoRes = chkWin.CheckersApp.executeAgentTool('undo_move', {});
+
+  const regCodeChk = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'services', 'AgentToolRegistry.js'), 'utf8');
+  new Function('window', regCodeChk)(chkWin);
+  const regToolsChk = chkWin.sys.agentTools.getAvailableTools('autonomous_app', []);
+  const playToolChk = regToolsChk.find(t => t.name === 'app_checkers_play_move');
+  const needsConfirmFluent = playToolChk
+    ? chkWin.sys.agentTools.requiresConfirmation(playToolChk, 'autonomous_app', 'checkers', { move: 'm1' })
+    : true;
+
+  assert("Jeu de Dames (Compagnon-First): Contrat Agent natif (contexte ASCII+coups légaux, 1-call play_move, mode fluide sans popup, zéro fetch & parité FR/EN/JA)",
+    Boolean(ctxSnap && ctxSnap.ascii_board && ctxSnap.legal_moves.length === 9) &&
+    Boolean(playById.success && playById.turn === 'black') &&
+    Boolean(playByNotation.success && chkInst.companionMessage === 'Réponse symétrique.') &&
+    Boolean(hintRes.success && hintRes.hint && hintRes.hint.notation) &&
+    Boolean(undoRes.success) &&
+    Boolean(playToolChk) &&
+    needsConfirmFluent === false &&
+    !/\bfetch\s*\(/.test(chkAppSrc) &&
+    !/\bfetch\s*\(/.test(chkEngineSrc) &&
+    !/this\.t\s*\([^)]*\)\s*\|\|\s*['"`]/.test(chkAppSrc) &&
+    JSON.stringify(chkFrKeys) === JSON.stringify(Object.keys(chkEn).sort()) &&
+    JSON.stringify(chkFrKeys) === JSON.stringify(Object.keys(chkJa).sort())
+  );
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }
