@@ -106,6 +106,11 @@ class ActionRouter {
         'ai_save_admin_policy',
         'ai_test_profile',
         'ai_chat',
+        // Phase I (Lot 1): System Update & Deployment Watch (SuperAdmin Only)
+        'save_system_update_settings',
+        'dismiss_system_update',
+        'apply_system_update',
+        'rollback_system_update',
         // Legacy plugin mutating actions (also auto-discovered dynamically from apps/*/manifest.json)
         'tribune_clear_history',
         'tribune_boards_save',
@@ -252,6 +257,12 @@ class ActionRouter {
         'dismiss_external_app_update' => SystemActions::class,
         'save_external_app_override'  => SystemActions::class,
         'uninstall_external_app'      => SystemActions::class,
+        // Phase I (Lot 1): System Update & Deployment Watch (SuperAdmin Only)
+        'get_system_update_status'    => SystemActions::class,
+        'save_system_update_settings' => SystemActions::class,
+        'dismiss_system_update'       => SystemActions::class,
+        'apply_system_update'         => SystemActions::class,
+        'rollback_system_update'      => SystemActions::class,
 
         // Media & Search
         'search'                  => MediaActions::class,

@@ -2886,6 +2886,86 @@ try {
     indexPhpAud.includes("Content-Security-Policy:") &&
     indexPhpAud.includes("strpos($path, '\\\\') === false")
   );
+
+  // Phase I Lot 1: System Updates Panel (SuperAdmin UI, zero raw fetch, zero hardcoded t() fallback, FR/EN/JA parity)
+  const updatesPanelPath = path.join(rootDir, 'apps', 'settings', 'updates-panel.js');
+  const updatesPanelSrc = fs.readFileSync(updatesPanelPath, 'utf8');
+  const updSettingsManifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps', 'settings', 'manifest.json'), 'utf8'));
+  const updFr = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps', 'settings', 'locales', 'fr.json'), 'utf8'));
+  const updEn = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps', 'settings', 'locales', 'en.json'), 'utf8'));
+  const updJa = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps', 'settings', 'locales', 'ja.json'), 'utf8'));
+  const frUpdKeys = Object.keys(updFr).filter(k => k.startsWith('updates.') || k === 'settings.tab_updates').sort();
+  const enUpdKeys = Object.keys(updEn).filter(k => k.startsWith('updates.') || k === 'settings.tab_updates').sort();
+  const jaUpdKeys = Object.keys(updJa).filter(k => k.startsWith('updates.') || k === 'settings.tab_updates').sort();
+
+  assert("Phase I Lot 1: updates-panel.js enregistré dans manifest.json, zéro fetch() brut, zéro fallback hardcodé & parité i18n FR/EN/JA stricte",
+    Array.isArray(updSettingsManifest.scripts) &&
+    updSettingsManifest.scripts.includes('updates-panel.js') &&
+    !/\bfetch\s*\(/.test(updatesPanelSrc) &&
+    !/\bt\s*\([^)]*\)\s*\|\|\s*['"`]/.test(updatesPanelSrc) &&
+    frUpdKeys.length >= 65 &&
+    JSON.stringify(frUpdKeys) === JSON.stringify(enUpdKeys) &&
+    JSON.stringify(frUpdKeys) === JSON.stringify(jaUpdKeys)
+  );
+
+  // Runtime render test of AtelierUpdatesPanel for non-SuperAdmin vs SuperAdmin
+  const updWin = {
+    IS_ADMIN: false,
+    ATELIER_CURRENT_USER: { id: 2, username: 'mod', role: 'admin' },
+    EventBus: { on: () => {} },
+    location: { reload: () => {} },
+    sys: {
+      i18n: { t: (k) => updFr[k] || k },
+      api: {
+        get: async () => ({
+          success: true,
+          mode: 'git',
+          status: 'update_available',
+          update_available: true,
+          commits_behind: 2,
+          local_sha: 'a'.repeat(40),
+          local_short_sha: 'aaaaaaa',
+          remote_sha: 'b'.repeat(40),
+          remote_short_sha: 'bbbbbbb',
+          branch: 'main',
+          github_repo: 'oktailb/Atelier',
+          compare_url: 'https://github.com/oktailb/Atelier/compare/aaa...main',
+          commits: [{ sha: 'b'.repeat(40), short_sha: 'bbbbbbb', message: 'feat: shiny update', author: 'oktail', date: '2026-11-29T10:00:00Z', url: 'https://github.com/oktailb/Atelier/commit/bbb' }],
+          checked_at: '2026-11-29T10:05:00Z',
+          cached: false,
+          dismissed: false,
+          environment: { mode: 'git', git_available: true, shell_available: true, repo_writable: true, working_tree_clean: true, can_self_update: true, remediation_commands: [], dirty_files: [] },
+          settings: { github_repo: 'oktailb/Atelier', branch: 'main', allow_self_update: true, self_update_effective: true, self_update_env_override: null, docker_webhook_url: '', docker_webhook_allow_lan: false, docker_webhook_token_set: false },
+          last_update: { previous_sha: 'c'.repeat(40), target_sha: 'a'.repeat(40), backup_filename: 'atelier_backup_pre.zip', updated_at: '2026-11-28T10:00:00Z' },
+          can_rollback: true
+        }),
+        post: async () => ({ success: true })
+      }
+    }
+  };
+  const updDoc = {
+    readyState: 'loading',
+    addEventListener: () => {},
+    getElementById: () => null,
+    body: { appendChild: () => {} }
+  };
+  new Function('window', 'document', updatesPanelSrc)(updWin, updDoc);
+  const restrictedBox = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+  updWin.AtelierUpdatesPanel.render(restrictedBox, { t: (k) => updFr[k] || k, api: updWin.sys.api });
+
+  updWin.ATELIER_CURRENT_USER = { id: 1, username: 'oktail', role: 'superadmin' };
+  const saBox = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+  updWin.AtelierUpdatesPanel.render(saBox, { t: (k) => updFr[k] || k, api: updWin.sys.api });
+  await new Promise(r => setTimeout(r, 20));
+
+  assert("Phase I Lot 1: AtelierUpdatesPanel restreint les non-SuperAdmin et rend le changelog différentiel, pré-requis, 1-clic & Rollback pour SuperAdmin",
+    restrictedBox.innerHTML.includes('Super-Administrateur') &&
+    !restrictedBox.innerHTML.includes('updApplyNowBtn') &&
+    saBox.innerHTML.includes('feat: shiny update') &&
+    saBox.innerHTML.includes('updApplyNowBtn') &&
+    saBox.innerHTML.includes('updRollbackBtn') &&
+    saBox.innerHTML.includes('atelier_backup_pre.zip')
+  );
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }

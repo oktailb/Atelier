@@ -428,6 +428,61 @@ class SystemActions {
             return ['status' => (int)($res['status'] ?? (!empty($res['success']) ? 200 : 400)), 'data' => $res];
         }
 
+        // -----------------------------------------------------------------
+        // Phase I (Lot 1): System Update & Deployment Watch (SuperAdmin Only)
+        // -----------------------------------------------------------------
+        if ($action === 'get_system_update_status') {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $forceRaw = $_GET['force'] ?? $raw_body['force'] ?? $_POST['force'] ?? false;
+            $force = ($forceRaw === true || $forceRaw === 1 || $forceRaw === '1' || $forceRaw === 'true');
+            $res = \Atelier\Kernel\SystemUpdateService::checkForUpdates($project_root, $force);
+            return ['status' => 200, 'data' => $res];
+        }
+
+        if ($action === 'save_system_update_settings') {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $input = is_array($raw_body['settings'] ?? null) ? $raw_body['settings'] : $raw_body;
+            $res = \Atelier\Kernel\SystemUpdateService::saveSettings($project_root, $input);
+            return ['status' => (int)($res['status'] ?? (!empty($res['success']) ? 200 : 400)), 'data' => $res];
+        }
+
+        if ($action === 'dismiss_system_update') {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $sha = trim((string)($raw_body['sha'] ?? $_POST['sha'] ?? ''));
+            $res = \Atelier\Kernel\SystemUpdateService::dismissUpdate($project_root, $sha);
+            return ['status' => (int)($res['status'] ?? (!empty($res['success']) ? 200 : 400)), 'data' => $res];
+        }
+
+        if ($action === 'apply_system_update') {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            if (!\Atelier\Kernel\Security\RateLimiter::check('system_update_apply', 5, 300)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => 'Too many update attempts. Please wait a few minutes.']];
+            }
+            \Atelier\Kernel\Security\RateLimiter::increment('system_update_apply');
+            $res = \Atelier\Kernel\SystemUpdateService::applyUpdate($project_root);
+            return ['status' => (int)($res['status'] ?? (!empty($res['success']) ? 200 : 400)), 'data' => $res];
+        }
+
+        if ($action === 'rollback_system_update') {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            if (!\Atelier\Kernel\Security\RateLimiter::check('system_update_rollback', 5, 300)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => 'Too many rollback attempts. Please wait a few minutes.']];
+            }
+            \Atelier\Kernel\Security\RateLimiter::increment('system_update_rollback');
+            $res = \Atelier\Kernel\SystemUpdateService::rollbackUpdate($project_root);
+            return ['status' => (int)($res['status'] ?? (!empty($res['success']) ? 200 : 400)), 'data' => $res];
+        }
+
         return null;
     }
 }

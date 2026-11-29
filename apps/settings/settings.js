@@ -45,6 +45,7 @@
           { id: 'storage', label: 'settings.tab_storage', icon: '☁️', group: 'settings.group_system' },
           { id: 'ai_agent', label: 'settings.tab_ai_agent', icon: '✨', group: 'settings.group_system' },
           { id: 'plugins', label: 'settings.tab_plugins', icon: '🧩', group: 'settings.group_system' },
+          { id: 'updates', label: 'settings.tab_updates', icon: '🔄', group: 'settings.group_system' },
           { id: 'system', label: 'settings.tab_system', icon: '⚙️', group: 'settings.group_system' },
           { id: 'privacy', label: 'settings.tab_privacy', icon: '🍪', group: 'settings.group_system' }
         ],
@@ -164,6 +165,7 @@
         case 'storage':
         case 'ai_agent':
         case 'explorer':
+        case 'updates':
           return `<div id="settingsCustomSection_${tabId}"></div>`;
         case 'appearance': return this.renderAppearanceTab();
         case 'autostart': return this.renderAutostartTab();
@@ -255,6 +257,11 @@
         const panelArea = container.querySelector('#settingsCustomSection_explorer');
         if (panelArea) {
           window.AtelierExplorerPanel.render(panelArea, this);
+        }
+      } else if (this.currentTab === 'updates' && window.AtelierUpdatesPanel && typeof window.AtelierUpdatesPanel.render === 'function') {
+        const panelArea = container.querySelector('#settingsCustomSection_updates');
+        if (panelArea) {
+          window.AtelierUpdatesPanel.render(panelArea, this);
         }
       } else if (modularPanelSections.includes(this.currentTab) && window.AtelierUsersPanel && typeof window.AtelierUsersPanel.renderSection === 'function') {
         const panelArea = container.querySelector(`#settingsCustomSection_${this.currentTab}`);

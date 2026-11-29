@@ -27,7 +27,9 @@
 /storage/desktop_admin.json
 /storage/auth_settings.json
 /storage/external_apps_registry.json
+/storage/update_settings.json
 /storage/outbox.log.json
+/BUILD_INFO.json
 scratch/
 # Fichiers sensibles & authentification
 .admin_password_hash

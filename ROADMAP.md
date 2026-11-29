@@ -10,7 +10,7 @@ Ce document recense exclusivement les **chantiers techniques et produit restant 
 
 ## 1. Socle Déjà Livré *(Résumé)*
 
-Les fondations cloud, sécurité, IA et Explorateur sont en production et validées par **1 029 / 1 029 tests automatisés** (`php tests/run_tests.php` + `node tests/test_js_runtime.mjs`, incluant la remédiation complète de l'audit de sécurité `SEC-AUD-01..27`) :
+Les fondations cloud, sécurité, IA et Explorateur sont en production et validées par **1 039 / 1 039 tests automatisés** (`php tests/run_tests.php` + `node tests/test_js_runtime.mjs`, incluant la remédiation complète de l'audit de sécurité `SEC-AUD-01..27` et la veille/mise à jour système 1-clic Phase I Lot 1) :
 
 | Phase | Périmètre livré | Statut |
 |---|---|:---:|
@@ -96,7 +96,7 @@ flowchart TB
 ### 📦 Phase I — Gestion des Packages, Cycle de Vie & Mises à Jour en Production
 *Objectif : industrialiser la maintenance en production (VPS bare-metal `git pull` et conteneurs Docker GHCR) et unifier la gestion du cycle de vie des paquets (noyau Atelier, applications externes, thèmes et vues) sans recourir systématiquement au SSH, tout en maintenant un niveau de sécurité maximal (SuperAdmin uniquement, zéro `docker.sock`).*
 
-- [ ] **Lot 1 — Veille & Mises à Jour Système 1-Clic (SuperAdmin)** *(effort `S–M`)* :
+- [x] **Lot 1 — Veille & Mises à Jour Système 1-Clic (SuperAdmin)** *(effort `S–M` — livré)* :
   - **Détection universelle (`SystemUpdateService`)** : détection automatique du mode d'installation (**dépôt Git** via `.git`, **conteneur Docker** via `BUILD_INFO.json` / `ARG` injectés au build dans `Dockerfile` & `.github/workflows/docker-publish.yml`, ou **archive**).
   - **Comparaison & Changelog différentiel** : interrogation mise en cache (30 min) via `UrlValidator::safeCurlFetch` (`GitHub Compare API` ou `git fetch` + `git log HEAD..origin/<branch>`) exposant commits en retard, auteurs, dates, messages et liens GitHub.
   - **Alerte discrète & Carte Settings (SuperAdmin uniquement)** : toast/pastille au login SuperAdmin lorsqu'une mise à jour est disponible (avec « Ignorer cette version ») + section dédiée dans Control Panel affichant diagnostic d'environnement (`working tree` propre, permissions d'écriture PHP, `safe.directory`).

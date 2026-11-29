@@ -114,6 +114,7 @@ class SecurityUnitTestSuite {
         $this->testSsrfAndStorageHardening();
         $this->testPhase1MultiUserAndSharesSecurity();
         $this->testSecurityAuditFixes();
+        $this->testPhaseILot1SystemUpdates();
 
         $_SESSION = $saved_session;
 
@@ -3182,6 +3183,245 @@ HTACCESS;
 
         $_SESSION = $saved_sess;
         $_SERVER = $saved_server;
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+    }
+
+    private function testPhaseILot1SystemUpdates(): void {
+        echo "\n[15] Phase I Lot 1: Veille & Mises à Jour Système 1-Clic (SuperAdmin)\n";
+
+        $saved_sess = $_SESSION ?? [];
+        $saved_get = $_GET ?? [];
+        $upd_root = $this->temp_test_dir . '/sys_upd_root';
+        $upd_media = $upd_root . '/storage/media';
+        @mkdir($upd_media, 0755, true);
+        @mkdir($upd_root . '/config', 0755, true);
+        @mkdir($upd_root . '/.git/refs/heads', 0755, true);
+
+        $localSha = str_repeat('a', 40);
+        $remoteSha = str_repeat('b', 40);
+        file_put_contents($upd_root . '/.git/HEAD', "ref: refs/heads/main\n");
+        file_put_contents($upd_root . '/.git/refs/heads/main', $localSha . "\n");
+        file_put_contents($upd_root . '/.git/config', "[remote \"origin\"]\n\turl = https://github.com/oktailb/Atelier.git\n");
+
+        // 1. All 4 mutating update actions must be registered in ActionRouter::MUTATING_ACTIONS
+        $mut = \Atelier\Kernel\Actions\ActionRouter::MUTATING_ACTIONS;
+        $this->assert("Phase I Lot 1: Toutes les actions mutantes d'update sont protégées par CSRF (MUTATING_ACTIONS)",
+            in_array('save_system_update_settings', $mut, true) &&
+            in_array('dismiss_system_update', $mut, true) &&
+            in_array('apply_system_update', $mut, true) &&
+            in_array('rollback_system_update', $mut, true)
+        );
+
+        // 2. SuperAdmin-only enforcement (guest, regular user, and non-superadmin admin all get 403)
+        \Atelier\Kernel\Auth\UserManager::createUser($upd_root, $upd_media, [
+            'username' => 'upd_sa', 'password' => 'SuperPass123!', 'role' => 'superadmin'
+        ]);
+        $admRes = \Atelier\Kernel\Auth\UserManager::createUser($upd_root, $upd_media, [
+            'username' => 'upd_adm', 'password' => 'AdminPass123!', 'role' => 'admin'
+        ]);
+        $usrRes = \Atelier\Kernel\Auth\UserManager::createUser($upd_root, $upd_media, [
+            'username' => 'upd_usr', 'password' => 'UserPass123!', 'role' => 'user'
+        ]);
+
+        \Atelier\Kernel\Auth\AuthManager::logoutSession();
+        $guestStatus = \Atelier\Kernel\Actions\SystemActions::handle('get_system_update_status', [], [
+            'base_dir' => $upd_media, 'project_root' => $upd_root
+        ]);
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($usrRes['user'], $upd_root);
+        $userStatus = \Atelier\Kernel\Actions\SystemActions::handle('get_system_update_status', [], [
+            'base_dir' => $upd_media, 'project_root' => $upd_root
+        ]);
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($admRes['user'], $upd_root);
+        $adminStatus = \Atelier\Kernel\Actions\SystemActions::handle('get_system_update_status', [], [
+            'base_dir' => $upd_media, 'project_root' => $upd_root
+        ]);
+        $adminApply = \Atelier\Kernel\Actions\SystemActions::handle('apply_system_update', [], [
+            'base_dir' => $upd_media, 'project_root' => $upd_root
+        ]);
+        $this->assert("Phase I Lot 1: Accès strictement réservé au SuperAdmin (invité, user et admin classique bloqués en 403)",
+            ($guestStatus['status'] ?? 0) === 403 &&
+            ($userStatus['status'] ?? 0) === 403 &&
+            ($adminStatus['status'] ?? 0) === 403 &&
+            ($adminApply['status'] ?? 0) === 403
+        );
+
+        // 3. Git environment detection + GitHub Compare API parsing + 30-min server cache
+        $mockGitClean = function (string $cmd) use ($localSha) {
+            if (strpos($cmd, 'rev-parse --is-inside-work-tree') !== false) return ['exit_code' => 0, 'stdout' => "true\n", 'stderr' => ''];
+            if (strpos($cmd, 'rev-parse --abbrev-ref HEAD') !== false) return ['exit_code' => 0, 'stdout' => "main\n", 'stderr' => ''];
+            if (strpos($cmd, 'rev-parse HEAD') !== false) return ['exit_code' => 0, 'stdout' => $localSha . "\n", 'stderr' => ''];
+            if (strpos($cmd, 'remote get-url origin') !== false) return ['exit_code' => 0, 'stdout' => "https://github.com/oktailb/Atelier.git\n", 'stderr' => ''];
+            if (strpos($cmd, 'status --porcelain') !== false) return ['exit_code' => 0, 'stdout' => '', 'stderr' => ''];
+            return ['exit_code' => 0, 'stdout' => '', 'stderr' => ''];
+        };
+
+        $httpCalls = 0;
+        $mockCompareHttp = function (string $url) use (&$httpCalls, $remoteSha) {
+            $httpCalls++;
+            return [
+                'success' => true,
+                'status_code' => 200,
+                'body' => json_encode([
+                    'status' => 'ahead',
+                    'ahead_by' => 2,
+                    'behind_by' => 0,
+                    'html_url' => 'https://github.com/oktailb/Atelier/compare/aaa...main',
+                    'commits' => [
+                        [
+                            'sha' => str_repeat('c', 40),
+                            'html_url' => 'https://github.com/oktailb/Atelier/commit/' . str_repeat('c', 40),
+                            'commit' => ['message' => 'feat: older commit', 'author' => ['name' => 'oktail', 'date' => '2026-11-28T10:00:00Z']]
+                        ],
+                        [
+                            'sha' => $remoteSha,
+                            'html_url' => 'https://github.com/oktailb/Atelier/commit/' . $remoteSha,
+                            'commit' => ['message' => "feat: latest release\n\ndetails", 'author' => ['name' => 'oktail', 'date' => '2026-11-29T10:00:00Z']]
+                        ]
+                    ]
+                ])
+            ];
+        };
+
+        $check1 = \Atelier\Kernel\SystemUpdateService::checkForUpdates($upd_root, false, $mockCompareHttp, $mockGitClean);
+        $check2 = \Atelier\Kernel\SystemUpdateService::checkForUpdates($upd_root, false, $mockCompareHttp, $mockGitClean);
+        $check3 = \Atelier\Kernel\SystemUpdateService::checkForUpdates($upd_root, true, $mockCompareHttp, $mockGitClean);
+        $this->assert("Phase I Lot 1: Détection Git + parsing GitHub Compare (newest first) + cache serveur 30 min avec force-refresh",
+            ($check1['mode'] ?? '') === 'git' &&
+            ($check1['update_available'] ?? false) === true &&
+            ($check1['commits_behind'] ?? 0) === 2 &&
+            ($check1['remote_sha'] ?? '') === $remoteSha &&
+            ($check1['commits'][0]['message'] ?? '') === 'feat: latest release' &&
+            ($check1['cached'] ?? true) === false &&
+            ($check2['cached'] ?? false) === true &&
+            ($check3['cached'] ?? true) === false &&
+            $httpCalls === 2
+        );
+
+        // 4. Settings validation (repo/branch injection, SSRF blocking on webhook) & CredentialVault encryption
+        $badRepo = \Atelier\Kernel\SystemUpdateService::saveSettings($upd_root, ['github_repo' => '../evil;rm -rf /']);
+        $badBranch = \Atelier\Kernel\SystemUpdateService::saveSettings($upd_root, ['branch' => '--upload-pack=evil']);
+        $ssrfWebhook = \Atelier\Kernel\SystemUpdateService::saveSettings($upd_root, [
+            'docker_webhook_url' => 'http://169.254.169.254/latest/meta-data/',
+            'docker_webhook_allow_lan' => true
+        ]);
+        $okSave = \Atelier\Kernel\SystemUpdateService::saveSettings($upd_root, [
+            'github_repo' => 'oktailb/Atelier',
+            'branch' => 'main',
+            'allow_self_update' => false,
+            'docker_webhook_url' => 'http://127.0.0.1:8080/v1/update',
+            'docker_webhook_allow_lan' => true,
+            'docker_webhook_token' => 'SuperSecretWatchtowerToken99'
+        ]);
+        $rawSettingsJson = (string)@file_get_contents(\Atelier\Kernel\SystemUpdateService::getSettingsPath($upd_root));
+        $this->assert("Phase I Lot 1: Validation repo/branche stricte, anti-SSRF metadata sur webhook & chiffrement AES-256-GCM du jeton",
+            empty($badRepo['success']) &&
+            empty($badBranch['success']) &&
+            empty($ssrfWebhook['success']) &&
+            !empty($okSave['success']) &&
+            !empty($okSave['settings']['docker_webhook_token_set']) &&
+            strpos($rawSettingsJson, 'SuperSecretWatchtowerToken99') === false
+        );
+
+        // 5. Dismiss update persists per remote SHA
+        $dism = \Atelier\Kernel\SystemUpdateService::dismissUpdate($upd_root, $remoteSha);
+        $afterDism = \Atelier\Kernel\SystemUpdateService::checkForUpdates($upd_root, false, $mockCompareHttp, $mockGitClean);
+        $this->assert("Phase I Lot 1: L'action Ignorer mémorise le SHA distant et masque la bannière",
+            !empty($dism['success']) && ($afterDism['dismissed'] ?? false) === true
+        );
+
+        // 6. Self-update opt-in guard & dirty working tree guard
+        $blockedDisabled = \Atelier\Kernel\SystemUpdateService::applyUpdate($upd_root, $mockGitClean);
+        \Atelier\Kernel\SystemUpdateService::saveSettings($upd_root, ['allow_self_update' => true]);
+        $mockGitDirty = function (string $cmd) use ($mockGitClean) {
+            if (strpos($cmd, 'status --porcelain') !== false) return ['exit_code' => 0, 'stdout' => " M index.php\n", 'stderr' => ''];
+            return $mockGitClean($cmd);
+        };
+        $blockedDirty = \Atelier\Kernel\SystemUpdateService::applyUpdate($upd_root, $mockGitDirty);
+        $this->assert("Phase I Lot 1: Bloque la mise à jour si opt-in désactivé (403) ou working tree sale (409)",
+            ($blockedDisabled['status'] ?? 0) === 403 &&
+            ($blockedDirty['status'] ?? 0) === 409
+        );
+
+        // 7. Full simulated 1-click Git update (--ff-only + automatic pre-backup) & 1-click Rollback
+        $executedCmds = [];
+        $currentHead = $localSha;
+        $mockGitApply = function (string $cmd) use (&$executedCmds, &$currentHead, $remoteSha) {
+            $executedCmds[] = $cmd;
+            if (strpos($cmd, 'rev-parse --is-inside-work-tree') !== false) return ['exit_code' => 0, 'stdout' => "true\n", 'stderr' => ''];
+            if (strpos($cmd, 'rev-parse --abbrev-ref HEAD') !== false) return ['exit_code' => 0, 'stdout' => "main\n", 'stderr' => ''];
+            if (strpos($cmd, 'rev-parse HEAD') !== false) return ['exit_code' => 0, 'stdout' => $currentHead . "\n", 'stderr' => ''];
+            if (strpos($cmd, 'remote get-url origin') !== false) return ['exit_code' => 0, 'stdout' => "https://github.com/oktailb/Atelier.git\n", 'stderr' => ''];
+            if (strpos($cmd, 'status --porcelain') !== false) return ['exit_code' => 0, 'stdout' => '', 'stderr' => ''];
+            if (strpos($cmd, 'fetch --quiet origin') !== false) return ['exit_code' => 0, 'stdout' => '', 'stderr' => ''];
+            if (strpos($cmd, 'pull --ff-only origin') !== false) {
+                $currentHead = $remoteSha;
+                return ['exit_code' => 0, 'stdout' => "Fast-forward\n", 'stderr' => ''];
+            }
+            if (strpos($cmd, 'cat-file -t') !== false) return ['exit_code' => 0, 'stdout' => "commit\n", 'stderr' => ''];
+            if (strpos($cmd, 'reset --hard') !== false) {
+                $currentHead = str_repeat('a', 40);
+                return ['exit_code' => 0, 'stdout' => "HEAD is now at aaaaaaa\n", 'stderr' => ''];
+            }
+            return ['exit_code' => 0, 'stdout' => '', 'stderr' => ''];
+        };
+
+        $applied = \Atelier\Kernel\SystemUpdateService::applyUpdate($upd_root, $mockGitApply);
+        $backupFile = (string)($applied['backup_filename'] ?? '');
+        $backupZipPath = \Atelier\Kernel\Backup\InstanceBackupService::getBackupsDir($upd_root) . '/' . $backupFile;
+        $rolledBack = \Atelier\Kernel\SystemUpdateService::rollbackUpdate($upd_root, $mockGitApply);
+        $hasFfOnlyCmd = false;
+        foreach ($executedCmds as $c) {
+            if (strpos($c, 'pull --ff-only origin') !== false) $hasFfOnlyCmd = true;
+        }
+        $this->assert("Phase I Lot 1: Mise à jour 1-clic crée une sauvegarde préalable, exécute pull --ff-only, et supporte le Rollback",
+            !empty($applied['success']) &&
+            ($applied['previous_sha'] ?? '') === $localSha &&
+            ($applied['new_sha'] ?? '') === $remoteSha &&
+            $backupFile !== '' && is_file($backupZipPath) &&
+            $hasFfOnlyCmd &&
+            !empty($rolledBack['success']) &&
+            ($rolledBack['restored_sha'] ?? '') === $localSha
+        );
+
+        // 8. Docker mode detection via BUILD_INFO.json & authenticated webhook dispatch (zero docker.sock)
+        $docker_root = $this->temp_test_dir . '/sys_upd_docker';
+        @mkdir($docker_root . '/storage', 0755, true);
+        @mkdir($docker_root . '/config', 0755, true);
+        file_put_contents($docker_root . '/BUILD_INFO.json', json_encode([
+            'sha' => $localSha,
+            'ref' => 'main',
+            'built_at' => '2026-11-29T00:00:00Z',
+            'image' => 'ghcr.io/oktailb/atelier'
+        ]));
+        \Atelier\Kernel\SystemUpdateService::saveSettings($docker_root, [
+            'docker_webhook_url' => 'http://127.0.0.1:8080/v1/update',
+            'docker_webhook_allow_lan' => true,
+            'docker_webhook_token' => 'DockerSecret123'
+        ]);
+        $dockerEnv = \Atelier\Kernel\SystemUpdateService::detectEnvironment($docker_root);
+        $capturedAuthHeader = '';
+        $dockerApply = \Atelier\Kernel\SystemUpdateService::applyUpdate($docker_root, null, function (string $url, array $opts) use (&$capturedAuthHeader) {
+            foreach (($opts['headers'] ?? []) as $h) {
+                if (stripos($h, 'Authorization:') === 0) $capturedAuthHeader = $h;
+            }
+            return ['success' => true, 'status_code' => 200, 'body' => '{"ok":true}'];
+        });
+        $dockerfileSrc = (string)@file_get_contents($this->base_dir . '/Dockerfile');
+        $workflowSrc = (string)@file_get_contents($this->base_dir . '/.github/workflows/docker-publish.yml');
+        $htaccessSrc = (string)@file_get_contents($this->base_dir . '/.htaccess');
+        $this->assert("Phase I Lot 1: Mode Docker détecte BUILD_INFO.json, envoie le Bearer webhook déchiffré, et bloque BUILD_INFO.json en HTTP",
+            ($dockerEnv['mode'] ?? '') === 'docker' &&
+            ($dockerEnv['local_sha'] ?? '') === $localSha &&
+            !empty($dockerApply['success']) &&
+            ($dockerApply['mode'] ?? '') === 'docker_webhook' &&
+            $capturedAuthHeader === 'Authorization: Bearer DockerSecret123' &&
+            strpos($dockerfileSrc, 'ATELIER_BUILD_SHA') !== false &&
+            strpos($workflowSrc, 'ATELIER_BUILD_SHA') !== false &&
+            strpos($htaccessSrc, 'BUILD_INFO') !== false
+        );
+
+        $_SESSION = $saved_sess;
+        $_GET = $saved_get;
         \Atelier\Kernel\Data\AtelierStore::resetCache();
     }
 }

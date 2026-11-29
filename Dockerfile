@@ -20,6 +20,11 @@ RUN apk add --no-cache \
     && docker-php-ext-install -j$(nproc) gd exif zip pdo_sqlite curl mbstring intl opcache \
     && rm -rf /var/cache/apk/*
 
+ARG ATELIER_BUILD_SHA=unknown
+ARG ATELIER_BUILD_REF=main
+ARG ATELIER_BUILD_DATE=unknown
+ARG ATELIER_BUILD_IMAGE=ghcr.io/oktailb/atelier
+
 WORKDIR /var/www/html
 
 COPY . /var/www/html
@@ -27,7 +32,10 @@ COPY docker/nginx.conf /etc/nginx/http.d/default.conf
 COPY docker/php.ini /usr/local/etc/php/conf.d/99-atelier.ini
 COPY docker/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 
-RUN mkdir -p /var/www/html/storage/media /var/www/html/storage/users /var/www/html/storage/backups /var/www/html/storage/session /var/www/html/storage/.thumbnails /run/nginx \
+RUN printf '{"sha":"%s","ref":"%s","built_at":"%s","image":"%s"}\n' \
+      "$ATELIER_BUILD_SHA" "$ATELIER_BUILD_REF" "$ATELIER_BUILD_DATE" "$ATELIER_BUILD_IMAGE" \
+      > /var/www/html/BUILD_INFO.json \
+    && mkdir -p /var/www/html/storage/media /var/www/html/storage/users /var/www/html/storage/backups /var/www/html/storage/session /var/www/html/storage/.thumbnails /run/nginx \
     && chown -R www-data:www-data /var/www/html/storage /var/www/html/config
 
 EXPOSE 80

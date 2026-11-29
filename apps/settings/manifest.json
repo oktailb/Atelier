@@ -25,7 +25,8 @@
   "scripts": [
     "users-panel.js",
     "ai-panel.js",
-    "explorer-panel.js"
+    "explorer-panel.js",
+    "updates-panel.js"
   ],
   "capabilities": [
     "admin_auth",

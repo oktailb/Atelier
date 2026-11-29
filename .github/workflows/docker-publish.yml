@@ -97,6 +97,11 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            ATELIER_BUILD_SHA=${{ github.sha }}
+            ATELIER_BUILD_REF=${{ github.ref_name }}
+            ATELIER_BUILD_DATE=${{ steps.meta.outputs.created }}
+            ATELIER_BUILD_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           provenance: ${{ github.event_name != 'pull_request' }}
           sbom: ${{ github.event_name != 'pull_request' }}
           cache-from: type=gha
