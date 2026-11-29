@@ -10,7 +10,7 @@ Ce document recense exclusivement les **chantiers techniques et produit restant 
 
 ## 1. Socle Déjà Livré *(Résumé)*
 
-Les fondations cloud, sécurité, IA et Explorateur sont en production et validées par **1 015 / 1 015 tests automatisés** (`php tests/run_tests.php`) :
+Les fondations cloud, sécurité, IA et Explorateur sont en production et validées par **1 029 / 1 029 tests automatisés** (`php tests/run_tests.php` + `node tests/test_js_runtime.mjs`, incluant la remédiation complète de l'audit de sécurité `SEC-AUD-01..27`) :
 
 | Phase | Périmètre livré | Statut |
 |---|---|:---:|
@@ -93,6 +93,26 @@ flowchart TB
 
 ---
 
+### 📦 Phase I — Gestion des Packages, Cycle de Vie & Mises à Jour en Production
+*Objectif : industrialiser la maintenance en production (VPS bare-metal `git pull` et conteneurs Docker GHCR) et unifier la gestion du cycle de vie des paquets (noyau Atelier, applications externes, thèmes et vues) sans recourir systématiquement au SSH, tout en maintenant un niveau de sécurité maximal (SuperAdmin uniquement, zéro `docker.sock`).*
+
+- [ ] **Lot 1 — Veille & Mises à Jour Système 1-Clic (SuperAdmin)** *(effort `S–M`)* :
+  - **Détection universelle (`SystemUpdateService`)** : détection automatique du mode d'installation (**dépôt Git** via `.git`, **conteneur Docker** via `BUILD_INFO.json` / `ARG` injectés au build dans `Dockerfile` & `.github/workflows/docker-publish.yml`, ou **archive**).
+  - **Comparaison & Changelog différentiel** : interrogation mise en cache (30 min) via `UrlValidator::safeCurlFetch` (`GitHub Compare API` ou `git fetch` + `git log HEAD..origin/<branch>`) exposant commits en retard, auteurs, dates, messages et liens GitHub.
+  - **Alerte discrète & Carte Settings (SuperAdmin uniquement)** : toast/pastille au login SuperAdmin lorsqu'une mise à jour est disponible (avec « Ignorer cette version ») + section dédiée dans Control Panel affichant diagnostic d'environnement (`working tree` propre, permissions d'écriture PHP, `safe.directory`).
+  - **Exécution sécurisée Mode Git (`git pull --ff-only`)** : opt-in explicite (`ATELIER_ALLOW_SELF_UPDATE`), réservé `superadmin` + CSRF + verrou `flock` + audit, **snapshot pré-vol automatique** (`InstanceBackupService::createBackup`), `git pull --ff-only origin <branch>`, `opcache_reset()` + purge des caches, bouton **Rollback** vers le SHA précédent et rechargement automatique du navigateur.
+  - **Exécution sécurisée Mode Docker (sans `docker.sock`)** : commande `docker compose pull && docker compose up -d` prête à copier + support optionnel d'un **webhook de mise à jour authentifié** (Watchtower HTTP API / Portainer, token chiffré dans `CredentialVault`) avec attente du healthcheck et refresh auto.
+- [ ] **Lot 2 — Gestionnaire de Packages Unifié (Noyau, Apps, Thèmes & Extensions)** *(effort `M`)* :
+  - Unifier la gestion des paquets externes (`apps/external/`, futurs thèmes/vues communautaires) autour d'un **registre de catalogues signés** (manifestes JSON + sommes `SHA-256` / signatures Ed25519 optionnelles) et d'une file de mises à jour groupées avec prévisualisation des notes de version (*changelog*).
+  - **Canaux de livraison (*Release Channels*)** : choix par instance entre `stable` (tags SemVer `v*.*.*`), `beta` / pré-versions, ou `main` (suivi continu pour serveurs de démo).
+  - **Vérifications d'intégrité & Pré-requis** : contrôle de compatibilité version PHP / extensions / version minimale du noyau Atelier avant toute installation ou mise à jour de package.
+- [ ] **Lot 3 — Migrations Automatisées, Mode Maintenance & Santé Prod** *(effort `S–M`)* :
+  - **Migrations de schéma versionnées** (`storage_schema_version` sur SQLite/JSON) exécutées de façon idempotente et transactionnelle au redémarrage post-update, avec restauration automatique du snapshot en cas d'échec.
+  - **Bannière / Mode Maintenance léger** : verrouillage temporaire des écritures pendant une mise à jour ou une restauration de sauvegarde.
+  - **Notifications Ops** : envoi optionnel d'un récapitulatif email (`Mailer`) ou webhook à l'administrateur lors de la détection d'une nouvelle release ou de la fin d'une mise à jour.
+
+---
+
 ### 🟧 Phase D *(Fin)* — Galeries de Livraison Client & Marque Blanche
 *Objectif : livrer les deux fonctionnalités commerciales à forte valeur perçue pour photographes, créatifs et studios B2B.*
 
@@ -126,7 +146,9 @@ flowchart TB
 
 ## 4. Ordre de Priorité Recommandé
 
-1. **Phase H (Lots 1 → 4)** : Productivité avancée — Hub IA multi-fenêtres, **Workflow Studio**, **Time Machine « Git-like »**, Palette `Ctrl+Shift+P`, modèles `.templates/` et *Soft-Lock* *(effort `M` — fort impact quotidien)*.
-2. **Phase D (fin)** : Galeries de Livraison Client (proofing, filigrane, sélection) + Marque Blanche *(effort `M` — différenciateur commercial immédiat)*.
-3. **Phase F** : Démo live publique + Control Plane SaaS (« Atelier Cloud ») *(effort `L` — monétisation récurrente en silos isolés)*.
-4. **Phase B (extensions)** : Connecteurs cloud additionnels (OneDrive/Dropbox/Google Picker/Takeout) selon la demande terrain.
+1. **Phase I (Lot 1)** : Mises à jour système 1-clic (détection Git/Docker, changelog différentiel, snapshot pré-vol, `git pull --ff-only` / webhook Docker) *(effort `S–M` — gain immédiat sur l'exploitation du serveur de démo et des instances auto-hébergées)*.
+2. **Phase H (Lots 1 → 4)** : Productivité avancée — Hub IA multi-fenêtres, **Workflow Studio**, **Time Machine « Git-like »**, Palette `Ctrl+Shift+P`, modèles `.templates/` et *Soft-Lock* *(effort `M` — fort impact quotidien)*.
+3. **Phase D (fin)** : Galeries de Livraison Client (proofing, filigrane, sélection) + Marque Blanche *(effort `M` — différenciateur commercial immédiat)*.
+4. **Phase I (Lots 2 → 3)** : Gestionnaire de packages unifié (catalogues signés, canaux `stable`/`beta`/`main`), migrations versionnées et mode maintenance *(effort `M` — socle industriel pré-SaaS)*.
+5. **Phase F** : Démo live publique + Control Plane SaaS (« Atelier Cloud ») *(effort `L` — monétisation récurrente en silos isolés)*.
+6. **Phase B (extensions)** : Connecteurs cloud additionnels (OneDrive/Dropbox/Google Picker/Takeout) selon la demande terrain.
