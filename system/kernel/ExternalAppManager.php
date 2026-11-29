@@ -21,10 +21,14 @@ use Atelier\Kernel\Security\UrlValidator;
 
 class ExternalAppManager {
 
-    private const MAX_ZIP_BYTES = 262144000; // 250 MB safety cap (compressed)
-    private const MAX_UNCOMPRESSED_BYTES = 536870912; // 512 MB safety cap (anti-Zip-Bomb)
-    private const MAX_SINGLE_ENTRY_BYTES = 134217728; // 128 MB max per extracted entry
-    private const MAX_ZIP_ENTRIES = 5000;
+    private const DEFAULT_MAX_ZIP_MB = 300;
+    private const DEFAULT_SOFT_SINGLE_ENTRY_MB = 128;
+    private const DEFAULT_SOFT_UNCOMPRESSED_MB = 512;
+    private const DEFAULT_HARD_SINGLE_ENTRY_MB = 512;
+    private const DEFAULT_HARD_UNCOMPRESSED_MB = 1536;
+    private const DEFAULT_MAX_COMPRESSION_RATIO = 100;
+    private const DEFAULT_MAX_ZIP_ENTRIES = 5000;
+    private const SIZE_CONFIRM_TTL_SECONDS = 180; // One-time SHA-256-bound confirmation token lifetime
 
     /** Server-side executable extensions strictly forbidden inside extracted web app bundles */
     private const FORBIDDEN_BUNDLE_EXTS = [
@@ -34,6 +38,97 @@ class ExternalAppManager {
 
     private static function getRegistryPath(string $projectRoot): string {
         return ConfigStore::getStorageDir($projectRoot) . '/external_apps_registry.json';
+    }
+
+    private static function getPolicyPath(string $projectRoot): string {
+        return ConfigStore::getStorageDir($projectRoot) . '/external_apps_policy.json';
+    }
+
+    public static function getDefaultPolicy(): array {
+        return [
+            'max_zip_mb'             => self::DEFAULT_MAX_ZIP_MB,
+            'soft_single_entry_mb'   => self::DEFAULT_SOFT_SINGLE_ENTRY_MB,
+            'soft_uncompressed_mb'   => self::DEFAULT_SOFT_UNCOMPRESSED_MB,
+            'hard_single_entry_mb'   => self::DEFAULT_HARD_SINGLE_ENTRY_MB,
+            'hard_uncompressed_mb'   => self::DEFAULT_HARD_UNCOMPRESSED_MB,
+            'max_compression_ratio'  => self::DEFAULT_MAX_COMPRESSION_RATIO,
+            'max_zip_entries'        => self::DEFAULT_MAX_ZIP_ENTRIES
+        ];
+    }
+
+    private static function sanitizePolicy(array $input, ?array $base = null): array {
+        $cur = is_array($base) ? array_merge(self::getDefaultPolicy(), $base) : self::getDefaultPolicy();
+        $clampInt = function ($val, int $min, int $max, int $fallback): int {
+            if ($val === null || $val === '' || !is_numeric($val)) return $fallback;
+            $n = (int)round((float)$val);
+            return max($min, min($max, $n));
+        };
+
+        $maxZipMb = $clampInt($input['max_zip_mb'] ?? null, 10, 2048, (int)$cur['max_zip_mb']);
+        $softSingleMb = $clampInt($input['soft_single_entry_mb'] ?? null, 8, 2048, (int)$cur['soft_single_entry_mb']);
+        $softTotalMb = $clampInt($input['soft_uncompressed_mb'] ?? null, 32, 4096, (int)$cur['soft_uncompressed_mb']);
+        $hardSingleMb = $clampInt($input['hard_single_entry_mb'] ?? null, 16, 2048, (int)$cur['hard_single_entry_mb']);
+        $hardTotalMb = $clampInt($input['hard_uncompressed_mb'] ?? null, 64, 8192, (int)$cur['hard_uncompressed_mb']);
+        $maxRatio = $clampInt($input['max_compression_ratio'] ?? null, 10, 500, (int)$cur['max_compression_ratio']);
+        $maxEntries = $clampInt($input['max_zip_entries'] ?? null, 100, 50000, (int)$cur['max_zip_entries']);
+
+        // Enforce monotonic consistency: soft <= hard and single <= total
+        if ($softTotalMb < $softSingleMb) $softTotalMb = $softSingleMb;
+        if ($hardSingleMb < $softSingleMb) $hardSingleMb = $softSingleMb;
+        if ($hardTotalMb < $softTotalMb) $hardTotalMb = $softTotalMb;
+        if ($hardTotalMb < $hardSingleMb) $hardTotalMb = $hardSingleMb;
+
+        return [
+            'max_zip_mb'            => $maxZipMb,
+            'soft_single_entry_mb'  => $softSingleMb,
+            'soft_uncompressed_mb'  => $softTotalMb,
+            'hard_single_entry_mb'  => $hardSingleMb,
+            'hard_uncompressed_mb'  => $hardTotalMb,
+            'max_compression_ratio' => $maxRatio,
+            'max_zip_entries'       => $maxEntries
+        ];
+    }
+
+    public static function getPolicy(string $projectRoot): array {
+        $path = self::getPolicyPath($projectRoot);
+        if (!is_file($path)) {
+            return self::getDefaultPolicy();
+        }
+        $decoded = @json_decode((string)@file_get_contents($path), true);
+        if (!is_array($decoded)) {
+            return self::getDefaultPolicy();
+        }
+        return self::sanitizePolicy($decoded);
+    }
+
+    public static function savePolicy(string $projectRoot, array $input): array {
+        if (!AuthManager::isAdminLoggedIn()) {
+            return ['success' => false, 'status' => 403, 'error' => __t('api.err_admin_required')];
+        }
+        $root = rtrim(str_replace('\\', '/', $projectRoot), '/');
+        $policy = !empty($input['reset_defaults'])
+            ? self::getDefaultPolicy()
+            : self::sanitizePolicy($input, self::getPolicy($root));
+
+        $path = self::getPolicyPath($root);
+        $dir = dirname($path);
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0755, true);
+        }
+        $tmp = $path . '.tmp.' . bin2hex(random_bytes(4));
+        $json = json_encode($policy, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+        if ($json === false || @file_put_contents($tmp, $json . "\n", LOCK_EX) === false) {
+            return ['success' => false, 'status' => 500, 'error' => 'Failed to save archive size policy.'];
+        }
+        @chmod($tmp, 0600);
+        if (!@rename($tmp, $path)) {
+            @unlink($tmp);
+            return ['success' => false, 'status' => 500, 'error' => 'Failed to commit archive size policy.'];
+        }
+        @chmod($path, 0600);
+
+        AuditLogger::log($root, 'external_apps_policy_save', 'external_apps', 'ok', $policy);
+        return ['success' => true, 'status' => 200, 'policy' => $policy];
     }
 
     private static function getOverridesPath(string $projectRoot): string {
@@ -216,6 +311,7 @@ class ExternalAppManager {
             'status'       => 200,
             'zip_enabled'  => class_exists('\ZipArchive'),
             'curl_enabled' => function_exists('curl_init'),
+            'policy'       => self::getPolicy($root),
             'apps'         => $list
         ];
     }
@@ -233,12 +329,21 @@ class ExternalAppManager {
         if (!is_file($zipFilePath) || !is_readable($zipFilePath)) {
             return ['success' => false, 'status' => 400, 'error' => 'Archive file not found or unreadable.'];
         }
+        $root = rtrim(str_replace('\\', '/', $projectRoot), '/');
+        $policy = self::getPolicy($root);
+        $maxZipBytes = (int)$policy['max_zip_mb'] * 1048576;
+        $softSingleBytes = (int)$policy['soft_single_entry_mb'] * 1048576;
+        $softTotalBytes = (int)$policy['soft_uncompressed_mb'] * 1048576;
+        $hardSingleBytes = (int)$policy['hard_single_entry_mb'] * 1048576;
+        $hardTotalBytes = (int)$policy['hard_uncompressed_mb'] * 1048576;
+        $hardMaxRatio = (float)$policy['max_compression_ratio'];
+        $maxZipEntries = (int)$policy['max_zip_entries'];
+
         $zipSize = (int)@filesize($zipFilePath);
-        if ($zipSize <= 0 || $zipSize > self::MAX_ZIP_BYTES) {
-            return ['success' => false, 'status' => 400, 'error' => 'Invalid ZIP archive size (max 250 MB).'];
+        if ($zipSize <= 0 || $zipSize > $maxZipBytes) {
+            return ['success' => false, 'status' => 400, 'error' => "Invalid ZIP archive size (max {$policy['max_zip_mb']} MB)."];
         }
 
-        $root = rtrim(str_replace('\\', '/', $projectRoot), '/');
         $externalDir = $root . '/apps/external';
         if (!is_dir($externalDir) && !@mkdir($externalDir, 0755, true)) {
             return ['success' => false, 'status' => 500, 'error' => 'Unable to create apps/external directory.'];
@@ -250,28 +355,34 @@ class ExternalAppManager {
         }
 
         $numFiles = $zip->numFiles;
-        if ($numFiles <= 0 || $numFiles > self::MAX_ZIP_ENTRIES) {
+        if ($numFiles <= 0 || $numFiles > $maxZipEntries) {
             $zip->close();
-            return ['success' => false, 'status' => 400, 'error' => 'Archive entry count out of allowed bounds.'];
+            return ['success' => false, 'status' => 400, 'error' => "Archive entry count out of allowed bounds (max {$maxZipEntries})."];
         }
 
         // Security audit of all ZIP entries before extracting a single byte
         $topSegments = [];
         $declaredUncompressed = 0;
+        $largestEntryBytes = 0;
+        $largestEntryName = '';
         for ($i = 0; $i < $numFiles; $i++) {
             $stat = $zip->statIndex($i);
             if (!is_array($stat)) continue;
             $entrySize = max(0, (int)($stat['size'] ?? 0));
-            if ($entrySize > self::MAX_SINGLE_ENTRY_BYTES) {
+            $name = str_replace('\\', '/', (string)($stat['name'] ?? ''));
+            if ($entrySize > $largestEntryBytes) {
+                $largestEntryBytes = $entrySize;
+                $largestEntryName = $name;
+            }
+            if ($entrySize > $hardSingleBytes) {
                 $zip->close();
-                return ['success' => false, 'status' => 400, 'error' => 'Archive entry exceeds maximum allowed uncompressed size (Zip-Bomb blocked).'];
+                return ['success' => false, 'status' => 400, 'error' => "Archive entry exceeds configured hard uncompressed limit ({$policy['hard_single_entry_mb']} MB Zip-Bomb blocked)."];
             }
             $declaredUncompressed += $entrySize;
-            if ($declaredUncompressed > self::MAX_UNCOMPRESSED_BYTES) {
+            if ($declaredUncompressed > $hardTotalBytes) {
                 $zip->close();
-                return ['success' => false, 'status' => 400, 'error' => 'Archive uncompressed size exceeds 512 MB safety limit (Zip-Bomb blocked).'];
+                return ['success' => false, 'status' => 400, 'error' => "Archive total uncompressed size exceeds configured hard ceiling ({$policy['hard_uncompressed_mb']} MB Zip-Bomb blocked)."];
             }
-            $name = str_replace('\\', '/', (string)($stat['name'] ?? ''));
             if ($name === '' || strpos($name, "\0") !== false) {
                 $zip->close();
                 return ['success' => false, 'status' => 400, 'error' => 'Unsafe archive entry detected.'];
@@ -324,6 +435,73 @@ class ExternalAppManager {
             }
         }
 
+        // Anti-Zip-Bomb ratio & two-tier confirmation gate (prevents automated bypasses while allowing large legitimate WASM apps)
+        $compressionRatio = $zipSize > 0 ? round($declaredUncompressed / $zipSize, 2) : 0.0;
+        $exceedsSoftSingle = ($largestEntryBytes > $softSingleBytes);
+        $exceedsSoftTotal = ($declaredUncompressed > $softTotalBytes);
+
+        if (($exceedsSoftSingle || $exceedsSoftTotal) && $compressionRatio > $hardMaxRatio) {
+            $zip->close();
+            return ['success' => false, 'status' => 400, 'error' => "Suspicious compression ratio ({$compressionRatio}x > {$policy['max_compression_ratio']}x) detected on large archive (Zip-Bomb blocked)."];
+        }
+
+        // Check available disk space before accepting large extractions (leave >= 20% headroom)
+        $freeSpace = @disk_free_space($externalDir);
+        if ($freeSpace !== false && $declaredUncompressed > 0 && ($declaredUncompressed > ($freeSpace * 0.8))) {
+            $zip->close();
+            return ['success' => false, 'status' => 507, 'error' => 'Insufficient free disk space to safely extract this archive.'];
+        }
+
+        $effectiveSingleLimit = $softSingleBytes;
+        $effectiveTotalLimit = $softTotalBytes;
+        if ($exceedsSoftSingle || $exceedsSoftTotal) {
+            $archiveSha256 = (string)(@hash_file('sha256', $zipFilePath) ?: '');
+            $providedToken = trim((string)($meta['size_confirm_token'] ?? ''));
+            $approved = ($providedToken !== '' && $archiveSha256 !== '')
+                ? self::consumeSizeConfirmationToken($providedToken, $archiveSha256)
+                : null;
+
+            if ($approved === null) {
+                $token = self::issueSizeConfirmationToken($archiveSha256, $largestEntryBytes, $declaredUncompressed);
+                $zip->close();
+                return [
+                    'success'                    => false,
+                    'status'                     => 409,
+                    'requires_size_confirmation' => true,
+                    'confirm_token'              => $token,
+                    'size_warning'               => [
+                        'archive_name'            => basename($archiveName),
+                        'zip_bytes'               => $zipSize,
+                        'total_uncompressed_bytes'=> $declaredUncompressed,
+                        'largest_entry_name'      => basename($largestEntryName) ?: $largestEntryName,
+                        'largest_entry_bytes'     => $largestEntryBytes,
+                        'compression_ratio'       => $compressionRatio,
+                        'entry_count'             => $numFiles,
+                        'soft_single_limit_bytes' => $softSingleBytes,
+                        'soft_total_limit_bytes'  => $softTotalBytes
+                    ],
+                    'error' => sprintf(
+                        'Large archive requires admin confirmation: largest file "%s" is %s uncompressed (%s total, %.1fx ratio).',
+                        basename($largestEntryName) ?: $largestEntryName,
+                        self::formatBytesSimple($largestEntryBytes),
+                        self::formatBytesSimple($declaredUncompressed),
+                        $compressionRatio
+                    )
+                ];
+            }
+
+            // Cap real-time streaming extraction strictly to the approved archive's declared bounds (never exceeds hard limits)
+            $effectiveSingleLimit = min($hardSingleBytes, max($softSingleBytes, (int)$approved['max_entry_bytes']));
+            $effectiveTotalLimit = min($hardTotalBytes, max($softTotalBytes, (int)$approved['total_bytes']));
+            AuditLogger::log($root, 'external_app_large_archive_confirmed', basename($archiveName), 'ok', [
+                'sha256'       => substr($archiveSha256, 0, 16),
+                'largest_file' => basename($largestEntryName),
+                'largest_mb'   => round($largestEntryBytes / 1048576, 1),
+                'total_mb'     => round($declaredUncompressed / 1048576, 1),
+                'ratio'        => $compressionRatio
+            ]);
+        }
+
         $stagingDir = ConfigStore::getStorageDir($root) . '/.app_staging_' . bin2hex(random_bytes(6));
         if (!@mkdir($stagingDir, 0755, true)) {
             $zip->close();
@@ -362,7 +540,7 @@ class ExternalAppManager {
                 $len = strlen($chunk);
                 $entryBytes += $len;
                 $totalExtractedBytes += $len;
-                if ($entryBytes > self::MAX_SINGLE_ENTRY_BYTES || $totalExtractedBytes > self::MAX_UNCOMPRESSED_BYTES) {
+                if ($entryBytes > $effectiveSingleLimit || $totalExtractedBytes > $effectiveTotalLimit) {
                     $bombDetected = true;
                     break;
                 }
@@ -500,6 +678,8 @@ class ExternalAppManager {
         }
 
         $root = rtrim(str_replace('\\', '/', $projectRoot), '/');
+        $policy = self::getPolicy($root);
+        $maxZipBytes = (int)$policy['max_zip_mb'] * 1048576;
         $tmpZip = ConfigStore::getStorageDir($root) . '/.app_dl_' . bin2hex(random_bytes(6)) . '.zip';
 
         $currentUrl = $cleanUrl;
@@ -542,10 +722,10 @@ class ExternalAppManager {
                 }
                 return strlen($line);
             });
-            curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $chunk) use ($fp, &$downloadedBytes, &$sizeLimitExceeded) {
+            curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $chunk) use ($fp, &$downloadedBytes, &$sizeLimitExceeded, $maxZipBytes) {
                 $len = strlen($chunk);
                 $downloadedBytes += $len;
-                if ($downloadedBytes > self::MAX_ZIP_BYTES) {
+                if ($downloadedBytes > $maxZipBytes) {
                     $sizeLimitExceeded = true;
                     return 0;
                 }
@@ -559,7 +739,7 @@ class ExternalAppManager {
 
             if ($sizeLimitExceeded) {
                 @unlink($tmpZip);
-                return ['success' => false, 'status' => 413, 'error' => 'Remote archive exceeds 250 MB safety cap.'];
+                return ['success' => false, 'status' => 413, 'error' => "Remote archive exceeds configured {$policy['max_zip_mb']} MB safety cap."];
             }
 
             if ($code >= 300 && $code < 400 && $locationHeader !== '') {
@@ -687,7 +867,7 @@ class ExternalAppManager {
     /**
      * Explicit administrator validation & installation of a pending upstream update.
      */
-    public static function approveUpdate(string $projectRoot, string $appId): array {
+    public static function approveUpdate(string $projectRoot, string $appId, array $opts = []): array {
         if (!AuthManager::isAdminLoggedIn()) {
             return ['success' => false, 'status' => 403, 'error' => __t('api.err_admin_required')];
         }
@@ -699,8 +879,9 @@ class ExternalAppManager {
             return ['success' => false, 'status' => 404, 'error' => 'No downloadable pending update found for this application.'];
         }
         return self::installFromUrl($projectRoot, (string)$pending['download_url'], [
-            'github_repo'   => (string)($entry['github_repo'] ?? ''),
-            'asset_pattern' => (string)($entry['asset_pattern'] ?? '')
+            'github_repo'        => (string)($entry['github_repo'] ?? ''),
+            'asset_pattern'      => (string)($entry['asset_pattern'] ?? ''),
+            'size_confirm_token' => trim((string)($opts['size_confirm_token'] ?? ''))
         ]);
     }
 
@@ -869,6 +1050,58 @@ class ExternalAppManager {
             }
         }
         return $zips[0];
+    }
+
+    private static function formatBytesSimple(int $bytes): string {
+        if ($bytes >= 1073741824) return round($bytes / 1073741824, 2) . ' GB';
+        if ($bytes >= 1048576) return round($bytes / 1048576, 1) . ' MB';
+        if ($bytes >= 1024) return round($bytes / 1024, 1) . ' KB';
+        return $bytes . ' B';
+    }
+
+    private static function issueSizeConfirmationToken(string $sha256, int $maxEntryBytes, int $totalBytes): string {
+        AuthManager::ensureSessionStarted();
+        $now = time();
+        $store = is_array($_SESSION['atelier_zip_size_confirm'] ?? null) ? $_SESSION['atelier_zip_size_confirm'] : [];
+        // Prune expired tokens and cap table size
+        foreach ($store as $k => $v) {
+            if (!is_array($v) || (int)($v['expires_at'] ?? 0) < $now) {
+                unset($store[$k]);
+            }
+        }
+        if (count($store) >= 12) {
+            $store = array_slice($store, -11, null, true);
+        }
+        $token = bin2hex(random_bytes(16));
+        $store[$token] = [
+            'sha256'          => $sha256,
+            'max_entry_bytes' => $maxEntryBytes,
+            'total_bytes'     => $totalBytes,
+            'expires_at'      => $now + self::SIZE_CONFIRM_TTL_SECONDS
+        ];
+        $_SESSION['atelier_zip_size_confirm'] = $store;
+        return $token;
+    }
+
+    private static function consumeSizeConfirmationToken(string $token, string $expectedSha256): ?array {
+        AuthManager::ensureSessionStarted();
+        $store = is_array($_SESSION['atelier_zip_size_confirm'] ?? null) ? $_SESSION['atelier_zip_size_confirm'] : [];
+        if (!isset($store[$token]) || !is_array($store[$token])) {
+            return null;
+        }
+        $entry = $store[$token];
+        // One-time use: always consume immediately
+        unset($store[$token]);
+        $_SESSION['atelier_zip_size_confirm'] = $store;
+
+        if ((int)($entry['expires_at'] ?? 0) < time()) {
+            return null;
+        }
+        $storedSha = (string)($entry['sha256'] ?? '');
+        if ($storedSha === '' || $expectedSha256 === '' || !hash_equals($storedSha, $expectedSha256)) {
+            return null;
+        }
+        return $entry;
     }
 
     /**

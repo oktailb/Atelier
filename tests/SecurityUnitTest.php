@@ -2731,6 +2731,90 @@ HTACCESS;
                     && !file_exists($installedDir . '/.htaccess');
             }
             @unlink($ht_benign_zip);
+            // High-ratio Zip-Bomb (>100x ratio on >128MB entry) must STILL be hard-blocked with 400 (no confirm_token)
+            $bomb_src = $p1_root . '/storage/bomb_zeros.bin';
+            $bomb_zip = $p1_root . '/storage/test_zip_bomb.zip';
+            $bomb_hard_blocked = false;
+            $zeroChunk = str_repeat("\0", 1048576);
+            $bfp = @fopen($bomb_src, 'wb');
+            if ($bfp) {
+                for ($mb = 0; $mb < 132; $mb++) fwrite($bfp, $zeroChunk);
+                fclose($bfp);
+                $zb = new \ZipArchive();
+                if ($zb->open($bomb_zip, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) === true) {
+                    $zb->addFromString('bomb/index.html', '<html><body>hi</body></html>');
+                    $zb->addFile($bomb_src, 'bomb/payload.wasm');
+                    $zb->close();
+                    $bomb_res = \Atelier\Kernel\ExternalAppManager::installFromZipFile($p1_root, $bomb_zip, 'bomb.zip');
+                    $bomb_hard_blocked = (($bomb_res['status'] ?? 0) === 400) && empty($bomb_res['confirm_token']);
+                }
+            }
+            @unlink($bomb_src);
+            @unlink($bomb_zip);
+
+            // Legitimate large uncompressed entry (>128MB, 1.0x ratio via CM_STORE): 409 + SHA-256 one-time confirm_token,
+            // rejects forged/wrong-hash token, succeeds once with valid token, and rejects replay!
+            $big_src = $p1_root . '/storage/big_wasm.bin';
+            $big_zip = $p1_root . '/storage/test_big_app.zip';
+            $large_confirm_flow_ok = false;
+            $bfp2 = @fopen($big_src, 'wb');
+            if ($bfp2) {
+                for ($mb = 0; $mb < 130; $mb++) fwrite($bfp2, $zeroChunk);
+                fclose($bfp2);
+                $zbig = new \ZipArchive();
+                if ($zbig->open($big_zip, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) === true) {
+                    $zbig->addFromString('bigcad-web/index.html', '<html><head><title>BigCAD</title></head><body>ok</body></html>');
+                    $zbig->addFile($big_src, 'bigcad-web/kernel.wasm');
+                    if (method_exists($zbig, 'setCompressionName')) {
+                        $zbig->setCompressionName('bigcad-web/kernel.wasm', \ZipArchive::CM_STORE);
+                    }
+                    $zbig->close();
+                    $step1 = \Atelier\Kernel\ExternalAppManager::installFromZipFile($p1_root, $big_zip, 'bigcad-web.zip');
+                    $tok = (string)($step1['confirm_token'] ?? '');
+                    $stepBad = \Atelier\Kernel\ExternalAppManager::installFromZipFile($p1_root, $big_zip, 'bigcad-web.zip', ['size_confirm_token' => 'forged-token']);
+                    $stepOk = \Atelier\Kernel\ExternalAppManager::installFromZipFile($p1_root, $big_zip, 'bigcad-web.zip', ['size_confirm_token' => $tok]);
+                    $stepReplay = \Atelier\Kernel\ExternalAppManager::installFromZipFile($p1_root, $big_zip, 'bigcad-web.zip', ['size_confirm_token' => $tok]);
+                    $large_confirm_flow_ok = (($step1['status'] ?? 0) === 409)
+                        && !empty($step1['requires_size_confirmation'])
+                        && $tok !== ''
+                        && (($stepBad['status'] ?? 0) === 409)
+                        && !empty($stepOk['success'])
+                        && (($stepReplay['status'] ?? 0) === 409);
+                }
+            }
+            @unlink($big_src);
+            @unlink($big_zip);
+            $this->assert("ExternalAppManager Anti-Zip-Bomb 2-Paliers: Ratio >100x bloqué 400 + Archive volumineuse légitime exige jeton SHA-256 à usage unique (409 -> 200, rejeu refusé)",
+                $bomb_hard_blocked && $large_confirm_flow_ok
+            );
+
+            // Configurable ZIP policy via Settings (CSRF MUTATING_ACTIONS, 403 non-admin, clamping soft<=hard, reset_defaults)
+            $savedPolicy = \Atelier\Kernel\ExternalAppManager::savePolicy($p1_root, [
+                'soft_single_entry_mb' => 256,
+                'hard_single_entry_mb' => 100, // intentionally lower than soft -> must clamp up to 256
+                'soft_uncompressed_mb' => 200, // intentionally lower than single -> must clamp up to 256
+                'hard_uncompressed_mb' => 2048,
+                'max_compression_ratio' => 9999 // must clamp to 500
+            ]);
+            $reloadedPol = \Atelier\Kernel\ExternalAppManager::getPolicy($p1_root);
+            $resetPol = \Atelier\Kernel\ExternalAppManager::savePolicy($p1_root, ['reset_defaults' => true]);
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($desk_b['user'], $p1_root);
+            $userPolBlocked = \Atelier\Kernel\Actions\SystemActions::handle('save_external_apps_policy', [], [
+                'base_dir' => $p1_root, 'project_root' => $p1_root, 'raw_body' => ['policy' => ['max_zip_mb' => 999]]
+            ]);
+            $_SESSION['is_admin'] = true;
+            $_SESSION['atelier_admin_logged'] = true;
+            $this->assert("ExternalAppManager Politique ZIP configurable: CSRF, 403 non-admin, persistance, clamping soft<=hard & reset",
+                in_array('save_external_apps_policy', \Atelier\Kernel\Actions\ActionRouter::MUTATING_ACTIONS, true) &&
+                !empty($savedPolicy['success']) &&
+                ($reloadedPol['soft_single_entry_mb'] ?? 0) === 256 &&
+                ($reloadedPol['hard_single_entry_mb'] ?? 0) === 256 &&
+                ($reloadedPol['soft_uncompressed_mb'] ?? 0) === 256 &&
+                ($reloadedPol['max_compression_ratio'] ?? 0) === 500 &&
+                !empty($resetPol['success']) &&
+                ($resetPol['policy']['soft_single_entry_mb'] ?? 0) === 128 &&
+                ($userPolBlocked['status'] ?? 0) === 403
+            );
         } else {
             $ht_blocked = true;
             $ht_benign_stripped_ok = true;

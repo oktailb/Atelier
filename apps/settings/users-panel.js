@@ -2057,10 +2057,22 @@
     // 2. Admin External Apps Manager card (strictly admin-only)
     let adminCard = '';
     let extApps = [];
+    let extPolicy = {
+      max_zip_mb: 300,
+      soft_single_entry_mb: 128,
+      soft_uncompressed_mb: 512,
+      hard_single_entry_mb: 512,
+      hard_uncompressed_mb: 1536,
+      max_compression_ratio: 100,
+      max_zip_entries: 5000
+    };
     if (settingsApp.isAdmin) {
       const listRes = await settingsApp.api.get('list_external_apps');
       if (listRes && listRes.success && Array.isArray(listRes.apps)) {
         extApps = listRes.apps;
+      }
+      if (listRes && listRes.success && listRes.policy && typeof listRes.policy === 'object') {
+        extPolicy = Object.assign({}, extPolicy, listRes.policy);
       }
 
       const categoryOptions = ['productivity', 'media', 'games', 'communication', 'utilities', 'development', 'education'];
@@ -2228,6 +2240,50 @@
               </button>
             </form>
           </div>
+          <details style="margin-top:12px;padding:10px 12px;border-radius:8px;border:1px solid var(--border-color);background:var(--bg-main);">
+            <summary style="cursor:pointer;font-size:0.8rem;font-weight:600;color:var(--text-main);user-select:none;">
+              🛡️ ${esc(t('ext_apps.policy_title'))}
+            </summary>
+            <p style="margin:6px 0 10px 0;font-size:0.76rem;color:var(--text-muted);">${esc(t('ext_apps.policy_desc'))}</p>
+            <form id="extAppsPolicyForm" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;">
+              <label style="${labelStyle}">
+                <span>${esc(t('ext_apps.policy_max_zip_mb'))}</span>
+                <input type="number" min="10" max="2048" step="1" name="max_zip_mb" value="${esc(extPolicy.max_zip_mb)}" style="${inputStyle}" />
+              </label>
+              <label style="${labelStyle}">
+                <span>${esc(t('ext_apps.policy_soft_single_mb'))}</span>
+                <input type="number" min="8" max="2048" step="1" name="soft_single_entry_mb" value="${esc(extPolicy.soft_single_entry_mb)}" style="${inputStyle}" />
+              </label>
+              <label style="${labelStyle}">
+                <span>${esc(t('ext_apps.policy_hard_single_mb'))}</span>
+                <input type="number" min="16" max="2048" step="1" name="hard_single_entry_mb" value="${esc(extPolicy.hard_single_entry_mb)}" style="${inputStyle}" />
+              </label>
+              <label style="${labelStyle}">
+                <span>${esc(t('ext_apps.policy_soft_total_mb'))}</span>
+                <input type="number" min="32" max="4096" step="1" name="soft_uncompressed_mb" value="${esc(extPolicy.soft_uncompressed_mb)}" style="${inputStyle}" />
+              </label>
+              <label style="${labelStyle}">
+                <span>${esc(t('ext_apps.policy_hard_total_mb'))}</span>
+                <input type="number" min="64" max="8192" step="1" name="hard_uncompressed_mb" value="${esc(extPolicy.hard_uncompressed_mb)}" style="${inputStyle}" />
+              </label>
+              <label style="${labelStyle}">
+                <span>${esc(t('ext_apps.policy_max_ratio'))}</span>
+                <input type="number" min="10" max="500" step="1" name="max_compression_ratio" value="${esc(extPolicy.max_compression_ratio)}" style="${inputStyle}" />
+              </label>
+              <label style="${labelStyle}">
+                <span>${esc(t('ext_apps.policy_max_entries'))}</span>
+                <input type="number" min="100" max="50000" step="100" name="max_zip_entries" value="${esc(extPolicy.max_zip_entries)}" style="${inputStyle}" />
+              </label>
+              <div style="grid-column:1 / -1;display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:2px;">
+                <button type="button" id="extAppsPolicyResetBtn" style="padding:6px 12px;border-radius:6px;border:1px solid var(--border-color);background:var(--bg-card);color:var(--text-main);cursor:pointer;font-size:0.77rem;font-weight:600;">
+                  ↺ ${esc(t('ext_apps.policy_reset_btn'))}
+                </button>
+                <button type="submit" style="padding:6px 14px;border-radius:6px;border:none;background:var(--accent-primary,#6366f1);color:#fff;cursor:pointer;font-size:0.77rem;font-weight:600;">
+                  💾 ${esc(t('ext_apps.policy_save_btn'))}
+                </button>
+              </div>
+            </form>
+          </details>
           ${appsListHtml}
         `
       });
@@ -2263,6 +2319,69 @@
       reloadBtn.addEventListener('click', () => window.location.reload());
     }
 
+    // Bind External Apps ZIP Policy form (configurable Anti-Zip-Bomb tiers)
+    const policyForm = container.querySelector('#extAppsPolicyForm');
+    if (policyForm) {
+      policyForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fd = new FormData(policyForm);
+        const policy = {
+          max_zip_mb: Number(fd.get('max_zip_mb')),
+          soft_single_entry_mb: Number(fd.get('soft_single_entry_mb')),
+          hard_single_entry_mb: Number(fd.get('hard_single_entry_mb')),
+          soft_uncompressed_mb: Number(fd.get('soft_uncompressed_mb')),
+          hard_uncompressed_mb: Number(fd.get('hard_uncompressed_mb')),
+          max_compression_ratio: Number(fd.get('max_compression_ratio')),
+          max_zip_entries: Number(fd.get('max_zip_entries'))
+        };
+        const res = await settingsApp.api.post('save_external_apps_policy', { policy });
+        if (res && res.success) {
+          settingsApp.toast.success(t('ext_apps.policy_saved_toast'));
+          renderExternalAppsSection(container, settingsApp, { needsReload });
+        } else {
+          setStatus('❌ ' + ((res && res.error) || t('ext_apps.error_generic')), true);
+        }
+      });
+    }
+    const policyResetBtn = container.querySelector('#extAppsPolicyResetBtn');
+    if (policyResetBtn) {
+      policyResetBtn.addEventListener('click', async () => {
+        const res = await settingsApp.api.post('save_external_apps_policy', { policy: { reset_defaults: true } });
+        if (res && res.success) {
+          settingsApp.toast.success(t('ext_apps.policy_reset_toast'));
+          renderExternalAppsSection(container, settingsApp, { needsReload });
+        } else {
+          setStatus('❌ ' + ((res && res.error) || t('ext_apps.error_generic')), true);
+        }
+      });
+    }
+
+    const formatMb = (bytes) => {
+      const n = Number(bytes) || 0;
+      if (n >= 1073741824) return `${(n / 1073741824).toFixed(2)} GB`;
+      return `${(n / 1048576).toFixed(1)} MB`;
+    };
+
+    const askLargeArchiveConfirmation = async (res) => {
+      if (!res || !res.requires_size_confirmation || !res.confirm_token) return null;
+      const w = res.size_warning || {};
+      const msg = t('ext_apps.large_archive_confirm_msg', {
+        file: w.largest_entry_name || 'archive',
+        entrySize: formatMb(w.largest_entry_bytes),
+        totalSize: formatMb(w.total_uncompressed_bytes),
+        zipSize: formatMb(w.zip_bytes),
+        ratio: w.compression_ratio != null ? String(w.compression_ratio) : '—'
+      });
+      const ok = settingsApp && settingsApp.dialog && typeof settingsApp.dialog.confirm === 'function'
+        ? await settingsApp.dialog.confirm({
+            title: t('ext_apps.large_archive_confirm_title'),
+            message: msg,
+            confirmText: t('ext_apps.large_archive_confirm_btn')
+          })
+        : window.confirm(msg);
+      return ok ? res.confirm_token : null;
+    };
+
     // Bind ZIP install
     const zipForm = container.querySelector('#extAppsZipForm');
     if (zipForm) {
@@ -2275,13 +2394,26 @@
           setStatus('⚠️ ' + t('ext_apps.select_zip_error'), true);
           return;
         }
+        const buildFd = (confirmToken) => {
+          const fd = new FormData();
+          fd.append('archive', file, file.name);
+          if (repoInput && repoInput.value.trim()) {
+            fd.append('github_repo', repoInput.value.trim());
+          }
+          if (confirmToken) {
+            fd.append('size_confirm_token', confirmToken);
+          }
+          return fd;
+        };
         setStatus('⏳ ' + t('ext_apps.installing_status'));
-        const fd = new FormData();
-        fd.append('archive', file, file.name);
-        if (repoInput && repoInput.value.trim()) {
-          fd.append('github_repo', repoInput.value.trim());
+        let res = await settingsApp.api.upload('install_external_app_zip', buildFd(''));
+        if (res && res.requires_size_confirmation && res.confirm_token) {
+          const token = await askLargeArchiveConfirmation(res);
+          if (token) {
+            setStatus('⏳ ' + t('ext_apps.installing_status'));
+            res = await settingsApp.api.upload('install_external_app_zip', buildFd(token));
+          }
         }
-        const res = await settingsApp.api.upload('install_external_app_zip', fd);
         if (res && res.success) {
           settingsApp.toast.success(t('ext_apps.installed_toast', { name: (res.app && res.app.name) || file.name }));
           renderExternalAppsSection(container, settingsApp, { needsReload: true });
@@ -2304,10 +2436,18 @@
           return;
         }
         setStatus('⏳ ' + t('ext_apps.installing_status'));
-        const res = await settingsApp.api.post('install_external_app_url', {
+        const basePayload = {
           url,
           github_repo: repoInput ? repoInput.value.trim() : ''
-        });
+        };
+        let res = await settingsApp.api.post('install_external_app_url', basePayload);
+        if (res && res.requires_size_confirmation && res.confirm_token) {
+          const token = await askLargeArchiveConfirmation(res);
+          if (token) {
+            setStatus('⏳ ' + t('ext_apps.installing_status'));
+            res = await settingsApp.api.post('install_external_app_url', Object.assign({}, basePayload, { size_confirm_token: token }));
+          }
+        }
         if (res && res.success) {
           settingsApp.toast.success(t('ext_apps.installed_toast', { name: (res.app && res.app.name) || url }));
           renderExternalAppsSection(container, settingsApp, { needsReload: true });
@@ -2345,7 +2485,14 @@
         const ver = btn.dataset.version || '';
         btn.disabled = true;
         setStatus('⏳ ' + t('ext_apps.installing_status'));
-        const res = await settingsApp.api.post('approve_external_app_update', { app_id: appId });
+        let res = await settingsApp.api.post('approve_external_app_update', { app_id: appId });
+        if (res && res.requires_size_confirmation && res.confirm_token) {
+          const token = await askLargeArchiveConfirmation(res);
+          if (token) {
+            setStatus('⏳ ' + t('ext_apps.installing_status'));
+            res = await settingsApp.api.post('approve_external_app_update', { app_id: appId, size_confirm_token: token });
+          }
+        }
         if (res && res.success) {
           settingsApp.toast.success(t('ext_apps.update_approved_toast', { name: appName, version: ver }));
           renderExternalAppsSection(container, settingsApp, { needsReload: true });

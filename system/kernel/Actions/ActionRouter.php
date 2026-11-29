@@ -92,6 +92,7 @@ class ActionRouter {
         'approve_external_app_update',
         'dismiss_external_app_update',
         'save_external_app_override',
+        'save_external_apps_policy',
         'uninstall_external_app',
         // Phase C: WebDAV App Passwords, Async Jobs & Instance Backups
         'create_app_password',
@@ -256,6 +257,7 @@ class ActionRouter {
         'approve_external_app_update' => SystemActions::class,
         'dismiss_external_app_update' => SystemActions::class,
         'save_external_app_override'  => SystemActions::class,
+        'save_external_apps_policy'   => SystemActions::class,
         'uninstall_external_app'      => SystemActions::class,
         // Phase I (Lot 1): System Update & Deployment Watch (SuperAdmin Only)
         'get_system_update_status'    => SystemActions::class,

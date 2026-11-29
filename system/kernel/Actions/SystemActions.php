@@ -355,9 +355,10 @@ class SystemActions {
                 return ['status' => 400, 'data' => ['success' => false, 'error' => 'Archive ZIP manquante ou invalide.']];
             }
             $meta = [
-                'github_repo'   => trim((string)($raw_body['github_repo'] ?? $_POST['github_repo'] ?? '')),
-                'asset_pattern' => trim((string)($raw_body['asset_pattern'] ?? $_POST['asset_pattern'] ?? '')),
-                'source_type'   => 'zip'
+                'github_repo'        => trim((string)($raw_body['github_repo'] ?? $_POST['github_repo'] ?? '')),
+                'asset_pattern'      => trim((string)($raw_body['asset_pattern'] ?? $_POST['asset_pattern'] ?? '')),
+                'size_confirm_token' => trim((string)($raw_body['size_confirm_token'] ?? $_POST['size_confirm_token'] ?? '')),
+                'source_type'        => 'zip'
             ];
             $res = \Atelier\Kernel\ExternalAppManager::installFromZipFile(
                 $project_root,
@@ -374,9 +375,10 @@ class SystemActions {
             }
             $url = trim((string)($raw_body['url'] ?? $_POST['url'] ?? ''));
             $meta = [
-                'github_repo'   => trim((string)($raw_body['github_repo'] ?? $_POST['github_repo'] ?? '')),
-                'asset_pattern' => trim((string)($raw_body['asset_pattern'] ?? $_POST['asset_pattern'] ?? '')),
-                'source_type'   => 'url'
+                'github_repo'        => trim((string)($raw_body['github_repo'] ?? $_POST['github_repo'] ?? '')),
+                'asset_pattern'      => trim((string)($raw_body['asset_pattern'] ?? $_POST['asset_pattern'] ?? '')),
+                'size_confirm_token' => trim((string)($raw_body['size_confirm_token'] ?? $_POST['size_confirm_token'] ?? '')),
+                'source_type'        => 'url'
             ];
             $res = \Atelier\Kernel\ExternalAppManager::installFromUrl($project_root, $url, $meta);
             return ['status' => (int)($res['status'] ?? (!empty($res['success']) ? 200 : 400)), 'data' => $res];
@@ -396,7 +398,10 @@ class SystemActions {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $appId = trim((string)($raw_body['app_id'] ?? $_POST['app_id'] ?? ''));
-            $res = \Atelier\Kernel\ExternalAppManager::approveUpdate($project_root, $appId);
+            $confirmToken = trim((string)($raw_body['size_confirm_token'] ?? $_POST['size_confirm_token'] ?? ''));
+            $res = \Atelier\Kernel\ExternalAppManager::approveUpdate($project_root, $appId, [
+                'size_confirm_token' => $confirmToken
+            ]);
             return ['status' => (int)($res['status'] ?? (!empty($res['success']) ? 200 : 400)), 'data' => $res];
         }
 
@@ -416,6 +421,15 @@ class SystemActions {
             $appId = trim((string)($raw_body['app_id'] ?? $_POST['app_id'] ?? ''));
             $input = is_array($raw_body['override'] ?? null) ? $raw_body['override'] : $raw_body;
             $res = \Atelier\Kernel\ExternalAppManager::saveOverride($project_root, $appId, $input);
+            return ['status' => (int)($res['status'] ?? (!empty($res['success']) ? 200 : 400)), 'data' => $res];
+        }
+
+        if ($action === 'save_external_apps_policy') {
+            if (!AuthManager::isAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $input = is_array($raw_body['policy'] ?? null) ? $raw_body['policy'] : $raw_body;
+            $res = \Atelier\Kernel\ExternalAppManager::savePolicy($project_root, $input);
             return ['status' => (int)($res['status'] ?? (!empty($res['success']) ? 200 : 400)), 'data' => $res];
         }
 
