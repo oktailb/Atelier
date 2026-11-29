@@ -40,6 +40,7 @@ class AuthSettings {
             'mail_from_email'            => 'noreply@localhost',
             'mail_from_name'             => 'Atelier by GallusTech',
             'public_base_url'            => '',
+            'trusted_proxies'            => [],
             'oidc_enabled'               => false,
             'oidc_provider_name'         => 'SSO',
             'oidc_issuer_url'            => '',
@@ -70,7 +71,15 @@ class AuthSettings {
         if (!is_array($decoded)) {
             return $defaults;
         }
-        return array_merge($defaults, $decoded);
+        $merged = array_merge($defaults, $decoded);
+        $root = ConfigStore::resolveRoot($baseOrRoot);
+        foreach (['smtp_password', 'oidc_client_secret'] as $secretKey) {
+            if (isset($merged[$secretKey]) && is_string($merged[$secretKey]) && strpos($merged[$secretKey], 'enc:') === 0) {
+                $dec = \Atelier\Kernel\Storage\CredentialVault::decryptJson($root, substr($merged[$secretKey], 4));
+                $merged[$secretKey] = is_array($dec) && isset($dec['v']) ? (string)$dec['v'] : '';
+            }
+        }
+        return $merged;
     }
 
     /**
@@ -228,6 +237,20 @@ class AuthSettings {
                 $next['public_base_url'] = $url;
             }
         }
+        if (isset($input['trusted_proxies'])) {
+            $rawProxies = is_string($input['trusted_proxies'])
+                ? (preg_split('/[\s,;]+/', $input['trusted_proxies']) ?: [])
+                : (is_array($input['trusted_proxies']) ? $input['trusted_proxies'] : []);
+            $validProxies = [];
+            foreach ($rawProxies as $p) {
+                $p = trim((string)$p);
+                if ($p === '') continue;
+                if (filter_var($p, FILTER_VALIDATE_IP) !== false || preg_match('#^[0-9a-fA-F:.]+/\d{1,3}$#', $p)) {
+                    $validProxies[$p] = true;
+                }
+            }
+            $next['trusted_proxies'] = array_keys($validProxies);
+        }
         if (array_key_exists('oidc_enabled', $input)) {
             $next['oidc_enabled'] = filter_var($input['oidc_enabled'], FILTER_VALIDATE_BOOLEAN);
         }
@@ -263,7 +286,15 @@ class AuthSettings {
             @mkdir($dir, 0755, true);
         }
 
-        $json = json_encode($next, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        $root = ConfigStore::resolveRoot($baseOrRoot);
+        $toStore = $next;
+        foreach (['smtp_password', 'oidc_client_secret'] as $secretKey) {
+            if (isset($toStore[$secretKey]) && is_string($toStore[$secretKey]) && $toStore[$secretKey] !== '') {
+                $toStore[$secretKey] = 'enc:' . \Atelier\Kernel\Storage\CredentialVault::encryptJson($root, ['v' => $toStore[$secretKey]]);
+            }
+        }
+
+        $json = json_encode($toStore, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         $tmp = $path . '.tmp.' . getmypid();
         $ok = (@file_put_contents($tmp, $json, LOCK_EX) !== false) && (@rename($tmp, $path) || @file_put_contents($path, $json, LOCK_EX) !== false);
         if (file_exists($tmp)) {
@@ -321,23 +352,81 @@ class AuthSettings {
     }
 
     /**
+     * Checks whether REMOTE_ADDR matches an explicitly configured trusted reverse proxy (IP or CIDR).
+     */
+    public static function isTrustedProxy(array $cfg): bool {
+        $remote = trim((string)($_SERVER['REMOTE_ADDR'] ?? ''));
+        if ($remote === '' || filter_var($remote, FILTER_VALIDATE_IP) === false) {
+            return false;
+        }
+        $proxies = is_array($cfg['trusted_proxies'] ?? null) ? $cfg['trusted_proxies'] : [];
+        foreach ($proxies as $entry) {
+            $entry = trim((string)$entry);
+            if ($entry === '') continue;
+            if ($entry === $remote) return true;
+            if (strpos($entry, '/') !== false) {
+                [$subnet, $bits] = explode('/', $entry, 2);
+                $ipBin = @inet_pton($remote);
+                $subBin = @inet_pton($subnet);
+                if ($ipBin !== false && $subBin !== false && strlen($ipBin) === strlen($subBin)) {
+                    $maxBits = strlen($ipBin) * 8;
+                    $maskBits = max(0, min($maxBits, (int)$bits));
+                    $fullBytes = intdiv($maskBits, 8);
+                    $remBits = $maskBits % 8;
+                    $match = ($fullBytes === 0 || substr($ipBin, 0, $fullBytes) === substr($subBin, 0, $fullBytes));
+                    if ($match && $remBits > 0) {
+                        $mask = (0xFF << (8 - $remBits)) & 0xFF;
+                        $match = ((ord($ipBin[$fullBytes]) & $mask) === (ord($subBin[$fullBytes]) & $mask));
+                    }
+                    if ($match) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
      * Resolves the public URL of this Atelier instance for building verification & reset links.
+     * Prevents Host / X-Forwarded-Host header poisoning (SEC-AUD-06):
+     *   1. Prefers explicitly configured `public_base_url`.
+     *   2. Trusts X-Forwarded-* ONLY when REMOTE_ADDR is in `trusted_proxies`.
+     *   3. Otherwise uses server-configured `SERVER_NAME` (falling back to validated HTTP_HOST only when unset).
      */
     public static function resolvePublicBaseUrl(array $cfg): string {
         if (!empty($cfg['public_base_url'])) {
             return rtrim((string)$cfg['public_base_url'], '/');
         }
+        $trustedProxy = self::isTrustedProxy($cfg);
         $scheme = ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
-            || (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower($_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https'))
+            || ($trustedProxy && isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower((string)$_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https'))
             ? 'https'
             : 'http';
-        $host = $_SERVER['HTTP_X_FORWARDED_HOST'] ?? $_SERVER['HTTP_HOST'] ?? 'localhost';
-        $host = preg_replace('/[^a-zA-Z0-9._:\-\[\]]/', '', (string)$host) ?: 'localhost';
+
+        $candidateHost = '';
+        if ($trustedProxy && !empty($_SERVER['HTTP_X_FORWARDED_HOST'])) {
+            $candidateHost = trim(explode(',', (string)$_SERVER['HTTP_X_FORWARDED_HOST'])[0]);
+        } else {
+            $serverName = trim((string)($_SERVER['SERVER_NAME'] ?? ''));
+            if ($serverName !== '' && $serverName !== '_' && $serverName !== '0.0.0.0') {
+                $port = (int)($_SERVER['SERVER_PORT'] ?? 0);
+                $candidateHost = $serverName;
+                if ($port > 0 && !(($scheme === 'http' && $port === 80) || ($scheme === 'https' && $port === 443))) {
+                    $candidateHost .= ':' . $port;
+                }
+            } elseif (!empty($_SERVER['HTTP_HOST'])) {
+                $candidateHost = trim((string)$_SERVER['HTTP_HOST']);
+            }
+        }
+
+        if (!preg_match('/^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)(?::\d{1,5})?$/', $candidateHost)) {
+            $candidateHost = 'localhost';
+        }
+
         $scriptDir = dirname(str_replace('\\', '/', (string)($_SERVER['SCRIPT_NAME'] ?? '/index.php')));
         // Strip internal `/system/endpoints` suffix when triggered from API endpoint
         $scriptDir = preg_replace('#/system/endpoints/?$#', '', $scriptDir);
         $scriptDir = rtrim((string)$scriptDir, '/');
-        return $scheme . '://' . $host . ($scriptDir !== '' && $scriptDir !== '.' ? $scriptDir : '');
+        return $scheme . '://' . $candidateHost . ($scriptDir !== '' && $scriptDir !== '.' ? $scriptDir : '');
     }
 
     /**

@@ -70,6 +70,11 @@ class StorageActions {
         }
 
         if ($action === 'test_external_mount_config') {
+            $rlKey = 'ext_mount_test_' . \Atelier\Kernel\Security\RateLimiter::getClientIp();
+            if (!\Atelier\Kernel\Security\RateLimiter::check($rlKey, 20, 60)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => __t('api.err_rate_limit')]];
+            }
+            \Atelier\Kernel\Security\RateLimiter::increment($rlKey);
             $res = ExternalMountManager::testRawConfig($project_root, $in);
             return ['status' => $res['status'], 'data' => $res];
         }
@@ -374,10 +379,14 @@ class StorageActions {
             $cat = (string)($in['category'] ?? 'all');
             $limit = max(1, min(300, (int)($in['limit'] ?? 100)));
 
-            // Auto-populate index once on a fresh install if completely empty
+            // Auto-populate index once on a fresh install if completely empty (authenticated & rate-limited to prevent unauth CPU DoS, SEC-AUD-25)
             $stats = FileIndexManager::getStats($project_root);
-            if ((int)($stats['total_files'] ?? 0) === 0) {
-                FileIndexManager::rebuildIndex($project_root, $base_dir, $media_types, $ignore_list);
+            if ((int)($stats['total_files'] ?? 0) === 0 && AuthManager::isLoggedIn()) {
+                $idxRlKey = 'file_index_autorebuild';
+                if (\Atelier\Kernel\Security\RateLimiter::check($idxRlKey, 1, 30)) {
+                    \Atelier\Kernel\Security\RateLimiter::increment($idxRlKey);
+                    FileIndexManager::rebuildIndex($project_root, $base_dir, $media_types, $ignore_list);
+                }
             }
 
             $filters = [

@@ -149,6 +149,10 @@ class UserActions {
             if (!AuthManager::isAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
+            $reqRole = strtolower(trim((string)($in['role'] ?? 'user')));
+            if ($reqRole === 'superadmin' && !AuthManager::isSuperAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => 'Only a superadmin may create a superadmin account.']];
+            }
             $res = UserManager::createUser($project_root, $base_dir, $in);
             return ['status' => $res['status'], 'data' => $res];
         }
@@ -158,6 +162,11 @@ class UserActions {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $uid = (int)($in['user_id'] ?? $in['id'] ?? 0);
+            $targetUser = UserManager::findById($project_root, $uid);
+            $reqRole = isset($in['role']) ? strtolower(trim((string)$in['role'])) : '';
+            if (!AuthManager::isSuperAdminLoggedIn() && (($targetUser && strtolower((string)($targetUser['role'] ?? '')) === 'superadmin') || $reqRole === 'superadmin')) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => 'Only a superadmin may modify or assign the superadmin role.']];
+            }
             $res = UserManager::updateUser($project_root, $uid, $in);
             return ['status' => $res['status'], 'data' => $res];
         }
@@ -167,6 +176,10 @@ class UserActions {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $uid = (int)($in['user_id'] ?? $in['id'] ?? 0);
+            $targetUser = UserManager::findById($project_root, $uid);
+            if (!AuthManager::isSuperAdminLoggedIn() && $targetUser && strtolower((string)($targetUser['role'] ?? '')) === 'superadmin') {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => 'Only a superadmin may delete a superadmin account.']];
+            }
             $cur = AuthManager::getCurrentUser();
             if ($cur && (int)$cur['id'] === $uid) {
                 return ['status' => 400, 'data' => ['success' => false, 'error' => 'Cannot delete your own active account.']];

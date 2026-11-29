@@ -48,7 +48,7 @@ class ArchiveEngine {
         $allowed = [];
 
         foreach ($files as $file) {
-            if (!$file->isFile()) continue;
+            if ($file->isLink() || !$file->isFile()) continue;
             $filePath = str_replace('\\', '/', $file->getRealPath());
             if (!$filePath) continue;
 
@@ -56,7 +56,7 @@ class ArchiveEngine {
             if ($filename === '' || $filename[0] === '.') continue;
 
             $localPath = PathValidator::getRelativePath($filePath, $real_target);
-            if ($localPath === '' || $localPath[0] === '-') continue;
+            if ($localPath === '' || $localPath[0] === '-' || preg_match('/[\x00-\x1f\x7f]/', $localPath)) continue;
 
             $parts = explode('/', $localPath);
             $has_dot_part = false;
@@ -155,15 +155,37 @@ class ArchiveEngine {
             if ($format === 'tar') {
                 $tar_cli = BinaryLocator::find('tar');
                 if ($tar_cli) {
-                    $cmd = sprintf(
-                        'cd %s && %s -czf %s -T %s 2>&1',
-                        escapeshellarg($real_target),
-                        escapeshellarg($tar_cli),
-                        escapeshellarg($output_file),
-                        escapeshellarg($list_file)
-                    );
-                    @exec($cmd);
-                    return (file_exists($output_file) && filesize($output_file) > 0);
+                    // Defense-in-depth (SEC-AUD-01): NUL-delimited list + explicit './' prefix prevents
+                    // GNU/BSD tar from ever interpreting a filename (or embedded newline) as a CLI option.
+                    $tar_list_file = $output_file . '.tarlist_' . bin2hex(random_bytes(6)) . '.nul';
+                    $safe_tar_entries = [];
+                    foreach ($rel_lines as $rl) {
+                        if ($rl === '' || preg_match('/[\x00-\x1f\x7f]/', $rl)) {
+                            continue;
+                        }
+                        $safe_tar_entries[] = './' . ltrim($rl, '/');
+                    }
+                    if (empty($safe_tar_entries)) {
+                        return false;
+                    }
+                    if (@file_put_contents($tar_list_file, implode("\0", $safe_tar_entries) . "\0", LOCK_EX) === false) {
+                        return false;
+                    }
+                    try {
+                        $cmd = sprintf(
+                            'cd %s && %s -czf %s --null -T %s 2>&1',
+                            escapeshellarg($real_target),
+                            escapeshellarg($tar_cli),
+                            escapeshellarg($output_file),
+                            escapeshellarg($tar_list_file)
+                        );
+                        @exec($cmd);
+                        return (file_exists($output_file) && filesize($output_file) > 0);
+                    } finally {
+                        if (file_exists($tar_list_file)) {
+                            @unlink($tar_list_file);
+                        }
+                    }
                 }
             }
         } finally {

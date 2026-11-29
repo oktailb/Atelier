@@ -2836,6 +2836,56 @@ try {
     agentRegSrc.includes("name: 'copilot_search_history'") &&
     agentRegSrc.includes("name: 'copilot_remember'")
   );
+
+  // Security Audit Frontend Regression Tests (SEC-AUD-02, SEC-AUD-05, SEC-AUD-11, SEC-AUD-17, SEC-AUD-21)
+  const docViewerSrcAud = fs.readFileSync(path.join(rootDir, 'apps', 'doc-viewer', 'viewer.js'), 'utf8');
+  const docAudWin = {
+    WindowManager: { createWindow: () => ({}), windows: new Map() },
+    MediaViewerRegistry: { register: () => {} },
+    marked: { parse: (s) => s }
+  };
+  const docAudPlugin = new Function('window', docViewerSrcAud + '\nreturn window.DocViewerApp;')(docAudWin);
+  const renderedMdSafe = docAudPlugin.renderMarkdownHtml('# Hello\n<script>alert(1)</script><img src="x" onerror="alert(2)"><a href="javascript:alert(3)">click</a>\n$$<img src=x onerror=alert(4)>$$');
+  const docFallbackWin = {
+    WindowManager: { createWindow: () => ({}), windows: new Map() },
+    MediaViewerRegistry: { register: () => {} }
+  };
+  const docFallbackPlugin = new Function('window', docViewerSrcAud + '\nreturn window.DocViewerApp;')(docFallbackWin);
+  const renderedFallbackSafe = docFallbackPlugin.renderMarkdownHtml('[click](javascript:alert(3)) ![pic](javascript:alert(4))');
+  assert("SEC-AUD-02 & SEC-AUD-11: DocViewer sanitise Markdown/math, supprime allow-same-origin sur HTML/LaTeX et charge Toast UI localement avec SRI",
+    !renderedMdSafe.includes('<script') &&
+    !/<img[^>]+onerror/i.test(renderedMdSafe) &&
+    !/href\s*=\s*["']\s*javascript:/i.test(renderedMdSafe) &&
+    renderedMdSafe.includes('&lt;img src=x onerror=alert(4)&gt;') &&
+    !/href\s*=\s*["']\s*javascript:/i.test(renderedFallbackSafe) &&
+    !/src\s*=\s*["']\s*javascript:/i.test(renderedFallbackSafe) &&
+    !docViewerSrcAud.includes('allow-scripts allow-same-origin') &&
+    !docViewerSrcAud.includes('uicdn.toast.com/editor/latest') &&
+    docViewerSrcAud.includes('assets/vendor/doc-viewer/toastui-editor-all.min.js') &&
+    fs.existsSync(path.join(rootDir, 'assets', 'vendor', 'doc-viewer', 'toastui-editor-all.min.js'))
+  );
+
+  const tribuneJsAud = fs.readFileSync(path.join(rootDir, 'apps', 'tribune', 'app.js'), 'utf8');
+  const tribunePhpAud = fs.readFileSync(path.join(rootDir, 'apps', 'tribune', 'index.php'), 'utf8');
+  assert("SEC-AUD-05 & SEC-AUD-17: Tribune enrichit uniquement les TEXT_NODE (zéro regex sur body.innerHTML), filtre les schémas contrôle & valide les cookies standalone",
+    tribuneJsAud.includes('sanitizeTribuneUrl(') &&
+    tribuneJsAud.includes('enrichTextSegment') &&
+    !tribuneJsAud.includes('let html = body.innerHTML;') &&
+    !tribuneJsAud.includes("onerror=\"this.style.display='none'\"") &&
+    tribunePhpAud.includes("in_array($rawLang, ['fr', 'en', 'ja'], true)") &&
+    !tribunePhpAud.includes("|| '<?php echo $lang; ?>'")
+  );
+
+  const browserJsAud = fs.readFileSync(path.join(rootDir, 'apps', 'browser', 'app.js'), 'utf8');
+  const webAppHostJsAud = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'core', 'WebAppHost.js'), 'utf8');
+  const indexPhpAud = fs.readFileSync(path.join(rootDir, 'index.php'), 'utf8');
+  assert("SEC-AUD-11, SEC-AUD-19 & SEC-AUD-21: BrowserApp vérifie origin/source postMessage, WebAppHost isole apps/external & index.php bloque redirect backslash + émet CSP",
+    browserJsAud.includes('frameEl.contentWindow === e.source') &&
+    webAppHostJsAud.includes("apps/external/") &&
+    webAppHostJsAud.includes('this.manifest.sandbox') &&
+    indexPhpAud.includes("Content-Security-Policy:") &&
+    indexPhpAud.includes("strpos($path, '\\\\') === false")
+  );
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }

@@ -21,6 +21,8 @@
 /storage/exports/
 /storage/trash/
 /storage/versions/
+/storage/cache/
+/storage/mail_outbox/
 /storage/.vault_master.key
 /storage/desktop_admin.json
 /storage/auth_settings.json

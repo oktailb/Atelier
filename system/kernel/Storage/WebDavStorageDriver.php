@@ -58,14 +58,15 @@ class WebDavStorageDriver implements StorageDriverInterface {
         if ($this->baseUrl === '' || !preg_match('#^https?://#i', $url)) {
             throw new \RuntimeException('Invalid WebDAV URL.');
         }
-        if (!$this->allowPrivateLan) {
-            $validated = UrlValidator::resolveAndValidateUrl($url);
-            if ($validated === null) {
-                throw new \RuntimeException('WebDAV URL blocked by SSRF policy (enable allow_private_lan for LAN NAS).');
-            }
-            return $validated;
+        $validated = $this->allowPrivateLan
+            ? UrlValidator::resolveAndValidateLanUrl($url)
+            : UrlValidator::resolveAndValidateUrl($url);
+        if ($validated === null) {
+            throw new \RuntimeException($this->allowPrivateLan
+                ? 'WebDAV URL blocked by cloud-metadata SSRF policy.'
+                : 'WebDAV URL blocked by SSRF policy (enable allow_private_lan for LAN NAS).');
         }
-        return null;
+        return $validated;
     }
 
     private function request(string $method, string $url, array $headers = [], ?string $body = null): array {
@@ -103,12 +104,30 @@ class WebDavStorageDriver implements StorageDriverInterface {
             curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
         }
 
-        $resp = curl_exec($ch);
+        // Bound maximum buffered response size to 64 MB to prevent remote OOM DoS (SEC-AUD-25)
+        $maxBytes = 64 * 1024 * 1024;
+        $buffer = '';
+        $overflow = false;
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
+        curl_setopt($ch, CURLOPT_WRITEFUNCTION, static function ($chH, string $chunk) use (&$buffer, &$overflow, $maxBytes): int {
+            $len = strlen($chunk);
+            if ((strlen($buffer) + $len) > $maxBytes) {
+                $overflow = true;
+                return 0;
+            }
+            $buffer .= $chunk;
+            return $len;
+        });
+
+        $ok = curl_exec($ch);
         $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $err = curl_error($ch);
+        $err = $overflow ? 'Remote file exceeds maximum buffered read limit (64 MB).' : curl_error($ch);
         curl_close($ch);
 
-        return ['status' => $status, 'body' => is_string($resp) ? $resp : '', 'error' => $err];
+        if ($overflow) {
+            return ['status' => 413, 'body' => '', 'error' => $err];
+        }
+        return ['status' => $status, 'body' => $ok !== false ? $buffer : '', 'error' => $err];
     }
 
     /**

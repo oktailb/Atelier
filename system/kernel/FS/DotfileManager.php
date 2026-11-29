@@ -149,7 +149,7 @@ class DotfileManager {
                 'is_protected'      => $inherited_protected,
                 'is_unlocked'       => true,
                 'is_accessible'     => true,
-                'requires_auth'     => false,
+                'requires_auth'     => ($inherited_private || $inherited_protected),
                 'rel_path'          => $rel,
                 'blocking_rel_path' => null,
                 'granted_via_share' => true

@@ -144,6 +144,29 @@ class SessionRegistry {
     }
 
     /**
+     * Revokes ALL active sessions for a user (used on password reset, deactivation, or role demotion).
+     */
+    public static function revokeAllForUser(string $projectRoot, ?int $userId): int {
+        try {
+            $store = AtelierStore::forRoot($projectRoot);
+            $rows = $store->select('user_sessions', ['user_id' => $userId]);
+            $now = time();
+            $count = 0;
+            foreach ($rows as $r) {
+                if (!empty($r['revoked_at'])) continue;
+                $store->update('user_sessions', ['revoked_at' => $now], ['id' => (int)$r['id']]);
+                $count++;
+            }
+            if ($count > 0) {
+                AuditLogger::log($projectRoot, 'sessions_revoke_all', '', 'ok', ['user_id' => $userId, 'revoked_count' => $count]);
+            }
+            return $count;
+        } catch (\Throwable $e) {
+            return 0;
+        }
+    }
+
+    /**
      * Revokes all other active sessions for a user except the current browser session.
      */
     public static function revokeOtherSessions(string $projectRoot, ?int $userId): array {

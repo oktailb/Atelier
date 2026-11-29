@@ -47,18 +47,7 @@ class AccountExportService {
      */
     private static function getBaseUrl(string $projectRoot): string {
         $cfg = AuthSettings::load($projectRoot);
-        $configured = rtrim(trim((string)($cfg['public_base_url'] ?? '')), '/');
-        if ($configured !== '') {
-            return $configured;
-        }
-        $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
-        $host = $_SERVER['HTTP_HOST'] ?? '';
-        if ($host === '') {
-            return '';
-        }
-        $script = str_replace('\\', '/', (string)($_SERVER['SCRIPT_NAME'] ?? ''));
-        $basePath = preg_replace('#/(system/endpoints/.*|index\.php)$#', '', $script);
-        return $scheme . '://' . $host . rtrim((string)$basePath, '/');
+        return AuthSettings::resolvePublicBaseUrl($cfg);
     }
 
     /**
@@ -215,7 +204,14 @@ class AccountExportService {
                     \RecursiveIteratorIterator::SELF_FIRST
                 );
                 foreach ($iter as $item) {
+                    if ($item->isLink()) continue;
                     $abs = str_replace('\\', '/', $item->getPathname());
+                    $realItem = realpath($abs);
+                    if ($realItem === false) continue;
+                    $realItemNorm = str_replace('\\', '/', $realItem);
+                    if ($realItemNorm !== $normHome && strpos($realItemNorm, $normHome . '/') !== 0) {
+                        continue;
+                    }
                     $rel = (strpos($abs, $normHome . '/') === 0) ? substr($abs, strlen($normHome) + 1) : '';
                     if ($rel === '') continue;
 
@@ -621,8 +617,8 @@ class AccountExportService {
             if ($totpCode === '') {
                 return ['success' => false, 'status' => 401, 'requires_2fa' => true, 'error' => '2FA verification code required.'];
             }
-            $v = TotpManager::verifyUserSecondFactor($projectRoot, $dbUser, $totpCode);
-            if (empty($v['success'])) {
+            $v = TotpManager::verifyUserLoginCode($projectRoot, $dbUser, $totpCode);
+            if (empty($v['ok'])) {
                 RateLimiter::increment($rlKey);
                 return ['success' => false, 'status' => 401, 'requires_2fa' => true, 'error' => $v['error'] ?? 'Invalid 2FA code.'];
             }

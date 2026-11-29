@@ -217,12 +217,13 @@ class S3StorageDriver implements StorageDriverInterface {
         $signed = $this->signRequest($method, $target['host'], $target['uri'], $query, $payloadHash, $extraHeaders);
         $url = "{$target['scheme']}://{$target['host']}{$target['uri']}" . ($signed['canonical_query'] !== '' ? ('?' . $signed['canonical_query']) : '');
 
-        $validated = null;
-        if (!$this->allowPrivateLan) {
-            $validated = UrlValidator::resolveAndValidateUrl($url);
-            if ($validated === null) {
-                throw new \RuntimeException('S3 endpoint blocked by SSRF policy (enable allow_private_lan for LAN MinIO).');
-            }
+        $validated = $this->allowPrivateLan
+            ? UrlValidator::resolveAndValidateLanUrl($url)
+            : UrlValidator::resolveAndValidateUrl($url);
+        if ($validated === null) {
+            throw new \RuntimeException($this->allowPrivateLan
+                ? 'S3 endpoint blocked by cloud-metadata SSRF policy.'
+                : 'S3 endpoint blocked by SSRF policy (enable allow_private_lan for LAN MinIO).');
         }
         if (!function_exists('curl_init')) {
             return ['status' => 0, 'body' => '', 'error' => 'cURL extension required.'];
@@ -250,12 +251,30 @@ class S3StorageDriver implements StorageDriverInterface {
             curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
         }
 
-        $resp = curl_exec($ch);
+        // Bound maximum buffered response size to 64 MB to prevent remote OOM DoS (SEC-AUD-25)
+        $maxBytes = 64 * 1024 * 1024;
+        $buffer = '';
+        $overflow = false;
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
+        curl_setopt($ch, CURLOPT_WRITEFUNCTION, static function ($chH, string $chunk) use (&$buffer, &$overflow, $maxBytes): int {
+            $len = strlen($chunk);
+            if ((strlen($buffer) + $len) > $maxBytes) {
+                $overflow = true;
+                return 0;
+            }
+            $buffer .= $chunk;
+            return $len;
+        });
+
+        $ok = curl_exec($ch);
         $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $err = curl_error($ch);
+        $err = $overflow ? 'Remote object exceeds maximum buffered read limit (64 MB).' : curl_error($ch);
         curl_close($ch);
 
-        return ['status' => $status, 'body' => is_string($resp) ? $resp : '', 'error' => $err];
+        if ($overflow) {
+            return ['status' => 413, 'body' => '', 'error' => $err];
+        }
+        return ['status' => $status, 'body' => $ok !== false ? $buffer : '', 'error' => $err];
     }
 
     public function listDir(string $relPath = ''): array {

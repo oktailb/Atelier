@@ -146,82 +146,106 @@ class JsonStoreDriver implements AtelierStoreInterface {
         return $rows[0] ?? null;
     }
 
-    public function insert(string $table, array $data) {
-        $tbl = $this->readTable($table);
+    private function withTableLock(string $table, callable $fn) {
+        $lockPath = $this->tablePath($table) . '.lock';
+        $fp = @fopen($lockPath, 'c+b');
+        if ($fp) {
+            @flock($fp, LOCK_EX);
+        }
+        try {
+            return $fn();
+        } finally {
+            if ($fp) {
+                @flock($fp, LOCK_UN);
+                fclose($fp);
+            }
+        }
+    }
 
-        // Enforce declared UNIQUE constraints
-        if (isset(self::UNIQUE_COLUMNS[$table])) {
-            foreach (self::UNIQUE_COLUMNS[$table] as $uCol) {
-                if (isset($data[$uCol])) {
-                    foreach ($tbl['rows'] as $existing) {
-                        if (isset($existing[$uCol]) && (string)$existing[$uCol] === (string)$data[$uCol]) {
-                            throw new \RuntimeException("UNIQUE constraint failed: {$table}.{$uCol}");
+    public function insert(string $table, array $data) {
+        return $this->withTableLock($table, function () use ($table, $data) {
+            $tbl = $this->readTable($table);
+
+            // Enforce declared UNIQUE constraints
+            if (isset(self::UNIQUE_COLUMNS[$table])) {
+                foreach (self::UNIQUE_COLUMNS[$table] as $uCol) {
+                    if (isset($data[$uCol])) {
+                        foreach ($tbl['rows'] as $existing) {
+                            if (isset($existing[$uCol]) && (string)$existing[$uCol] === (string)$data[$uCol]) {
+                                throw new \RuntimeException("UNIQUE constraint failed: {$table}.{$uCol}");
+                            }
                         }
                     }
                 }
             }
-        }
 
-        if ($table !== 'item_metadata') {
-            $id = $tbl['next_id']++;
-            $data = array_merge(['id' => $id], $data);
-        } else {
-            $id = $data['item_path'] ?? '';
-        }
+            if ($table !== 'item_metadata') {
+                $id = $tbl['next_id']++;
+                $data = array_merge(['id' => $id], $data);
+            } else {
+                $id = $data['item_path'] ?? '';
+            }
 
-        $tbl['rows'][] = $data;
-        $this->writeTable($table, $tbl);
-        return $id;
+            $tbl['rows'][] = $data;
+            $this->writeTable($table, $tbl);
+            return $id;
+        });
     }
 
     public function upsert(string $table, string $pkColumn, array $data): bool {
-        $tbl = $this->readTable($table);
-        $pkVal = $data[$pkColumn] ?? null;
-        $found = false;
-        foreach ($tbl['rows'] as $i => $row) {
-            if (isset($row[$pkColumn]) && (string)$row[$pkColumn] === (string)$pkVal) {
-                $tbl['rows'][$i] = array_merge($row, $data);
-                $found = true;
-                break;
+        return (bool)$this->withTableLock($table, function () use ($table, $pkColumn, $data) {
+            $tbl = $this->readTable($table);
+            $pkVal = $data[$pkColumn] ?? null;
+            $found = false;
+            foreach ($tbl['rows'] as $i => $row) {
+                if (isset($row[$pkColumn]) && (string)$row[$pkColumn] === (string)$pkVal) {
+                    $tbl['rows'][$i] = array_merge($row, $data);
+                    $found = true;
+                    break;
+                }
             }
-        }
-        if (!$found) {
-            $tbl['rows'][] = $data;
-        }
-        return $this->writeTable($table, $tbl);
+            if (!$found) {
+                $tbl['rows'][] = $data;
+            }
+            return $this->writeTable($table, $tbl);
+        });
     }
 
     public function update(string $table, array $data, array $where): int {
-        $tbl = $this->readTable($table);
-        $affected = 0;
-        foreach ($tbl['rows'] as $i => $row) {
-            if ($this->matches($row, $where)) {
-                $tbl['rows'][$i] = array_merge($row, $data);
-                $affected++;
+        return (int)$this->withTableLock($table, function () use ($table, $data, $where) {
+            $tbl = $this->readTable($table);
+            $affected = 0;
+            foreach ($tbl['rows'] as $i => $row) {
+                if ($this->matches($row, $where)) {
+                    $tbl['rows'][$i] = array_merge($row, $data);
+                    $affected++;
+                }
             }
-        }
-        if ($affected > 0) {
-            $this->writeTable($table, $tbl);
-        }
-        return $affected;
+            if ($affected > 0) {
+                $this->writeTable($table, $tbl);
+            }
+            return $affected;
+        });
     }
 
     public function delete(string $table, array $where): int {
-        $tbl = $this->readTable($table);
-        $kept = [];
-        $deleted = 0;
-        foreach ($tbl['rows'] as $row) {
-            if ($this->matches($row, $where)) {
-                $deleted++;
-            } else {
-                $kept[] = $row;
+        return (int)$this->withTableLock($table, function () use ($table, $where) {
+            $tbl = $this->readTable($table);
+            $kept = [];
+            $deleted = 0;
+            foreach ($tbl['rows'] as $row) {
+                if ($this->matches($row, $where)) {
+                    $deleted++;
+                } else {
+                    $kept[] = $row;
+                }
             }
-        }
-        if ($deleted > 0) {
-            $tbl['rows'] = $kept;
-            $this->writeTable($table, $tbl);
-        }
-        return $deleted;
+            if ($deleted > 0) {
+                $tbl['rows'] = $kept;
+                $this->writeTable($table, $tbl);
+            }
+            return $deleted;
+        });
     }
 
     public function count(string $table, array $where = []): int {

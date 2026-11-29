@@ -125,26 +125,32 @@ class JobQueueManager {
      */
     public static function claimNextPending(string $projectRoot): ?array {
         $store = AtelierStore::forRoot($projectRoot);
-        $pending = $store->select('background_jobs', ['status' => 'pending'], ['priority' => 'ASC', 'created_at' => 'ASC'], 1);
-        if (empty($pending)) {
-            return null;
+        for ($retry = 0; $retry < 3; $retry++) {
+            $pending = $store->select('background_jobs', ['status' => 'pending'], ['priority' => 'ASC', 'created_at' => 'ASC'], 1);
+            if (empty($pending)) {
+                return null;
+            }
+            $job = $pending[0];
+            $jobId = (int)$job['id'];
+            $attempts = (int)($job['attempts'] ?? 0) + 1;
+            $now = time();
+
+            // Conditional atomic claim: only succeed if the row is still 'pending' (SEC-AUD-26)
+            $affected = $store->update('background_jobs', [
+                'status'     => 'running',
+                'attempts'   => $attempts,
+                'started_at' => $now,
+                'progress'   => 5
+            ], ['id' => $jobId, 'status' => 'pending']);
+
+            if ($affected > 0) {
+                $job['status'] = 'running';
+                $job['attempts'] = $attempts;
+                $job['started_at'] = $now;
+                return $job;
+            }
         }
-        $job = $pending[0];
-        $jobId = (int)$job['id'];
-        $attempts = (int)($job['attempts'] ?? 0) + 1;
-        $now = time();
-
-        $store->update('background_jobs', [
-            'status'     => 'running',
-            'attempts'   => $attempts,
-            'started_at' => $now,
-            'progress'   => 5
-        ], ['id' => $jobId]);
-
-        $job['status'] = 'running';
-        $job['attempts'] = $attempts;
-        $job['started_at'] = $now;
-        return $job;
+        return null;
     }
 
     /**

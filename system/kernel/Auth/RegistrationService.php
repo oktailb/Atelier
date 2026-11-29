@@ -428,6 +428,7 @@ class RegistrationService {
             'password_hash' => UserManager::hashPassword($newPassword),
             'updated_at'    => $now
         ], ['id' => $userId]);
+        SessionRegistry::revokeAllForUser($projectRoot, $userId);
 
         AuditLogger::log($projectRoot, 'password_reset_completed', (string)$user['home_dir'], 'ok', ['username' => $user['username']]);
         return ['success' => true, 'status' => 200];

@@ -33,9 +33,12 @@ class Mailer {
 
         $cfg = $overrideConfig !== null ? array_merge(AuthSettings::defaults(), $overrideConfig) : AuthSettings::load($projectRoot);
         $driver = strtolower((string)($cfg['mail_driver'] ?? 'outbox_log'));
-        $fromEmail = trim((string)($cfg['mail_from_email'] ?? 'noreply@localhost'));
-        $fromName = trim(preg_replace('/[\r\n]+/', ' ', (string)($cfg['mail_from_name'] ?? 'Atelier by GallusTech')));
-        $cleanSubject = trim(preg_replace('/[\r\n]+/', ' ', $subject));
+        $fromEmail = trim(preg_replace('/[\r\n\0]+/', '', (string)($cfg['mail_from_email'] ?? 'noreply@localhost')));
+        if ($fromEmail === '' || !filter_var($fromEmail, FILTER_VALIDATE_EMAIL)) {
+            $fromEmail = 'noreply@localhost';
+        }
+        $fromName = trim(preg_replace('/[\r\n\0]+/', ' ', (string)($cfg['mail_from_name'] ?? 'Atelier by GallusTech')));
+        $cleanSubject = trim(preg_replace('/[\r\n\0]+/', ' ', $subject));
 
         if ($driver === 'outbox_log') {
             return self::sendToOutbox($projectRoot, $to, $fromEmail, $fromName, $cleanSubject, $textBody, $htmlBody);
@@ -81,7 +84,21 @@ class Mailer {
     /**
      * Lists recent messages recorded in `storage/mail_outbox/` (admin diagnostics & tests).
      */
+    public static function purgeExpiredOutbox(string $projectRoot, int $ttlSeconds = 86400, int $maxEntries = 50): void {
+        $dir = self::getOutboxDir($projectRoot);
+        if (!is_dir($dir)) return;
+        $files = @glob($dir . '/*.json') ?: [];
+        rsort($files);
+        $cutoff = time() - $ttlSeconds;
+        foreach ($files as $idx => $f) {
+            if ($idx >= $maxEntries || ((int)@filemtime($f) < $cutoff)) {
+                @unlink($f);
+            }
+        }
+    }
+
     public static function listOutbox(string $projectRoot, int $limit = 20): array {
+        self::purgeExpiredOutbox($projectRoot);
         $dir = self::getOutboxDir($projectRoot);
         if (!is_dir($dir)) {
             return [];
@@ -139,6 +156,8 @@ class Mailer {
         if (!$ok) {
             return ['success' => false, 'error' => 'Failed to write email to local outbox.'];
         }
+        @chmod($path, 0600);
+        self::purgeExpiredOutbox($projectRoot);
 
         AuditLogger::log($projectRoot, 'mail_sent', $to, 'ok', ['driver' => 'outbox_log', 'subject' => $subject]);
         return ['success' => true, 'driver' => 'outbox_log', 'id' => $id];

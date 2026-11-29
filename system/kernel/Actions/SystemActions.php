@@ -37,6 +37,56 @@ class SystemActions {
         }
 
         if ($action === 'get_system_info') {
+            $is_admin = AuthManager::isAdminLoggedIn();
+            if (!$is_admin) {
+                // SEC-AUD-24: Prevent unauthenticated server fingerprinting (PHP/OS/paths/load/cache internals)
+                return ['status' => 200, 'data' => [
+                    'success'     => true,
+                    'system_info' => [
+                        'restricted'           => true,
+                        'php_version'          => '—',
+                        'php_os'               => '—',
+                        'php_sapi'             => '—',
+                        'zend_version'         => '—',
+                        'server_software'      => 'Atelier',
+                        'gd_available'         => extension_loaded('gd'),
+                        'gd_webp'              => false,
+                        'gd_avif'              => false,
+                        'exif_available'       => extension_loaded('exif'),
+                        'zip_available'        => class_exists('ZipArchive'),
+                        'intl_available'       => false,
+                        'pdo_available'        => false,
+                        'sqlite_available'     => false,
+                        'curl_available'       => false,
+                        'mbstring_available'   => false,
+                        'opcache_available'    => false,
+                        'ffmpeg_available'     => false,
+                        'upload_max_filesize'  => '—',
+                        'post_max_size'        => '—',
+                        'memory_limit'         => '—',
+                        'memory_current'       => 0,
+                        'memory_current_fmt'   => '—',
+                        'memory_peak'          => 0,
+                        'memory_peak_fmt'      => '—',
+                        'disk_total'           => 0,
+                        'disk_total_fmt'       => '—',
+                        'disk_free'            => 0,
+                        'disk_free_fmt'        => '—',
+                        'disk_used'            => 0,
+                        'disk_used_fmt'        => '—',
+                        'disk_used_percent'    => 0,
+                        'cache_count'          => 0,
+                        'cache_size'           => 0,
+                        'cache_size_fmt'       => '—',
+                        'thumbs_count'         => 0,
+                        'thumbs_size'          => 0,
+                        'thumbs_size_fmt'      => '—',
+                        'server_load'          => null,
+                        'is_admin'             => false
+                    ]
+                ]];
+            }
+
             $has_gd = extension_loaded('gd');
             $gd_info = $has_gd ? gd_info() : [];
             $has_ffmpeg = false;

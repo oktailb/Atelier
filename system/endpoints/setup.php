@@ -7,7 +7,7 @@
 require_once __DIR__ . '/../boot/bootstrap.php';
 
 use Atelier\Kernel\Auth\AuthManager;
-use Atelier\Kernel\Security\CsrfGuard;
+use Atelier\Kernel\Security\CsrfManager;
 use Atelier\Kernel\Setup\SetupWizard;
 
 header('X-Content-Type-Options: nosniff');
@@ -17,7 +17,7 @@ $projectRoot = rtrim(str_replace('\\', '/', dirname(__DIR__, 2)), '/');
 $mediaDir = $real_base_dir ?? ($projectRoot . '/storage/media');
 
 AuthManager::ensureSessionStarted();
-$csrfToken = CsrfGuard::getToken();
+$csrfToken = CsrfManager::getToken();
 
 if (!SetupWizard::isSetupRequired($projectRoot)) {
     http_response_code(403);
@@ -38,7 +38,7 @@ $successDone = false;
 
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
     $postedCsrf = (string)($_POST['csrf_token'] ?? '');
-    if (!CsrfGuard::validate($postedCsrf)) {
+    if (!CsrfManager::verifyToken($postedCsrf)) {
         $errorMsg = 'Jeton CSRF invalide. Rechargez la page et réessayez.';
     } else {
         $res = SetupWizard::completeSetup($projectRoot, $mediaDir, [

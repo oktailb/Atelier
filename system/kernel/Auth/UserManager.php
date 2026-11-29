@@ -200,8 +200,10 @@ class UserManager {
         if (in_array($username, ['shared', 'public', 'private', 'system', 'storage'], true)) {
             return ['success' => false, 'status' => 400, 'error' => 'Reserved username.'];
         }
-        if (strlen($password) < 6) {
-            return ['success' => false, 'status' => 400, 'error' => 'Password must be at least 6 characters.'];
+        $authCfg = AuthSettings::load($projectRoot);
+        $minPwdLen = max(6, (int)($authCfg['min_password_length'] ?? 8));
+        if (strlen($password) < $minPwdLen) {
+            return ['success' => false, 'status' => 400, 'error' => "Password must be at least {$minPwdLen} characters."];
         }
         if (!in_array($role, self::VALID_ROLES, true)) {
             $role = 'user';
@@ -210,6 +212,9 @@ class UserManager {
         $store = AtelierStore::forRoot($projectRoot);
         if ($store->selectOne('users', ['username' => $username]) !== null) {
             return ['success' => false, 'status' => 409, 'error' => 'Username already exists.'];
+        }
+        if ($email !== '' && self::findByEmail($projectRoot, $email) !== null) {
+            return ['success' => false, 'status' => 409, 'error' => 'Email address is already in use.'];
         }
 
         $now = time();
@@ -263,12 +268,23 @@ class UserManager {
             $dn = trim((string)$input['display_name']);
             if ($dn !== '') $patch['display_name'] = $dn;
         }
+        $revokeSessions = false;
         if (isset($input['email'])) {
-            $patch['email'] = trim((string)$input['email']);
+            $newEmail = strtolower(trim((string)$input['email']));
+            if ($newEmail !== '') {
+                $existingEmailOwner = self::findByEmail($projectRoot, $newEmail);
+                if ($existingEmailOwner && (int)($existingEmailOwner['id'] ?? 0) !== $userId) {
+                    return ['success' => false, 'status' => 409, 'error' => 'Email address is already in use.'];
+                }
+            }
+            $patch['email'] = $newEmail;
         }
         if (isset($input['role'])) {
             $role = strtolower(trim((string)$input['role']));
             if (in_array($role, self::VALID_ROLES, true)) {
+                if ($role !== strtolower((string)($existing['role'] ?? 'user'))) {
+                    $revokeSessions = true;
+                }
                 $patch['role'] = $role;
             }
         }
@@ -276,7 +292,11 @@ class UserManager {
             $patch['quota_bytes'] = max(0, (int)$input['quota_bytes']);
         }
         if (isset($input['is_active'])) {
-            $patch['is_active'] = !empty($input['is_active']) ? 1 : 0;
+            $nextActive = !empty($input['is_active']) ? 1 : 0;
+            if ($nextActive === 0) {
+                $revokeSessions = true;
+            }
+            $patch['is_active'] = $nextActive;
         }
         if (array_key_exists('permission_overrides', $input)) {
             $cleanOv = \Atelier\Kernel\FS\PermissionsManager::sanitizeOverrides($input['permission_overrides']);
@@ -284,13 +304,19 @@ class UserManager {
         }
         if (!empty($input['password'])) {
             $pwd = (string)$input['password'];
-            if (strlen($pwd) < 6) {
-                return ['success' => false, 'status' => 400, 'error' => 'Password must be at least 6 characters.'];
+            $authCfg = AuthSettings::load($projectRoot);
+            $minPwdLen = max(6, (int)($authCfg['min_password_length'] ?? 8));
+            if (strlen($pwd) < $minPwdLen) {
+                return ['success' => false, 'status' => 400, 'error' => "Password must be at least {$minPwdLen} characters."];
             }
             $patch['password_hash'] = self::hashPassword($pwd);
+            $revokeSessions = true;
         }
 
         $store->update('users', $patch, ['id' => $userId]);
+        if ($revokeSessions) {
+            SessionRegistry::revokeAllForUser($projectRoot, $userId);
+        }
         AuditLogger::log($projectRoot, 'user_update', (string)$existing['home_dir'], 'ok', ['user_id' => $userId]);
 
         return [

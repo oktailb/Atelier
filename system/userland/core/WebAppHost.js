@@ -723,6 +723,22 @@
         `<button type="button" class="webapp-boot-btn" data-webapp-action="renderer:${this.escapeHtml(f.flag)}">🎨 ${this.escapeHtml(f.label || f.flag)}</button>`
       ).join('');
 
+      const caps = Array.isArray(this.manifest.capabilities) ? this.manifest.capabilities : [];
+      const perms = Array.isArray(this.manifest.permissions) ? this.manifest.permissions : [];
+      const isExternalApp = (this.manifest.source === 'external') || String(effectiveSrc || '').includes('apps/external/');
+      const allowList = ['fullscreen'];
+      if (!isExternalApp || caps.includes('clipboard-read') || perms.includes('clipboard-read')) {
+        allowList.push('clipboard-read');
+      }
+      allowList.push('clipboard-write');
+      const allowAttr = allowList.join('; ');
+      let sandboxAttr = '';
+      if (typeof this.manifest.sandbox === 'string' && this.manifest.sandbox.trim() !== '') {
+        sandboxAttr = ` sandbox="${this.escapeHtml(this.manifest.sandbox.trim())}"`;
+      } else if (this.manifest.sandbox === true) {
+        sandboxAttr = ' sandbox="allow-scripts allow-forms allow-downloads allow-modals"';
+      }
+
       const contentHtml = `
         <div class="webapp-iframe-host" data-webapp-id="${this.escapeHtml(this.id)}">
           <div id="webappBootOverlay-${this.escapeHtml(this.id)}" class="webapp-boot-overlay">
@@ -741,7 +757,7 @@
             class="webapp-iframe"
             src="${this.escapeHtml(effectiveSrc)}"
             title="${this.escapeHtml(appTitle)}"
-            allow="fullscreen; clipboard-read; clipboard-write"
+            allow="${allowAttr}"${sandboxAttr}
           ></iframe>
         </div>
       `;

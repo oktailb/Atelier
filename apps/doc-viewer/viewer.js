@@ -11,7 +11,7 @@
   let latexEnginePromise = null;
 
   /**
-   * Lazy-loads Toast UI Editor CDN assets on-demand
+   * Lazy-loads locally vendored Toast UI Editor 3.2.2 assets on-demand (SRI verified)
    */
   function loadToastUiEditor() {
     if (window.toastui && window.toastui.Editor) {
@@ -24,21 +24,24 @@
         const link = document.createElement('link');
         link.id = 'toastui-editor-css';
         link.rel = 'stylesheet';
-        link.href = 'https://uicdn.toast.com/editor/latest/toastui-editor.min.css';
+        link.href = 'assets/vendor/doc-viewer/toastui-editor.min.css';
+        link.integrity = 'sha384-Uw+ry/KtbmFNRGJd+U+hpfJou1QMHCAQc8k8OdZkclgUySjn8aJJcVTkkCeSwP6H';
         document.head.appendChild(link);
       }
       if (!document.getElementById('toastui-editor-dark-css')) {
         const linkDark = document.createElement('link');
         linkDark.id = 'toastui-editor-dark-css';
         linkDark.rel = 'stylesheet';
-        linkDark.href = 'https://uicdn.toast.com/editor/latest/theme/toastui-editor-dark.min.css';
+        linkDark.href = 'assets/vendor/doc-viewer/toastui-editor-dark.min.css';
+        linkDark.integrity = 'sha384-sVw6WIm9J/uQN297I6pVzNTIZf44KjU+hr4aeWw7/a6jmwjHKJHyaqawLS4LUIq0';
         document.head.appendChild(linkDark);
       }
 
       if (!document.getElementById('toastui-editor-js')) {
         const script = document.createElement('script');
         script.id = 'toastui-editor-js';
-        script.src = 'https://uicdn.toast.com/editor/latest/toastui-editor-all.min.js';
+        script.src = 'assets/vendor/doc-viewer/toastui-editor-all.min.js';
+        script.integrity = 'sha384-FF8a/n4tsDcp0oRDFHNNygVDoaTZfIGmaSzvbL8wMqj/8R5sD+JKKKqfQmwJQAQY';
         script.onload = () => {
           if (window.toastui && window.toastui.Editor) {
             resolve(window.toastui.Editor);
@@ -46,7 +49,7 @@
             reject(new Error('Toast UI Editor is not defined on window.toastui'));
           }
         };
-        script.onerror = () => reject(new Error('Failed to load Toast UI Editor from CDN'));
+        script.onerror = () => reject(new Error('Failed to load vendored Toast UI Editor'));
         document.head.appendChild(script);
       } else {
         const interval = setInterval(() => {
@@ -128,6 +131,146 @@
     return latexEnginePromise;
   }
 
+  function escapeHtmlLocal(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  /**
+   * Strict URL allowlist validator for Markdown links & images (blocks javascript:, vbscript:, data:text/html, etc.)
+   */
+  function sanitizeUrl(rawUrl, allowDataImage = false) {
+    if (!rawUrl || typeof rawUrl !== 'string') return '';
+    // Strip ASCII control chars and whitespace before scheme inspection (browsers ignore \t/\r/\n inside schemes)
+    const stripped = rawUrl.replace(/[\u0000-\u001F\u007F]+/g, '').trim();
+    if (!stripped) return '';
+    const lower = stripped.toLowerCase();
+    if (lower.startsWith('http://') || lower.startsWith('https://') || lower.startsWith('mailto:')) {
+      return stripped;
+    }
+    if (allowDataImage && /^data:image\/(png|jpe?g|gif|webp|avif);base64,[a-z0-9+/=\s]+$/i.test(stripped)) {
+      return stripped;
+    }
+    // Relative paths or fragment links: reject any colon before first slash/query/hash (blocks unknown/script schemes)
+    if (stripped.startsWith('#') || stripped.startsWith('/') && !stripped.startsWith('//') && !stripped.startsWith('/\\')) {
+      return stripped;
+    }
+    const firstSep = stripped.search(/[/?#]/);
+    const prefix = firstSep === -1 ? stripped : stripped.slice(0, firstSep);
+    if (!prefix.includes(':')) {
+      return stripped;
+    }
+    return '';
+  }
+
+  /**
+   * Strict DOM allowlist HTML sanitizer for rendered Markdown (SEC-AUD-02).
+   * Strips active tags (<script>, <iframe>, <svg>, <object>, <form>, <style>, etc.),
+   * all on* event handlers, unsafe URI schemes, and arbitrary style/id attributes.
+   */
+  function sanitizeMarkdownHtml(rawHtml) {
+    if (!rawHtml || typeof rawHtml !== 'string') return '';
+
+    const ALLOWED_TAGS = new Set([
+      'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+      'P', 'BR', 'HR', 'BLOCKQUOTE', 'PRE', 'CODE',
+      'STRONG', 'B', 'EM', 'I', 'DEL', 'S', 'U', 'SUB', 'SUP', 'MARK', 'SMALL', 'KBD', 'ABBR',
+      'UL', 'OL', 'LI', 'DL', 'DT', 'DD',
+      'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'TH', 'TD', 'CAPTION',
+      'A', 'IMG', 'DIV', 'SPAN', 'DETAILS', 'SUMMARY', 'FIGURE', 'FIGCAPTION', 'INPUT'
+    ]);
+    const DROP_SUBTREE_TAGS = new Set([
+      'SCRIPT', 'STYLE', 'IFRAME', 'FRAME', 'FRAMESET', 'OBJECT', 'EMBED', 'APPLET',
+      'SVG', 'MATH', 'TEMPLATE', 'NOSCRIPT', 'BASE', 'META', 'LINK', 'FORM', 'BUTTON', 'TEXTAREA', 'SELECT', 'AUDIO', 'VIDEO', 'SOURCE'
+    ]);
+    const GLOBAL_ALLOWED_ATTRS = new Set(['class', 'title', 'dir', 'lang']);
+    const TAG_ALLOWED_ATTRS = {
+      A: new Set(['href', 'target', 'rel']),
+      IMG: new Set(['src', 'alt', 'width', 'height', 'loading']),
+      TH: new Set(['align', 'colspan', 'rowspan']),
+      TD: new Set(['align', 'colspan', 'rowspan']),
+      OL: new Set(['start']),
+      INPUT: new Set(['type', 'checked', 'disabled']),
+      DETAILS: new Set(['open'])
+    };
+
+    if (typeof DOMParser === 'function') {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(`<body>${rawHtml}</body>`, 'text/html');
+      const walk = (parent) => {
+        const children = Array.from(parent.childNodes);
+        for (const node of children) {
+          if (node.nodeType === 8) { // Comment
+            node.remove();
+            continue;
+          }
+          if (node.nodeType !== 1) continue; // Keep text nodes
+          const tag = node.tagName.toUpperCase();
+          if (DROP_SUBTREE_TAGS.has(tag)) {
+            node.remove();
+            continue;
+          }
+          if (!ALLOWED_TAGS.has(tag)) {
+            walk(node);
+            while (node.firstChild) {
+              parent.insertBefore(node.firstChild, node);
+            }
+            node.remove();
+            continue;
+          }
+          if (tag === 'INPUT') {
+            if ((node.getAttribute('type') || '').toLowerCase() !== 'checkbox') {
+              node.remove();
+              continue;
+            }
+            node.setAttribute('disabled', '');
+          }
+
+          const tagAttrs = TAG_ALLOWED_ATTRS[tag] || null;
+          for (const attr of Array.from(node.attributes)) {
+            const name = attr.name.toLowerCase();
+            if (name.startsWith('on') || (!GLOBAL_ALLOWED_ATTRS.has(name) && !(tagAttrs && tagAttrs.has(name)))) {
+              node.removeAttribute(attr.name);
+              continue;
+            }
+            if (name === 'href') {
+              const safe = sanitizeUrl(attr.value, false);
+              if (safe) node.setAttribute('href', safe);
+              else node.removeAttribute('href');
+            } else if (name === 'src') {
+              const safe = sanitizeUrl(attr.value, true);
+              if (safe) node.setAttribute('src', safe);
+              else node.removeAttribute('src');
+            } else if (name === 'class') {
+              const safeClasses = attr.value.split(/\s+/).filter(c => /^[a-zA-Z0-9_-]{1,64}$/.test(c)).join(' ');
+              if (safeClasses) node.setAttribute('class', safeClasses);
+              else node.removeAttribute('class');
+            }
+          }
+
+          if (tag === 'A' && node.hasAttribute('href')) {
+            node.setAttribute('target', '_blank');
+            node.setAttribute('rel', 'noopener noreferrer');
+          }
+          walk(node);
+        }
+      };
+      walk(doc.body);
+      return doc.body.innerHTML;
+    }
+
+    // Headless fallback (e.g. Node unit tests without DOMParser): strip active tags & unsafe handlers/URIs
+    return rawHtml
+      .replace(/<\s*(script|style|iframe|object|embed|svg|form|base|meta|link)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '')
+      .replace(/<\s*(script|style|iframe|object|embed|svg|form|base|meta|link)\b[^>]*\/?>/gi, '')
+      .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+      .replace(/\s+(href|src)\s*=\s*(?:"\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^"]*"|'\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^']*')/gi, '');
+  }
+
   /**
    * Pure JS Fallback Markdown-to-HTML parser (100% resilient offline)
    */
@@ -135,13 +278,10 @@
     if (!md || typeof md !== 'string') return '';
     let html = md;
 
-    html = html
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;');
+    html = escapeHtmlLocal(html);
 
     html = html.replace(/```([\w-]*)\n([\s\S]*?)```/g, (match, lang, code) => {
-      const cleanLang = lang ? ` class="language-${lang}"` : '';
+      const cleanLang = lang ? ` class="language-${escapeHtmlLocal(lang)}"` : '';
       return `<pre class="md-codeblock"><code${cleanLang}>${code.trim()}</code></pre>`;
     });
 
@@ -153,7 +293,7 @@
     html = html.replace(/^#{2}\s+(.+)$/gm, '<h2 class="md-h2">$1</h2>');
     html = html.replace(/^#{1}\s+(.+)$/gm, '<h1 class="md-h1">$1</h1>');
     html = html.replace(/^(\*{3,}|-{3,}|_{3,})$/gm, '<hr class="md-hr">');
-    html = html.replace(/^>\s+(.+)$/gm, '<blockquote class="md-blockquote"><p>$1</p></blockquote>');
+    html = html.replace(/^&gt;\s+(.+)$/gm, '<blockquote class="md-blockquote"><p>$1</p></blockquote>');
 
     html = html.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>');
     html = html.replace(/___([^_]+)___/g, '<strong><em>$1</em></strong>');
@@ -165,18 +305,26 @@
 
     html = html.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (match, alt, url) => {
       const cleanUrl = url.trim();
-      if (cleanUrl.startsWith('file://')) {
-        return `<span class="md-local-ref" title="${cleanUrl}">🖼️ [${alt || cleanUrl.split('/').pop()}]</span>`;
+      if (cleanUrl.toLowerCase().startsWith('file://')) {
+        return `<span class="md-local-ref" title="${escapeHtmlLocal(cleanUrl)}">🖼️ [${alt || cleanUrl.split('/').pop()}]</span>`;
       }
-      return `<img src="${cleanUrl}" alt="${alt}" class="md-img" />`;
+      const safeUrl = sanitizeUrl(cleanUrl.replace(/&amp;/g, '&'), true);
+      if (!safeUrl) {
+        return `<span class="md-local-ref">🖼️ [${alt || 'image'}]</span>`;
+      }
+      return `<img src="${escapeHtmlLocal(safeUrl)}" alt="${alt}" class="md-img" />`;
     });
 
     html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (match, text, url) => {
       const cleanUrl = url.trim();
-      if (cleanUrl.startsWith('file://')) {
-        return `<span class="md-local-ref" title="${cleanUrl}">📄 ${text}</span>`;
+      if (cleanUrl.toLowerCase().startsWith('file://')) {
+        return `<span class="md-local-ref" title="${escapeHtmlLocal(cleanUrl)}">📄 ${text}</span>`;
       }
-      return `<a href="${cleanUrl}" target="_blank" rel="noopener noreferrer" class="md-link">${text}</a>`;
+      const safeUrl = sanitizeUrl(cleanUrl.replace(/&amp;/g, '&'), false);
+      if (!safeUrl) {
+        return `<span class="md-link">${text}</span>`;
+      }
+      return `<a href="${escapeHtmlLocal(safeUrl)}" target="_blank" rel="noopener noreferrer" class="md-link">${text}</a>`;
     });
 
     // Lists
@@ -327,34 +475,38 @@
       html = fallbackPureJsMarkdown(processed);
     }
 
+    // Strict DOM allowlist sanitization BEFORE restoring KaTeX / code block UI wrappers (SEC-AUD-02)
+    html = sanitizeMarkdownHtml(html);
+
     // 4. Restore and Render Math with KaTeX
     html = html.replace(/@@MATH_BLOCK_(\d+)@@/g, (match, idx) => {
-      const formula = mathBlocks[Number(idx)];
+      const formula = mathBlocks[Number(idx)] || '';
       if (window.katex && typeof window.katex.renderToString === 'function') {
         try {
-          return window.katex.renderToString(formula, { displayMode: true, throwOnError: false });
+          return window.katex.renderToString(formula, { displayMode: true, throwOnError: false, trust: false });
         } catch (e) {
-          return `<div class="katex-display"><code>$$${formula}$$</code></div>`;
+          return `<div class="katex-display"><code>$$${escapeHtmlLocal(formula)}$$</code></div>`;
         }
       }
-      return `<div class="katex-display"><code>$$${formula}$$</code></div>`;
+      return `<div class="katex-display"><code>$$${escapeHtmlLocal(formula)}$$</code></div>`;
     });
 
     html = html.replace(/@@MATH_INLINE_(\d+)@@/g, (match, idx) => {
-      const formula = mathInlines[Number(idx)];
+      const formula = mathInlines[Number(idx)] || '';
       if (window.katex && typeof window.katex.renderToString === 'function') {
         try {
-          return window.katex.renderToString(formula, { displayMode: false, throwOnError: false });
+          return window.katex.renderToString(formula, { displayMode: false, throwOnError: false, trust: false });
         } catch (e) {
-          return `<code class="md-inline-code">$${formula}$</code>`;
+          return `<code class="md-inline-code">$${escapeHtmlLocal(formula)}$</code>`;
         }
       }
-      return `<code class="md-inline-code">$${formula}$</code>`;
+      return `<code class="md-inline-code">$${escapeHtmlLocal(formula)}$</code>`;
     });
 
     // 5. Enhance code blocks with Container, Language Header, and Copy Button
     html = html.replace(/<pre><code(?:\s+class="language-([^"]*)")?>([\s\S]*?)<\/code><\/pre>/gi, (match, lang, code) => {
-      const displayLang = (lang || 'code').toUpperCase();
+      const safeLang = (lang || '').replace(/[^a-zA-Z0-9_+-]/g, '');
+      const displayLang = escapeHtmlLocal((safeLang || 'code').toUpperCase());
       const codeId = 'code-' + Math.random().toString(36).slice(2, 9);
       return `
         <div class="md-codeblock-container">
@@ -362,7 +514,7 @@
             <span>${displayLang}</span>
             <button type="button" class="md-code-copy-btn" data-code-id="${codeId}">📋 Copier</button>
           </div>
-          <pre><code id="${codeId}" class="${lang ? 'language-' + lang : ''}">${code}</code></pre>
+          <pre><code id="${codeId}" class="${safeLang ? 'language-' + safeLang : ''}">${code}</code></pre>
         </div>
       `;
     });
@@ -372,6 +524,8 @@
 
   const DocViewerPlugin = {
     id: 'generic-doc',
+    renderMarkdownHtml,
+    sanitizeMarkdownHtml,
     nameKey: 'viewer.doc',
     categories: ['doc', 'other'],
     // Register natively-rendered extensions at default priority (100);
@@ -588,12 +742,17 @@
               try { window.Prism.highlightAllUnder(bodyEl); } catch (e) {}
             }
           }
-          // 2. HTML Mode (Isolated Web Preview)
+          // 2. HTML Mode (Isolated Opaque-Origin Web Preview via srcdoc, never allow-same-origin)
           else if (isHtml && !isRawSourceMode) {
             bodyEl.className = 'doc-text-body';
             bodyEl.style.padding = '0';
-            const htmlSrc = file.file_url + (file.file_url.includes('?') ? '&' : '?') + 't=' + Date.now();
-            bodyEl.innerHTML = `<iframe class="doc-html-frame" sandbox="allow-scripts allow-same-origin" src="${htmlSrc}" title="${effectiveCtx.escapeHtml(file.name)}"></iframe>`;
+            bodyEl.innerHTML = '';
+            const frame = document.createElement('iframe');
+            frame.className = 'doc-html-frame';
+            frame.sandbox = 'allow-scripts';
+            frame.title = file.name || 'HTML';
+            frame.srcdoc = currentRawText || '';
+            bodyEl.appendChild(frame);
             if (htmlToggleBtn) htmlToggleBtn.textContent = '📄 Code Source';
           }
           // 3. LaTeX Mode (Compiled TeX View via latex.js in High-Fidelity Paper Iframe)
@@ -664,8 +823,8 @@
                   frame.style.height = '100%';
                   frame.style.border = 'none';
                   frame.style.background = '#f1f5f9';
-                  frame.title = effectiveCtx.escapeHtml(file.name);
-                  frame.sandbox = 'allow-scripts allow-same-origin';
+                  frame.title = file.name || 'LaTeX';
+                  frame.sandbox = 'allow-scripts';
 
                   host.innerHTML = '';
                   host.appendChild(frame);

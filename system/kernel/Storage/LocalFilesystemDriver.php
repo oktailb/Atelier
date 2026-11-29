@@ -20,6 +20,9 @@ class LocalFilesystemDriver implements StorageDriverInterface {
     }
 
     private function normalizeRel(string $relPath): string {
+        if (preg_match('/[\x00-\x1f\x7f]/', $relPath)) {
+            throw new \InvalidArgumentException('Control characters blocked in path.');
+        }
         $clean = trim(str_replace('\\', '/', $relPath), '/');
         if ($clean === '' || $clean === '.') return '';
         $parts = array_filter(explode('/', $clean), function ($p) {
@@ -33,14 +36,73 @@ class LocalFilesystemDriver implements StorageDriverInterface {
         return implode('/', $parts);
     }
 
-    private function resolveAbs(string $relPath): string {
+    /**
+     * Resolves a relative path inside $this->rootDir while rejecting symlinks
+     * at any segment and enforcing strict realpath() sandbox containment (SEC-AUD-10).
+     */
+    private function resolveAbs(string $relPath, bool $mustExist = false): string {
+        $realRoot = realpath($this->rootDir);
+        if ($realRoot === false) {
+            throw new \RuntimeException('Mount root directory does not exist.');
+        }
+        $normRoot = rtrim(str_replace('\\', '/', $realRoot), '/');
+
         $rel = $this->normalizeRel($relPath);
-        return $rel === '' ? $this->rootDir : ($this->rootDir . '/' . $rel);
+        if ($rel === '') {
+            return $normRoot;
+        }
+
+        // Walk each path segment to reject symlinks before any filesystem I/O
+        $walk = $normRoot;
+        foreach (explode('/', $rel) as $seg) {
+            $walk .= '/' . $seg;
+            if (is_link($walk)) {
+                throw new \InvalidArgumentException('Symlink traversal blocked.');
+            }
+        }
+
+        $target = $normRoot . '/' . $rel;
+        if (file_exists($target)) {
+            $realTarget = realpath($target);
+            if ($realTarget === false) {
+                throw new \InvalidArgumentException('Path resolution failed.');
+            }
+            $normTarget = str_replace('\\', '/', $realTarget);
+            if ($normTarget !== $normRoot && strpos($normTarget, $normRoot . '/') !== 0) {
+                throw new \InvalidArgumentException('Sandbox escape blocked.');
+            }
+            return $normTarget;
+        }
+        if ($mustExist) {
+            throw new \InvalidArgumentException('Target path does not exist.');
+        }
+
+        // Verify the nearest existing ancestor stays strictly inside $normRoot
+        $probe = dirname($target);
+        while ($probe !== '' && $probe !== '/' && !file_exists($probe)) {
+            $next = dirname($probe);
+            if ($next === $probe) break;
+            $probe = $next;
+        }
+        $realAncestor = realpath($probe);
+        if ($realAncestor === false) {
+            throw new \InvalidArgumentException('Invalid ancestor path.');
+        }
+        $normAncestor = rtrim(str_replace('\\', '/', $realAncestor), '/');
+        if ($normAncestor !== $normRoot && strpos($normAncestor, $normRoot . '/') !== 0) {
+            throw new \InvalidArgumentException('Sandbox escape blocked.');
+        }
+
+        return $target;
     }
 
     public function listDir(string $relPath = ''): array {
-        $rel = $this->normalizeRel($relPath);
-        $abs = $this->resolveAbs($rel);
+        try {
+            $rel = $this->normalizeRel($relPath);
+            $abs = $this->resolveAbs($rel, true);
+        } catch (\Throwable $e) {
+            return ['directories' => [], 'files' => []];
+        }
         if (!is_dir($abs)) {
             return ['directories' => [], 'files' => []];
         }
@@ -53,6 +115,9 @@ class LocalFilesystemDriver implements StorageDriverInterface {
                 continue;
             }
             $childAbs = $abs . '/' . $entry;
+            if (is_link($childAbs)) {
+                continue;
+            }
             $childRel = $rel === '' ? $entry : ($rel . '/' . $entry);
             $mtime = (int)@filemtime($childAbs);
             if (is_dir($childAbs)) {
@@ -78,11 +143,11 @@ class LocalFilesystemDriver implements StorageDriverInterface {
     public function stat(string $relPath): ?array {
         try {
             $rel = $this->normalizeRel($relPath);
-            $abs = $this->resolveAbs($rel);
+            $abs = $this->resolveAbs($rel, true);
         } catch (\Throwable $e) {
             return null;
         }
-        if (!file_exists($abs)) {
+        if (!file_exists($abs) || is_link($abs)) {
             return null;
         }
         $isDir = is_dir($abs);

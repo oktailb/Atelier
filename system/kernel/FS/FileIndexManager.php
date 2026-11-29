@@ -138,6 +138,7 @@ class FileIndexManager {
                 if ($item === '.' || $item === '..' || $item[0] === '.') continue;
                 if (in_array($item, $ignoreList, true)) continue;
                 $abs = $rootAbs . '/' . $item;
+                if (is_link($abs)) continue;
                 if (is_dir($abs)) {
                     $scanTree($abs);
                 } elseif (is_file($abs)) {

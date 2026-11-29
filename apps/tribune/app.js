@@ -1538,7 +1538,8 @@
       const title = this.escapeHtml(data.title || data.url);
       const siteName = this.escapeHtml(data.site_name || '');
       const desc = this.escapeHtml(data.description || '');
-      const img = data.image ? `<img src="${this.escapeHtml(data.image)}" class="url-preview-img" alt="" onerror="this.style.display='none'" />` : '';
+      const safeImgUrl = this.sanitizeTribuneUrl(data.image || '', false);
+      const img = safeImgUrl ? `<img src="${this.escapeHtml(safeImgUrl)}" class="url-preview-img" alt="" />` : '';
 
       popover.innerHTML = `
         ${img}
@@ -1548,6 +1549,10 @@
           ${desc ? `<div class="url-preview-desc">${desc}</div>` : ''}
         </div>
       `;
+      const imgEl = popover.querySelector('.url-preview-img');
+      if (imgEl) {
+        imgEl.addEventListener('error', () => { imgEl.style.display = 'none'; });
+      }
       popover.style.display = 'flex';
     }
 
@@ -2584,138 +2589,176 @@
       }
     }
 
+    sanitizeTribuneUrl(rawUrl, allowRelative = false) {
+      if (!rawUrl || typeof rawUrl !== 'string') return '';
+      // Strip control characters and whitespace (browsers ignore \t/\r/\n inside URL schemes)
+      const cleaned = rawUrl.replace(/[\u0000-\u001F\u007F]+/g, '').trim();
+      if (!cleaned) return '';
+      const lower = cleaned.toLowerCase();
+      if (lower.startsWith('http://') || lower.startsWith('https://') || lower.startsWith('mailto:')) {
+        return cleaned;
+      }
+      if (allowRelative && cleaned.startsWith('/') && !cleaned.startsWith('//') && !cleaned.startsWith('/\\')) {
+        return cleaned;
+      }
+      return '';
+    }
+
     formatMessageText(text) {
       if (!text) return '';
 
       // 1. Decode pre-escaped entities if needed
       const decoded = this.decodeEntities(text);
 
-      // 2. DOM-based HTML Sanitizer & URL Transformer
+      // 2. Strict DOM-based HTML Sanitizer & Text-Node Enricher (SEC-AUD-05)
+      // All URL, Horloge, Totoz, and Call enrichments operate strictly on DOM TEXT_NODEs
+      // rather than post-serialization innerHTML regexes, preventing attribute breakout XSS.
       const parser = new DOMParser();
       const doc = parser.parseFromString(`<body>${decoded}</body>`, 'text/html');
       const body = doc.body;
 
-      const allowedTags = new Set(['B', 'I', 'S', 'U', 'CODE', 'PRE', 'EM', 'STRONG', 'STRIKE', 'SUB', 'SUP', 'TT', 'A', 'SPAN', 'IMG', 'BR']);
+      const allowedTags = new Set(['B', 'I', 'S', 'U', 'CODE', 'PRE', 'EM', 'STRONG', 'STRIKE', 'SUB', 'SUP', 'TT', 'A', 'SPAN', 'BR']);
+      const dropSubtreeTags = new Set(['SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'FORM', 'INPUT', 'BUTTON', 'SVG', 'CANVAS', 'TEMPLATE', 'NOSCRIPT', 'LINK', 'META', 'BASE']);
+      const myLower = (this.userLogin || '').trim().toLowerCase();
 
-      const processNode = (node) => {
+      const enrichTextSegment = (segmentText, insideLink) => {
+        const frag = doc.createDocumentFragment();
+        // Combined tokenizer: URLs (outside <a>), Totoz [:name], Horloges HH:MM[:SS], and Calls handle<
+        const tokenRe = insideLink
+          ? /(\[:([a-zA-Z0-9_\.: -]+)\])|(([0-2]?[0-9]:[0-5][0-9](?::[0-5][0-9])?)(?:([¹²³⁴⁵⁶⁷⁸⁹⁰]+)|[:#^\.](\d+))?)|(\b([a-zA-Z0-9_-]+)<)/g
+          : /(https?:\/\/[^\s<]+|www\.[^\s<]+)|(\[:([a-zA-Z0-9_\.: -]+)\])|(([0-2]?[0-9]:[0-5][0-9](?::[0-5][0-9])?)(?:([¹²³⁴⁵⁶⁷⁸⁹⁰]+)|[:#^\.](\d+))?)|(\b([a-zA-Z0-9_-]+)<)/g;
+
+        let lastIdx = 0;
+        let m;
+        while ((m = tokenRe.exec(segmentText)) !== null) {
+          if (m.index > lastIdx) {
+            frag.appendChild(doc.createTextNode(segmentText.slice(lastIdx, m.index)));
+          }
+
+          if (!insideLink && m[1]) {
+            const rawUrl = m[1];
+            const href = this.sanitizeTribuneUrl(rawUrl.startsWith('www.') ? ('http://' + rawUrl) : rawUrl, false);
+            if (href) {
+              const a = doc.createElement('a');
+              a.setAttribute('href', href);
+              a.setAttribute('target', '_blank');
+              a.setAttribute('rel', 'noopener noreferrer');
+              a.className = 'tribune-link';
+              a.setAttribute('title', href);
+              a.textContent = this.shortenUrl(rawUrl);
+              frag.appendChild(a);
+            } else {
+              frag.appendChild(doc.createTextNode(rawUrl));
+            }
+          } else {
+            const totozName = insideLink ? m[2] : m[3];
+            const clockFull = insideLink ? m[3] : m[4];
+            const clockBase = insideLink ? m[4] : m[5];
+            const superDigits = insideLink ? m[5] : m[6];
+            const numDigits = insideLink ? m[6] : m[7];
+            const callHandle = insideLink ? m[8] : m[9];
+
+            if (totozName) {
+              const isNsfw = totozName.toLowerCase().includes('nsfw');
+              const img = doc.createElement('img');
+              img.className = 'totoz-img' + ((isNsfw && !this.nsfwEnabled) ? ' nsfw-blurred' : '');
+              img.setAttribute('src', this.api.url('totoz_proxy', { name: totozName }));
+              img.setAttribute('alt', `[:${totozName}]`);
+              img.setAttribute('title', `[:${totozName}]`);
+              frag.appendChild(img);
+            } else if (clockFull && clockBase) {
+              let index = 1;
+              if (superDigits) {
+                index = parseInt(this.fromSuperscript(superDigits), 10) || 1;
+              } else if (numDigits) {
+                index = parseInt(numDigits, 10) || 1;
+              }
+              const canonicalClock = `${clockBase}${index > 1 ? this.toSuperscript(index) : (superDigits || '')}`;
+              const span = doc.createElement('span');
+              span.className = 'clock-ref';
+              span.setAttribute('data-clock', canonicalClock);
+              span.setAttribute('data-base-clock', clockBase);
+              span.setAttribute('data-clock-index', String(index));
+              span.textContent = clockFull;
+              frag.appendChild(span);
+            } else if (callHandle) {
+              const handleLower = callHandle.toLowerCase();
+              const isMeCall = (handleLower === 'moules') || (myLower !== '' && handleLower === myLower);
+              const span = doc.createElement('span');
+              span.className = 'tribune-call' + (isMeCall ? ' call-for-me' : '');
+              span.setAttribute('data-call', callHandle);
+              span.textContent = `${callHandle}<`;
+              frag.appendChild(span);
+            } else {
+              frag.appendChild(doc.createTextNode(m[0]));
+            }
+          }
+
+          lastIdx = m.index + m[0].length;
+        }
+
+        if (lastIdx < segmentText.length) {
+          frag.appendChild(doc.createTextNode(segmentText.slice(lastIdx)));
+        }
+        return frag;
+      };
+
+      const processNode = (node, insideLink = false) => {
         const children = Array.from(node.childNodes);
         children.forEach(child => {
           if (child.nodeType === Node.ELEMENT_NODE) {
             const tagName = child.tagName.toUpperCase();
 
-            // Completely remove malicious tags (<script>, <iframe>, <object>, <embed>, <style>, etc.)
             if (!allowedTags.has(tagName)) {
-              if (['SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'FORM', 'INPUT', 'BUTTON', 'SVG', 'CANVAS'].includes(tagName)) {
+              if (dropSubtreeTags.has(tagName)) {
                 child.remove();
                 return;
-              } else {
-                const textNode = doc.createTextNode(child.textContent);
-                child.replaceWith(textNode);
-                return;
               }
+              const textNode = doc.createTextNode(child.textContent || '');
+              child.replaceWith(enrichTextSegment(textNode.nodeValue, insideLink));
+              return;
             }
 
-            // Remove inline event handlers (on*) and unsafe protocols (javascript:, vbscript:, data:text/html)
-            const attrs = Array.from(child.attributes);
-            attrs.forEach(attr => {
-              const name = attr.name.toLowerCase();
-              const val = attr.value.toLowerCase();
-
-              if (name.startsWith('on') || val.includes('javascript:') || val.includes('vbscript:') || (name === 'href' && val.startsWith('data:'))) {
-                child.removeAttribute(attr.name);
-              }
-            });
+            // Strict attribute allowlist: drop ALL attributes except validated href on <a>
+            const rawHref = tagName === 'A' ? (child.getAttribute('href') || '') : '';
+            for (const attr of Array.from(child.attributes)) {
+              child.removeAttribute(attr.name);
+            }
 
             if (tagName === 'A') {
-              const href = child.getAttribute('href') || '';
+              const safeHref = this.sanitizeTribuneUrl(rawHref, false);
+              if (!safeHref) {
+                const textNode = doc.createTextNode(child.textContent || '');
+                child.replaceWith(enrichTextSegment(textNode.nodeValue, insideLink));
+                return;
+              }
+              child.setAttribute('href', safeHref);
               child.setAttribute('target', '_blank');
               child.setAttribute('rel', 'noopener noreferrer');
               child.classList.add('tribune-link');
-              if (href) {
-                child.setAttribute('title', href);
-                const currentText = child.textContent.trim().toLowerCase();
-                if (currentText === '[url]' || currentText === 'url' || currentText === 'link' || currentText === '[link]' || currentText.startsWith('http://') || currentText.startsWith('https://') || currentText.startsWith('www.')) {
-                  child.textContent = this.shortenUrl(href);
-                }
+              child.setAttribute('title', safeHref);
+              const currentText = child.textContent.trim().toLowerCase();
+              if (currentText === '[url]' || currentText === 'url' || currentText === 'link' || currentText === '[link]' || currentText.startsWith('http://') || currentText.startsWith('https://') || currentText.startsWith('www.')) {
+                child.textContent = this.shortenUrl(safeHref);
+              } else {
+                processNode(child, true);
               }
             } else {
-              processNode(child);
+              processNode(child, insideLink);
             }
-          } else if (child.nodeType === Node.TEXT_NODE && child.parentNode?.tagName !== 'A') {
-            // Process raw URLs in text nodes outside <a> tags
-            const textContent = child.nodeValue;
-            const urlRegex = /(https?:\/\/[^\s<]+|www\.[^\s<]+)/gi;
-
-            if (urlRegex.test(textContent)) {
-              const fragment = doc.createDocumentFragment();
-              let lastIndex = 0;
-              urlRegex.lastIndex = 0;
-              let match;
-
-              while ((match = urlRegex.exec(textContent)) !== null) {
-                const url = match[0];
-                const matchIndex = match.index;
-
-                if (matchIndex > lastIndex) {
-                  fragment.appendChild(doc.createTextNode(textContent.substring(lastIndex, matchIndex)));
-                }
-
-                const href = url.startsWith('www.') ? 'http://' + url : url;
-                const a = doc.createElement('a');
-                a.setAttribute('href', href);
-                a.setAttribute('target', '_blank');
-                a.setAttribute('rel', 'noopener noreferrer');
-                a.classList.add('tribune-link');
-                a.setAttribute('title', href);
-                a.textContent = this.shortenUrl(url);
-
-                fragment.appendChild(a);
-                lastIndex = matchIndex + url.length;
-              }
-
-              if (lastIndex < textContent.length) {
-                fragment.appendChild(doc.createTextNode(textContent.substring(lastIndex)));
-              }
-
-              child.replaceWith(fragment);
+          } else if (child.nodeType === Node.TEXT_NODE) {
+            const textContent = child.nodeValue || '';
+            if (textContent) {
+              child.replaceWith(enrichTextSegment(textContent, insideLink));
             }
+          } else {
+            child.remove();
           }
         });
       };
 
-      processNode(body);
-      let html = body.innerHTML;
-
-      // 3. Convert Horloges (HH:MM:SS or HH:MM with optional superscript ¹ ² ³ or prefix :1 #2 ^3 .4) to clickable ref
-      html = html.replace(/([0-2]?[0-9]:[0-5][0-9](?::[0-5][0-9])?)(?:([¹²³⁴⁵⁶⁷⁸⁹⁰]+)|[:#^\.](\d+))?/g, (match, base, superDigits, numDigits) => {
-        let index = 1;
-        if (superDigits) {
-          index = parseInt(this.fromSuperscript(superDigits), 10) || 1;
-        } else if (numDigits) {
-          index = parseInt(numDigits, 10) || 1;
-        }
-        const canonicalClock = `${base}${index > 1 ? this.toSuperscript(index) : (superDigits || '')}`;
-        return `<span class="clock-ref" data-clock="${this.escapeHtml(canonicalClock)}" data-base-clock="${this.escapeHtml(base)}" data-clock-index="${index}">${this.escapeHtml(match)}</span>`;
-      });
-
-      // 4. Convert Totoz [:totoz_name] to img via same-origin backend proxy
-      html = html.replace(/\[:([a-zA-Z0-9_\.: -]+)\]/g, (match, totozName) => {
-        const isNsfw = totozName.toLowerCase().includes('nsfw');
-        const blurClass = (isNsfw && !this.nsfwEnabled) ? 'nsfw-blurred' : '';
-        const proxyUrl = this.api.url('totoz_proxy', { name: totozName });
-        return `<img class="totoz-img ${blurClass}" src="${proxyUrl}" alt="[:${this.escapeHtml(totozName)}]" title="[:${this.escapeHtml(totozName)}]" />`;
-      });
-
-      // 5. Convert Calls/Pings handle< (e.g. oktail<, moules<) to badge
-      html = html.replace(/\b([a-zA-Z0-9_-]+)&lt;/gi, (match, handle) => {
-        const handleLower = handle.toLowerCase();
-        const myLower = (this.userLogin || '').trim().toLowerCase();
-        const isMeCall = (handleLower === 'moules') || (myLower !== '' && handleLower === myLower);
-
-        return `<span class="tribune-call ${isMeCall ? 'call-for-me' : ''}" data-call="${this.escapeHtml(handle)}">${this.escapeHtml(handle)}&lt;</span>`;
-      });
-
-      return html;
+      processNode(body, false);
+      return body.innerHTML;
     }
 
     decodeEntities(text) {

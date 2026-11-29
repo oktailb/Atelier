@@ -44,7 +44,13 @@ $postNotice = null;
 $postError = null;
 if ($method === 'POST' && ($_POST['action'] ?? '') === 'confirm_receipt') {
     $postedCsrf = (string)($_POST['csrf_token'] ?? $_SERVER['HTTP_X_CSRF_TOKEN'] ?? '');
-    if (!$wantsJson && !CsrfManager::verifyToken($postedCsrf)) {
+    if (!CsrfManager::verifyToken($postedCsrf)) {
+        if ($wantsJson) {
+            http_response_code(403);
+            header('Content-Type: application/json; charset=utf-8');
+            echo json_encode(['success' => false, 'error' => 'Invalid CSRF token.'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            exit;
+        }
         $postError = 'Jeton de sécurité invalide. Actualisez la page et réessayez.';
     } else {
         $discard = !empty($_POST['discard_without_download']);

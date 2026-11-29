@@ -2,15 +2,22 @@
 require_once __DIR__ . '/system/boot/bootstrap.php';
 require_once __DIR__ . '/system/kernel/functions.php';
 
-// Set HTTP Security Headers
+// Set HTTP Security Headers (SEC-AUD-19)
 header('X-Content-Type-Options: nosniff');
 header('X-Frame-Options: SAMEORIGIN');
 header('Referrer-Policy: strict-origin-when-cross-origin');
+header('Permissions-Policy: camera=(), microphone=(), geolocation=(self), payment=()');
+header("Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data: blob: https: http:; media-src 'self' blob: data:; font-src 'self' data: https://cdn.jsdelivr.net; connect-src 'self' blob: data: https://cdn.jsdelivr.net; worker-src 'self' blob:; frame-src 'self' https: http: blob: data:; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-ancestors 'self';");
+if ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || ((int)($_SERVER['SERVER_PORT'] ?? 0) === 443)) {
+    header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
+}
 
 // Automatically enforce trailing slash for directory access to prevent relative fetch 404 errors
+// Guard against backslash / scheme-relative open redirects (e.g. `/\evil.com/path` or `//evil.com`)
 $request_uri = $_SERVER['REQUEST_URI'] ?? '';
 $path = parse_url($request_uri, PHP_URL_PATH);
-if ($path && substr($path, -1) !== '/' && !pathinfo($path, PATHINFO_EXTENSION)) {
+if (is_string($path) && $path !== '' && strpos($path, '\\') === false && strpos($path, '//') !== 0
+    && substr($path, -1) !== '/' && !pathinfo($path, PATHINFO_EXTENSION)) {
     $query = parse_url($request_uri, PHP_URL_QUERY);
     $redirect = $path . '/' . ($query ? '?' . $query : '');
     header('Location: ' . $redirect, true, 301);
@@ -107,7 +114,7 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
         }
       } catch(e) {}
     })();
-    window.ATELIER_DISABLED_APPS = <?php echo json_encode(\Atelier\Kernel\PluginDiscovery::getDisabledAppIds(__DIR__)); ?>;
+    window.ATELIER_DISABLED_APPS = <?php echo json_encode(\Atelier\Kernel\PluginDiscovery::getDisabledAppIds(__DIR__), JSON_HEX_TAG | JSON_HEX_AMP); ?>;
   </script>
 
   <!-- Dynamic Theme Injection from config/themes.php -->
@@ -143,9 +150,9 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
   $atelier_format_registry = FormatRegistry::resolve(__DIR__, $media_types ?? [], $discovered_apps);
   ?>
   <script>
-    window.ATELIER_DISCOVERED_WM_STYLES = <?php echo json_encode($discovered_wm_styles); ?>;
-    window.ATELIER_MIME_MAP = <?php echo json_encode($atelier_format_registry['mime_to_extensions'], JSON_UNESCAPED_SLASHES); ?>;
-    window.ATELIER_ALLOWED_UPLOAD_EXTENSIONS = <?php echo json_encode($atelier_format_registry['allowed_upload_extensions']); ?>;
+    window.ATELIER_DISCOVERED_WM_STYLES = <?php echo json_encode($discovered_wm_styles, JSON_HEX_TAG | JSON_HEX_AMP); ?>;
+    window.ATELIER_MIME_MAP = <?php echo json_encode($atelier_format_registry['mime_to_extensions'], JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP); ?>;
+    window.ATELIER_ALLOWED_UPLOAD_EXTENSIONS = <?php echo json_encode($atelier_format_registry['allowed_upload_extensions'], JSON_HEX_TAG | JSON_HEX_AMP); ?>;
   </script>
 
   <!-- Auto-Discovered Explorer Views (apps/explorer/views/<name>/manifest.json) -->

@@ -266,14 +266,8 @@ class TribuneActions {
             $state = bin2hex(random_bytes(16));
             $_SESSION['tribune_oauth_state_' . $board_id] = $state;
 
-            $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
-            $host = $_SERVER['HTTP_HOST'] ?? '127.0.0.1';
-            $req_path = strtok($_SERVER['REQUEST_URI'] ?? '', '?');
-            $root_api_path = preg_replace('#/(apps/tribune|system/endpoints)/api\.php$#', '/api.php', $req_path);
-            if (!str_ends_with($root_api_path, '/api.php')) {
-                $root_api_path = rtrim(dirname($req_path), '/') . '/api.php';
-            }
-            $base_uri = $scheme . '://' . $host . $root_api_path;
+            $auth_cfg = \Atelier\Kernel\Auth\AuthSettings::load($base_dir);
+            $base_uri = rtrim(\Atelier\Kernel\Auth\AuthSettings::resolvePublicBaseUrl($auth_cfg), '/') . '/api.php';
             $redirect_uri = !empty($oauth_cfg['redirect_uri']) ? $oauth_cfg['redirect_uri'] : ($base_uri . '?action=tribune_oauth_callback&board_id=' . urlencode($board_id));
 
             $params = [
@@ -334,14 +328,8 @@ class TribuneActions {
             $client_id = !empty($oauth_cfg['client_id']) ? $oauth_cfg['client_id'] : self::getOauthSecret($board_id, 'client_id', $base_dir);
             $client_secret = self::getOauthSecret($board_id, 'client_secret', $base_dir);
 
-            $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
-            $host = $_SERVER['HTTP_HOST'] ?? '127.0.0.1';
-            $req_path = strtok($_SERVER['REQUEST_URI'] ?? '', '?');
-            $root_api_path = preg_replace('#/(apps/tribune|system/endpoints)/api\.php$#', '/api.php', $req_path);
-            if (!str_ends_with($root_api_path, '/api.php')) {
-                $root_api_path = rtrim(dirname($req_path), '/') . '/api.php';
-            }
-            $base_uri = $scheme . '://' . $host . $root_api_path;
+            $auth_cfg = \Atelier\Kernel\Auth\AuthSettings::load($base_dir);
+            $base_uri = rtrim(\Atelier\Kernel\Auth\AuthSettings::resolvePublicBaseUrl($auth_cfg), '/') . '/api.php';
             $redirect_uri = !empty($oauth_cfg['redirect_uri']) ? $oauth_cfg['redirect_uri'] : ($base_uri . '?action=tribune_oauth_callback&board_id=' . urlencode($board_id));
 
             $post_fields = [
@@ -357,8 +345,14 @@ class TribuneActions {
             $token = $data['access_token'] ?? '';
             $login = $data['login'] ?? '';
 
-            if (empty($login) && !empty($token)) {
-                $me_res = self::httpRequestProxy("https://linuxfr.org/api/v1/me?bearer_token=" . urlencode($token), 'GET', ["User-Agent: Atelier-WebOS/1.0"], null, 5);
+            // Only query LinuxFr's /api/v1/me when token_url belongs to linuxfr.org, and pass token in Authorization header (SEC-AUD-18)
+            $tokenHost = strtolower((string)(parse_url((string)$oauth_cfg['token_url'], PHP_URL_HOST) ?? ''));
+            if (empty($login) && !empty($token) && ($tokenHost === 'linuxfr.org' || substr($tokenHost, -12) === '.linuxfr.org')) {
+                $cleanTok = preg_replace('/[\r\n\0]+/', '', (string)$token);
+                $me_res = self::httpRequestProxy("https://linuxfr.org/api/v1/me", 'GET', [
+                    "User-Agent: Atelier-WebOS/1.0",
+                    "Authorization: Bearer {$cleanTok}"
+                ], null, 5);
                 $me_data = @json_decode($me_res['body'], true) ?: [];
                 $login = $me_data['login'] ?? $me_data['account']['login'] ?? '';
             }
@@ -509,6 +503,12 @@ class TribuneActions {
         }
 
         if ($action === 'tribune_post') {
+            $post_rl_key = 'tribune_post_' . \Atelier\Kernel\Security\RateLimiter::getClientIp();
+            if (!\Atelier\Kernel\Security\RateLimiter::check($post_rl_key, 30, 60)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => 'Trop de messages envoyés. Veuillez patienter.']];
+            }
+            \Atelier\Kernel\Security\RateLimiter::increment($post_rl_key);
+
             $msg_text = trim($_POST['message'] ?? $raw_body['message'] ?? '');
             $login    = trim($_POST['login'] ?? $raw_body['login'] ?? 'Anonyme');
             $info     = trim($_POST['info'] ?? $raw_body['info'] ?? ($_SERVER['HTTP_USER_AGENT'] ?? 'Atelier Client'));

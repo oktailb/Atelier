@@ -11,6 +11,17 @@ use Atelier\Kernel\Config\ConfigStore;
 class CredentialVault {
 
     private static function getMasterKey(string $projectRoot): string {
+        // SEC-AUD-16: Prefer operator-supplied ATELIER_VAULT_KEY env var outside storage/
+        $envKey = getenv('ATELIER_VAULT_KEY');
+        if (is_string($envKey) && trim($envKey) !== '') {
+            $trimmed = trim($envKey);
+            $bin = @hex2bin($trimmed);
+            if ($bin !== false && strlen($bin) === 32) {
+                return $bin;
+            }
+            return hash('sha256', $trimmed, true);
+        }
+
         $storageDir = rtrim(str_replace('\\', '/', ConfigStore::getStorageDir($projectRoot)), '/');
         if (!is_dir($storageDir)) {
             @mkdir($storageDir, 0755, true);
@@ -29,6 +40,13 @@ class CredentialVault {
         return $newBin;
     }
 
+    private static function deriveSubKey(string $masterKey, string $context): string {
+        if (function_exists('hash_hkdf')) {
+            return hash_hkdf('sha256', $masterKey, 32, $context);
+        }
+        return hash_hmac('sha256', $context, $masterKey, true);
+    }
+
     public static function encryptJson(string $projectRoot, array $payload): string {
         $plaintext = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         if ($plaintext === false) {
@@ -45,16 +63,18 @@ class CredentialVault {
             }
         }
 
-        // Pure-PHP authenticated fallback if OpenSSL GCM is unavailable
+        // Pure-PHP authenticated fallback with HKDF-separated encryption & MAC keys (SEC-AUD-27)
+        $encKey = self::deriveSubKey($key, 'atelier-vault-v2-enc');
+        $macKey = self::deriveSubKey($key, 'atelier-vault-v2-mac');
         $iv = random_bytes(16);
         $stream = '';
         $blocks = (int)ceil(strlen($plaintext) / 32);
         for ($i = 0; $i < $blocks; $i++) {
-            $stream .= hash_hmac('sha256', $iv . pack('N', $i), $key, true);
+            $stream .= hash_hmac('sha256', $iv . pack('N', $i), $encKey, true);
         }
         $ciphertext = $plaintext ^ substr($stream, 0, strlen($plaintext));
-        $mac = hash_hmac('sha256', 'v1:hmac:' . $iv . $ciphertext, $key, true);
-        return 'v1:hmac:' . base64_encode($iv . $mac . $ciphertext);
+        $mac = hash_hmac('sha256', 'v2:hmac:' . $iv . $ciphertext, $macKey, true);
+        return 'v2:hmac:' . base64_encode($iv . $mac . $ciphertext);
     }
 
     public static function decryptJson(string $projectRoot, string $encoded): array {
@@ -79,7 +99,8 @@ class CredentialVault {
             return is_array($decoded) ? $decoded : [];
         }
 
-        if (strpos($encoded, 'v1:hmac:') === 0) {
+        if (strpos($encoded, 'v2:hmac:') === 0 || strpos($encoded, 'v1:hmac:') === 0) {
+            $isV2 = strpos($encoded, 'v2:hmac:') === 0;
             $raw = base64_decode(substr($encoded, 8), true);
             if ($raw === false || strlen($raw) < 48) {
                 return [];
@@ -87,14 +108,17 @@ class CredentialVault {
             $iv = substr($raw, 0, 16);
             $mac = substr($raw, 16, 32);
             $ciphertext = substr($raw, 48);
-            $expected = hash_hmac('sha256', 'v1:hmac:' . $iv . $ciphertext, $key, true);
+            $encKey = $isV2 ? self::deriveSubKey($key, 'atelier-vault-v2-enc') : $key;
+            $macKey = $isV2 ? self::deriveSubKey($key, 'atelier-vault-v2-mac') : $key;
+            $prefix = $isV2 ? 'v2:hmac:' : 'v1:hmac:';
+            $expected = hash_hmac('sha256', $prefix . $iv . $ciphertext, $macKey, true);
             if (!hash_equals($expected, $mac)) {
                 return [];
             }
             $stream = '';
             $blocks = (int)ceil(strlen($ciphertext) / 32);
             for ($i = 0; $i < $blocks; $i++) {
-                $stream .= hash_hmac('sha256', $iv . pack('N', $i), $key, true);
+                $stream .= hash_hmac('sha256', $iv . pack('N', $i), $encKey, true);
             }
             $plain = $ciphertext ^ substr($stream, 0, strlen($ciphertext));
             $decoded = @json_decode($plain, true);

@@ -302,7 +302,7 @@ class ExternalAppManager {
                     return ['success' => false, 'status' => 400, 'error' => "Forbidden web server configuration file ({$bn}) inside archive."];
                 }
                 $ext = strtolower(pathinfo($bn, PATHINFO_EXTENSION));
-                if (in_array($ext, self::FORBIDDEN_BUNDLE_EXTS, true)) {
+                if (in_array($ext, self::FORBIDDEN_BUNDLE_EXTS, true) || \Atelier\Kernel\Media\FormatRegistry::hasForbiddenDoubleExtension($bn)) {
                     $zip->close();
                     return ['success' => false, 'status' => 400, 'error' => "Forbidden server-executable file (.{$ext}) inside archive: {$bn}"];
                 }

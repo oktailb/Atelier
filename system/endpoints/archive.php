@@ -49,9 +49,15 @@ if (!isset($available_formats[$format])) {
     $format = 'zip';
 }
 
-$tmp_dir = sys_get_temp_dir() . '/atelier_archives';
+$tmp_dir = \Atelier\Kernel\Config\ConfigStore::getStorageDir($project_root) . '/cache/archives';
 if (!is_dir($tmp_dir)) {
-    @mkdir($tmp_dir, 0755, true);
+    @mkdir($tmp_dir, 0700, true);
+}
+if (!is_dir($tmp_dir) || !is_writable($tmp_dir)) {
+    $tmp_dir = sys_get_temp_dir() . '/atelier_archives_' . substr(hash('sha256', $project_root), 0, 10);
+    if (!is_dir($tmp_dir)) {
+        @mkdir($tmp_dir, 0700, true);
+    }
 }
 
 $ext_map = [
@@ -71,16 +77,17 @@ $mime_type = $mime_map[$format] ?? 'application/octet-stream';
 $folder_name = ($dir_target === $real_base_dir) ? 'gallery' : basename($dir_target);
 $folder_name_safe = preg_replace('/[^\w\.\-\s]/u', '_', $folder_name);
 $archive_name = $folder_name_safe . '_' . date('Ymd_His') . $file_ext;
-$archive_path = $tmp_dir . '/' . $archive_name;
+$archive_path = $tmp_dir . '/arc_' . bin2hex(random_bytes(8)) . $file_ext;
 
 if (ArchiveEngine::createArchive($format, $dir_target, $archive_path, $real_base_dir, $ignore_list)) {
     if (ob_get_level()) {
         ob_end_clean();
     }
     header('Content-Type: ' . $mime_type);
-    header('Content-Disposition: attachment; filename="' . $archive_name . '"');
+    header('X-Content-Type-Options: nosniff');
+    header('Content-Disposition: attachment; filename="' . rawurlencode($archive_name) . '"');
     header('Content-Length: ' . filesize($archive_path));
-    header('Cache-Control: no-cache, must-revalidate');
+    header('Cache-Control: private, no-cache, no-store, must-revalidate');
     header('Pragma: no-cache');
     header('Expires: 0');
     

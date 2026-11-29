@@ -48,7 +48,7 @@ class FileActions {
             }
 
             $hash = trim((string)@file_get_contents($password_file));
-            if (empty($hash) || password_verify($password, $hash)) {
+            if ($hash !== '' && password_verify($password, $hash)) {
                 RateLimiter::reset($unlock_rl_key);
                 AuthManager::ensureSessionStarted();
                 $_SESSION['atelier_unlocked_folders'][$rel] = true;
@@ -146,8 +146,12 @@ class FileActions {
             }
 
             $req_dir  = $raw_body['dir'] ?? $_POST['dir'] ?? '';
-            $filename = $raw_body['filename'] ?? $_POST['filename'] ?? '';
+            $filename = (string)($raw_body['filename'] ?? $_POST['filename'] ?? '');
             $comment  = $raw_body['comment'] ?? $_POST['comment'] ?? '';
+
+            if ($filename === '' || $filename[0] === '.' || preg_match('/[\/\\\\=\x00-\x1f\x7f]/', $filename)) {
+                return ['status' => 400, 'data' => ['success' => false, 'error' => __t('api.err_invalid_name')]];
+            }
 
             $dir_target = PathValidator::sanitizeDirectory($req_dir, $base_dir);
             if (!$dir_target || !is_dir($dir_target)) {
@@ -509,7 +513,8 @@ class FileActions {
                     return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_move_denied')]];
                 }
                 $src_check_dir = is_dir($source_full) ? $source_full : dirname($source_full);
-                if (!DotfileManager::isDirAccessible($src_check_dir, $base_dir)) {
+                if (!DotfileManager::isDirAccessible($src_check_dir, $base_dir)
+                    || (!AuthManager::isAdminLoggedIn() && is_dir($source_full) && self::hasInaccessibleDescendant($source_full, $base_dir))) {
                     return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
                 }
 
@@ -574,6 +579,21 @@ class FileActions {
             $moved_count = 0;
             $errors = [];
 
+            // Pre-load target home quota info if destination is inside `users/<username>`
+            $batch_target_owner = null;
+            $batch_target_username = null;
+            $batch_quota_limit = 0;
+            $batch_quota_used = 0;
+            if (preg_match('#^users/([^/]+)(?:/|$)#i', $target_dir_rel, $um_bdst)) {
+                $batch_target_username = $um_bdst[1];
+                $batch_target_owner = \Atelier\Kernel\Auth\UserManager::findByUsername($project_root, $batch_target_username);
+                if ($batch_target_owner && (int)($batch_target_owner['quota_bytes'] ?? 0) > 0) {
+                    $qinfo = \Atelier\Kernel\Auth\UserManager::getUserQuotaInfo($project_root, $base_dir, $batch_target_owner);
+                    $batch_quota_limit = (int)$qinfo['quota_bytes'];
+                    $batch_quota_used = (int)$qinfo['used_bytes'];
+                }
+            }
+
             foreach ($sources as $src_item) {
                 if (!is_string($src_item) || trim($src_item) === '') continue;
                 $source_full = PathValidator::canonicalizeAndValidate(trim($src_item), $base_dir, true, false);
@@ -587,7 +607,8 @@ class FileActions {
                     continue;
                 }
                 $src_check_dir = is_dir($source_full) ? $source_full : dirname($source_full);
-                if (!DotfileManager::isDirAccessible($src_check_dir, $base_dir)) {
+                if (!DotfileManager::isDirAccessible($src_check_dir, $base_dir)
+                    || (!AuthManager::isAdminLoggedIn() && is_dir($source_full) && self::hasInaccessibleDescendant($source_full, $base_dir))) {
                     $errors[] = basename($src_item) . ' (accès refusé)';
                     continue;
                 }
@@ -600,6 +621,23 @@ class FileActions {
                     $errors[] = basename($src_item) . ' (nom invalide)';
                     continue;
                 }
+                if (!is_dir($source_full)) {
+                    $dest_ext = strtolower(pathinfo($dest_name, PATHINFO_EXTENSION));
+                    if (FormatRegistry::isForbiddenExtension($dest_ext) || FormatRegistry::hasForbiddenDoubleExtension($dest_name)) {
+                        $errors[] = basename($src_item) . ' (type de fichier interdit)';
+                        continue;
+                    }
+                }
+                if ($batch_quota_limit > 0 && $batch_target_username !== null) {
+                    $same_home = preg_match('#^users/' . preg_quote($batch_target_username, '#') . '(?:/|$)#i', $src_rel);
+                    if (!$same_home) {
+                        $movingBytes = is_dir($source_full) ? self::computePathBytes($source_full) : max(0, (int)@filesize($source_full));
+                        if (($batch_quota_used + $movingBytes) > $batch_quota_limit) {
+                            $errors[] = basename($src_item) . ' (quota disque dépassé)';
+                            continue;
+                        }
+                    }
+                }
                 $destination = $target_dir_full . '/' . $dest_name;
                 if ($destination === $source_full) {
                     $moved_count++;
@@ -610,6 +648,16 @@ class FileActions {
                     continue;
                 }
                 if (@rename($source_full, $destination)) {
+                    if ($batch_quota_limit > 0 && $batch_target_username !== null && !preg_match('#^users/' . preg_quote($batch_target_username, '#') . '(?:/|$)#i', $src_rel)) {
+                        $batch_quota_used += is_dir($destination) ? self::computePathBytes($destination) : max(0, (int)@filesize($destination));
+                    }
+                    if (is_file($destination) && strtolower(pathinfo($destination, PATHINFO_EXTENSION)) === 'svg') {
+                        SecurityManager::sanitizeSvgContent($destination);
+                    }
+                    \Atelier\Kernel\FS\FileIndexManager::removePath($project_root, $src_rel);
+                    if (is_file($destination)) {
+                        \Atelier\Kernel\FS\FileIndexManager::upsertFile($project_root, $base_dir, $destination, $media_types);
+                    }
                     CacheManager::invalidateDirCache(dirname($source_full), $base_dir, $thumb_dir_name);
                     $moved_count++;
                 } else {
@@ -800,20 +848,33 @@ class FileActions {
                 } while (file_exists($destination));
             }
 
-            $copy_recursive = function(string $src, string $dst) use (&$copy_recursive): bool {
+            $copy_recursive = function(string $src, string $dst) use (&$copy_recursive, $base_dir): bool {
                 if (is_link($src)) {
                     return true; // Never follow symlinks during recursive copy
                 }
                 if (is_dir($src)) {
+                    // Enforce ACL on every descendant subdirectory (prevents exfiltrating .private / .password subtrees)
+                    if (!DotfileManager::isDirAccessible($src, $base_dir)) {
+                        return true;
+                    }
                     @mkdir($dst, 0755, true);
                     $files = @scandir($src) ?: [];
                     foreach ($files as $file) {
-                        if ($file === '.' || $file === '..') continue;
-                        if (!$copy_recursive($src . '/' . $file, $dst . '/' . $file)) return false;
+                        if ($file === '.' || $file === '..' || $file[0] === '.') continue;
+                        $childSrc = $src . '/' . $file;
+                        if (is_link($childSrc)) continue;
+                        if (is_dir($childSrc) && !DotfileManager::isDirAccessible($childSrc, $base_dir)) {
+                            continue;
+                        }
+                        if (!$copy_recursive($childSrc, $dst . '/' . $file)) return false;
                     }
                     return true;
                 }
-                return @copy($src, $dst);
+                $copied = @copy($src, $dst);
+                if ($copied && strtolower(pathinfo($dst, PATHINFO_EXTENSION)) === 'svg') {
+                    SecurityManager::sanitizeSvgContent($dst);
+                }
+                return $copied;
             };
 
             if ($copy_recursive($source_full, $destination)) {
@@ -868,7 +929,8 @@ class FileActions {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_delete_denied')]];
             }
             $del_check_dir = is_dir($target_full) ? $target_full : dirname($target_full);
-            if (!DotfileManager::isDirAccessible($del_check_dir, $base_dir)) {
+            if (!DotfileManager::isDirAccessible($del_check_dir, $base_dir)
+                || (!AuthManager::isAdminLoggedIn() && is_dir($target_full) && self::hasInaccessibleDescendant($target_full, $base_dir))) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
             }
 
@@ -1128,6 +1190,25 @@ class FileActions {
         }
 
         return null;
+    }
+
+    /**
+     * Checks whether any descendant directory beneath $dir is restricted (.private / locked .password).
+     */
+    private static function hasInaccessibleDescendant(string $dir, string $base_dir): bool {
+        if (!is_dir($dir) || is_link($dir)) return false;
+        foreach ((@scandir($dir) ?: []) as $it) {
+            if ($it === '.' || $it === '..' || $it[0] === '.') continue;
+            $p = $dir . '/' . $it;
+            if (is_link($p) || !is_dir($p)) continue;
+            if (!DotfileManager::isDirAccessible($p, $base_dir)) {
+                return true;
+            }
+            if (self::hasInaccessibleDescendant($p, $base_dir)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

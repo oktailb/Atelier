@@ -141,8 +141,9 @@ class TribuneProxyController {
         RateLimiter::increment($px_rl_key);
 
         $remote_url = trim($_GET['url'] ?? $_POST['url'] ?? $raw_body['url'] ?? '');
-        $cookie_hdr = trim($_GET['cookie'] ?? $_POST['cookie'] ?? $raw_body['cookie'] ?? '');
-        $user_agent = trim($_GET['user_agent'] ?? $_POST['user_agent'] ?? $raw_body['user_agent'] ?? 'Atelier-TribuneProxy/1.0');
+        $cookie_hdr = preg_replace('/[\r\n\0]+/', '', trim($_GET['cookie'] ?? $_POST['cookie'] ?? $raw_body['cookie'] ?? ''));
+        $user_agent = preg_replace('/[\r\n\0]+/', '', trim($_GET['user_agent'] ?? $_POST['user_agent'] ?? $raw_body['user_agent'] ?? 'Atelier-TribuneProxy/1.0'));
+        if ($user_agent === '') $user_agent = 'Atelier-TribuneProxy/1.0';
 
         if (empty($remote_url) || !filter_var($remote_url, FILTER_VALIDATE_URL)) {
             return ['status' => 400, 'data' => ['success' => false, 'error' => 'URL distante invalide.']];
@@ -185,8 +186,9 @@ class TribuneProxyController {
         $custom_post_url = trim($_POST['post_url'] ?? $raw_body['post_url'] ?? '');
         $msg_text        = trim($_POST['message'] ?? $raw_body['message'] ?? '');
         $login           = trim($_POST['login'] ?? $raw_body['login'] ?? 'Anonyme');
-        $cookie_hdr      = trim($_POST['cookie'] ?? $raw_body['cookie'] ?? '');
-        $user_agent      = trim($_POST['user_agent'] ?? $raw_body['user_agent'] ?? 'Mozilla/5.0 (Atelier Tribune)');
+        $cookie_hdr      = preg_replace('/[\r\n\0]+/', '', trim($_POST['cookie'] ?? $raw_body['cookie'] ?? ''));
+        $user_agent      = preg_replace('/[\r\n\0]+/', '', trim($_POST['user_agent'] ?? $raw_body['user_agent'] ?? 'Mozilla/5.0 (Atelier Tribune)'));
+        if ($user_agent === '') $user_agent = 'Mozilla/5.0 (Atelier Tribune)';
 
         $all_boards = TribuneActions::getBoardsConfig($base_dir);
         $board_cfg  = $all_boards[$board_id] ?? null;
@@ -322,22 +324,27 @@ class TribuneProxyController {
 
             $post_data = http_build_query($post_params);
 
+            $safe_ua = preg_replace('/[\r\n\0]+/', '', (string)$user_agent);
+            $safe_url = preg_replace('/[\r\n\0]+/', '', (string)$post_url);
+            $safe_origin = preg_replace('/[\r\n\0]+/', '', (string)$origin);
+            $safe_token = preg_replace('/[\r\n\0]+/', '', (string)$token);
+            $safe_cookie = preg_replace('/[\r\n\0]+/', '', (string)$cookie_hdr);
             $post_headers = [
-                "User-Agent: {$user_agent}",
+                "User-Agent: {$safe_ua}",
                 "Content-Type: application/x-www-form-urlencoded",
-                "Referer: {$post_url}",
-                "Origin: {$origin}"
+                "Referer: {$safe_url}",
+                "Origin: {$safe_origin}"
             ];
-            if (!empty($token) && !$is_api_endpoint) {
-                $post_headers[] = "X-CSRF-Token: {$token}";
+            if (!empty($safe_token) && !$is_api_endpoint) {
+                $post_headers[] = "X-CSRF-Token: {$safe_token}";
             }
-            if (!empty($cookie_hdr)) {
-                if (stripos($cookie_hdr, 'Bearer ') === 0 || strpos($cookie_hdr, '=') === false) {
-                    $token_val = preg_replace('/^Bearer\s+/i', '', trim($cookie_hdr));
+            if (!empty($safe_cookie)) {
+                if (stripos($safe_cookie, 'Bearer ') === 0 || strpos($safe_cookie, '=') === false) {
+                    $token_val = preg_replace('/^Bearer\s+/i', '', trim($safe_cookie));
                     $post_headers[] = "Authorization: Bearer {$token_val}";
                 } else {
-                    $post_headers[] = "Cookie: {$cookie_hdr}";
-                    if (preg_match('/(?:access_token|bearer|token)=([^;]+)/i', $cookie_hdr, $m_bearer)) {
+                    $post_headers[] = "Cookie: {$safe_cookie}";
+                    if (preg_match('/(?:access_token|bearer|token)=([^;]+)/i', $safe_cookie, $m_bearer)) {
                         $post_headers[] = "Authorization: Bearer {$m_bearer[1]}";
                     }
                 }
@@ -391,6 +398,14 @@ class TribuneProxyController {
 
     public static function handleTotozProxy(array $raw_body): void {
         @session_write_close();
+        $rl_key = 'totoz_proxy_' . RateLimiter::getClientIp();
+        if (!RateLimiter::check($rl_key, 120, 60)) {
+            http_response_code(429);
+            header('Content-Type: text/plain; charset=utf-8');
+            echo 'Rate limit exceeded';
+            exit;
+        }
+        RateLimiter::increment($rl_key);
         $name = trim($_GET['name'] ?? $raw_body['name'] ?? 'totoz');
         $name = preg_replace('/[^a-zA-Z0-9_\.: -]/', '', $name);
         if (empty($name)) $name = 'totoz';
@@ -424,6 +439,11 @@ class TribuneProxyController {
 
     public static function handleTotozSearch(array $raw_body): array {
         @session_write_close();
+        $rl_key = 'totoz_search_' . RateLimiter::getClientIp();
+        if (!RateLimiter::check($rl_key, 60, 60)) {
+            return ['status' => 429, 'data' => ['success' => false, 'error' => 'Trop de recherches totoz. Veuillez patienter.']];
+        }
+        RateLimiter::increment($rl_key);
         $q = trim($_GET['q'] ?? $raw_body['q'] ?? '');
         $q = preg_replace('/[^a-zA-Z0-9_\.: -]/', '', $q);
 
@@ -456,6 +476,11 @@ class TribuneProxyController {
 
     public static function handleUrlPreview(array $raw_body, string $storage_dir): array {
         @session_write_close();
+        $rl_key = 'url_preview_' . RateLimiter::getClientIp();
+        if (!RateLimiter::check($rl_key, 60, 60)) {
+            return ['status' => 429, 'data' => ['success' => false, 'error' => 'Trop de requêtes d\'aperçu. Veuillez patienter.']];
+        }
+        RateLimiter::increment($rl_key);
         $url = trim($_GET['url'] ?? $raw_body['url'] ?? '');
         if (empty($url) || !preg_match('#^https?://#i', $url)) {
             return ['status' => 400, 'data' => ['success' => false, 'error' => 'URL invalide']];
@@ -498,6 +523,13 @@ class TribuneProxyController {
         ];
 
         $cache[$url_hash] = $preview_data;
+        // Evict oldest entries to prevent unbounded disk growth (SEC-AUD-18)
+        if (count($cache) > 500) {
+            uasort($cache, static function ($a, $b) {
+                return (int)($a['cached_at'] ?? 0) <=> (int)($b['cached_at'] ?? 0);
+            });
+            $cache = array_slice($cache, -500, null, true);
+        }
         @file_put_contents($cache_file, json_encode($cache, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), LOCK_EX);
 
         return ['status' => 200, 'data' => ['success' => true, 'preview' => $preview_data]];

@@ -67,10 +67,31 @@ class InstanceBackupService {
             ];
         };
 
-        // 1. SQLite database or JSON store directory
+        // 1. SQLite database (transactional WAL-safe snapshot via VACUUM INTO, SEC-AUD-26) or JSON store
         $sqlitePath = $storageDir . '/atelier.sqlite';
+        $sqliteSnapPath = null;
         if (is_file($sqlitePath)) {
-            $addFile($sqlitePath, 'storage/atelier.sqlite');
+            $addedSnap = false;
+            if (class_exists('PDO') && in_array('sqlite', \PDO::getAvailableDrivers(), true)) {
+                $candidateSnap = $backupsDir . '/.sqlite_snap_' . bin2hex(random_bytes(6)) . '.sqlite';
+                try {
+                    $pdo = new \PDO('sqlite:' . $sqlitePath);
+                    $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+                    $quoted = str_replace("'", "''", $candidateSnap);
+                    $pdo->exec("VACUUM INTO '{$quoted}'");
+                    $pdo = null;
+                    if (is_file($candidateSnap) && filesize($candidateSnap) > 0) {
+                        $sqliteSnapPath = $candidateSnap;
+                        $addFile($candidateSnap, 'storage/atelier.sqlite');
+                        $addedSnap = true;
+                    }
+                } catch (\Throwable $e) {
+                    if (file_exists($candidateSnap)) @unlink($candidateSnap);
+                }
+            }
+            if (!$addedSnap) {
+                $addFile($sqlitePath, 'storage/atelier.sqlite');
+            }
         }
         $jsonDbDir = $storageDir . '/atelier_db';
         if (is_dir($jsonDbDir)) {
@@ -109,6 +130,9 @@ class InstanceBackupService {
         ];
         $zip->addFromString('backup_manifest.json', json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
         $zip->close();
+        if ($sqliteSnapPath !== null && file_exists($sqliteSnapPath)) {
+            @unlink($sqliteSnapPath);
+        }
 
         $size = is_file($zipPath) ? (int)@filesize($zipPath) : 0;
         $sha = is_file($zipPath) ? (@hash_file('sha256', $zipPath) ?: '') : '';

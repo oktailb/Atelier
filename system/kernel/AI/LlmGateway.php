@@ -94,22 +94,17 @@ class LlmGateway {
             ];
         }
 
-        // Private LAN explicitly enabled by admin: still verify DNS doesn't resolve to 169.254.0.0/16 metadata
-        if (!filter_var($host, FILTER_VALIDATE_IP)) {
-            $ip = @gethostbyname($host);
-            if ($ip && $ip !== $host && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
-                $long = ip2long($ip);
-                if ($long !== false && (((int)sprintf('%u', $long)) & 0xFFFF0000) === 0xA9FE0000) {
-                    return null;
-                }
-            }
+        // Private LAN explicitly enabled by admin: STILL block cloud metadata IPs across IPv4/IPv6/mapped/NAT64 & pin DNS (SEC-AUD-22)
+        $lanValidated = UrlValidator::resolveAndValidateLanUrl($clean);
+        if ($lanValidated === null) {
+            return null;
         }
 
         return [
             'url'       => $clean,
-            'host'      => $host,
-            'port'      => $port,
-            'pinned_ip' => null
+            'host'      => (string)$lanValidated['host'],
+            'port'      => (int)$lanValidated['port'],
+            'pinned_ip' => !empty($lanValidated['ips'][0]) ? (string)$lanValidated['ips'][0] : null
         ];
     }
 
@@ -124,7 +119,7 @@ class LlmGateway {
     ): array {
         $type = strtolower((string)($profile['type'] ?? 'openai_compat'));
         $baseUrl = rtrim((string)($profile['base_url'] ?? ''), '/');
-        $apiKey = (string)($profile['api_key'] ?? '');
+        $apiKey = preg_replace('/[\r\n\0]+/', '', (string)($profile['api_key'] ?? ''));
 
         if ($baseUrl === '') {
             if ($type === 'anthropic') $baseUrl = 'https://api.anthropic.com';
@@ -191,7 +186,7 @@ class LlmGateway {
     ): array {
         $type = strtolower((string)($profile['type'] ?? 'openai_compat'));
         $baseUrl = rtrim((string)($profile['base_url'] ?? ''), '/');
-        $apiKey = (string)($profile['api_key'] ?? '');
+        $apiKey = preg_replace('/[\r\n\0]+/', '', (string)($profile['api_key'] ?? ''));
         $model = (string)($profile['model'] ?? '');
 
         if ($model === '') {
@@ -254,6 +249,7 @@ class LlmGateway {
         array $tools = [],
         array $options = []
     ): array {
+        $apiKey = preg_replace('/[\r\n\0]+/', '', $apiKey);
         $maxTokens = max(64, min(16384, (int)($options['max_tokens'] ?? 2048)));
         $temperature = isset($options['temperature']) ? max(0.0, min(2.0, (float)$options['temperature'])) : 0.3;
 

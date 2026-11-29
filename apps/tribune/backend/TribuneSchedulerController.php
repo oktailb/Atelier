@@ -98,12 +98,20 @@ class TribuneSchedulerController {
                         @touch($storage_file);
                     } else {
                         if (!empty($post['target_url'])) {
+                            $safeUa = preg_replace('/[\r\n\0]+/', '', (string)($post['user_agent'] ?? 'Atelier-Scheduled/1.0'));
+                            if ($safeUa === '') $safeUa = 'Atelier-Scheduled/1.0';
                             $headers = [
-                                "User-Agent: " . ($post['user_agent'] ?? 'Atelier-Scheduled/1.0'),
+                                "User-Agent: " . $safeUa,
                                 "Content-Type: application/x-www-form-urlencoded"
                             ];
-                            if (!empty($post['cookie'])) {
-                                $headers[] = "Cookie: " . $post['cookie'];
+                            $rawCookie = (string)($post['cookie'] ?? '');
+                            if ($rawCookie !== '' && strpos($rawCookie, 'enc:') === 0) {
+                                $dec = \Atelier\Kernel\Storage\CredentialVault::decryptJson($base_dir, substr($rawCookie, 4));
+                                $rawCookie = is_array($dec) && isset($dec['v']) ? (string)$dec['v'] : '';
+                            }
+                            $safeCookie = preg_replace('/[\r\n\0]+/', '', $rawCookie);
+                            if ($safeCookie !== '') {
+                                $headers[] = "Cookie: " . $safeCookie;
                             }
 
                             $post_fields = [];
@@ -140,8 +148,9 @@ class TribuneSchedulerController {
         $sched_ts    = (int)($_POST['scheduled_at'] ?? $raw_body['scheduled_at'] ?? 0);
         $target_url  = trim($_POST['target_url'] ?? $raw_body['target_url'] ?? '');
         $post_field  = trim($_POST['post_field'] ?? $raw_body['post_field'] ?? 'message');
-        $cookie_hdr  = trim($_POST['cookie'] ?? $raw_body['cookie'] ?? '');
-        $user_agent  = trim($_POST['user_agent'] ?? $raw_body['user_agent'] ?? 'Atelier Client');
+        $cookie_hdr  = preg_replace('/[\r\n\0]+/', '', trim($_POST['cookie'] ?? $raw_body['cookie'] ?? ''));
+        $user_agent  = preg_replace('/[\r\n\0]+/', '', trim($_POST['user_agent'] ?? $raw_body['user_agent'] ?? 'Atelier Client'));
+        if ($user_agent === '') $user_agent = 'Atelier Client';
 
         if (empty($msg_text)) {
             return ['status' => 400, 'data' => ['success' => false, 'error' => 'Le message ne peut pas être vide.']];
@@ -164,8 +173,23 @@ class TribuneSchedulerController {
             $scheduled = @json_decode(@file_get_contents($sched_file), true) ?: [];
         }
 
-        $id = bin2hex(random_bytes(10));
+        // Bound queue size to prevent unbounded disk bloat (SEC-AUD-18)
         $owner_hash = self::getCurrentOwnerSessionHash();
+        $owner_count = 0;
+        foreach ($scheduled as $ex) {
+            if (is_array($ex) && (string)($ex['owner_session_hash'] ?? '') === $owner_hash) {
+                $owner_count++;
+            }
+        }
+        if (count($scheduled) >= 100 || (!AuthManager::isAdminLoggedIn() && $owner_count >= 20)) {
+            return ['status' => 429, 'data' => ['success' => false, 'error' => 'Limite de messages programmés atteinte.']];
+        }
+
+        $storedCookie = $cookie_hdr !== ''
+            ? ('enc:' . \Atelier\Kernel\Storage\CredentialVault::encryptJson($base_dir, ['v' => $cookie_hdr]))
+            : '';
+
+        $id = bin2hex(random_bytes(10));
         $scheduled_item = [
             'id'                 => $id,
             'message'            => $msg_text,
@@ -175,7 +199,7 @@ class TribuneSchedulerController {
             'scheduled_at'       => $sched_ts,
             'target_url'         => $target_url,
             'post_field'         => $post_field,
-            'cookie'             => $cookie_hdr,
+            'cookie'             => $storedCookie,
             'user_agent'         => $user_agent,
             'is_admin'           => AuthManager::isAdminLoggedIn(),
             'owner_session_hash' => $owner_hash,

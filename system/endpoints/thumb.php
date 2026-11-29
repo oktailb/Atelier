@@ -22,6 +22,7 @@ function send_cached_file(string $file_path, string $content_type, int $max_age 
     $etag = '"' . md5($file_path . '-' . $mtime . '-' . $size) . '"';
 
     header('Content-Type: ' . $content_type);
+    header('X-Content-Type-Options: nosniff');
     if ($is_restricted) {
         header('Cache-Control: private, no-store, max-age=0');
         header('Pragma: no-cache');
@@ -32,8 +33,7 @@ function send_cached_file(string $file_path, string $content_type, int $max_age 
     header('Last-Modified: ' . gmdate('D, d M Y H:i:s', $mtime) . ' GMT');
 
     if (strtolower($content_type) === 'image/svg+xml') {
-        header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'none';");
-        header("X-Content-Type-Options: nosniff");
+        header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; sandbox;");
     }
 
     $if_none_match = isset($_SERVER['HTTP_IF_NONE_MATCH']) ? trim($_SERVER['HTTP_IF_NONE_MATCH']) : null;
@@ -65,10 +65,23 @@ function serve_raw_file(string $file_path, string $ext, bool $as_attachment = fa
     $size = filesize($file_path);
     $mtime = filemtime($file_path);
     $etag = '"' . md5($file_path . '-' . $mtime . '-' . $size) . '"';
-    $content_type = get_full_mime_type($ext);
-    $is_text_doc = in_array(strtolower($ext), ['txt', 'md', 'markdown', 'json', 'csv', 'xml', 'html', 'css', 'js', 'log', 'ini', 'sql', 'yaml', 'yml'], true);
+    $ext_lower = strtolower($ext);
+    $content_type = get_full_mime_type($ext_lower);
+    $is_text_doc = in_array($ext_lower, ['txt', 'md', 'markdown', 'json', 'csv', 'xml', 'html', 'htm', 'xhtml', 'css', 'js', 'mjs', 'cjs', 'log', 'ini', 'sql', 'yaml', 'yml'], true);
+    $is_svg = in_array($ext_lower, ['svg', 'svgz'], true) || stripos($content_type, 'image/svg') === 0;
+    // Active web/script MIME types must NEVER render inline in the Atelier origin (SEC-AUD-04)
+    $is_active_web = !$is_svg && (
+        in_array($ext_lower, ['html', 'htm', 'xhtml', 'xht', 'xml', 'xsl', 'xslt', 'js', 'mjs', 'cjs'], true)
+        || preg_match('#\b(html|xhtml|xml|javascript|ecmascript)\b#i', $content_type)
+    );
+
+    if ($is_active_web) {
+        $content_type = 'application/octet-stream';
+        $as_attachment = true;
+    }
 
     header('Content-Type: ' . $content_type);
+    header('X-Content-Type-Options: nosniff');
     header('Accept-Ranges: bytes');
     
     $disposition = $as_attachment ? 'attachment' : 'inline';
@@ -77,7 +90,7 @@ function serve_raw_file(string $file_path, string $ext, bool $as_attachment = fa
         header('Cache-Control: private, no-store, max-age=0');
         header('Pragma: no-cache');
         header('Expires: 0');
-    } elseif ($is_text_doc) {
+    } elseif ($is_text_doc || $is_active_web) {
         header('Cache-Control: no-cache, no-store, must-revalidate');
         header('Pragma: no-cache');
         header('Expires: 0');
@@ -87,9 +100,10 @@ function serve_raw_file(string $file_path, string $ext, bool $as_attachment = fa
     header('ETag: ' . $etag);
     header('Last-Modified: ' . gmdate('D, d M Y H:i:s', $mtime) . ' GMT');
 
-    if (strtolower($ext) === 'svg') {
-        header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'none';");
-        header("X-Content-Type-Options: nosniff");
+    if ($is_svg) {
+        header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; sandbox;");
+    } elseif ($is_active_web) {
+        header("Content-Security-Policy: default-src 'none'; sandbox;");
     }
 
     $if_none_match = isset($_SERVER['HTTP_IF_NONE_MATCH']) ? trim($_SERVER['HTTP_IF_NONE_MATCH']) : null;
@@ -209,6 +223,7 @@ function render_svg_placeholder(string $category, string $ext, string $filename)
     if (strlen($ext_label) > 5) {
         $ext_label = substr($ext_label, 0, 5);
     }
+    $safe_ext_label = htmlspecialchars($ext_label, ENT_XML1 | ENT_QUOTES, 'UTF-8');
 
     // Category icon symbol
     $icon_svg = '<path d="M135 125 h90 M135 150 h90 M135 175 h60" stroke="#64748b" stroke-width="7" stroke-linecap="round" />';
@@ -265,7 +280,7 @@ function render_svg_placeholder(string $category, string $ext, string $filename)
   <!-- Extension Colored Bottom Banner -->
   <g clip-path="url(#sheet-clip)">
     <rect x="70" y="240" width="220" height="95" fill="url(#banner-grad)" />
-    <text x="180" y="292" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="34" font-weight="900" letter-spacing="1.5" text-anchor="middle" fill="#FFFFFF">{$ext_label}</text>
+    <text x="180" y="292" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="34" font-weight="900" letter-spacing="1.5" text-anchor="middle" fill="#FFFFFF">{$safe_ext_label}</text>
   </g>
 </svg>
 SVG;
@@ -300,9 +315,9 @@ function generate_imagemagick_frame_thumbnail(string $file_path, string $output_
     $convert = find_convert_binary();
     if ($convert) {
         $cmd = sprintf(
-            '%s %s[0] -thumbnail %dx%d -quality %d %s 2>&1',
+            '%s %s -thumbnail %dx%d -quality %d %s 2>&1',
             escapeshellarg($convert),
-            escapeshellarg($file_path),
+            escapeshellarg($file_path . '[0]'),
             (int)$thumb_w,
             (int)$thumb_h,
             (int)$thumb_q,
@@ -542,8 +557,15 @@ if (!$file_path || is_path_ignored($file_path, $real_base_dir, $ignore_list)) {
 }
 
 $ext = strtolower(pathinfo($file_path, PATHINFO_EXTENSION));
-$forbidden_system_exts = ['php', 'phtml', 'php3', 'php4', 'php5', 'phps', 'phar', 'inc', 'htaccess', 'htpasswd', 'sh', 'bat', 'cmd', 'exe', 'dll', 'py', 'pl', 'cgi', 'hash', 'ini'];
-if (in_array($ext, $forbidden_system_exts, true)) {
+$forbidden_system_exts = [
+    'php', 'phtml', 'php3', 'php4', 'php5', 'php7', 'php8', 'phps', 'phar', 'inc', 'pht', 'shtml',
+    'asp', 'aspx', 'jsp', 'jspx', 'war', 'htaccess', 'htpasswd', 'env',
+    'sh', 'bash', 'zsh', 'bat', 'cmd', 'ps1', 'vbs', 'wsf',
+    'exe', 'msi', 'dll', 'so', 'dylib', 'com', 'scr',
+    'py', 'pl', 'rb', 'cgi', 'hash', 'ini'
+];
+if (in_array($ext, $forbidden_system_exts, true)
+    || \Atelier\Kernel\Media\FormatRegistry::hasForbiddenDoubleExtension(basename($file_path))) {
     http_response_code(403);
     echo "403 Forbidden: Access denied.";
     exit;
@@ -555,10 +577,13 @@ if (!is_dir_accessible(dirname($file_path), $real_base_dir)) {
     exit;
 }
 
-// Determine whether the file lives inside a .private or .password-protected subtree
-// so proxies/CDNs never publicly cache restricted media or thumbnails (SEC-10)
+// Determine whether the file lives inside a .private, .password, or shared private subtree
+// so proxies/CDNs never publicly cache restricted media or thumbnails (SEC-10 / SEC-AUD-13)
 $effective_access = \Atelier\Kernel\FS\DotfileManager::getEffectiveAccessInfo(dirname($file_path), $real_base_dir);
-$is_restricted = !empty($effective_access['requires_auth']);
+$is_restricted = !empty($effective_access['requires_auth'])
+    || !empty($effective_access['is_private'])
+    || !empty($effective_access['is_protected'])
+    || !empty($effective_access['granted_via_share']);
 
 // Direct original raw media delivery: Inline View/Stream (raw=1) vs Attachment Download (download=1)
 $is_download_req = !empty($_GET['download']) || !empty($_GET['attachment']);

@@ -165,13 +165,30 @@ class AuthActions {
             }
 
             // 2. Legacy single-admin authentication (.admin_password_hash)
+            // Block legacy hash bypass when mandatory admin 2FA is active and SQLite admin accounts exist (SEC-AUD-20)
+            $authCfg = AuthSettings::load($project_root);
+            $hasSqliteAdmin = false;
+            foreach (UserManager::listUsers($project_root) as $uRow) {
+                if (!empty($uRow['is_active']) && in_array(strtolower((string)($uRow['role'] ?? '')), ['admin', 'superadmin'], true)) {
+                    $hasSqliteAdmin = true;
+                    break;
+                }
+            }
+            if ($hasSqliteAdmin && AuthSettings::isTotpRequiredForRole('admin', $authCfg)) {
+                RateLimiter::increment($ip_key);
+                return ['status' => 403, 'data' => ['success' => false, 'error' => 'Legacy admin login is disabled while mandatory 2FA is enforced. Sign in with your multi-user admin account.']];
+            }
+
             $admin_hash = AuthManager::getPasswordHash('', $base_dir);
 
             if (!empty($admin_hash) && password_verify($password, $admin_hash)) {
                 RateLimiter::reset($ip_key);
                 AuthManager::ensureSessionStarted();
-                if (PHP_SAPI !== 'cli' && session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
-                    @session_regenerate_id(true);
+                if (PHP_SAPI !== 'cli') {
+                    if (session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
+                        @session_regenerate_id(true);
+                    }
+                    \Atelier\Kernel\Security\CsrfManager::regenerateToken();
                 }
                 unset($_SESSION['atelier_user'], $_SESSION['atelier_2fa_pending']);
                 $_SESSION['atelier_admin_logged'] = true;
@@ -378,7 +395,9 @@ class AuthActions {
             if (!$cur) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => 'A multi-user account session is required to configure 2FA.']];
             }
-            $res = TotpManager::beginSetup($project_root, (int)$cur['id']);
+            $curPwd = isset($in['current_password']) ? (string)$in['current_password'] : (isset($in['password']) ? (string)$in['password'] : null);
+            $curCode = isset($in['current_totp_code']) ? (string)$in['current_totp_code'] : (isset($in['totp_code']) ? (string)$in['totp_code'] : null);
+            $res = TotpManager::beginSetup($project_root, (int)$cur['id'], $curPwd, $curCode);
             return ['status' => $res['status'], 'data' => $res];
         }
 
@@ -530,7 +549,9 @@ class AuthActions {
             $current_pass = $_POST['current_password'] ?? $raw_body['current_password'] ?? '';
             $new_pass     = $_POST['new_password'] ?? $raw_body['new_password'] ?? '';
 
-            if (empty($new_pass) || strlen($new_pass) < 6) {
+            $authCfg = AuthSettings::load($project_root);
+            $minLen = max(6, (int)($authCfg['min_password_length'] ?? 8));
+            if (empty($new_pass) || strlen($new_pass) < $minLen) {
                 return ['status' => 400, 'data' => ['success' => false, 'error' => __t('api.err_pwd_short')]];
             }
 
@@ -540,6 +561,8 @@ class AuthActions {
             }
 
             if (AuthManager::updatePasswordHash($new_pass, $base_dir)) {
+                $curUser = AuthManager::getCurrentUser();
+                SessionRegistry::revokeOtherSessions($project_root, $curUser ? (int)$curUser['id'] : null);
                 return ['status' => 200, 'data' => ['success' => true, 'message' => __t('api.msg_pwd_updated')]];
             }
 

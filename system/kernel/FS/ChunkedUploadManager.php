@@ -61,6 +61,21 @@ class ChunkedUploadManager {
         return $purged;
     }
 
+    private static function resolveQuotaOwner(string $projectRoot, string $dirParam): ?array {
+        $cleanDir = trim(str_replace('\\', '/', $dirParam), '/');
+        if (preg_match('#^users/([^/]+)(?:/|$)#i', $cleanDir, $m)) {
+            $owner = UserManager::findByUsername($projectRoot, $m[1]);
+            if ($owner) {
+                return $owner;
+            }
+        }
+        $curUser = AuthManager::getCurrentUser();
+        if (!$curUser) {
+            return null;
+        }
+        return !empty($curUser['id']) ? (UserManager::findById($projectRoot, (int)$curUser['id']) ?: $curUser) : $curUser;
+    }
+
     private static function getCurrentActorScope(): string {
         $u = AuthManager::getCurrentUser();
         if ($u && !empty($u['id'])) return 'u_' . (int)$u['id'];
@@ -113,11 +128,10 @@ class ChunkedUploadManager {
             if (!DotfileManager::isDirAccessible($targetDir, $mediaDir)) {
                 return ['success' => false, 'status' => 403, 'error' => 'Access denied on target directory.'];
             }
-            // Enforce user disk quota upfront before accepting chunks (always read fresh quota from store)
-            $curUser = AuthManager::getCurrentUser();
-            if ($curUser && !AuthManager::isAdminLoggedIn()) {
-                $freshUser = !empty($curUser['id']) ? (UserManager::findById($projectRoot, (int)$curUser['id']) ?: $curUser) : $curUser;
-                $quota = UserManager::getUserQuotaInfo($projectRoot, $mediaDir, $freshUser);
+            // Enforce disk quota for the target home owner (or uploader when outside `users/<owner>`), SEC-AUD-23
+            $quotaOwner = self::resolveQuotaOwner($projectRoot, $dirParam);
+            if ($quotaOwner && !AuthManager::isAdminLoggedIn()) {
+                $quota = UserManager::getUserQuotaInfo($projectRoot, $mediaDir, $quotaOwner);
                 if (!empty($quota['is_limited']) && ($quota['used_bytes'] + $totalSize) > $quota['quota_bytes']) {
                     return ['success' => false, 'status' => 413, 'error' => 'Disk quota exceeded.'];
                 }
@@ -205,12 +219,13 @@ class ChunkedUploadManager {
             return ['success' => false, 'status' => 413, 'error' => 'Upload exceeds maximum allowed session size.'];
         }
 
-        // Enforce live user disk quota on every chunk (prevents lying about `total_size` in initUpload)
-        $curUser = AuthManager::getCurrentUser();
+        // Enforce live user disk quota on every chunk for target home owner (prevents lying about `total_size` or bypassing shared-home quotas)
         $dirParam = (string)($sess['meta']['dir'] ?? '');
-        if ($curUser && !AuthManager::isAdminLoggedIn() && $mediaDir !== '' && ExternalMountManager::parseExternalPath($dirParam) === null) {
-            $freshUser = !empty($curUser['id']) ? (UserManager::findById($projectRoot, (int)$curUser['id']) ?: $curUser) : $curUser;
-            $quota = UserManager::getUserQuotaInfo($projectRoot, $mediaDir, $freshUser);
+        $quotaOwner = ($mediaDir !== '' && ExternalMountManager::parseExternalPath($dirParam) === null)
+            ? self::resolveQuotaOwner($projectRoot, $dirParam)
+            : null;
+        if ($quotaOwner && !AuthManager::isAdminLoggedIn()) {
+            $quota = UserManager::getUserQuotaInfo($projectRoot, $mediaDir, $quotaOwner);
             if (!empty($quota['is_limited']) && ((int)$quota['used_bytes'] + $projectedSessionBytes) > (int)$quota['quota_bytes']) {
                 return ['success' => false, 'status' => 413, 'error' => 'Disk quota exceeded.'];
             }
@@ -324,10 +339,9 @@ class ChunkedUploadManager {
             self::rrmdir($sess['dir']);
             return ['success' => false, 'status' => 403, 'error' => 'Access denied on target directory.'];
         }
-        $curUser = AuthManager::getCurrentUser();
-        if ($curUser && !AuthManager::isAdminLoggedIn()) {
-            $freshUser = !empty($curUser['id']) ? (UserManager::findById($projectRoot, (int)$curUser['id']) ?: $curUser) : $curUser;
-            $quota = UserManager::getUserQuotaInfo($projectRoot, $mediaDir, $freshUser);
+        $quotaOwner = self::resolveQuotaOwner($projectRoot, $dirParam);
+        if ($quotaOwner && !AuthManager::isAdminLoggedIn()) {
+            $quota = UserManager::getUserQuotaInfo($projectRoot, $mediaDir, $quotaOwner);
             if (!empty($quota['is_limited']) && ($quota['used_bytes'] + $totalBytes) > $quota['quota_bytes']) {
                 self::rrmdir($sess['dir']);
                 return ['success' => false, 'status' => 413, 'error' => 'Disk quota exceeded.'];

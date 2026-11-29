@@ -160,10 +160,27 @@ class TotpManager {
         return ['plain' => $plain, 'hashed' => $hashed];
     }
 
+    private static function encryptSecret(string $projectRoot, string $plainSecret): string {
+        if ($plainSecret === '') return '';
+        return 'enc:' . \Atelier\Kernel\Storage\CredentialVault::encryptJson($projectRoot, ['s' => $plainSecret]);
+    }
+
+    private static function decryptSecret(string $projectRoot, string $storedSecret): string {
+        if ($storedSecret === '') return '';
+        if (strpos($storedSecret, 'enc:') === 0) {
+            $dec = \Atelier\Kernel\Storage\CredentialVault::decryptJson($projectRoot, substr($storedSecret, 4));
+            return (is_array($dec) && isset($dec['s'])) ? (string)$dec['s'] : '';
+        }
+        return $storedSecret;
+    }
+
     /**
-     * Begins 2FA enrollment for a user (stores unconfirmed secret; does NOT enforce until confirmed).
+     * Begins 2FA enrollment for a user.
+     * Stores the unconfirmed secret in session pending state ONLY — NEVER overwrites or disables
+     * an already-confirmed TOTP enrollment (SEC-AUD-07). Re-enrolling when 2FA is already active
+     * requires current password and a valid current 2FA code.
      */
-    public static function beginSetup(string $projectRoot, int $userId): array {
+    public static function beginSetup(string $projectRoot, int $userId, ?string $currentPassword = null, ?string $currentTotpCode = null): array {
         $store = AtelierStore::forRoot($projectRoot);
         $user = $store->selectOne('users', ['id' => $userId]);
         if (!$user) {
@@ -175,13 +192,30 @@ class TotpManager {
             return ['success' => false, 'status' => 403, 'error' => '2FA is disabled by the administrator.'];
         }
 
+        // Prevent passwordless 2FA bypass/reset when 2FA is already confirmed on this account
+        $alreadyConfirmed = !empty($user['totp_secret']) && !empty($user['totp_confirmed_at']);
+        if ($alreadyConfirmed) {
+            if ($currentPassword === null || $currentPassword === '' || !password_verify($currentPassword, (string)($user['password_hash'] ?? ''))) {
+                return ['success' => false, 'status' => 401, 'error' => 'Current password is required to reconfigure active 2FA.'];
+            }
+            if ($currentTotpCode === null || trim($currentTotpCode) === '') {
+                return ['success' => false, 'status' => 401, 'error' => 'Current 2FA code is required to reconfigure active 2FA.'];
+            }
+            $check = self::verifyUserLoginCode($projectRoot, $user, $currentTotpCode);
+            if (empty($check['ok'])) {
+                return ['success' => false, 'status' => 401, 'error' => $check['error'] ?? 'Invalid current 2FA code.'];
+            }
+        }
+
         $secret = self::generateSecret();
-        $store->update('users', [
-            'totp_secret'       => $secret,
-            'totp_confirmed_at' => null,
-            'totp_last_step'    => null,
-            'updated_at'        => time()
-        ], ['id' => $userId]);
+        AuthManager::ensureSessionStarted();
+        if (!isset($_SESSION['atelier_totp_pending']) || !is_array($_SESSION['atelier_totp_pending'])) {
+            $_SESSION['atelier_totp_pending'] = [];
+        }
+        $_SESSION['atelier_totp_pending'][$userId] = [
+            'secret'     => $secret,
+            'expires_at' => time() + 900
+        ];
 
         $issuer = (string)($cfg['totp_issuer'] ?? 'Atelier by GallusTech');
         $account = !empty($user['email']) ? (string)$user['email'] : (string)$user['username'];
@@ -205,11 +239,29 @@ class TotpManager {
     public static function confirmSetup(string $projectRoot, int $userId, string $code): array {
         $store = AtelierStore::forRoot($projectRoot);
         $user = $store->selectOne('users', ['id' => $userId]);
-        if (!$user || empty($user['totp_secret'])) {
+        if (!$user) {
+            return ['success' => false, 'status' => 404, 'error' => 'User not found.'];
+        }
+
+        AuthManager::ensureSessionStarted();
+        $pendingEntry = $_SESSION['atelier_totp_pending'][$userId] ?? null;
+        $pendingSecret = '';
+        if (is_array($pendingEntry) && !empty($pendingEntry['secret'])) {
+            if ((int)($pendingEntry['expires_at'] ?? 0) < time()) {
+                unset($_SESSION['atelier_totp_pending'][$userId]);
+                return ['success' => false, 'status' => 400, 'error' => 'Pending 2FA setup expired. Please restart setup.'];
+            }
+            $pendingSecret = (string)$pendingEntry['secret'];
+        } elseif (!empty($user['totp_secret']) && empty($user['totp_confirmed_at'])) {
+            // Legacy fallback for pre-upgrade unconfirmed DB setup
+            $pendingSecret = self::decryptSecret($projectRoot, (string)$user['totp_secret']);
+        }
+
+        if ($pendingSecret === '') {
             return ['success' => false, 'status' => 400, 'error' => 'No pending 2FA setup found.'];
         }
 
-        $step = self::verifyCode((string)$user['totp_secret'], $code, null, 1);
+        $step = self::verifyCode($pendingSecret, $code, null, 1);
         if ($step === null) {
             return ['success' => false, 'status' => 400, 'error' => 'Invalid 6-digit verification code.'];
         }
@@ -217,11 +269,14 @@ class TotpManager {
         $codes = self::generateRecoveryCodes(8);
         $now = time();
         $store->update('users', [
+            'totp_secret'              => self::encryptSecret($projectRoot, $pendingSecret),
             'totp_confirmed_at'        => $now,
             'totp_last_step'           => $step,
             'totp_recovery_codes_json' => json_encode($codes['hashed']),
             'updated_at'               => $now
         ], ['id' => $userId]);
+
+        unset($_SESSION['atelier_totp_pending'][$userId]);
 
         AuditLogger::log($projectRoot, 'totp_enabled', (string)$user['home_dir'], 'ok', ['username' => $user['username']]);
 
@@ -241,12 +296,17 @@ class TotpManager {
             return ['ok' => false, 'error' => '2FA is not enabled on this account.'];
         }
 
+        $plainSecret = self::decryptSecret($projectRoot, (string)$rawUser['totp_secret']);
+        if ($plainSecret === '') {
+            return ['ok' => false, 'error' => 'Unable to verify 2FA secret.'];
+        }
+
         $store = AtelierStore::forRoot($projectRoot);
         $userId = (int)$rawUser['id'];
         $lastStep = isset($rawUser['totp_last_step']) && $rawUser['totp_last_step'] !== null ? (int)$rawUser['totp_last_step'] : null;
 
         // 1. Try 6-digit TOTP first
-        $matchedStep = self::verifyCode((string)$rawUser['totp_secret'], $code, $lastStep, 1);
+        $matchedStep = self::verifyCode($plainSecret, $code, $lastStep, 1);
         if ($matchedStep !== null) {
             $store->update('users', [
                 'totp_last_step' => $matchedStep,

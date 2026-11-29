@@ -195,11 +195,26 @@ class GoogleDriveStorageDriver implements StorageDriverInterface {
         if ($body !== null) {
             curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
         }
-        $resp = curl_exec($ch);
-        $curlErr = $resp === false ? (string)curl_error($ch) : '';
-        $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        // Bound maximum buffered response size to 64 MB to prevent remote OOM DoS (SEC-AUD-25)
+        $maxBytes = 64 * 1024 * 1024;
+        $buffer = '';
+        $overflow = false;
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
+        curl_setopt($ch, CURLOPT_WRITEFUNCTION, static function ($chH, string $chunk) use (&$buffer, &$overflow, $maxBytes): int {
+            $len = strlen($chunk);
+            if ((strlen($buffer) + $len) > $maxBytes) {
+                $overflow = true;
+                return 0;
+            }
+            $buffer .= $chunk;
+            return $len;
+        });
+
+        $ok = curl_exec($ch);
+        $curlErr = $overflow ? 'Remote file exceeds maximum buffered read limit (64 MB).' : ($ok === false ? (string)curl_error($ch) : '');
+        $status = $overflow ? 413 : (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
         curl_close($ch);
-        return ['status' => $status, 'body' => is_string($resp) ? $resp : '', 'curl_error' => $curlErr];
+        return ['status' => $status, 'body' => (!$overflow && $ok !== false) ? $buffer : '', 'curl_error' => $curlErr];
     }
 
     private function resolveItemByPath(string $relPath, ?string &$errorOut = null): ?array {

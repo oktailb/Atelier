@@ -74,22 +74,69 @@ class SecurityManager {
         $content = preg_replace('/<!DOCTYPE[^>]*(\[[\s\S]*?\])?\s*>/is', '', $content);
         $content = preg_replace('/<!ENTITY[^>]*>/is', '', $content);
 
-        // 2. Remove script tags and their contents
+        // 2. DOMDocument structural sanitization pass (when ext-dom is available, SEC-AUD-27)
+        if (class_exists('DOMDocument') && defined('LIBXML_NONET')) {
+            $prevErrors = libxml_use_internal_errors(true);
+            $dom = new \DOMDocument();
+            $loaded = @$dom->loadXML($content, LIBXML_NONET | LIBXML_NOCDATA);
+            libxml_clear_errors();
+            libxml_use_internal_errors($prevErrors);
+
+            if ($loaded && $dom->documentElement) {
+                $blockedTags = ['script', 'iframe', 'object', 'embed', 'foreignobject', 'applet', 'audio', 'video', 'meta', 'link', 'base'];
+                $xpath = new \DOMXPath($dom);
+                $allNodes = [];
+                foreach ($xpath->query('//*') ?: [] as $node) {
+                    $allNodes[] = $node;
+                }
+                foreach (array_reverse($allNodes) as $node) {
+                    if (!($node instanceof \DOMElement)) continue;
+                    $lname = strtolower((string)$node->localName);
+                    if (in_array($lname, $blockedTags, true)) {
+                        if ($node->parentNode) $node->parentNode->removeChild($node);
+                        continue;
+                    }
+                    // Strip on* handlers and dangerous URI schemes across all attributes (including xlink:href)
+                    if ($node->hasAttributes()) {
+                        $toRemove = [];
+                        $toNeutralize = [];
+                        foreach ($node->attributes as $attr) {
+                            $aname = strtolower((string)$attr->nodeName);
+                            $alocal = strtolower((string)$attr->localName);
+                            $aval = (string)$attr->nodeValue;
+                            $avalNorm = strtolower(preg_replace('/[\x00-\x20\x7f]+/', '', $aval));
+                            if (strpos($aname, 'on') === 0 || strpos($alocal, 'on') === 0) {
+                                $toRemove[] = $attr;
+                            } elseif (in_array($alocal, ['href', 'src', 'action', 'formaction', 'values', 'to', 'from'], true)
+                                && preg_match('/^(?:javascript|vbscript|data:(?:text\/html|application\/xhtml|image\/svg)):/i', $avalNorm)) {
+                                $toNeutralize[] = $attr;
+                            } elseif ($alocal === 'style' && preg_match('/(expression\s*\(|javascript\s*:|url\s*\(\s*["\']?\s*(?:javascript|data:text\/html))/i', $avalNorm)) {
+                                $toRemove[] = $attr;
+                            }
+                        }
+                        foreach ($toRemove as $rmAttr) {
+                            $node->removeAttributeNode($rmAttr);
+                        }
+                        foreach ($toNeutralize as $neutAttr) {
+                            $neutAttr->nodeValue = '#';
+                        }
+                    }
+                }
+                $serialized = $dom->saveXML($dom->documentElement);
+                if (is_string($serialized) && trim($serialized) !== '') {
+                    $content = $serialized;
+                }
+            }
+        }
+
+        // 3. Defense-in-depth regex pass (also handles malformed XML fragments)
         $content = preg_replace('/<script\b[^>]*>([\s\S]*?)<\/script>/is', '', $content);
         $content = preg_replace('/<script\b[^>]*\/>/is', '', $content);
-
-        // 3. Remove iframe, object & embed tags
         $content = preg_replace('/<(iframe|object|embed)\b[^>]*>([\s\S]*?)<\/\1>/is', '', $content);
         $content = preg_replace('/<(iframe|object|embed)\b[^>]*\/?>/is', '', $content);
-
-        // 4. Remove foreignObject tags
         $content = preg_replace('/<foreignobject\b[^>]*>([\s\S]*?)<\/foreignobject>/is', '', $content);
         $content = preg_replace('/<foreignobject\b[^>]*\/>/is', '', $content);
-
-        // 5. Remove on* event handlers
         $content = preg_replace('/\bon[a-zA-Z0-9_-]+\s*=\s*("[^"]*"|\'[^\']*\'|[^\s>]+)/i', '', $content);
-
-        // 6. Remove javascript:, vbscript:, and active data: URIs in href and xlink:href
         $content = preg_replace('/(href|xlink:href)\s*=\s*["\']\s*(?:javascript|vbscript|data\s*:\s*(?:text\/html|application\/xhtml|image\/svg))[^"\']*["\']/is', '$1="#"', $content);
 
         $result = @file_put_contents($filepath, $content, LOCK_EX);

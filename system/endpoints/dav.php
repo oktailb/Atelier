@@ -33,7 +33,29 @@ if ($authHeader === '' && function_exists('apache_request_headers')) {
 }
 
 $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
-$body = ($method === 'PUT') ? ((string)@file_get_contents('php://input')) : '';
+$body = '';
+$bodyTmpFile = null;
+if ($method === 'PUT') {
+    // Stream PUT payload directly to a private temporary file instead of loading multi-GB files into RAM (SEC-AUD-25)
+    $tmpDir = \Atelier\Kernel\Config\ConfigStore::getStorageDir($projectRoot) . '/chunks';
+    if (!is_dir($tmpDir)) {
+        @mkdir($tmpDir, 0700, true);
+    }
+    $candidateTmp = $tmpDir . '/dav_put_' . bin2hex(random_bytes(8)) . '.tmp';
+    $inFp = @fopen('php://input', 'rb');
+    $outFp = @fopen($candidateTmp, 'wb');
+    if ($inFp && $outFp) {
+        @chmod($candidateTmp, 0600);
+        stream_copy_to_stream($inFp, $outFp);
+        fclose($inFp);
+        fclose($outFp);
+        $bodyTmpFile = $candidateTmp;
+    } else {
+        if ($inFp) fclose($inFp);
+        if ($outFp) fclose($outFp);
+        if (file_exists($candidateTmp)) @unlink($candidateTmp);
+    }
+}
 
 $req = [
     'method'        => $method,
@@ -46,14 +68,21 @@ $req = [
     'destination'   => $_SERVER['HTTP_DESTINATION'] ?? '',
     'overwrite'     => $_SERVER['HTTP_OVERWRITE'] ?? 'T',
     'client_ip'     => $_SERVER['REMOTE_ADDR'] ?? '',
-    'body'          => $body
+    'body'          => $body,
+    'body_file'     => $bodyTmpFile
 ];
 
 if ($req['auth_user'] === null) {
     unset($req['auth_user'], $req['auth_pass']);
 }
 
-$resp = WebDavServer::handleRequest($projectRoot, $mediaDir, $req);
+try {
+    $resp = WebDavServer::handleRequest($projectRoot, $mediaDir, $req);
+} finally {
+    if ($bodyTmpFile !== null && file_exists($bodyTmpFile)) {
+        @unlink($bodyTmpFile);
+    }
+}
 
 http_response_code((int)($resp['status'] ?? 200));
 foreach (($resp['headers'] ?? []) as $hName => $hVal) {

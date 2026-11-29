@@ -91,35 +91,66 @@ class AiAgentActions {
             }
 
             $policy = AiSettings::loadAdminPolicy($project_root);
+            $scope = AiSettings::getCurrentActorScope() ?: 'anon';
+            $rlKey = 'ai_test_' . md5($scope . '|' . RateLimiter::getClientIp());
+            if (!RateLimiter::check($rlKey, 20, 60)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => __t('api.err_rate_limit')]];
+            }
+            RateLimiter::increment($rlKey);
+
             $profileId = trim((string)($in['profile_id'] ?? ''));
             $profileIn = is_array($in['profile'] ?? null) ? $in['profile'] : [];
             $isSharedTest = ($profileId === '__shared__' || !empty($in['is_shared']));
+            $providedKey = isset($profileIn['api_key']) ? trim((string)$profileIn['api_key']) : '';
+            $requestedBase = isset($profileIn['base_url']) ? trim((string)$profileIn['base_url']) : '';
+
+            $extractOrigin = static function (string $url): string {
+                $p = @parse_url(trim($url));
+                if (!is_array($p) || empty($p['scheme']) || empty($p['host'])) {
+                    return '';
+                }
+                $scheme = strtolower((string)$p['scheme']);
+                $host = strtolower((string)$p['host']);
+                $port = isset($p['port']) ? (int)$p['port'] : ($scheme === 'https' ? 443 : 80);
+                return $scheme . '://' . $host . ':' . $port;
+            };
 
             if ($isSharedTest) {
                 if (!AuthManager::isAdminLoggedIn()) {
                     return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
                 }
                 $sp = $policy['shared_provider'];
+                $savedBase = trim((string)($sp['base_url'] ?? ''));
+                $effectiveBase = $requestedBase !== '' ? $requestedBase : $savedBase;
                 $dec = $sp['api_key_enc'] !== ''
                     ? \Atelier\Kernel\Storage\CredentialVault::decryptJson($project_root, (string)$sp['api_key_enc'])
                     : [];
+                $savedKey = (string)($dec['api_key'] ?? '');
+                // SEC-AUD-09: Never transmit a stored API key to a different origin than the saved profile
+                if ($providedKey === '' && $savedKey !== '' && $requestedBase !== ''
+                    && $extractOrigin($requestedBase) !== $extractOrigin($savedBase)) {
+                    return ['status' => 400, 'data' => ['success' => false, 'error' => 'Changing base_url requires explicitly providing an API key.']];
+                }
                 $effective = [
                     'type'     => (string)($profileIn['type'] ?? $sp['type']),
-                    'base_url' => (string)($profileIn['base_url'] ?? $sp['base_url']),
-                    'api_key'  => (isset($profileIn['api_key']) && trim((string)$profileIn['api_key']) !== '')
-                        ? trim((string)$profileIn['api_key'])
-                        : (string)($dec['api_key'] ?? '')
+                    'base_url' => $effectiveBase,
+                    'api_key'  => $providedKey !== '' ? $providedKey : $savedKey
                 ];
             } else {
                 $saved = $profileId !== ''
                     ? AiSettings::resolveProfileForExecution($project_root, $profileId)
                     : null;
+                $savedBase = trim((string)($saved['base_url'] ?? ''));
+                $effectiveBase = $requestedBase !== '' ? $requestedBase : $savedBase;
+                $savedKey = (string)($saved['api_key'] ?? '');
+                if ($providedKey === '' && $savedKey !== '' && $requestedBase !== ''
+                    && $extractOrigin($requestedBase) !== $extractOrigin($savedBase)) {
+                    return ['status' => 400, 'data' => ['success' => false, 'error' => 'Changing base_url requires explicitly providing an API key.']];
+                }
                 $effective = [
                     'type'     => (string)($profileIn['type'] ?? ($saved['type'] ?? 'openai_compat')),
-                    'base_url' => (string)($profileIn['base_url'] ?? ($saved['base_url'] ?? '')),
-                    'api_key'  => (isset($profileIn['api_key']) && trim((string)$profileIn['api_key']) !== '')
-                        ? trim((string)$profileIn['api_key'])
-                        : (string)($saved['api_key'] ?? '')
+                    'base_url' => $effectiveBase,
+                    'api_key'  => $providedKey !== '' ? $providedKey : $savedKey
                 ];
             }
 

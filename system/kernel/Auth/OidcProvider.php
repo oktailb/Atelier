@@ -109,30 +109,44 @@ class OidcProvider {
         $claims = [];
         if (!empty($tokenResp['id_token'])) {
             $claims = self::decodeJwtPayload((string)$tokenResp['id_token']);
-            if (!empty($claims['exp']) && time() > ((int)$claims['exp'] + 60)) {
-                return ['success' => false, 'status' => 401, 'error' => 'OIDC ID token has expired.'];
+            if (empty($claims) || empty($claims['exp']) || time() > ((int)$claims['exp'] + 60)) {
+                return ['success' => false, 'status' => 401, 'error' => 'OIDC ID token is missing or expired.'];
             }
-            if (isset($claims['aud'])) {
-                $expectedClient = (string)($cfg['oidc_client_id'] ?? '');
+            // Validate issuer strictly against configured oidc_issuer_url (SEC-AUD-15)
+            $expectedIssuer = rtrim(trim((string)($cfg['oidc_issuer_url'] ?? '')), '/');
+            $tokenIssuer = rtrim(trim((string)($claims['iss'] ?? '')), '/');
+            if ($expectedIssuer !== '' && ($tokenIssuer === '' || !hash_equals($expectedIssuer, $tokenIssuer))) {
+                return ['success' => false, 'status' => 401, 'error' => 'OIDC token issuer mismatch.'];
+            }
+            // Require aud claim to be present and include our client_id
+            $expectedClient = (string)($cfg['oidc_client_id'] ?? '');
+            if ($expectedClient !== '') {
+                if (!isset($claims['aud'])) {
+                    return ['success' => false, 'status' => 401, 'error' => 'OIDC token audience missing.'];
+                }
                 $audList = is_array($claims['aud']) ? $claims['aud'] : [(string)$claims['aud']];
-                if ($expectedClient !== '' && !in_array($expectedClient, $audList, true)) {
+                if (!in_array($expectedClient, $audList, true)) {
                     return ['success' => false, 'status' => 401, 'error' => 'OIDC token audience mismatch.'];
                 }
             }
-            if (!empty($claims['nonce']) && !hash_equals((string)$saved['nonce'], (string)$claims['nonce'])) {
-                return ['success' => false, 'status' => 401, 'error' => 'OIDC nonce mismatch.'];
+            // Require nonce claim to be present and strictly match session nonce
+            $expectedNonce = (string)($saved['nonce'] ?? '');
+            if ($expectedNonce !== '' && (empty($claims['nonce']) || !hash_equals($expectedNonce, (string)$claims['nonce']))) {
+                return ['success' => false, 'status' => 401, 'error' => 'OIDC nonce missing or mismatch.'];
             }
         }
         if (!empty($tokenResp['access_token']) && !empty($saved['userinfo_ep'])) {
-            $ui = self::httpJsonGet((string)$saved['userinfo_ep'], ['Authorization: Bearer ' . $tokenResp['access_token']]);
+            $cleanAccessTok = preg_replace('/[\r\n\0]+/', '', (string)$tokenResp['access_token']);
+            $ui = self::httpJsonGet((string)$saved['userinfo_ep'], ['Authorization: Bearer ' . $cleanAccessTok]);
             if (is_array($ui)) {
                 $claims = array_merge($claims, $ui);
             }
         }
 
         $email = strtolower(trim((string)($claims['email'] ?? '')));
-        // Reject linking by unverified email when IdP explicitly marks email_verified = false
-        $emailVerified = !array_key_exists('email_verified', $claims) || !empty($claims['email_verified']);
+        // Require explicit email_verified === true before linking an existing local account by email (SEC-AUD-15)
+        $rawEv = $claims['email_verified'] ?? false;
+        $emailVerified = ($rawEv === true || $rawEv === 1 || $rawEv === '1' || $rawEv === 'true');
         $preferred = (string)($claims['preferred_username'] ?? $claims['nickname'] ?? '');
         if ($preferred === '' && $email !== '') {
             $preferred = explode('@', $email)[0];
@@ -234,21 +248,18 @@ class OidcProvider {
         if (!self::isValidHttpUrl($url)) {
             return null;
         }
-        $ctx = stream_context_create([
-            'http' => [
-                'method'          => 'GET',
-                'timeout'         => 10,
-                'follow_location' => 0,
-                'header'          => implode("\r\n", array_merge(['Accept: application/json'], $headers))
-            ],
-            'ssl' => [
-                'verify_peer'      => true,
-                'verify_peer_name' => true
-            ]
+        $res = \Atelier\Kernel\Security\UrlValidator::safeCurlFetch($url, [
+            'method'           => 'GET',
+            'headers'          => array_merge(['Accept: application/json'], $headers),
+            'timeout'          => 10,
+            'connect_timeout'  => 5,
+            'follow_redirects' => false,
+            'max_bytes'        => 512 * 1024
         ]);
-        $raw = @file_get_contents($url, false, $ctx);
-        if ($raw === false) return null;
-        $decoded = @json_decode($raw, true);
+        if (empty($res['success']) || !is_string($res['body'] ?? null)) {
+            return null;
+        }
+        $decoded = @json_decode($res['body'], true);
         return is_array($decoded) ? $decoded : null;
     }
 
@@ -256,22 +267,19 @@ class OidcProvider {
         if (!self::isValidHttpUrl($url)) {
             return null;
         }
-        $ctx = stream_context_create([
-            'http' => [
-                'method'          => 'POST',
-                'timeout'         => 10,
-                'follow_location' => 0,
-                'header'          => "Content-Type: application/x-www-form-urlencoded\r\nAccept: application/json",
-                'content'         => http_build_query($fields)
-            ],
-            'ssl' => [
-                'verify_peer'      => true,
-                'verify_peer_name' => true
-            ]
+        $res = \Atelier\Kernel\Security\UrlValidator::safeCurlFetch($url, [
+            'method'           => 'POST',
+            'headers'          => ['Content-Type: application/x-www-form-urlencoded', 'Accept: application/json'],
+            'body'             => http_build_query($fields),
+            'timeout'          => 10,
+            'connect_timeout'  => 5,
+            'follow_redirects' => false,
+            'max_bytes'        => 512 * 1024
         ]);
-        $raw = @file_get_contents($url, false, $ctx);
-        if ($raw === false) return null;
-        $decoded = @json_decode($raw, true);
+        if (empty($res['success']) || !is_string($res['body'] ?? null)) {
+            return null;
+        }
+        $decoded = @json_decode($res['body'], true);
         return is_array($decoded) ? $decoded : null;
     }
 }

@@ -53,14 +53,32 @@
 
       if (typeof window.addEventListener === 'function') {
         window.addEventListener('message', (e) => {
-          if (!e.data || typeof e.data !== 'object' || typeof e.data.url !== 'string') return;
+          // SEC-AUD-21: Verify message originates strictly from a browser tab iframe owned by this app
+          if (!e || !e.source || !e.data || typeof e.data !== 'object' || typeof e.data.url !== 'string') return;
+          const ownOrigin = (window.location && window.location.origin) ? window.location.origin : '';
+          // Sandboxed browser_proxy iframes have opaque origin ('null'); direct same-origin iframes match ownOrigin
+          if (e.origin !== 'null' && e.origin !== ownOrigin) return;
+          let matchedTabIdx = -1;
+          if (Array.isArray(this.tabs)) {
+            for (let i = 0; i < this.tabs.length; i++) {
+              const frameEl = typeof document !== 'undefined' ? document.getElementById(`browserFrame-${this.tabs[i].id}`) : null;
+              if (frameEl && frameEl.contentWindow === e.source) {
+                matchedTabIdx = i;
+                break;
+              }
+            }
+          }
+          if (matchedTabIdx === -1) return;
+
           const targetUrl = e.data.url.trim();
           if (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://')) return;
 
           if (e.data.type === 'webos-browser-navigated') {
-            this.onIframeNavigated(targetUrl);
+            if (matchedTabIdx === this.activeTabIndex) {
+              this.onIframeNavigated(targetUrl);
+            }
           } else if (e.data.type === 'webos-browser-navigate-request') {
-            this.loadUrlInTab(this.activeTabIndex, targetUrl);
+            this.loadUrlInTab(matchedTabIdx, targetUrl);
           }
         });
       }

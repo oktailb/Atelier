@@ -125,7 +125,8 @@ class WebDavServer {
 
                 case 'PUT':
                     $bodyBytes = (string)($req['body'] ?? '');
-                    return self::handlePut($projectRoot, $mediaDir, $davPath, $mounts, $user, $isAdmin, $bodyBytes);
+                    $bodyFile = isset($req['body_file']) && is_string($req['body_file']) && is_file($req['body_file']) ? $req['body_file'] : null;
+                    return self::handlePut($projectRoot, $mediaDir, $davPath, $mounts, $user, $isAdmin, $bodyBytes, $bodyFile);
 
                 case 'DELETE':
                     return self::handleDelete($projectRoot, $mediaDir, $davPath, $mounts, $user, $isAdmin);
@@ -167,7 +168,7 @@ class WebDavServer {
     private static function normalizeDavPath(string $raw): ?string {
         $decoded = rawurldecode($raw);
         $decoded = str_replace('\\', '/', $decoded);
-        if (strpos($decoded, "\0") !== false) {
+        if (preg_match('/[\x00-\x1f\x7f]/', $decoded)) {
             return null;
         }
         $trimmed = trim($decoded, '/');
@@ -211,15 +212,22 @@ class WebDavServer {
 
         $pubAbs = realpath($mediaDir);
         if ($pubAbs && is_dir($pubAbs)) {
-            $canPubWrite = $tokenCanWrite && ($isAdmin || PermissionsManager::hasPermission('can_upload', $mediaDir, ''));
+            $canPubWrite = $tokenCanWrite && (
+                $isAdmin
+                || PermissionsManager::hasPermission('can_upload', $projectRoot, '')
+                || PermissionsManager::hasPermission('can_create_folder', $projectRoot, '')
+                || PermissionsManager::hasPermission('can_delete', $projectRoot, '')
+                || PermissionsManager::hasPermission('can_move', $projectRoot, '')
+            );
             $mounts['public'] = [
-                'name'      => 'public',
-                'label'     => 'Public Gallery',
-                'rel_root'  => '',
-                'abs_root'  => str_replace('\\', '/', $pubAbs),
-                'can_write' => $canPubWrite,
-                'is_home'   => false,
-                'is_public' => true
+                'name'            => 'public',
+                'label'           => 'Public Gallery',
+                'rel_root'        => '',
+                'abs_root'        => str_replace('\\', '/', $pubAbs),
+                'can_write'       => $canPubWrite,
+                'token_can_write' => $tokenCanWrite,
+                'is_home'         => false,
+                'is_public'       => true
             ];
         }
 
@@ -437,6 +445,7 @@ class WebDavServer {
             'Content-Length'         => (string)$size,
             'Last-Modified'          => gmdate('D, d M Y H:i:s', $mtime) . ' GMT',
             'ETag'                   => $etag,
+            'Cache-Control'          => 'private, no-store, max-age=0',
             'X-Content-Type-Options' => 'nosniff'
         ];
         if (preg_match('/(svg|html|xhtml|xml|javascript)/i', $mime) || in_array($ext, ['svg', 'svgz', 'html', 'htm', 'xhtml', 'xml'], true)) {
@@ -451,12 +460,44 @@ class WebDavServer {
         ];
     }
 
+    private static function canWriteTarget(array $resolved, string $permission, string $projectRoot, bool $isAdmin): bool {
+        $mount = $resolved['mount'] ?? [];
+        if (empty($mount['is_public'])) {
+            return !empty($mount['can_write']);
+        }
+        if (empty($mount['token_can_write'])) {
+            return false;
+        }
+        if ($isAdmin) {
+            return true;
+        }
+        $rel = trim((string)($resolved['rel_target'] ?? ''), '/');
+        $permDir = (is_dir((string)($resolved['abs_target'] ?? '')) ? $rel : trim(dirname($rel), '/.'));
+        return PermissionsManager::hasPermission($permission, $projectRoot, $permDir);
+    }
+
+    private static function hasInaccessibleDescendant(string $dir, string $mediaDir): bool {
+        if (!is_dir($dir) || is_link($dir)) return false;
+        foreach ((@scandir($dir) ?: []) as $item) {
+            if ($item === '.' || $item === '..' || $item[0] === '.') continue;
+            $p = $dir . '/' . $item;
+            if (is_link($p) || !is_dir($p)) continue;
+            if (!DotfileManager::isDirAccessible($p, $mediaDir)) {
+                return true;
+            }
+            if (self::hasInaccessibleDescendant($p, $mediaDir)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static function handleMkcol(string $projectRoot, string $mediaDir, string $davPath, array $mounts, array $user, bool $isAdmin): array {
         $resolved = self::resolveTarget($davPath, $mounts, $mediaDir);
         if (!$resolved || $resolved['kind'] !== 'fs') {
             return self::textResponse(403, 'Cannot create collection at this path.');
         }
-        if (empty($resolved['mount']['can_write']) || $resolved['sub_rel'] === '') {
+        if (!self::canWriteTarget($resolved, 'can_create_folder', $projectRoot, $isAdmin) || $resolved['sub_rel'] === '') {
             return self::textResponse(403, 'Write access denied.');
         }
         $abs = $resolved['abs_target'];
@@ -474,12 +515,12 @@ class WebDavServer {
         return self::textResponse(201, '');
     }
 
-    private static function handlePut(string $projectRoot, string $mediaDir, string $davPath, array $mounts, array $user, bool $isAdmin, string $bodyBytes): array {
+    private static function handlePut(string $projectRoot, string $mediaDir, string $davPath, array $mounts, array $user, bool $isAdmin, string $bodyBytes, ?string $bodyFile = null): array {
         $resolved = self::resolveTarget($davPath, $mounts, $mediaDir);
         if (!$resolved || $resolved['kind'] !== 'fs') {
             return self::textResponse(403, 'Write target not allowed.');
         }
-        if (empty($resolved['mount']['can_write']) || $resolved['sub_rel'] === '') {
+        if (!self::canWriteTarget($resolved, 'can_upload', $projectRoot, $isAdmin) || $resolved['sub_rel'] === '') {
             return self::textResponse(403, 'Write access denied.');
         }
 
@@ -497,7 +538,7 @@ class WebDavServer {
             return self::textResponse(409, 'Parent collection does not exist.');
         }
 
-        $incomingBytes = strlen($bodyBytes);
+        $incomingBytes = ($bodyFile !== null && is_file($bodyFile)) ? max(0, (int)@filesize($bodyFile)) : strlen($bodyBytes);
         $existingSize = is_file($abs) ? (int)@filesize($abs) : 0;
         $delta = max(0, $incomingBytes - $existingSize);
 
@@ -517,7 +558,12 @@ class WebDavServer {
             TrashAndVersioningManager::snapshotBeforeOverwrite($projectRoot, $abs, $resolved['rel_target']);
         }
 
-        if (@file_put_contents($abs, $bodyBytes, LOCK_EX) === false) {
+        if ($bodyFile !== null && is_file($bodyFile)) {
+            $written = @rename($bodyFile, $abs) || @copy($bodyFile, $abs);
+        } else {
+            $written = (@file_put_contents($abs, $bodyBytes, LOCK_EX) !== false);
+        }
+        if (!$written) {
             return self::textResponse(500, 'Failed to write file.');
         }
         if ($ext === 'svg') {
@@ -536,12 +582,15 @@ class WebDavServer {
         if (!$resolved || $resolved['kind'] !== 'fs' || $resolved['sub_rel'] === '') {
             return self::textResponse(403, 'Cannot delete virtual root or mount point.');
         }
-        if (empty($resolved['mount']['can_write'])) {
+        if (!self::canWriteTarget($resolved, 'can_delete', $projectRoot, $isAdmin)) {
             return self::textResponse(403, 'Delete access denied.');
         }
         $abs = $resolved['abs_target'];
         if (!file_exists($abs)) {
             return self::textResponse(404, 'Not Found.');
+        }
+        if (!$isAdmin && !empty($resolved['mount']['is_public']) && is_dir($abs) && self::hasInaccessibleDescendant($abs, $mediaDir)) {
+            return self::textResponse(403, 'Cannot delete folder containing restricted subdirectories.');
         }
 
         $trashed = TrashAndVersioningManager::moveToTrash($projectRoot, $abs, $resolved['rel_target']);
@@ -576,8 +625,11 @@ class WebDavServer {
         if (!$src || $src['kind'] !== 'fs' || $src['sub_rel'] === '' || !file_exists($src['abs_target'])) {
             return self::textResponse(404, 'Source resource not found.');
         }
-        if ($isMove && empty($src['mount']['can_write'])) {
+        if ($isMove && !self::canWriteTarget($src, 'can_move', $projectRoot, $isAdmin)) {
             return self::textResponse(403, 'Source is read-only.');
+        }
+        if ($isMove && !$isAdmin && !empty($src['mount']['is_public']) && is_dir($src['abs_target']) && self::hasInaccessibleDescendant($src['abs_target'], $mediaDir)) {
+            return self::textResponse(403, 'Cannot move folder containing restricted subdirectories.');
         }
 
         $destPathRaw = parse_url($destHeader, PHP_URL_PATH);
@@ -594,7 +646,8 @@ class WebDavServer {
         }
 
         $dst = self::resolveTarget($destDavPath, $mounts, $mediaDir);
-        if (!$dst || $dst['kind'] !== 'fs' || $dst['sub_rel'] === '' || empty($dst['mount']['can_write'])) {
+        $dstPerm = ($isMove && !empty($src['mount']['is_public'])) ? 'can_move' : 'can_upload';
+        if (!$dst || $dst['kind'] !== 'fs' || $dst['sub_rel'] === '' || !self::canWriteTarget($dst, $dstPerm, $projectRoot, $isAdmin)) {
             return self::textResponse(403, 'Destination write access denied.');
         }
 
@@ -651,10 +704,13 @@ class WebDavServer {
             FileIndexManager::removePath($projectRoot, $src['rel_target']);
         } else {
             if (is_dir($src['abs_target'])) {
-                self::rcopy($src['abs_target'], $dst['abs_target']);
+                self::rcopy($src['abs_target'], $dst['abs_target'], $mediaDir, !$isAdmin && !empty($src['mount']['is_public']));
             } else {
                 if (!@copy($src['abs_target'], $dst['abs_target'])) {
                     return self::textResponse(500, 'Copy operation failed.');
+                }
+                if ($destExt === 'svg') {
+                    SecurityManager::sanitizeSvgContent($dst['abs_target']);
                 }
             }
         }
@@ -739,16 +795,27 @@ class WebDavServer {
         @rmdir($dir);
     }
 
-    private static function rcopy(string $src, string $dst): void {
+    private static function rcopy(string $src, string $dst, string $mediaDir = '', bool $enforceAcl = true): void {
         if (is_link($src)) return;
+        if ($enforceAcl && $mediaDir !== '' && is_dir($src) && !DotfileManager::isDirAccessible($src, $mediaDir)) {
+            return;
+        }
         if (!is_dir($dst)) @mkdir($dst, 0755, true);
         foreach ((@scandir($src) ?: []) as $item) {
             if ($item === '.' || $item === '..' || $item[0] === '.') continue;
             $sp = $src . '/' . $item;
             if (is_link($sp)) continue;
             $dp = $dst . '/' . $item;
-            if (is_dir($sp)) self::rcopy($sp, $dp);
-            else @copy($sp, $dp);
+            if (is_dir($sp)) {
+                if ($enforceAcl && $mediaDir !== '' && !DotfileManager::isDirAccessible($sp, $mediaDir)) {
+                    continue;
+                }
+                self::rcopy($sp, $dp, $mediaDir, $enforceAcl);
+            } else {
+                if (@copy($sp, $dp) && strtolower(pathinfo($dp, PATHINFO_EXTENSION)) === 'svg') {
+                    SecurityManager::sanitizeSvgContent($dp);
+                }
+            }
         }
     }
 

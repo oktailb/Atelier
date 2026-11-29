@@ -113,6 +113,7 @@ class SecurityUnitTestSuite {
         $this->testMutatingActionsAndCsrfIntegrity();
         $this->testSsrfAndStorageHardening();
         $this->testPhase1MultiUserAndSharesSecurity();
+        $this->testSecurityAuditFixes();
 
         $_SESSION = $saved_session;
 
@@ -2887,6 +2888,300 @@ HTACCESS;
         \Atelier\Kernel\Security\RateLimiter::reset('login_' . $cli_ip);
         \Atelier\Kernel\Security\RateLimiter::reset('2fa_' . $cli_ip);
         \Atelier\Kernel\Security\RateLimiter::reset('pwd_reset_' . md5('charlie@studio.fr|' . $cli_ip));
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+    }
+
+    /**
+     * 14. COMPREHENSIVE REGRESSION TESTS FOR SECURITY AUDIT FIXES (SEC-AUD-01 .. SEC-AUD-27)
+     */
+    private function testSecurityAuditFixes(): void {
+        echo "\n🔒 [14/14] Tests de non-régression Audit de Sécurité (SEC-AUD-01..27)...\n";
+
+        $saved_sess = $_SESSION ?? [];
+        $saved_server = $_SERVER;
+        $_SESSION = [];
+
+        $aud_root = $this->temp_test_dir . '/sec_aud_sandbox';
+        $aud_media = $aud_root . '/storage/media';
+        @mkdir($aud_media . '/pub_parent/secret_child', 0755, true);
+        @file_put_contents($aud_media . '/pub_parent/visible.txt', 'hello public');
+        @file_put_contents($aud_media . '/pub_parent/secret_child/.private', "1\n");
+        @file_put_contents($aud_media . '/pub_parent/secret_child/top_secret.txt', 'CONFIDENTIAL');
+        @mkdir($aud_media . '/empty_pw_dir', 0755, true);
+        @file_put_contents($aud_media . '/empty_pw_dir/.password', '');
+
+        // Create standard user, admin, and superadmin in isolated store
+        $u_alice = \Atelier\Kernel\Auth\UserManager::createUser($aud_root, $aud_media, [
+            'username' => 'audalice', 'password' => 'AudAlice123!', 'email' => 'audalice@example.test', 'role' => 'user'
+        ])['user'] ?? [];
+        $u_admin = \Atelier\Kernel\Auth\UserManager::createUser($aud_root, $aud_media, [
+            'username' => 'audadmin', 'password' => 'AudAdmin123!', 'email' => 'audadmin@example.test', 'role' => 'admin'
+        ])['user'] ?? [];
+        $u_super = \Atelier\Kernel\Auth\UserManager::createUser($aud_root, $aud_media, [
+            'username' => 'audsuper', 'password' => 'AudSuper123!', 'email' => 'audsuper@example.test', 'role' => 'superadmin'
+        ])['user'] ?? [];
+
+        // 1. SEC-AUD-01: WebDAV rejects newline/control chars & ArchiveEngine excludes newline filenames and uses safe tar --null
+        $dav_tok_res = \Atelier\Kernel\Auth\AppPasswordManager::createForUser($aud_root, (int)$u_alice['id'], 'AudDav', 'write');
+        $dav_secret = (string)($dav_tok_res['app_password']['secret'] ?? '');
+        $dav_nl = \Atelier\Kernel\Dav\WebDavServer::handleRequest($aud_root, $aud_media, [
+            'method'    => 'PUT',
+            'dav_path'  => 'home/bad%0Aname.txt',
+            'auth_user' => 'audalice',
+            'auth_pass' => $dav_secret,
+            'body'      => 'test'
+        ]);
+        @mkdir($aud_media . '/tar_test', 0755, true);
+        @file_put_contents($aud_media . '/tar_test/good.txt', 'ok');
+        @file_put_contents($aud_media . "/tar_test/evil\n--option.txt", 'blocked');
+        $collected_tar = \Atelier\Kernel\FS\ArchiveEngine::collectAllowedFiles($aud_media . '/tar_test', $aud_media, []);
+        $collected_locals = array_column($collected_tar, 'local');
+        $tar_out = $aud_root . '/storage/test_safe.tar.gz';
+        $tar_ok = \Atelier\Kernel\FS\ArchiveEngine::createArchive('tar', $aud_media . '/tar_test', $tar_out, $aud_media, []);
+        $this->assert("SEC-AUD-01: WebDAV rejette %0A/contrôle (400) & ArchiveEngine exclut les noms avec saut de ligne + tar --null",
+            ($dav_nl['status'] ?? 0) === 400 &&
+            in_array('good.txt', $collected_locals, true) &&
+            count($collected_locals) === 1 &&
+            ($tar_ok === true || \Atelier\Kernel\Media\BinaryLocator::find('tar') === null)
+        );
+
+        // 2. SEC-AUD-03: Recursive copy_item & WebDAV COPY never exfiltrate .private children; move/delete blocked on parent with .private child
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($u_alice, $aud_root);
+        $copy_res = \Atelier\Kernel\Actions\FileActions::handle('copy_item', [], [
+            'base_dir'     => $aud_media,
+            'project_root' => $aud_root,
+            'raw_body'     => ['source' => 'pub_parent', 'target_dir' => 'users/audalice']
+        ]);
+        $alice_home = \Atelier\Kernel\Security\PathValidator::getUsersRoot($aud_media) . '/audalice';
+        $leaked_file_api = file_exists($alice_home . '/pub_parent/secret_child/top_secret.txt');
+        $visible_copied_api = file_exists($alice_home . '/pub_parent/visible.txt');
+
+        $dav_copy = \Atelier\Kernel\Dav\WebDavServer::handleRequest($aud_root, $aud_media, [
+            'method'      => 'COPY',
+            'dav_path'    => 'public/pub_parent',
+            'destination' => '/dav/home/dav_copied_parent',
+            'auth_user'   => 'audalice',
+            'auth_pass'   => $dav_secret
+        ]);
+        $leaked_file_dav = file_exists($alice_home . '/dav_copied_parent/secret_child/top_secret.txt');
+        $visible_copied_dav = file_exists($alice_home . '/dav_copied_parent/visible.txt');
+
+        // Grant audalice can_delete & can_move on public to test parent folder guard with .private child
+        \Atelier\Kernel\FS\PermissionsManager::savePermissions($aud_root, array_merge(
+            \Atelier\Kernel\FS\PermissionsManager::DEFAULT_PERMISSIONS,
+            ['can_upload' => true, 'can_delete' => true, 'can_move' => true]
+        ));
+        $del_parent_res = \Atelier\Kernel\Actions\FileActions::handle('delete_item', [], [
+            'base_dir'     => $aud_media,
+            'project_root' => $aud_root,
+            'raw_body'     => ['target' => 'pub_parent']
+        ]);
+        $mv_parent_res = \Atelier\Kernel\Actions\FileActions::handle('move_item', [], [
+            'base_dir'     => $aud_media,
+            'project_root' => $aud_root,
+            'raw_body'     => ['source' => 'pub_parent', 'target_dir' => 'users/audalice']
+        ]);
+        $this->assert("SEC-AUD-03: copy_item & WebDAV COPY n'exfiltrent jamais .private ; delete/move bloqués sur parent contenant .private",
+            ($copy_res['status'] ?? 0) === 200 &&
+            $visible_copied_api && !$leaked_file_api &&
+            in_array($dav_copy['status'] ?? 0, [201, 204], true) &&
+            $visible_copied_dav && !$leaked_file_dav &&
+            ($del_parent_res['status'] ?? 0) === 403 &&
+            ($mv_parent_res['status'] ?? 0) === 403 &&
+            file_exists($aud_media . '/pub_parent/secret_child/top_secret.txt')
+        );
+
+        // 3. SEC-AUD-08: WebDAV /dav/public/ enforces granular RBAC (can_upload alone must NOT allow DELETE or MKCOL)
+        \Atelier\Kernel\FS\PermissionsManager::savePermissions($aud_root, [
+            'roles' => [
+                'user' => array_merge(
+                    \Atelier\Kernel\FS\PermissionsManager::DEFAULT_PERMISSIONS,
+                    ['can_upload' => true, 'can_delete' => false, 'can_create_folder' => false, 'can_move' => false]
+                )
+            ]
+        ]);
+        $dav_pub_put = \Atelier\Kernel\Dav\WebDavServer::handleRequest($aud_root, $aud_media, [
+            'method' => 'PUT', 'dav_path' => 'public/allowed_upload.txt', 'auth_user' => 'audalice', 'auth_pass' => $dav_secret, 'body' => 'hi'
+        ]);
+        $dav_pub_del = \Atelier\Kernel\Dav\WebDavServer::handleRequest($aud_root, $aud_media, [
+            'method' => 'DELETE', 'dav_path' => 'public/allowed_upload.txt', 'auth_user' => 'audalice', 'auth_pass' => $dav_secret
+        ]);
+        $dav_pub_mkcol = \Atelier\Kernel\Dav\WebDavServer::handleRequest($aud_root, $aud_media, [
+            'method' => 'MKCOL', 'dav_path' => 'public/forbidden_dir', 'auth_user' => 'audalice', 'auth_pass' => $dav_secret
+        ]);
+        $this->assert("SEC-AUD-08: WebDAV /dav/public/ sépare can_upload de DELETE/MKCOL (PUT 201, DELETE 403, MKCOL 403)",
+            ($dav_pub_put['status'] ?? 0) === 201 &&
+            ($dav_pub_del['status'] ?? 0) === 403 &&
+            ($dav_pub_mkcol['status'] ?? 0) === 403 &&
+            file_exists($aud_media . '/allowed_upload.txt')
+        );
+
+        // 4. SEC-AUD-04 & SEC-AUD-13: DotfileManager preserves requires_auth=true on private homes & thumb.php hardens active MIME
+        $home_eff = \Atelier\Kernel\FS\DotfileManager::getEffectiveAccessInfo($alice_home, $aud_media);
+        $thumb_src = (string)@file_get_contents($this->base_dir . '/system/endpoints/thumb.php');
+        $this->assert("SEC-AUD-04 & SEC-AUD-13: Home privé conserve requires_auth=true & thumb.php neutralise XML/HTML/SVG (attachment + sandbox + nosniff)",
+            !empty($home_eff['is_accessible']) &&
+            !empty($home_eff['requires_auth']) &&
+            strpos($thumb_src, "default-src 'none'; sandbox;") !== false &&
+            strpos($thumb_src, "script-src 'none'; sandbox;") !== false &&
+            strpos($thumb_src, "escapeshellarg(\$file_path . '[0]')") !== false
+        );
+
+        // 5. SEC-AUD-06 & SEC-AUD-16: Host Header poisoning ignored from untrusted IP; secrets encrypted at rest
+        \Atelier\Kernel\Auth\AuthSettings::save($aud_root, [
+            'smtp_password'      => 'SuperSecretSMTP99!',
+            'oidc_client_secret' => 'SuperSecretOIDC88!',
+            'public_base_url'    => '',
+            'trusted_proxies'    => ['10.99.0.1']
+        ]);
+        $raw_auth_disk = (string)@file_get_contents(\Atelier\Kernel\Auth\AuthSettings::getFilePath($aud_root));
+        $loaded_auth = \Atelier\Kernel\Auth\AuthSettings::load($aud_root);
+
+        $_SERVER['REMOTE_ADDR'] = '203.0.113.55';
+        $_SERVER['HTTP_X_FORWARDED_HOST'] = 'evil.attacker.example';
+        $_SERVER['HTTP_X_FORWARDED_PROTO'] = 'https';
+        $_SERVER['SERVER_NAME'] = 'atelier.local';
+        $_SERVER['SERVER_PORT'] = 80;
+        $_SERVER['SCRIPT_NAME'] = '/index.php';
+        $untrusted_url = \Atelier\Kernel\Auth\AuthSettings::resolvePublicBaseUrl($loaded_auth);
+
+        $_SERVER['REMOTE_ADDR'] = '10.99.0.1';
+        $trusted_url = \Atelier\Kernel\Auth\AuthSettings::resolvePublicBaseUrl($loaded_auth);
+        $_SERVER = $saved_server;
+
+        $this->assert("SEC-AUD-06 & SEC-AUD-16: X-Forwarded-Host ignoré hors trusted_proxies & secrets SMTP/OIDC chiffrés au repos",
+            strpos($untrusted_url, 'evil.attacker.example') === false &&
+            strpos($untrusted_url, 'http://atelier.local') === 0 &&
+            strpos($trusted_url, 'https://evil.attacker.example') === 0 &&
+            strpos($raw_auth_disk, 'SuperSecretSMTP99!') === false &&
+            strpos($raw_auth_disk, 'SuperSecretOIDC88!') === false &&
+            ($loaded_auth['smtp_password'] ?? '') === 'SuperSecretSMTP99!' &&
+            ($loaded_auth['oidc_client_secret'] ?? '') === 'SuperSecretOIDC88!'
+        );
+
+        // 6. SEC-AUD-07 & SEC-AUD-12: begin_2fa_setup cannot silently disable active 2FA; 2FA self-delete works end-to-end; setup.php uses CsrfManager
+        $b1 = \Atelier\Kernel\Auth\TotpManager::beginSetup($aud_root, (int)$u_alice['id']);
+        $sec1 = (string)($b1['secret'] ?? '');
+        $code1 = \Atelier\Kernel\Auth\TotpManager::getCode($sec1);
+        $c1 = \Atelier\Kernel\Auth\TotpManager::confirmSetup($aud_root, (int)$u_alice['id'], $code1);
+        $alice_after_2fa = \Atelier\Kernel\Auth\UserManager::findById($aud_root, (int)$u_alice['id']);
+        $b2_nopwd = \Atelier\Kernel\Auth\TotpManager::beginSetup($aud_root, (int)$u_alice['id']);
+        $alice_still_2fa = \Atelier\Kernel\Auth\UserManager::findById($aud_root, (int)$u_alice['id']);
+        $setup_src = (string)@file_get_contents($this->base_dir . '/system/endpoints/setup.php');
+        $rec_codes_aud = $c1['recovery_codes'] ?? [];
+        // Test 2FA self-deletion via AccountExportService using recovery code (verifies SEC-AUD-12 fix!)
+        $del_self = \Atelier\Kernel\Auth\AccountExportService::deleteSelfAccount($aud_root, $aud_media, $u_alice, [
+            'password'             => 'AudAlice123!',
+            'confirm_username'     => 'audalice',
+            'confirm_irreversible' => true,
+            'create_export'        => false,
+            'totp_code'            => (string)($rec_codes_aud[0] ?? '')
+        ]);
+        $this->assert("SEC-AUD-07 & SEC-AUD-12: begin_2fa_setup ne désactive pas une 2FA confirmée, totp_secret chiffré, setup.php utilise CsrfManager & deleteOwnAccount 2FA réussit",
+            ($c1['status'] ?? 0) === 200 &&
+            strpos((string)($alice_after_2fa['totp_secret'] ?? ''), 'enc:') === 0 &&
+            ($b2_nopwd['status'] ?? 0) === 401 &&
+            !empty($alice_still_2fa['totp_confirmed_at']) &&
+            strpos($setup_src, 'CsrfManager::verifyToken') !== false &&
+            strpos($setup_src, 'CsrfGuard') === false &&
+            !empty($del_self['success'])
+        );
+
+        // 7. SEC-AUD-09: ai_test_profile blocks sending stored API key to altered base_url origin
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($u_admin, $aud_root);
+        \Atelier\Kernel\AI\AiSettings::saveUserConfig($aud_root, [
+            'profiles' => [[
+                'id'       => 'prof_sec',
+                'label'    => 'Saved OpenAI',
+                'type'     => 'openai_compat',
+                'base_url' => 'https://api.openai.com/v1',
+                'api_key'  => 'sk-secret-do-not-leak-999'
+            ]]
+        ]);
+        $ai_exfil_res = \Atelier\Kernel\Actions\AiAgentActions::handle('ai_test_profile', [], [
+            'project_root' => $aud_root,
+            'base_dir'     => $aud_media,
+            'raw_body'     => [
+                'profile_id' => 'prof_sec',
+                'profile'    => ['type' => 'openai_compat', 'base_url' => 'https://attacker.example/v1']
+            ]
+        ]);
+        $this->assert("SEC-AUD-09: ai_test_profile refuse d'envoyer une clé API stockée vers une origine base_url différente (400)",
+            ($ai_exfil_res['status'] ?? 0) === 400
+        );
+
+        // 8. SEC-AUD-10: LocalFilesystemDriver blocks symlink escape
+        $outside_secret = $aud_root . '/outside_secret.txt';
+        @file_put_contents($outside_secret, 'OUTSIDE_DATA');
+        $mnt_dir = $aud_root . '/local_mnt';
+        @mkdir($mnt_dir, 0755, true);
+        @file_put_contents($mnt_dir . '/inside.txt', 'INSIDE_DATA');
+        $symlink_created = @symlink($outside_secret, $mnt_dir . '/escape_link.txt');
+        $ldrv = new \Atelier\Kernel\Storage\LocalFilesystemDriver($mnt_dir);
+        $list_mnt = $ldrv->listDir('');
+        $list_names = array_column($list_mnt['files'] ?? [], 'name');
+        $this->assert("SEC-AUD-10: LocalFilesystemDriver bloque la lecture, le stat et le listing des liens symboliques hors sandbox",
+            $ldrv->readContent('inside.txt') === 'INSIDE_DATA' &&
+            (!$symlink_created || (
+                $ldrv->readContent('escape_link.txt') === null &&
+                $ldrv->stat('escape_link.txt') === null &&
+                !in_array('escape_link.txt', $list_names, true)
+            ))
+        );
+
+        // 9. SEC-AUD-20: admin cannot create/modify/delete superadmin; password reset revokes sessions
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($u_admin, $aud_root);
+        $adm_create_sa = \Atelier\Kernel\Actions\UserActions::handle('create_user', [], [
+            'project_root' => $aud_root, 'base_dir' => $aud_media,
+            'raw_body' => ['username' => 'roguesa', 'password' => 'RoguePass123!', 'role' => 'superadmin']
+        ]);
+        $adm_edit_sa = \Atelier\Kernel\Actions\UserActions::handle('update_user', [], [
+            'project_root' => $aud_root, 'base_dir' => $aud_media,
+            'raw_body' => ['user_id' => (int)$u_super['id'], 'role' => 'user']
+        ]);
+        $adm_del_sa = \Atelier\Kernel\Actions\UserActions::handle('delete_user', [], [
+            'project_root' => $aud_root, 'base_dir' => $aud_media,
+            'raw_body' => ['user_id' => (int)$u_super['id']]
+        ]);
+        $sess_before = count(\Atelier\Kernel\Auth\SessionRegistry::listSessions($aud_root, (int)$u_admin['id']));
+        \Atelier\Kernel\Auth\UserManager::updateUser($aud_root, (int)$u_admin['id'], ['password' => 'NewAdminPass456!']);
+        $sess_after = count(\Atelier\Kernel\Auth\SessionRegistry::listSessions($aud_root, (int)$u_admin['id']));
+        $this->assert("SEC-AUD-20: Un admin ne peut ni créer/modifier/supprimer un superadmin, et updateUser(password) révoque les sessions actives",
+            ($adm_create_sa['status'] ?? 0) === 403 &&
+            ($adm_edit_sa['status'] ?? 0) === 403 &&
+            ($adm_del_sa['status'] ?? 0) === 403 &&
+            $sess_before >= 1 && $sess_after === 0
+        );
+
+        // 10. SEC-AUD-14, 22, 23, 24, 26, 27: export CSRF, LAN cloud-metadata IPv6/NAT64, fail-closed .password, guest get_system_info redaction, ATELIER_VAULT_KEY
+        $export_src = (string)@file_get_contents($this->base_dir . '/system/endpoints/export.php');
+        $meta_v4 = \Atelier\Kernel\Security\UrlValidator::resolveAndValidateLanUrl('http://169.254.169.254/latest/meta-data/');
+        $meta_v6 = \Atelier\Kernel\Security\UrlValidator::resolveAndValidateLanUrl('http://[fd00:ec2::254]/latest/meta-data/');
+        $meta_map = \Atelier\Kernel\Security\UrlValidator::resolveAndValidateLanUrl('http://[::ffff:169.254.169.254]/');
+        $meta_ali = \Atelier\Kernel\Security\UrlValidator::resolveAndValidateLanUrl('http://100.100.100.200/');
+        $nat64_pub = \Atelier\Kernel\Security\UrlValidator::isSafePublicIp('64:ff9b::127.0.0.1');
+
+        \Atelier\Kernel\Auth\AuthManager::logoutSession();
+        $empty_pw_unlock = \Atelier\Kernel\Actions\FileActions::handle('unlock_folder', [], [
+            'base_dir' => $aud_media, 'project_root' => $aud_root,
+            'raw_body' => ['dir' => 'empty_pw_dir', 'password' => 'anything']
+        ]);
+        $guest_sys = \Atelier\Kernel\Actions\SystemActions::handle('get_system_info', [], [
+            'base_dir' => $aud_media, 'project_root' => $aud_root
+        ]);
+        $rl_path = \Atelier\Kernel\Security\RateLimiter::getStorageFile('aud_test_key');
+        $this->assert("SEC-AUD-14/22/23/24/26/27: CSRF export.php, anti-metadata LAN IPv4/IPv6/mapped/NAT64, .password vide fail-closed (401), get_system_info invité masqué & RateLimiter hors /tmp",
+            strpos($export_src, '!$wantsJson && !CsrfManager::verifyToken') === false &&
+            $meta_v4 === null && $meta_v6 === null && $meta_map === null && $meta_ali === null &&
+            $nat64_pub === false &&
+            ($empty_pw_unlock['status'] ?? 0) === 401 &&
+            !empty($guest_sys['data']['system_info']['restricted']) &&
+            ($guest_sys['data']['system_info']['php_version'] ?? '') === '—' &&
+            strpos($rl_path, 'storage/cache/rate_limits') !== false
+        );
+
+        $_SESSION = $saved_sess;
+        $_SERVER = $saved_server;
         \Atelier\Kernel\Data\AtelierStore::resetCache();
     }
 }

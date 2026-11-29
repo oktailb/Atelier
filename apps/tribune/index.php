@@ -7,8 +7,12 @@ $project_root = dirname(dirname(__DIR__));
 require_once $project_root . '/system/boot/bootstrap.php';
 require_once $project_root . '/system/kernel/functions.php';
 
-$theme = isset($_COOKIE['atelier_theme']) ? $_COOKIE['atelier_theme'] : 'light-minimal';
-$lang = isset($_COOKIE['atelier_locale']) ? $_COOKIE['atelier_locale'] : (isset($_COOKIE['atelier_lang']) ? $_COOKIE['atelier_lang'] : 'fr');
+$rawTheme = isset($_COOKIE['atelier_theme']) ? trim((string)$_COOKIE['atelier_theme']) : 'light-minimal';
+$theme = (preg_match('/^[a-zA-Z0-9_-]{1,64}$/', $rawTheme) && is_file($project_root . '/themes/' . $rawTheme . '/theme.css'))
+    ? $rawTheme
+    : 'light-minimal';
+$rawLang = isset($_COOKIE['atelier_locale']) ? trim((string)$_COOKIE['atelier_locale']) : (isset($_COOKIE['atelier_lang']) ? trim((string)$_COOKIE['atelier_lang']) : 'fr');
+$lang = in_array($rawLang, ['fr', 'en', 'ja'], true) ? $rawLang : 'fr';
 
 $locales = ['fr' => [], 'en' => [], 'ja' => []];
 foreach (['fr', 'en', 'ja'] as $l) {
@@ -78,8 +82,8 @@ foreach (['fr', 'en', 'ja'] as $l) {
     <script>
         window.sys = window.sys || {};
         (function() {
-            var locales = <?php echo json_encode($locales, JSON_UNESCAPED_UNICODE); ?>;
-            var curLang = localStorage.getItem('atelier_locale') || '<?php echo $lang; ?>' || 'fr';
+            var locales = <?php echo json_encode($locales, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP); ?>;
+            var curLang = localStorage.getItem('atelier_locale') || <?php echo json_encode($lang, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?> || 'fr';
             if (!locales[curLang]) curLang = 'fr';
 
             // 1. Syscall API for Standalone Mode pointing to unified kernel API gateway

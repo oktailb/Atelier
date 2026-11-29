@@ -52,6 +52,20 @@ class AuthManager {
         return false;
     }
 
+    public static function isSuperAdminLoggedIn(): bool {
+        self::ensureSessionStarted();
+        $user = $_SESSION['atelier_user'] ?? null;
+        if (is_array($user) && ($user['role'] ?? '') === 'superadmin') {
+            return true;
+        }
+        // Legacy single-admin session without multi-user record retains full instance control
+        if ($user === null && ((!empty($_SESSION['atelier_admin_logged']) && $_SESSION['atelier_admin_logged'] === true)
+            || (!empty($_SESSION['is_admin']) && $_SESSION['is_admin'] === true))) {
+            return true;
+        }
+        return false;
+    }
+
     /**
      * Returns the sanitized currently logged-in multi-user account, or null if guest/legacy-only.
      */
@@ -80,6 +94,9 @@ class AuthManager {
         $isAdmin = in_array($sanitizedUser['role'] ?? '', ['superadmin', 'admin'], true);
         $_SESSION['atelier_admin_logged'] = $isAdmin;
         $_SESSION['is_admin'] = $isAdmin;
+        if (PHP_SAPI !== 'cli') {
+            \Atelier\Kernel\Security\CsrfManager::regenerateToken();
+        }
         if ($projectRoot !== null && $projectRoot !== '') {
             SessionRegistry::registerCurrentSession($projectRoot, isset($sanitizedUser['id']) ? (int)$sanitizedUser['id'] : null, (string)($sanitizedUser['username'] ?? 'user'));
         }
@@ -98,6 +115,7 @@ class AuthManager {
             $_SESSION['is_admin'],
             $_SESSION['atelier_user'],
             $_SESSION['atelier_2fa_pending'],
+            $_SESSION['atelier_totp_pending'],
             $_SESSION['atelier_session_token'],
             $_SESSION['atelier_session_touched_at'],
             $_SESSION['atelier_oidc_state'],
@@ -105,8 +123,11 @@ class AuthManager {
             $_SESSION['unlocked_dirs'],
             $_SESSION['atelier_unlocked_shares']
         );
-        if (PHP_SAPI !== 'cli' && session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
-            @session_regenerate_id(true);
+        if (PHP_SAPI !== 'cli') {
+            \Atelier\Kernel\Security\CsrfManager::regenerateToken();
+            if (session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
+                @session_regenerate_id(true);
+            }
         }
     }
 

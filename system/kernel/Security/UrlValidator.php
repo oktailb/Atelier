@@ -44,6 +44,14 @@ class UrlValidator {
                 }
                 return self::isSafePublicIp($mapped_v4);
             }
+            // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) embedding IPv4 in the last 32 bits (SEC-AUD-27)
+            if (substr($packed, 0, 12) === "\x00\x64\xff\x9b\x00\x00\x00\x00\x00\x00\x00\x00") {
+                $nat64_v4 = @inet_ntop(substr($packed, 12, 4));
+                if ($nat64_v4 === false) {
+                    return false;
+                }
+                return self::isSafePublicIp($nat64_v4);
+            }
             // Reject IPv6 loopback (::1), unspecified (::), ULA (fc00::/7), link-local (fe80::/10), multicast (ff00::/8)
             $first_byte = ord($packed[0]);
             $second_byte = ord($packed[1]);
@@ -71,6 +79,113 @@ class UrlValidator {
         }
 
         return true;
+    }
+
+    /**
+     * Detects cloud instance metadata / link-local / unspecified IPs across IPv4, IPv6,
+     * IPv4-mapped IPv6, and NAT64 — blocked EVEN when `allow_private_lan = true` (SEC-AUD-22).
+     */
+    public static function isCloudMetadataIp(string $ip): bool {
+        $ip = trim($ip, " \t\n\r\0\x0B[]");
+        if ($ip === '' || !filter_var($ip, FILTER_VALIDATE_IP)) {
+            return true;
+        }
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
+            $packed = @inet_pton($ip);
+            if ($packed === false || strlen($packed) !== 16) {
+                return true;
+            }
+            if ($packed === str_repeat("\x00", 16)) {
+                return true; // :: unspecified
+            }
+            // IPv4-mapped ::ffff:0:0/96 or NAT64 64:ff9b::/96
+            if (substr($packed, 0, 12) === "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff"
+                || substr($packed, 0, 12) === "\x00\x64\xff\x9b\x00\x00\x00\x00\x00\x00\x00\x00") {
+                $v4 = @inet_ntop(substr($packed, 12, 4));
+                return $v4 === false || self::isCloudMetadataIp($v4);
+            }
+            // Link-local fe80::/10
+            if (ord($packed[0]) === 0xfe && (ord($packed[1]) & 0xc0) === 0x80) {
+                return true;
+            }
+            // AWS EC2 IPv6 IMDS (fd00:ec2::254)
+            $awsImdsV6 = @inet_pton('fd00:ec2::254');
+            if ($awsImdsV6 !== false && $packed === $awsImdsV6) {
+                return true;
+            }
+            return false;
+        }
+        $long = ip2long($ip);
+        if ($long === false) {
+            return true;
+        }
+        $u = (int)sprintf('%u', $long);
+        // 0.0.0.0/8, 169.254.0.0/16 (AWS/GCP/Azure IMDS), 100.100.100.200 (Alibaba IMDS)
+        if (($u & 0xFF000000) === 0x00000000) return true;
+        if (($u & 0xFFFF0000) === 0xA9FE0000) return true;
+        if ($u === 0x646464C8) return true;
+        return false;
+    }
+
+    /**
+     * Validates a URL when admin explicitly allows private LAN services (e.g. Ollama, MinIO, NAS),
+     * while STILL blocking cloud metadata hosts/IPs (IPv4+IPv6+mapped+NAT64) and pinning DNS IPs.
+     */
+    public static function resolveAndValidateLanUrl(string $url): ?array {
+        if ($url === '' || preg_match('/[\x00-\x1f\x7f]/', $url) || !filter_var($url, FILTER_VALIDATE_URL)) {
+            return null;
+        }
+        $parts = parse_url($url);
+        if (!$parts || empty($parts['host'])) return null;
+        $scheme = strtolower($parts['scheme'] ?? '');
+        if (!in_array($scheme, ['http', 'https'], true)) return null;
+        if (isset($parts['user']) || isset($parts['pass'])) return null;
+
+        $port = isset($parts['port']) ? (int)$parts['port'] : ($scheme === 'https' ? 443 : 80);
+        if ($port < 1 || $port > 65535) return null;
+
+        $rawHost = trim((string)$parts['host'], '[]');
+        $hostLower = strtolower($rawHost);
+        if ($hostLower === '' || in_array($hostLower, ['169.254.169.254', 'metadata.google.internal', 'metadata', 'fd00:ec2::254', '100.100.100.200'], true)) {
+            return null;
+        }
+
+        if (filter_var($rawHost, FILTER_VALIDATE_IP)) {
+            if (self::isCloudMetadataIp($rawHost)) {
+                return null;
+            }
+            return ['url' => $url, 'scheme' => $scheme, 'host' => $rawHost, 'port' => $port, 'ips' => [$rawHost]];
+        }
+
+        if (preg_match('/^(0x[0-9a-f]+|\d+)$/i', $hostLower)) {
+            return null;
+        }
+
+        $resolved = [];
+        $records = @dns_get_record($rawHost, DNS_A + (defined('DNS_AAAA') ? DNS_AAAA : 0));
+        if (is_array($records)) {
+            foreach ($records as $r) {
+                if (!empty($r['ip'])) $resolved[] = $r['ip'];
+                if (!empty($r['ipv6'])) $resolved[] = $r['ipv6'];
+            }
+        }
+        if (empty($resolved)) {
+            $v4s = @gethostbynamel($rawHost);
+            if (is_array($v4s)) {
+                $resolved = $v4s;
+            } else {
+                $v4 = @gethostbyname($rawHost);
+                if ($v4 && $v4 !== $rawHost) $resolved[] = $v4;
+            }
+        }
+        $resolved = array_values(array_unique($resolved));
+        foreach ($resolved as $rip) {
+            if (self::isCloudMetadataIp($rip)) {
+                return null;
+            }
+        }
+
+        return ['url' => $url, 'scheme' => $scheme, 'host' => $rawHost, 'port' => $port, 'ips' => $resolved];
     }
 
     /**
