@@ -146,9 +146,8 @@ flowchart TB
 
 ## 4. Ordre de Priorité Recommandé
 
-1. **Phase I (Lot 1)** : Mises à jour système 1-clic (détection Git/Docker, changelog différentiel, snapshot pré-vol, `git pull --ff-only` / webhook Docker) *(effort `S–M` — gain immédiat sur l'exploitation du serveur de démo et des instances auto-hébergées)*.
-2. **Phase H (Lots 1 → 4)** : Productivité avancée — Hub IA multi-fenêtres, **Workflow Studio**, **Time Machine « Git-like »**, Palette `Ctrl+Shift+P`, modèles `.templates/` et *Soft-Lock* *(effort `M` — fort impact quotidien)*.
-3. **Phase D (fin)** : Galeries de Livraison Client (proofing, filigrane, sélection) + Marque Blanche *(effort `M` — différenciateur commercial immédiat)*.
-4. **Phase I (Lots 2 → 3)** : Gestionnaire de packages unifié (catalogues signés, canaux `stable`/`beta`/`main`), migrations versionnées et mode maintenance *(effort `M` — socle industriel pré-SaaS)*.
-5. **Phase F** : Démo live publique + Control Plane SaaS (« Atelier Cloud ») *(effort `L` — monétisation récurrente en silos isolés)*.
-6. **Phase B (extensions)** : Connecteurs cloud additionnels (OneDrive/Dropbox/Google Picker/Takeout) selon la demande terrain.
+1. **Phase H (Lots 1 → 4)** : Productivité avancée — Hub IA multi-fenêtres, **Workflow Studio**, **Time Machine « Git-like »**, Palette `Ctrl+Shift+P`, modèles `.templates/` et *Soft-Lock* *(effort `M` — fort impact quotidien ; Phase I Lot 1 déjà livré)*.
+2. **Phase D (fin)** : Galeries de Livraison Client (proofing, filigrane, sélection) + Marque Blanche *(effort `M` — différenciateur commercial immédiat)*.
+3. **Phase I (Lots 2 → 3)** : Gestionnaire de packages unifié (catalogues signés, canaux `stable`/`beta`/`main`), migrations versionnées et mode maintenance *(effort `M` — socle industriel pré-SaaS)*.
+4. **Phase F** : Démo live publique + Control Plane SaaS (« Atelier Cloud ») *(effort `L` — monétisation récurrente en silos isolés)*.
+5. **Phase B (extensions)** : Connecteurs cloud additionnels (OneDrive/Dropbox/Google Picker/Takeout) selon la demande terrain.
