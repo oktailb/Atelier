@@ -99,7 +99,7 @@ Ce document recense les évolutions produit restantes (**Phase 4**) pour **Ateli
     - **Fiches de personnages & Ambiance** : fiches modulaires (modèles JSON génériques ou systèmes classiques : caractéristiques, PV, inventaire, notes) + lecteur d'ambiance sonore synchronisé pointant sur les fichiers audio de la galerie.
   - **2. Échecs & Dames 2 Joueurs (`apps/games/chess-2p`, ♟️)** :
     - **Échecs complets** : validation stricte de tous les coups légaux (roque, prise en passant, promotion, détection échec / mat / pat / nulle par répétition), surbrillance des coups possibles, historique algébrique, import/export **FEN / PGN**.
-    - **Dames internationales (10×10) / classiques (8×8)** : prise obligatoire, rafles multiples, couronnement en dame.
+    - **Dames internationales (10×10) / classiques (8×8)** : ✅ *Livré en solo/local/IA Minimax + Compagnon-First dans `apps/games/checkers/`* (reste le mode 2 joueurs en ligne par salle partagée).
     - **Modes de jeu** : local (*pass-and-play* sur le même écran), solo contre **IA JS intégrée** (Minimax + élagage Alpha-Bêta à profondeur configurable), et **2 joueurs en ligne** par code de partie avec pendule (Blitz / Rapide / Classique).
   - **3. Konquest — Stratégie Spatiale 4X (`apps/games/konquest`, 🪐)** :
     - **Galaxie procédurale au tour par tour** : carte stellaire configurable (taille, nombre de planètes neutres, joueurs humains + bots IA de différents profils : agressif, défensif, expansionniste).
