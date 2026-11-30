@@ -1145,20 +1145,19 @@ class ExternalAppManager {
     }
 
     private static function fetchGithubReleaseJson(string $apiUrl): ?array {
-        if (!function_exists('curl_init')) return null;
-        $ch = curl_init($apiUrl);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 12);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
-        curl_setopt($ch, CURLOPT_HTTPHEADER, [
-            'User-Agent: Atelier-WebOS/1.0',
-            'Accept: application/vnd.github+json'
+        $res = UrlValidator::safeCurlFetch($apiUrl, [
+            'method'           => 'GET',
+            'headers'          => ['Accept: application/vnd.github+json'],
+            'connect_timeout'  => 5,
+            'timeout'          => 12,
+            'follow_redirects' => false,
+            'user_agent'       => 'Atelier-WebOS/1.0',
+            'max_bytes'        => 1024 * 1024
         ]);
-        $resp = curl_exec($ch);
-        $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
-        if ($code !== 200 || !is_string($resp)) return null;
-        $json = @json_decode($resp, true);
+        if (empty($res['success']) || (int)($res['status_code'] ?? 0) !== 200 || !is_string($res['body'] ?? null)) {
+            return null;
+        }
+        $json = @json_decode($res['body'], true);
         return is_array($json) ? $json : null;
     }
 

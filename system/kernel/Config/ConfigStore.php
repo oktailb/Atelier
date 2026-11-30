@@ -68,7 +68,7 @@ class ConfigStore {
      */
     public static function getFilePath(string $key, string $base_dir = ''): string {
         $clean_key = preg_replace('/[^a-zA-Z0-9_\.-]/', '', $key);
-        if (!str_ends_with($clean_key, '.json')) {
+        if (substr($clean_key, -5) !== '.json') {
             $clean_key .= '.json';
         }
         return self::getStorageDir($base_dir) . '/' . $clean_key;
@@ -79,7 +79,7 @@ class ConfigStore {
      */
     public static function getStaticConfigFilePath(string $key, string $base_dir = ''): string {
         $clean_key = preg_replace('/[^a-zA-Z0-9_\.-]/', '', $key);
-        if (!str_ends_with($clean_key, '.json')) {
+        if (substr($clean_key, -5) !== '.json') {
             $clean_key .= '.json';
         }
         return self::resolveRoot($base_dir) . '/config/' . $clean_key;
@@ -90,7 +90,7 @@ class ConfigStore {
      */
     public static function getStaticExampleFilePath(string $key, string $base_dir = ''): string {
         $clean_key = preg_replace('/[^a-zA-Z0-9_\.-]/', '', $key);
-        if (str_ends_with($clean_key, '.json')) {
+        if (substr($clean_key, -5) === '.json') {
             $clean_key = substr($clean_key, 0, -5);
         }
         return self::resolveRoot($base_dir) . '/config/' . $clean_key . '.example.json';
@@ -101,7 +101,7 @@ class ConfigStore {
      */
     public static function getStorageExampleFilePath(string $key, string $base_dir = ''): string {
         $clean_key = preg_replace('/[^a-zA-Z0-9_\.-]/', '', $key);
-        if (str_ends_with($clean_key, '.json')) {
+        if (substr($clean_key, -5) === '.json') {
             $clean_key = substr($clean_key, 0, -5);
         }
         return self::resolveRoot($base_dir) . '/storage/' . $clean_key . '.example.json';

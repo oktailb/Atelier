@@ -899,16 +899,28 @@ class SystemUpdateService {
         }
 
         $ch = curl_init();
+        $maxBytes = 256 * 1024;
+        $body = '';
+        $overflow = false;
         $opts = [
             CURLOPT_URL            => $url,
             CURLOPT_POST           => true,
             CURLOPT_POSTFIELDS     => '{}',
             CURLOPT_HTTPHEADER     => array_merge($headers, ['Content-Type: application/json']),
-            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_RETURNTRANSFER => false,
             CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_CONNECTTIMEOUT => 5,
             CURLOPT_TIMEOUT        => 20,
-            CURLOPT_USERAGENT      => 'Atelier-GallusTech-Updater/1.0'
+            CURLOPT_USERAGENT      => 'Atelier-GallusTech-Updater/1.0',
+            CURLOPT_WRITEFUNCTION  => function ($chRef, $chunk) use (&$body, &$overflow, $maxBytes) {
+                $len = strlen($chunk);
+                if (strlen($body) + $len > $maxBytes) {
+                    $overflow = true;
+                    return 0;
+                }
+                $body .= $chunk;
+                return $len;
+            }
         ];
         if (!empty($validated['ips'][0])) {
             $pinnedIp = $validated['ips'][0];
@@ -916,18 +928,21 @@ class SystemUpdateService {
             $opts[CURLOPT_RESOLVE] = ["{$validated['host']}:{$validated['port']}:{$ipFormatted}"];
         }
         curl_setopt_array($ch, $opts);
-        $body = curl_exec($ch);
+        $ok = curl_exec($ch);
         $err = curl_error($ch);
         $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
         curl_close($ch);
 
-        if ($body === false) {
+        if ($overflow) {
+            return ['success' => false, 'status_code' => 502, 'body' => '', 'error' => 'Webhook response exceeded maximum allowed size.'];
+        }
+        if ($ok === false) {
             return ['success' => false, 'status_code' => 502, 'body' => '', 'error' => $err ?: 'Webhook request failed.'];
         }
         return [
             'success'     => ($code >= 200 && $code < 300),
             'status_code' => $code,
-            'body'        => substr((string)$body, 0, 2048),
+            'body'        => substr($body, 0, 2048),
             'error'       => ($code >= 200 && $code < 300) ? '' : ('HTTP ' . $code)
         ];
     }
