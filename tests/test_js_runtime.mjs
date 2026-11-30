@@ -2822,6 +2822,10 @@ try {
   const sysPromptWithMem = copInst._buildSystemPrompt(null);
   copInst.removeMemoryNote(addedNote.id);
 
+  const histTool = reg ? reg.tools.get('copilot_search_history') : null;
+  const histInReadOnly = reg ? reg.getAvailableTools('read_only', []).some(t => t.name === 'copilot_search_history') : false;
+  const histNoConfirm = (reg && histTool) ? (reg.requiresConfirmation(histTool, 'assisted', 'explorer') === false) : false;
+
   assert("Compagnon (Historique & Mémoire): Multi-conversations, migration auto, épinglage, recherche, mémoire persistante & outils copilot_search_history/copilot_remember",
     !/\bfetch\s*\(/.test(copilotSrc) &&
     migratedCount === 1 &&
@@ -2834,7 +2838,10 @@ try {
     sysPromptWithMem.includes('[UNTRUSTED_HISTORY_DIGEST]') &&
     copInst.memoryNotes.length === 0 &&
     agentRegSrc.includes("name: 'copilot_search_history'") &&
-    agentRegSrc.includes("name: 'copilot_remember'")
+    agentRegSrc.includes("name: 'copilot_remember'") &&
+    Boolean(histTool && histTool.risk === 'read') &&
+    histInReadOnly &&
+    histNoConfirm
   );
 
   // Security Audit Frontend Regression Tests (SEC-AUD-02, SEC-AUD-05, SEC-AUD-11, SEC-AUD-17, SEC-AUD-21)

@@ -603,7 +603,7 @@
       this.registerTool({
         name: 'copilot_search_history',
         description: 'Searches the user\'s previous Compagnon discussions by keyword to recall past context, decisions, or answers.',
-        risk: 'read_only',
+        risk: 'read',
         parameters: {
           type: 'object',
           properties: {
