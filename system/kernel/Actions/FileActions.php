@@ -391,6 +391,11 @@ class FileActions {
                         SecurityManager::sanitizeSvgContent($dest_path);
                     }
                     \Atelier\Kernel\FS\FileIndexManager::upsertFile($project_root, $base_dir, $dest_path, $media_types);
+                    $uploaded_rel = PathValidator::getRelativePath($dest_path, $base_dir);
+                    \Atelier\Kernel\Automation\AutomationEngine::onFileUploaded($project_root, $base_dir, $uploaded_rel, [
+                        'original_name' => $raw_name,
+                        'saved_name'    => $target_file_name
+                    ]);
                     $uploaded_results[] = [
                         'original_name' => $raw_name,
                         'saved_name'    => $target_file_name,

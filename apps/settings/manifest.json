@@ -25,6 +25,7 @@
   "scripts": [
     "users-panel.js",
     "ai-panel.js",
+    "automations-panel.js",
     "explorer-panel.js",
     "updates-panel.js"
   ],

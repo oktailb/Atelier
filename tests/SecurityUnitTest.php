@@ -115,6 +115,7 @@ class SecurityUnitTestSuite {
         $this->testPhase1MultiUserAndSharesSecurity();
         $this->testSecurityAuditFixes();
         $this->testPhaseILot1SystemUpdates();
+        $this->testPhaseHLot2Automations();
 
         $_SESSION = $saved_session;
 
@@ -3563,6 +3564,273 @@ HTACCESS;
 
         $_SESSION = $saved_sess;
         $_GET = $saved_get;
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+    }
+
+    /**
+     * 16. PHASE H LOT 2 — AUTOMATIONS (« WORKFLOW STUDIO » / IFTTT)
+     */
+    private function testPhaseHLot2Automations(): void {
+        echo "\n[16] Phase H Lot 2: Automatisations (« Workflow Studio » / IFTTT)\n";
+
+        $saved_sess = $_SESSION ?? [];
+        $_SESSION = [];
+
+        $auto_root = $this->temp_test_dir . '/phase_h_lot2_root';
+        $auto_media = $auto_root . '/storage/media';
+        @mkdir($auto_media . '/users/alice/inbox', 0755, true);
+        @mkdir($auto_media . '/users/alice/archive', 0755, true);
+        @mkdir($auto_media . '/users/bob', 0755, true);
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+
+        // 1. CSRF & Anonymous guard
+        $mut = \Atelier\Kernel\Actions\ActionRouter::MUTATING_ACTIONS;
+        $csrfOk = in_array('automation_save_rule', $mut, true)
+            && in_array('automation_toggle_rule', $mut, true)
+            && in_array('automation_delete_rule', $mut, true)
+            && in_array('automation_test_rule', $mut, true);
+        $anonRes = \Atelier\Kernel\Actions\AutomationActions::handle('automation_list_rules', [], [
+            'project_root' => $auto_root,
+            'base_dir'     => $auto_media
+        ]);
+        $this->assert("Phase H Lot 2: Actions mutantes protégées par CSRF & accès anonyme refusé (403)",
+            $csrfOk && ($anonRes['status'] ?? 0) === 403
+        );
+
+        // Create Alice & Bob accounts
+        $aliceCr = \Atelier\Kernel\Auth\UserManager::createUser($auto_root, $auto_media, [
+            'username' => 'alice', 'display_name' => 'Alice', 'password' => 'AliceAutoPass123!', 'role' => 'user', 'email' => 'alice@studio.fr'
+        ]);
+        $bobCr = \Atelier\Kernel\Auth\UserManager::createUser($auto_root, $auto_media, [
+            'username' => 'bob', 'display_name' => 'Bob', 'password' => 'BobAutoPass123!', 'role' => 'user', 'email' => 'bob@studio.fr'
+        ]);
+        $alice = $aliceCr['user'];
+        $bob = $bobCr['user'];
+
+        // 2. Cron expression validation & matching + schedule deduplication
+        $tsMon900 = gmmktime(9, 0, 0, 11, 30, 2026); // Monday 2026-11-30 09:00 UTC
+        $tsSun900 = gmmktime(9, 0, 0, 11, 29, 2026); // Sunday 2026-11-29 09:00 UTC
+        $cronOk = \Atelier\Kernel\Automation\AutomationEngine::isValidCronExpression('0 9 * * 1-5')
+            && \Atelier\Kernel\Automation\AutomationEngine::isValidCronExpression('@daily')
+            && !\Atelier\Kernel\Automation\AutomationEngine::isValidCronExpression('99 * * * *')
+            && !\Atelier\Kernel\Automation\AutomationEngine::isValidCronExpression('invalid cron')
+            && \Atelier\Kernel\Automation\AutomationEngine::matchesCronExpression('0 9 * * 1-5', $tsMon900)
+            && !\Atelier\Kernel\Automation\AutomationEngine::matchesCronExpression('0 9 * * 1-5', $tsSun900)
+            && \Atelier\Kernel\Automation\AutomationEngine::matchesCronExpression('*/15 * * * *', $tsMon900);
+
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($alice, $auto_root);
+        $schedRule = \Atelier\Kernel\Actions\AutomationActions::handle('automation_save_rule', [], [
+            'project_root' => $auto_root,
+            'base_dir'     => $auto_media,
+            'raw_body'     => [
+                'name'           => 'Morning Digest',
+                'trigger_type'   => 'schedule',
+                'trigger_config' => ['cron' => '0 9 * * 1-5', 'dir' => 'users/alice/inbox'],
+                'action_type'    => 'send_email',
+                'action_config'  => ['to' => 'alice@studio.fr', 'subject' => 'Digest {rule_name}', 'body' => 'Ready {dir}']
+            ]
+        ]);
+        $enq1 = \Atelier\Kernel\Automation\AutomationEngine::enqueueDueScheduledRules($auto_root, $tsMon900);
+        $enq2 = \Atelier\Kernel\Automation\AutomationEngine::enqueueDueScheduledRules($auto_root, $tsMon900 + 20); // Same minute -> deduped
+        $this->assert("Phase H Lot 2: Évaluateur Cron 5 champs, validation & déduplication schedule par minute",
+            $cronOk && ($schedRule['status'] ?? 0) === 200 && $enq1 === 1 && $enq2 === 0
+        );
+
+        // 3. Inter-user isolation (Bob cannot see/edit/delete Alice's rule)
+        $aliceRuleId = (int)($schedRule['data']['rule']['id'] ?? 0);
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($bob, $auto_root);
+        $bobList = \Atelier\Kernel\Actions\AutomationActions::handle('automation_list_rules', [], [
+            'project_root' => $auto_root, 'base_dir' => $auto_media
+        ]);
+        $bobDel = \Atelier\Kernel\Actions\AutomationActions::handle('automation_delete_rule', [], [
+            'project_root' => $auto_root, 'base_dir' => $auto_media, 'raw_body' => ['rule_id' => $aliceRuleId]
+        ]);
+        $bobTog = \Atelier\Kernel\Actions\AutomationActions::handle('automation_toggle_rule', [], [
+            'project_root' => $auto_root, 'base_dir' => $auto_media, 'raw_body' => ['rule_id' => $aliceRuleId, 'enabled' => false]
+        ]);
+        $this->assert("Phase H Lot 2: Isolation stricte inter-utilisateurs (Bob ne peut ni lister, ni modifier/supprimer la règle d'Alice)",
+            count($bobList['data']['rules'] ?? []) === 0 &&
+            ($bobDel['status'] ?? 0) === 403 &&
+            ($bobTog['status'] ?? 0) === 403
+        );
+
+        // 4. Async execution via JobQueueManager: on_upload -> auto_tag + vfs_move_rename + security block .php
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($alice, $auto_root);
+        // Disable schedule rule so worker queue is clean
+        \Atelier\Kernel\Automation\AutomationEngine::toggleRule($auto_root, $aliceRuleId, false, (int)$alice['id'], false);
+        while (\Atelier\Kernel\Jobs\JobQueueManager::runNextJob($auto_root, $auto_media) !== null) {}
+
+        $tagRule = \Atelier\Kernel\Automation\AutomationEngine::saveRule($auto_root, [
+            'name'           => 'Auto Tag Invoices',
+            'trigger_type'   => 'on_upload',
+            'trigger_config' => ['dir' => 'users/alice/inbox', 'glob' => '*.txt'],
+            'action_type'    => 'auto_tag',
+            'action_config'  => ['tags' => ['facture', 'inbox'], 'append' => true]
+        ], (int)$alice['id'], false);
+
+        $moveRule = \Atelier\Kernel\Automation\AutomationEngine::saveRule($auto_root, [
+            'name'           => 'Archive Invoices',
+            'trigger_type'   => 'on_tag_added',
+            'trigger_config' => ['dir' => 'users/alice/inbox', 'tag' => 'archive-me'],
+            'action_type'    => 'vfs_move_rename',
+            'action_config'  => ['target_dir' => 'users/alice/archive', 'rename_template' => 'ok_{stem}.{ext}']
+        ], (int)$alice['id'], false);
+
+        $sampleRel = 'users/alice/inbox/facture01.txt';
+        file_put_contents($auto_media . '/' . $sampleRel, "Facture ACME 2026 - Montant: 450 EUR\n");
+
+        $runIds = \Atelier\Kernel\Automation\AutomationEngine::dispatchEvent($auto_root, $auto_media, 'on_upload', ['path' => $sampleRel], 0);
+        $jobTag = \Atelier\Kernel\Jobs\JobQueueManager::runNextJob($auto_root, $auto_media);
+        $tagsAfter = \Atelier\Kernel\Auth\ShareManager::getItemTags($auto_root, $sampleRel);
+
+        $runIdsMove = \Atelier\Kernel\Automation\AutomationEngine::dispatchEvent($auto_root, $auto_media, 'on_tag_added', ['path' => $sampleRel, 'tags' => ['archive-me']], 0);
+        $jobMove = \Atelier\Kernel\Jobs\JobQueueManager::runNextJob($auto_root, $auto_media);
+        $movedExists = is_file($auto_media . '/users/alice/archive/ok_facture01.txt');
+
+        // Dangerous .php rename attempt must fail
+        $evilRename = \Atelier\Kernel\Automation\AutomationEngine::saveRule($auto_root, [
+            'name'           => 'Evil PHP Rename',
+            'trigger_type'   => 'on_upload',
+            'trigger_config' => ['dir' => 'users/alice/archive', 'glob' => '*'],
+            'action_type'    => 'vfs_move_rename',
+            'action_config'  => ['target_dir' => 'users/alice/archive', 'rename_template' => '{stem}.php']
+        ], (int)$alice['id'], false);
+        $evilTest = \Atelier\Kernel\Automation\AutomationEngine::triggerManualTest(
+            $auto_root, $auto_media, (int)$evilRename['rule']['id'], 'users/alice/archive/ok_facture01.txt', (int)$alice['id'], false, true
+        );
+        $this->assert("Phase H Lot 2: Exécution asynchrone worker (on_upload -> auto_tag, on_tag_added -> vfs_move_rename) & blocage renommage .php",
+            !empty($tagRule['success']) && !empty($moveRule['success']) &&
+            count($runIds) === 1 && ($jobTag['status'] ?? '') === 'completed' &&
+            in_array('facture', $tagsAfter, true) && in_array('inbox', $tagsAfter, true) &&
+            count($runIdsMove) === 1 && ($jobMove['status'] ?? '') === 'completed' &&
+            $movedExists && !is_file($auto_media . '/' . $sampleRel) &&
+            empty($evilTest['success']) && !is_file($auto_media . '/users/alice/archive/ok_facture01.php')
+        );
+
+        // 5. Anti-loop guard (depth >= 1) + Strict Owner ACL guard (Alice cannot target users/bob)
+        $loopBlocked = \Atelier\Kernel\Automation\AutomationEngine::dispatchEvent($auto_root, $auto_media, 'on_upload', ['path' => 'users/alice/inbox/a.txt'], 1);
+        file_put_contents($auto_media . '/users/bob/secret.txt', 'Bob private data');
+        $crossUserAcl = \Atelier\Kernel\Automation\AutomationEngine::canOwnerAccessPath($auto_root, $auto_media, (int)$alice['id'], 'users/bob/secret.txt', false);
+        $crossUserTest = \Atelier\Kernel\Automation\AutomationEngine::triggerManualTest(
+            $auto_root, $auto_media, (int)$tagRule['rule']['id'], 'users/bob/secret.txt', (int)$alice['id'], false, true
+        );
+        $this->assert("Phase H Lot 2: Garde-fous anti-boucle (depth <= 1) & cloisonnement ACL propriétaire (Alice bloquée sur users/bob)",
+            empty($loopBlocked) &&
+            $crossUserAcl === false &&
+            ($crossUserTest['status'] ?? 0) === 403
+        );
+
+        // 6. Webhook anti-SSRF (blocks loopback & cloud metadata) + HMAC-SHA256 signed delivery + dropbox email
+        $ssrfLoopback = \Atelier\Kernel\Automation\AutomationEngine::saveRule($auto_root, [
+            'name'           => 'SSRF Localhost',
+            'trigger_type'   => 'on_upload',
+            'trigger_config' => ['dir' => 'users/alice'],
+            'action_type'    => 'webhook',
+            'action_config'  => ['url' => 'http://127.0.0.1:8080/hook']
+        ], (int)$alice['id'], false);
+        $ssrfMeta = \Atelier\Kernel\Automation\AutomationEngine::saveRule($auto_root, [
+            'name'           => 'SSRF Metadata',
+            'trigger_type'   => 'on_upload',
+            'trigger_config' => ['dir' => 'users/alice'],
+            'action_type'    => 'webhook',
+            'action_config'  => ['url' => 'http://169.254.169.254/latest/meta-data/']
+        ], (int)$alice['id'], false);
+
+        // Direct store test for signed webhook execution via injectable http_fetcher
+        $store = \Atelier\Kernel\Data\AtelierStore::forRoot($auto_root);
+        $whEnc = \Atelier\Kernel\Storage\CredentialVault::encryptJson($auto_root, ['secret' => 'WhSuperSecret']);
+        $whRuleId = (int)$store->insert('automation_rules', [
+            'owner_user_id'       => (int)$alice['id'],
+            'name'                => 'Signed Hook',
+            'enabled'             => 1,
+            'trigger_type'        => 'on_dropbox_upload',
+            'trigger_config_json' => json_encode(['dir' => 'users/alice', 'share_token' => 'tok123']),
+            'action_type'         => 'webhook',
+            'action_config_json'  => json_encode(['url' => 'https://hooks.example.org/atelier', 'secret_enc' => $whEnc]),
+            'ai_daily_quota'      => 20,
+            'last_run_at'         => null,
+            'last_status'         => null,
+            'run_count'           => 0,
+            'created_at'          => time(),
+            'updated_at'          => time()
+        ]);
+        $capturedSig = '';
+        $whExec = \Atelier\Kernel\Automation\AutomationEngine::triggerManualTest(
+            $auto_root, $auto_media, $whRuleId, 'users/alice/archive/ok_facture01.txt', (int)$alice['id'], false, true, [
+                'http_fetcher' => function (string $url, array $opts) use (&$capturedSig) {
+                    foreach (($opts['headers'] ?? []) as $h) {
+                        if (stripos($h, 'X-Atelier-Signature:') === 0) $capturedSig = trim($h);
+                    }
+                    return ['success' => true, 'status_code' => 202, 'body' => '{"ok":true}'];
+                }
+            ]
+        );
+        $this->assert("Phase H Lot 2: Webhook anti-SSRF (bloque 127.0.0.1 & 169.254.169.254 en 400) & signature HMAC-SHA256 chiffrée",
+            ($ssrfLoopback['status'] ?? 0) === 400 &&
+            ($ssrfMeta['status'] ?? 0) === 400 &&
+            !empty($whExec['success']) &&
+            strpos($capturedSig, 'X-Atelier-Signature: sha256=') === 0
+        );
+
+        // 7. AI Summarize to Markdown (owner's AES-256-GCM LLM key + [UNTRUSTED_FILE_CONTENT] + daily quota cap)
+        \Atelier\Kernel\AI\AiSettings::saveUserConfig($auto_root, [
+            'active_profile_id' => 'p_alice',
+            'active_model'      => 'gpt-4o-mini',
+            'profiles'          => [[
+                'id'            => 'p_alice',
+                'label'         => 'Alice OpenAI',
+                'type'          => 'openai_compat',
+                'base_url'      => 'https://api.openai.com/v1',
+                'default_model' => 'gpt-4o-mini',
+                'api_key'       => 'sk-alice-secret-key-999'
+            ]]
+        ], 'u_' . (int)$alice['id']);
+
+        $aiRule = \Atelier\Kernel\Automation\AutomationEngine::saveRule($auto_root, [
+            'name'           => 'AI Invoice Summary',
+            'trigger_type'   => 'on_upload',
+            'trigger_config' => ['dir' => 'users/alice/archive', 'glob' => '*.txt'],
+            'action_type'    => 'ai_summarize_md',
+            'action_config'  => ['mode' => 'summarize', 'output_dir' => 'users/alice/archive', 'suffix' => '.summary.md'],
+            'ai_daily_quota' => 1
+        ], (int)$alice['id'], false);
+
+        $capturedLlmBody = '';
+        $mockTransport = function (string $method, string $url, array $headers, ?string $body) use (&$capturedLlmBody) {
+            $capturedLlmBody = (string)$body;
+            return [
+                'success' => true,
+                'status'  => 200,
+                'body'    => json_encode([
+                    'choices' => [['message' => ['role' => 'assistant', 'content' => '- Fournisseur: ACME\n- Montant: 450 EUR']]]
+                ])
+            ];
+        };
+
+        $aiRun1 = \Atelier\Kernel\Automation\AutomationEngine::triggerManualTest(
+            $auto_root, $auto_media, (int)$aiRule['rule']['id'], 'users/alice/archive/ok_facture01.txt', (int)$alice['id'], false, true,
+            ['llm_transport' => $mockTransport]
+        );
+        $summaryPath = $auto_media . '/users/alice/archive/ok_facture01.summary.md';
+        $summaryContent = is_file($summaryPath) ? (string)file_get_contents($summaryPath) : '';
+
+        // Second run same day MUST be skipped by ai_daily_quota = 1!
+        $aiRun2 = \Atelier\Kernel\Automation\AutomationEngine::triggerManualTest(
+            $auto_root, $auto_media, (int)$aiRule['rule']['id'], 'users/alice/archive/ok_facture01.txt', (int)$alice['id'], false, true,
+            ['llm_transport' => $mockTransport]
+        );
+        $runsLog = \Atelier\Kernel\Automation\AutomationEngine::listRuns($auto_root, (int)$alice['id'], false, (int)$aiRule['rule']['id'], 10);
+
+        $this->assert("Phase H Lot 2: Action IA Markdown (clé AES-256-GCM propriétaire, [UNTRUSTED_FILE_CONTENT], sortie .md & plafond ai_daily_quota)",
+            !empty($aiRun1['success']) &&
+            is_file($summaryPath) &&
+            strpos($summaryContent, 'ACME') !== false &&
+            strpos($capturedLlmBody, '[UNTRUSTED_FILE_CONTENT]') !== false &&
+            ($aiRun2['result']['status'] ?? '') === 'skipped' &&
+            count($runsLog) >= 2
+        );
+
+        $_SESSION = $saved_sess;
         \Atelier\Kernel\Data\AtelierStore::resetCache();
     }
 }

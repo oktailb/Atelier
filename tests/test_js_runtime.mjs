@@ -3232,6 +3232,53 @@ try {
     !/\bfetch\s*\(/.test(h1BridgeCode) &&
     !/\bfetch\s*\(/.test(h1CopCode)
   );
+
+  // =========================================================================
+  // Phase H — Lot 2 : Automatisations (« Workflow Studio ») UI & i18n
+  // =========================================================================
+  const autoPanelPath = path.join(appsDir, 'settings', 'automations-panel.js');
+  const autoPanelSrc = fs.existsSync(autoPanelPath) ? fs.readFileSync(autoPanelPath, 'utf8') : '';
+  const settingsManH2 = JSON.parse(fs.readFileSync(path.join(appsDir, 'settings', 'manifest.json'), 'utf8'));
+  const settingsJsH2 = fs.readFileSync(path.join(appsDir, 'settings', 'settings.js'), 'utf8');
+  const setFrH2 = JSON.parse(fs.readFileSync(path.join(appsDir, 'settings', 'locales', 'fr.json'), 'utf8'));
+  const setEnH2 = JSON.parse(fs.readFileSync(path.join(appsDir, 'settings', 'locales', 'en.json'), 'utf8'));
+  const setJaH2 = JSON.parse(fs.readFileSync(path.join(appsDir, 'settings', 'locales', 'ja.json'), 'utf8'));
+
+  const autoWin = {
+    ATELIER_CURRENT_USER: { id: 1, username: 'alice' },
+    I18nEngine: { t: (k) => setFrH2[k] || k },
+    sys: {
+      api: {
+        get: async (act) => act === 'automation_list_rules'
+          ? { success: true, is_admin: false, rules: [{ id: 1, name: 'Test Rule', enabled: true, trigger_type: 'on_upload', action_type: 'auto_tag', trigger_config: {}, action_config: { tags: ['ok'] }, run_count: 2, last_status: 'completed' }] }
+          : { success: true, runs: [{ id: 10, rule_id: 1, status: 'completed', target_path: 'users/alice/a.md', summary: 'Tags applied', duration_ms: 14, created_at: 1700000000 }] },
+        post: async () => ({ success: true })
+      }
+    }
+  };
+  new Function('window', autoPanelSrc)(autoWin);
+  const autoContainer = {
+    innerHTML: '',
+    querySelector: () => null,
+    querySelectorAll: () => []
+  };
+  autoWin.AtelierAutomationsPanel.render(autoContainer, { toast: { success: () => {}, error: () => {} } });
+  await new Promise(r => setTimeout(r, 20));
+
+  assert("Phase H (Lot 2): Workflow Studio UI (automations-panel.js, manifest/settings.js, zéro fetch(), zéro fallback i18n & parité FR/EN/JA)",
+    fs.existsSync(autoPanelPath) &&
+    Array.isArray(settingsManH2.scripts) && settingsManH2.scripts.includes('automations-panel.js') &&
+    settingsJsH2.includes("id: 'automations'") &&
+    settingsJsH2.includes('AtelierAutomationsPanel') &&
+    typeof (autoWin.AtelierAutomationsPanel && autoWin.AtelierAutomationsPanel.render) === 'function' &&
+    autoContainer.innerHTML.includes('Test Rule') &&
+    autoContainer.innerHTML.includes('Workflow Studio') &&
+    !/\bfetch\s*\(/.test(autoPanelSrc) &&
+    !/\bt\s*\([^)]*\)\s*\|\|\s*['"`]/.test(autoPanelSrc) &&
+    JSON.stringify(Object.keys(setFrH2).sort()) === JSON.stringify(Object.keys(setEnH2).sort()) &&
+    JSON.stringify(Object.keys(setFrH2).sort()) === JSON.stringify(Object.keys(setJaH2).sort()) &&
+    Boolean(setFrH2['settings.tab_automations'] && setEnH2['settings.tab_automations'] && setJaH2['settings.tab_automations'])
+  );
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }

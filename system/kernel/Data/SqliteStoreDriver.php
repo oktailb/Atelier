@@ -38,7 +38,9 @@ class SqliteStoreDriver implements AtelierStoreInterface {
         'external_mounts',
         'file_index',
         'app_passwords',
-        'background_jobs'
+        'background_jobs',
+        'automation_rules',
+        'automation_runs'
     ];
 
     public function __construct(string $dbPath) {
@@ -441,6 +443,55 @@ class SqliteStoreDriver implements AtelierStoreInterface {
                 ");
                 $ins = $this->pdo->prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)");
                 $ins->execute([6, 'atelier_phase_c_webdav_app_passwords_and_jobs', time()]);
+                $this->pdo->commit();
+            } catch (\Throwable $e) {
+                $this->pdo->rollBack();
+                throw $e;
+            }
+        }
+
+        if (empty($applied[7])) {
+            $this->pdo->beginTransaction();
+            try {
+                $this->pdo->exec("
+                    CREATE TABLE IF NOT EXISTS automation_rules (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        owner_user_id INTEGER DEFAULT NULL,
+                        name TEXT NOT NULL,
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        trigger_type TEXT NOT NULL,
+                        trigger_config_json TEXT NOT NULL DEFAULT '{}',
+                        action_type TEXT NOT NULL,
+                        action_config_json TEXT NOT NULL DEFAULT '{}',
+                        ai_daily_quota INTEGER NOT NULL DEFAULT 20,
+                        last_run_at INTEGER DEFAULT NULL,
+                        last_status TEXT DEFAULT NULL,
+                        run_count INTEGER NOT NULL DEFAULT 0,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_automation_rules_trigger ON automation_rules(trigger_type, enabled);
+                    CREATE INDEX IF NOT EXISTS idx_automation_rules_owner ON automation_rules(owner_user_id);
+
+                    CREATE TABLE IF NOT EXISTS automation_runs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        rule_id INTEGER NOT NULL,
+                        owner_user_id INTEGER DEFAULT NULL,
+                        trigger_type TEXT NOT NULL,
+                        target_path TEXT NOT NULL DEFAULT '',
+                        depth INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL DEFAULT 'queued',
+                        summary TEXT NOT NULL DEFAULT '',
+                        error_message TEXT NOT NULL DEFAULT '',
+                        duration_ms INTEGER NOT NULL DEFAULT 0,
+                        created_at INTEGER NOT NULL,
+                        completed_at INTEGER DEFAULT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_automation_runs_rule ON automation_runs(rule_id, created_at);
+                    CREATE INDEX IF NOT EXISTS idx_automation_runs_owner ON automation_runs(owner_user_id, created_at);
+                ");
+                $ins = $this->pdo->prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)");
+                $ins->execute([7, 'atelier_phase_h_automation_workflows', time()]);
                 $this->pdo->commit();
             } catch (\Throwable $e) {
                 $this->pdo->rollBack();

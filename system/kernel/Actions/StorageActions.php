@@ -261,6 +261,11 @@ class StorageActions {
         if ($action === 'upload_chunk_complete') {
             $uploadId = (string)($in['upload_id'] ?? '');
             $res = ChunkedUploadManager::completeUpload($project_root, $base_dir, $media_types, $uploadId, $thumbnail_dir);
+            if (!empty($res['success']) && !empty($res['file']['path'])) {
+                \Atelier\Kernel\Automation\AutomationEngine::onFileUploaded($project_root, $base_dir, (string)$res['file']['path'], [
+                    'chunked' => true
+                ]);
+            }
             return ['status' => $res['status'], 'data' => $res];
         }
 

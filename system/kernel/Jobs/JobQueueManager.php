@@ -29,7 +29,8 @@ class JobQueueManager {
         'build_zip_archive',
         'video_preview',
         'clamav_scan',
-        'instance_backup'
+        'instance_backup',
+        'run_automation'
     ];
 
     public const ADMIN_ONLY_TYPES = [
@@ -391,6 +392,18 @@ class JobQueueManager {
                     'infected' => ($scanCode === 1),
                     'output'   => implode("\n", array_slice($scanLines, 0, 20))
                 ];
+
+            case 'run_automation':
+                $runId = (int)($payload['run_id'] ?? 0);
+                if ($runId <= 0) {
+                    throw new \RuntimeException('Missing automation run_id.');
+                }
+                $eventData = is_array($payload['event_data'] ?? null) ? $payload['event_data'] : [];
+                $autoRes = \Atelier\Kernel\Automation\AutomationEngine::executeRun($projectRoot, $mediaDir, $runId, $eventData);
+                if (empty($autoRes['success']) && ($autoRes['status'] ?? '') !== 'skipped') {
+                    throw new \RuntimeException((string)($autoRes['error'] ?? 'Automation execution failed.'));
+                }
+                return $autoRes;
 
             default:
                 throw new \RuntimeException('Unknown job type: ' . $type);

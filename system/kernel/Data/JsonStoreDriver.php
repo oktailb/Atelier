@@ -30,7 +30,9 @@ class JsonStoreDriver implements AtelierStoreInterface {
         'external_mounts',
         'file_index',
         'app_passwords',
-        'background_jobs'
+        'background_jobs',
+        'automation_rules',
+        'automation_runs'
     ];
 
     private const UNIQUE_COLUMNS = [

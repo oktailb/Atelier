@@ -23,6 +23,7 @@ $maxJobs = isset($opts['max-jobs']) ? max(1, (int)$opts['max-jobs']) : ($isDaemo
 $defaultRoot = rtrim(str_replace('\\', '/', dirname(__DIR__)), '/');
 require_once $defaultRoot . '/system/boot/bootstrap.php';
 
+use Atelier\Kernel\Automation\AutomationEngine;
 use Atelier\Kernel\Jobs\JobQueueManager;
 
 $projectRoot = !empty($opts['root']) ? rtrim(str_replace('\\', '/', (string)$opts['root']), '/') : $defaultRoot;
@@ -37,7 +38,21 @@ if (function_exists('pcntl_async_signals') && function_exists('pcntl_signal')) {
 }
 
 $processed = 0;
+$lastScheduleTick = 0;
 while ($running) {
+    $nowTs = time();
+    if ($nowTs - $lastScheduleTick >= 30) {
+        $lastScheduleTick = $nowTs;
+        try {
+            $schedEnqueued = AutomationEngine::enqueueDueScheduledRules($projectRoot, $nowTs);
+            if ($schedEnqueued > 0) {
+                echo sprintf("[%s] schedule => enqueued %d automation rule(s)\n", gmdate('Y-m-d H:i:s'), $schedEnqueued);
+            }
+        } catch (\Throwable $e) {
+            // Never crash worker loop on schedule check failure
+        }
+    }
+
     $job = JobQueueManager::runNextJob($projectRoot, $mediaDir, $mtypes);
     if ($job !== null) {
         $processed++;

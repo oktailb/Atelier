@@ -363,8 +363,18 @@ class UserActions {
             if (is_string($tags)) {
                 $tags = json_decode($tags, true) ?: array_map('trim', explode(',', $tags));
             }
+            $prevTags = ShareManager::getItemTags($project_root, $rel);
             $savedTags = ShareManager::setItemTags($project_root, $rel, is_array($tags) ? $tags : []);
             \Atelier\Kernel\FS\FileIndexManager::updateTagsText($project_root, $rel, $savedTags);
+            $addedTags = array_values(array_diff($savedTags, $prevTags));
+            if (!empty($addedTags)) {
+                try {
+                    \Atelier\Kernel\Automation\AutomationEngine::dispatchEvent($project_root, $base_dir, 'on_tag_added', [
+                        'path' => $rel,
+                        'tags' => $addedTags
+                    ], 0);
+                } catch (\Throwable $e) {}
+            }
             if (isset($in['classification']) || isset($in['is_encrypted']) || isset($in['crypto_algo'])) {
                 ShareManager::setItemMetadata($project_root, $rel, $in);
             }

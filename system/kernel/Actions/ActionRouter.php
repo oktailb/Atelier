@@ -112,6 +112,11 @@ class ActionRouter {
         'dismiss_system_update',
         'apply_system_update',
         'rollback_system_update',
+        // Phase H (Lot 2): Automations (« Workflow Studio »)
+        'automation_save_rule',
+        'automation_toggle_rule',
+        'automation_delete_rule',
+        'automation_test_rule',
         // Legacy plugin mutating actions (also auto-discovered dynamically from apps/*/manifest.json)
         'tribune_clear_history',
         'tribune_boards_save',
@@ -216,6 +221,13 @@ class ActionRouter {
         'ai_save_admin_policy'    => AiAgentActions::class,
         'ai_test_profile'         => AiAgentActions::class,
         'ai_chat'                 => AiAgentActions::class,
+        // Phase H (Lot 2): Automations (« Workflow Studio »)
+        'automation_list_rules'   => AutomationActions::class,
+        'automation_list_runs'    => AutomationActions::class,
+        'automation_save_rule'    => AutomationActions::class,
+        'automation_toggle_rule'  => AutomationActions::class,
+        'automation_delete_rule'  => AutomationActions::class,
+        'automation_test_rule'    => AutomationActions::class,
         'get_mounted_volumes'     => UserActions::class,
         'list_users'              => UserActions::class,
         'create_user'             => UserActions::class,

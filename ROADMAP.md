@@ -76,11 +76,11 @@ flowchart TB
 - [x] **Lot 1 — Hub IA Multi-Fenêtres & Contexte Attaché** *(effort `S` — livré & testé)* :
   - `os_list_windows` et `AgentToolRegistry.collectContext()` enrichis avec le `getAgentContext()`, le protocole et les outils disponibles de **toutes** les fenêtres ouvertes ; ciblage explicite par `window_id` dans `WebAppAgentBridge` (`craft_*`) et les outils natifs `app_*` (y compris multi-instances).
   - **Contexte attaché dans Compagnon** : glisser-déposer de fichiers/dossiers depuis l'Explorateur vers la barre ou la popup Compagnon, autocomplétion clavier/souris `@fichier` / `@fenêtre` (avec recherche VFS asynchrone), puces cliquables des fenêtres ouvertes, sélecteur VFS `📎` et préchargement sécurisé `[UNTRUSTED_ATTACHED_FILE]` des fichiers texte.
-- [ ] **Lot 2 — Automatisations (« Workflow Studio » / IFTTT intégré)** *(effort `M`)* :
-  - Tables SQLite `automation_rules` et `automation_runs` dans `AtelierStore`, exécutées de manière asynchrone par `bin/worker.php`.
-  - **Déclencheurs** : `on_upload` (dossier + glob/extension), `on_dropbox_upload` (boîte de dépôt `/s/<token>`), `on_tag_added`, `schedule` (cron simple dans le worker).
-  - **Actions natives** : auto-tagging (`ShareManager::setItemTags`), déplacement/renommage VFS, résumé / extraction / classification IA vers Markdown (`LlmGateway` via clé utilisateur AES-256-GCM), notification email (`MailService`) et webhook sortant (filtré par `UrlValidator` anti-SSRF).
-  - **Garde-fous stricts** : prévention des boucles infinies (`depth <= 1`), exécution dans les strictes ACL du propriétaire de la règle, journal d'exécution et plafond de quota/coût sur les actions IA.
+- [x] **Lot 2 — Automatisations (« Workflow Studio » / IFTTT intégré)** *(effort `M` — livré & testé)* :
+  - Tables SQLite `automation_rules` et `automation_runs` (migration v7 `AtelierStore`), moteur `AutomationEngine.php`, API `AutomationActions.php` (CSRF) et exécution asynchrone par `JobQueueManager` + `bin/worker.php`.
+  - **Déclencheurs** : `on_upload` (dossier + glob/extension), `on_dropbox_upload` (boîte de dépôt `/s/<token>`), `on_tag_added`, `schedule` (évaluateur cron 5 champs dans le worker).
+  - **Actions natives** : auto-tagging (`ShareManager::setItemTags`), déplacement/renommage VFS sécurisé, résumé / extraction / classification IA vers Markdown (`LlmGateway` via clé utilisateur AES-256-GCM), notification email (`Mailer`) et webhook sortant (anti-SSRF `UrlValidator` + signature HMAC-SHA256).
+  - **Garde-fous stricts & UI** : prévention des boucles infinies (`depth <= 1`), exécution dans les strictes ACL et quotas du propriétaire, journal d'exécution `automation_runs`, plafond quotidien IA (`ai_daily_quota`), et onglet dédié **⚡ Automatisations** (`apps/settings/automations-panel.js`, FR/EN/JA).
 - [ ] **Lot 3 — Time Machine & Historique « Git-like » Visuel** *(effort `M`)* :
   - Faire évoluer `TrashAndVersioningManager` vers un stockage **dédupliqué par empreinte `SHA-256`** (*content-addressed store* en pur PHP, sans dépendre du binaire `git`), permettant de monter la rétention (20–50 révisions) à coût disque minimal.
   - **Jalons nommés (« Snapshots / Tags »)** au niveau fichier **ou dossier entier** (manifeste JSON pointant vers les hashes SHA-256 des fichiers à l'instant T, avec note de révision).
