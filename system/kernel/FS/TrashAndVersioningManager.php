@@ -15,8 +15,27 @@ use Atelier\Kernel\Security\PathValidator;
 class TrashAndVersioningManager {
 
     public const TRASH_RETENTION_DAYS = 30;
-    public const MAX_VERSIONS_PER_FILE = 5;
+    public const MAX_VERSIONS_PER_FILE = 30;
     public const MAX_VERSION_FILE_BYTES = 52428800; // 50 MB cap per versioned snapshot
+    public const MAX_SNAPSHOT_FILES = 1500;
+    public const MAX_SNAPSHOTS_PER_TARGET = 50;
+    public const MAX_DIFF_TEXT_BYTES = 262144; // 256 KB max for text diff
+    public const MAX_DIFF_IMAGE_BYTES = 4194304; // 4 MB max for inline before/after image diff
+
+    private const TEXT_DIFF_EXTS = [
+        'txt', 'md', 'markdown', 'json', 'csv', 'tsv', 'xml', 'html', 'htm', 'css',
+        'js', 'mjs', 'ts', 'jsx', 'tsx', 'php', 'py', 'rb', 'go', 'rs', 'java', 'c',
+        'cpp', 'h', 'sh', 'bash', 'sql', 'yaml', 'yml', 'ini', 'conf', 'log', 'tex', 'latex'
+    ];
+
+    private const IMAGE_DIFF_MIMES = [
+        'jpg'  => 'image/jpeg',
+        'jpeg' => 'image/jpeg',
+        'png'  => 'image/png',
+        'webp' => 'image/webp',
+        'gif'  => 'image/gif',
+        'bmp'  => 'image/bmp'
+    ];
 
     private static function ensureProtectedDir(string $dir): string {
         $norm = rtrim(str_replace('\\', '/', $dir), '/');
@@ -36,6 +55,14 @@ class TrashAndVersioningManager {
 
     public static function getVersionsRoot(string $projectRoot): string {
         return self::ensureProtectedDir(ConfigStore::getStorageDir($projectRoot) . '/versions');
+    }
+
+    public static function getCasObjectsRoot(string $projectRoot): string {
+        return self::ensureProtectedDir(ConfigStore::getStorageDir($projectRoot) . '/cas/objects');
+    }
+
+    public static function getSnapshotsRoot(string $projectRoot): string {
+        return self::ensureProtectedDir(ConfigStore::getStorageDir($projectRoot) . '/snapshots');
     }
 
     public static function getCurrentTrashScope(): string {
@@ -330,8 +357,89 @@ class TrashAndVersioningManager {
     }
 
     // -------------------------------------------------------------------------
-    // LIGHTWEIGHT FILE VERSIONING (Automatic Snapshot on Overwrite)
+    // CONTENT-ADDRESSED STORE (SHA-256 CAS) & TIME MACHINE VERSIONING (Phase H Lot 3)
     // -------------------------------------------------------------------------
+
+    public static function isValidSha256(string $sha): bool {
+        return (bool)preg_match('/^[0-9a-f]{64}$/i', $sha);
+    }
+
+    /**
+     * Stores a file into the deduplicated SHA-256 Content-Addressed Store (`storage/cas/objects/xx/<sha256>`).
+     * Lock-free & idempotent: if an identical blob already exists, zero disk write occurs.
+     */
+    public static function storeCasBlob(string $projectRoot, string $absFilePath): ?array {
+        if (!is_file($absFilePath) || !is_readable($absFilePath) || is_link($absFilePath)) {
+            return null;
+        }
+        $size = (int)@filesize($absFilePath);
+        if ($size > self::MAX_VERSION_FILE_BYTES) {
+            return null;
+        }
+        $sha = strtolower((string)@hash_file('sha256', $absFilePath));
+        if (!self::isValidSha256($sha)) {
+            return null;
+        }
+
+        $objectsRoot = self::getCasObjectsRoot($projectRoot);
+        $shardDir = $objectsRoot . '/' . substr($sha, 0, 2);
+        if (!is_dir($shardDir)) {
+            @mkdir($shardDir, 0755, true);
+        }
+        $blobPath = $shardDir . '/' . $sha;
+        $deduplicated = false;
+        if (is_file($blobPath) && (int)@filesize($blobPath) === $size) {
+            $deduplicated = true;
+        } else {
+            $tmp = $blobPath . '.tmp.' . bin2hex(random_bytes(4));
+            if (!@copy($absFilePath, $tmp)) {
+                @unlink($tmp);
+                return null;
+            }
+            @chmod($tmp, 0640);
+            if (!@rename($tmp, $blobPath)) {
+                // Race with concurrent identical write: if target exists with matching size, treat as deduplicated
+                @unlink($tmp);
+                if (!is_file($blobPath) || (int)@filesize($blobPath) !== $size) {
+                    return null;
+                }
+                $deduplicated = true;
+            }
+        }
+
+        return [
+            'sha256'       => $sha,
+            'size_bytes'   => $size,
+            'blob_path'    => $blobPath,
+            'deduplicated' => $deduplicated
+        ];
+    }
+
+    public static function getCasBlobPath(string $projectRoot, string $sha256): ?string {
+        $sha = strtolower(trim($sha256));
+        if (!self::isValidSha256($sha)) {
+            return null;
+        }
+        $path = self::getCasObjectsRoot($projectRoot) . '/' . substr($sha, 0, 2) . '/' . $sha;
+        return is_file($path) ? $path : null;
+    }
+
+    private static function resolveVersionPayloadPath(string $projectRoot, string $bucketDir, array $entry): ?string {
+        $sha = (string)($entry['sha256'] ?? '');
+        if ($sha !== '') {
+            $casPath = self::getCasBlobPath($projectRoot, $sha);
+            if ($casPath !== null) {
+                return $casPath;
+            }
+        }
+        if (!empty($entry['bak_file'])) {
+            $legacy = $bucketDir . '/' . basename((string)$entry['bak_file']);
+            if (is_file($legacy)) {
+                return $legacy;
+            }
+        }
+        return null;
+    }
 
     private static function getVersionBucketDir(string $projectRoot, string $relPath): string {
         $norm = trim(str_replace('\\', '/', $relPath), '/');
@@ -340,7 +448,8 @@ class TrashAndVersioningManager {
     }
 
     /**
-     * Snapshots an existing file before overwriting it, retaining the last MAX_VERSIONS_PER_FILE revisions.
+     * Snapshots an existing file before overwriting it into the deduplicated SHA-256 CAS,
+     * retaining up to MAX_VERSIONS_PER_FILE (30) revisions at minimal disk cost.
      */
     public static function snapshotBeforeOverwrite(
         string $projectRoot,
@@ -348,7 +457,7 @@ class TrashAndVersioningManager {
         string $relPath,
         ?string $actor = null
     ): ?array {
-        if (!is_file($absFilePath) || !is_readable($absFilePath)) {
+        if (!is_file($absFilePath) || !is_readable($absFilePath) || is_link($absFilePath)) {
             return null;
         }
         $size = (int)@filesize($absFilePath);
@@ -361,7 +470,12 @@ class TrashAndVersioningManager {
         $history = is_file($indexPath) ? (@json_decode((string)@file_get_contents($indexPath), true) ?: []) : [];
         if (!is_array($history)) $history = [];
 
-        $sha256 = (string)@hash_file('sha256', $absFilePath);
+        $stored = self::storeCasBlob($projectRoot, $absFilePath);
+        if ($stored === null) {
+            return null;
+        }
+        $sha256 = $stored['sha256'];
+
         // Avoid duplicating identical consecutive snapshot
         if (!empty($history) && ($history[0]['sha256'] ?? '') === $sha256) {
             return $history[0];
@@ -369,21 +483,17 @@ class TrashAndVersioningManager {
 
         $now = time();
         $vid = 'v_' . $now . '_' . bin2hex(random_bytes(3));
-        $bakName = $vid . '.bak';
-        if (!@copy($absFilePath, $bucketDir . '/' . $bakName)) {
-            return null;
-        }
-
         $user = AuthManager::getCurrentUser();
         $actorName = $actor ?: ($user ? (string)$user['username'] : (AuthManager::isAdminLoggedIn() ? 'admin' : 'guest'));
         $entry = [
-            'version_id' => $vid,
-            'file_path'  => trim(str_replace('\\', '/', $relPath), '/'),
-            'bak_file'   => $bakName,
-            'size_bytes' => $size,
-            'sha256'     => $sha256,
-            'actor'      => $actorName,
-            'created_at' => $now
+            'version_id'   => $vid,
+            'file_path'    => trim(str_replace('\\', '/', $relPath), '/'),
+            'storage'      => 'cas',
+            'size_bytes'   => $size,
+            'sha256'       => $sha256,
+            'deduplicated' => !empty($stored['deduplicated']),
+            'actor'        => $actorName,
+            'created_at'   => $now
         ];
 
         array_unshift($history, $entry);
@@ -408,6 +518,7 @@ class TrashAndVersioningManager {
         if (!is_array($history)) return [];
         return array_values(array_map(function ($v) {
             unset($v['bak_file']);
+            if (empty($v['storage'])) $v['storage'] = 'legacy';
             return $v;
         }, $history));
     }
@@ -431,11 +542,11 @@ class TrashAndVersioningManager {
                 break;
             }
         }
-        if (!$match || empty($match['bak_file'])) {
+        if (!$match) {
             return ['success' => false, 'status' => 404, 'error' => 'Requested version not found.'];
         }
-        $bakPath = $bucketDir . '/' . basename((string)$match['bak_file']);
-        if (!is_file($bakPath)) {
+        $payloadPath = self::resolveVersionPayloadPath($projectRoot, $bucketDir, $match);
+        if (!$payloadPath || !is_file($payloadPath)) {
             return ['success' => false, 'status' => 404, 'error' => 'Version backup missing on disk.'];
         }
 
@@ -445,7 +556,7 @@ class TrashAndVersioningManager {
             if ($owner && (int)($owner['quota_bytes'] ?? 0) > 0) {
                 $qinfo = \Atelier\Kernel\Auth\UserManager::getUserQuotaInfo($projectRoot, $mediaDir, $owner);
                 $curSize = is_file($absTarget) ? (int)@filesize($absTarget) : 0;
-                $bakSize = (int)@filesize($bakPath);
+                $bakSize = (int)@filesize($payloadPath);
                 $delta = max(0, $bakSize - $curSize);
                 if (($qinfo['used_bytes'] + $delta) > $qinfo['quota_bytes']) {
                     return ['success' => false, 'status' => 413, 'error' => 'Disk quota exceeded: unable to restore file version.'];
@@ -455,11 +566,581 @@ class TrashAndVersioningManager {
 
         // Non-destructive: snapshot current state before restoring older revision
         self::snapshotBeforeOverwrite($projectRoot, $absTarget, $norm);
-        if (!@copy($bakPath, $absTarget)) {
+        if (!@copy($payloadPath, $absTarget)) {
             return ['success' => false, 'status' => 500, 'error' => 'Failed to restore file version.'];
         }
 
         AuditLogger::log($projectRoot, 'version_restore', $norm, 'ok', ['version_id' => $versionId]);
         return ['success' => true, 'status' => 200, 'version_id' => $versionId];
+    }
+
+    // -------------------------------------------------------------------------
+    // NAMED SNAPSHOTS / TAGS (FILE OR ENTIRE DIRECTORY MANIFESTS)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Creates a named Time Machine snapshot (tag + note) for a single file OR an entire directory tree.
+     * Stores a JSON manifest pointing to deduplicated SHA-256 CAS blobs.
+     */
+    public static function createSnapshot(
+        string $projectRoot,
+        string $mediaDir,
+        string $relPath,
+        string $label,
+        string $note = '',
+        ?string $actor = null
+    ): array {
+        $norm = trim(str_replace('\\', '/', $relPath), '/');
+        if (strpos($norm, '..') !== false || strpos($norm, "\0") !== false) {
+            return ['success' => false, 'status' => 400, 'error' => 'Invalid target path.'];
+        }
+        $cleanLabel = mb_substr(trim(preg_replace('/[\x00-\x1f\x7f]+/', ' ', $label)), 0, 80);
+        if ($cleanLabel === '') {
+            $cleanLabel = 'Snapshot ' . gmdate('Y-m-d H:i');
+        }
+        $cleanNote = mb_substr(trim(preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]+/', '', $note)), 0, 400);
+
+        $absTarget = $norm === ''
+            ? realpath($mediaDir)
+            : (PathValidator::sanitizePath($norm, $mediaDir, true) ?: PathValidator::sanitizeFile($norm, $mediaDir));
+        if (!$absTarget || (!is_file($absTarget) && !is_dir($absTarget)) || is_link($absTarget)) {
+            return ['success' => false, 'status' => 404, 'error' => 'Target file or folder not found.'];
+        }
+
+        $isAdmin = AuthManager::isAdminLoggedIn();
+        $isDir = is_dir($absTarget);
+        $filesMap = [];
+        $totalBytes = 0;
+        $dedupCount = 0;
+        $skippedLarge = 0;
+
+        if (!$isDir) {
+            $stored = self::storeCasBlob($projectRoot, $absTarget);
+            if (!$stored) {
+                return ['success' => false, 'status' => 400, 'error' => 'File could not be snapshotted (unreadable or > 50 MB).'];
+            }
+            $filesMap[basename($absTarget)] = [
+                'sha256'     => $stored['sha256'],
+                'size_bytes' => $stored['size_bytes']
+            ];
+            $totalBytes = $stored['size_bytes'];
+            if (!empty($stored['deduplicated'])) $dedupCount++;
+        } else {
+            $baseReal = rtrim(str_replace('\\', '/', (string)realpath($absTarget)), '/');
+            $dirIter = new \RecursiveDirectoryIterator($baseReal, \FilesystemIterator::SKIP_DOTS);
+            $filter = new \RecursiveCallbackFilterIterator($dirIter, function (\SplFileInfo $cur) use ($isAdmin, $norm): bool {
+                if ($cur->isLink()) return false;
+                $bn = $cur->getFilename();
+                if ($bn === '' || $bn[0] === '.') return false;
+                if ($cur->isDir() && !$isAdmin) {
+                    $p = $cur->getPathname();
+                    if (file_exists($p . '/.private') || file_exists($p . '/.password')) return false;
+                    if ($norm === '' && strcasecmp($bn, 'users') === 0) return false;
+                }
+                return true;
+            });
+            $iter = new \RecursiveIteratorIterator($filter, \RecursiveIteratorIterator::LEAVES_ONLY);
+            foreach ($iter as $fi) {
+                if (!$fi->isFile() || $fi->isLink()) continue;
+                if (count($filesMap) >= self::MAX_SNAPSHOT_FILES) {
+                    break;
+                }
+                $abs = str_replace('\\', '/', $fi->getPathname());
+                $subRel = ltrim(substr($abs, strlen($baseReal)), '/');
+                if ($subRel === '' || strpos($subRel, '..') !== false) continue;
+                $sz = (int)$fi->getSize();
+                if ($sz > self::MAX_VERSION_FILE_BYTES) {
+                    $skippedLarge++;
+                    continue;
+                }
+                $stored = self::storeCasBlob($projectRoot, $abs);
+                if (!$stored) continue;
+                $filesMap[$subRel] = [
+                    'sha256'     => $stored['sha256'],
+                    'size_bytes' => $stored['size_bytes']
+                ];
+                $totalBytes += $stored['size_bytes'];
+                if (!empty($stored['deduplicated'])) $dedupCount++;
+            }
+        }
+
+        $now = time();
+        $snapId = 'snap_' . gmdate('Ymd_His', $now) . '_' . bin2hex(random_bytes(4));
+        $user = AuthManager::getCurrentUser();
+        $actorName = $actor ?: ($user ? (string)$user['username'] : ($isAdmin ? 'admin' : 'guest'));
+        $manifest = [
+            'snapshot_id'        => $snapId,
+            'label'              => $cleanLabel,
+            'note'               => $cleanNote,
+            'target_type'        => $isDir ? 'dir' : 'file',
+            'target_path'        => $norm,
+            'actor'              => $actorName,
+            'created_at'         => $now,
+            'file_count'         => count($filesMap),
+            'total_bytes'        => $totalBytes,
+            'deduplicated_files' => $dedupCount,
+            'skipped_large'      => $skippedLarge,
+            'files'              => $filesMap
+        ];
+
+        $snapsRoot = self::getSnapshotsRoot($projectRoot);
+        $snapFile = $snapsRoot . '/' . $snapId . '.json';
+        $json = json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if ($json === false || @file_put_contents($snapFile, $json . "\n", LOCK_EX) === false) {
+            return ['success' => false, 'status' => 500, 'error' => 'Failed to persist snapshot manifest.'];
+        }
+        @chmod($snapFile, 0640);
+
+        // Enforce per-target retention ceiling
+        $existingForTarget = self::listSnapshots($projectRoot, $norm, true);
+        if (count($existingForTarget) > self::MAX_SNAPSHOTS_PER_TARGET) {
+            $toPrune = array_slice($existingForTarget, self::MAX_SNAPSHOTS_PER_TARGET);
+            foreach ($toPrune as $oldSnap) {
+                $oldId = preg_replace('/[^a-zA-Z0-9_-]/', '', (string)($oldSnap['snapshot_id'] ?? ''));
+                if ($oldId !== '') @unlink($snapsRoot . '/' . $oldId . '.json');
+            }
+        }
+
+        AuditLogger::log($projectRoot, 'snapshot_create', $norm === '' ? '/' : $norm, 'ok', [
+            'snapshot_id' => $snapId,
+            'label'       => $cleanLabel,
+            'file_count'  => count($filesMap)
+        ]);
+
+        return ['success' => true, 'status' => 200, 'snapshot' => self::summarizeSnapshot($manifest)];
+    }
+
+    public static function getSnapshot(string $projectRoot, string $snapshotId): ?array {
+        $cleanId = preg_replace('/[^a-zA-Z0-9_-]/', '', trim($snapshotId));
+        if ($cleanId === '') return null;
+        $path = self::getSnapshotsRoot($projectRoot) . '/' . $cleanId . '.json';
+        if (!is_file($path)) return null;
+        $decoded = @json_decode((string)@file_get_contents($path), true);
+        return is_array($decoded) ? $decoded : null;
+    }
+
+    /**
+     * Lists named snapshots for a specific file/folder (or all snapshots when `$relPath === null`).
+     */
+    public static function listSnapshots(string $projectRoot, ?string $relPath = null, bool $exactOnly = true): array {
+        $snapsRoot = self::getSnapshotsRoot($projectRoot);
+        $normFilter = $relPath !== null ? trim(str_replace('\\', '/', $relPath), '/') : null;
+        $out = [];
+        foreach (@scandir($snapsRoot) ?: [] as $f) {
+            if ($f === '.' || $f === '..' || substr($f, -5) !== '.json') continue;
+            $dec = @json_decode((string)@file_get_contents($snapsRoot . '/' . $f), true);
+            if (!is_array($dec) || empty($dec['snapshot_id'])) continue;
+            $tp = trim(str_replace('\\', '/', (string)($dec['target_path'] ?? '')), '/');
+            if ($normFilter !== null) {
+                if ($exactOnly) {
+                    if (strtolower($tp) !== strtolower($normFilter)) continue;
+                } else {
+                    if (strtolower($tp) !== strtolower($normFilter) && stripos($normFilter, $tp . '/') !== 0) continue;
+                }
+            }
+            $out[] = self::summarizeSnapshot($dec);
+        }
+        usort($out, function ($a, $b) {
+            $tCmp = ((int)($b['created_at'] ?? 0)) <=> ((int)($a['created_at'] ?? 0));
+            return $tCmp !== 0 ? $tCmp : strcmp((string)($b['snapshot_id'] ?? ''), (string)($a['snapshot_id'] ?? ''));
+        });
+        return $out;
+    }
+
+    private static function summarizeSnapshot(array $manifest): array {
+        $files = is_array($manifest['files'] ?? null) ? $manifest['files'] : [];
+        return [
+            'snapshot_id'        => (string)($manifest['snapshot_id'] ?? ''),
+            'label'              => (string)($manifest['label'] ?? ''),
+            'note'               => (string)($manifest['note'] ?? ''),
+            'target_type'        => (string)($manifest['target_type'] ?? 'file'),
+            'target_path'        => (string)($manifest['target_path'] ?? ''),
+            'actor'              => (string)($manifest['actor'] ?? ''),
+            'created_at'         => (int)($manifest['created_at'] ?? 0),
+            'file_count'         => (int)($manifest['file_count'] ?? count($files)),
+            'total_bytes'        => (int)($manifest['total_bytes'] ?? 0),
+            'deduplicated_files' => (int)($manifest['deduplicated_files'] ?? 0),
+            'sample_files'       => array_slice(array_keys($files), 0, 20)
+        ];
+    }
+
+    /**
+     * Restores a named file or directory snapshot from CAS blobs (non-destructive: snapshots overwritten files first).
+     */
+    public static function restoreSnapshot(string $projectRoot, string $mediaDir, string $snapshotId): array {
+        $manifest = self::getSnapshot($projectRoot, $snapshotId);
+        if (!$manifest) {
+            return ['success' => false, 'status' => 404, 'error' => 'Snapshot not found.'];
+        }
+        $targetPath = trim(str_replace('\\', '/', (string)($manifest['target_path'] ?? '')), '/');
+        $targetType = (string)($manifest['target_type'] ?? 'file');
+        $files = is_array($manifest['files'] ?? null) ? $manifest['files'] : [];
+        if (empty($files)) {
+            return ['success' => false, 'status' => 400, 'error' => 'Snapshot contains no files to restore.'];
+        }
+
+        // Enforce personal disk quota delta before restoring inside `users/<username>`
+        if (preg_match('#^users/([^/]+)(?:/|$)#i', $targetPath, $um)) {
+            $owner = \Atelier\Kernel\Auth\UserManager::findByUsername($projectRoot, $um[1]);
+            if ($owner && (int)($owner['quota_bytes'] ?? 0) > 0) {
+                $qinfo = \Atelier\Kernel\Auth\UserManager::getUserQuotaInfo($projectRoot, $mediaDir, $owner);
+                $neededBytes = (int)($manifest['total_bytes'] ?? 0);
+                if (($qinfo['used_bytes'] + $neededBytes) > $qinfo['quota_bytes']) {
+                    return ['success' => false, 'status' => 413, 'error' => 'Disk quota exceeded: unable to restore snapshot.'];
+                }
+            }
+        }
+
+        $realMedia = rtrim(str_replace('\\', '/', (string)realpath($mediaDir)), '/');
+        if ($realMedia === '') {
+            return ['success' => false, 'status' => 500, 'error' => 'Media directory unavailable.'];
+        }
+
+        $restoredCount = 0;
+        $missingBlobs = 0;
+
+        foreach ($files as $subRel => $meta) {
+            $cleanSub = trim(str_replace('\\', '/', (string)$subRel), '/');
+            if ($cleanSub === '' || strpos($cleanSub, '..') !== false || strpos($cleanSub, "\0") !== false) {
+                continue;
+            }
+            $bn = basename($cleanSub);
+            $ext = strtolower((string)pathinfo($bn, PATHINFO_EXTENSION));
+            if ($bn === '' || $bn[0] === '.' || \Atelier\Kernel\Media\FormatRegistry::hasForbiddenDoubleExtension($bn) || ($ext !== '' && \Atelier\Kernel\Media\FormatRegistry::isForbiddenExtension($ext))) {
+                continue;
+            }
+
+            $sha = (string)($meta['sha256'] ?? '');
+            $blobPath = self::getCasBlobPath($projectRoot, $sha);
+            if ($blobPath === null) {
+                $missingBlobs++;
+                continue;
+            }
+
+            $destRel = ($targetType === 'file')
+                ? $targetPath
+                : ($targetPath !== '' ? ($targetPath . '/' . $cleanSub) : $cleanSub);
+            if ($destRel === '' || strpos($destRel, '..') !== false) continue;
+
+            $destAbs = $realMedia . '/' . $destRel;
+            $parentDir = dirname($destAbs);
+            if (!is_dir($parentDir)) {
+                @mkdir($parentDir, 0755, true);
+            }
+            $realParent = rtrim(str_replace('\\', '/', (string)realpath($parentDir)), '/');
+            if ($realParent === '' || ($realParent !== $realMedia && strpos($realParent, $realMedia . '/') !== 0)) {
+                continue;
+            }
+
+            if (is_file($destAbs)) {
+                self::snapshotBeforeOverwrite($projectRoot, $destAbs, $destRel);
+            }
+            if (@copy($blobPath, $destAbs)) {
+                @chmod($destAbs, 0644);
+                FileIndexManager::upsertFile($projectRoot, $mediaDir, $destAbs);
+                $restoredCount++;
+            }
+        }
+
+        if ($restoredCount === 0 && $missingBlobs > 0) {
+            return ['success' => false, 'status' => 404, 'error' => 'Snapshot CAS blobs missing on disk.'];
+        }
+
+        AuditLogger::log($projectRoot, 'snapshot_restore', $targetPath === '' ? '/' : $targetPath, 'ok', [
+            'snapshot_id'    => $snapshotId,
+            'restored_files' => $restoredCount
+        ]);
+
+        return [
+            'success'        => true,
+            'status'         => 200,
+            'snapshot_id'    => $snapshotId,
+            'target_path'    => $targetPath,
+            'restored_files' => $restoredCount,
+            'missing_blobs'  => $missingBlobs
+        ];
+    }
+
+    public static function deleteSnapshot(string $projectRoot, string $snapshotId): array {
+        $cleanId = preg_replace('/[^a-zA-Z0-9_-]/', '', trim($snapshotId));
+        if ($cleanId === '') {
+            return ['success' => false, 'status' => 400, 'error' => 'Invalid snapshot ID.'];
+        }
+        $path = self::getSnapshotsRoot($projectRoot) . '/' . $cleanId . '.json';
+        if (!is_file($path)) {
+            return ['success' => false, 'status' => 404, 'error' => 'Snapshot not found.'];
+        }
+        @unlink($path);
+        AuditLogger::log($projectRoot, 'snapshot_delete', $cleanId, 'ok');
+        return ['success' => true, 'status' => 200, 'deleted_id' => $cleanId];
+    }
+
+    // -------------------------------------------------------------------------
+    // VISUAL DIFF READER (TEXT LINE DIFF & BEFORE/AFTER IMAGE COMPARATOR)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Returns old & current payloads for visual diffing in Explorer (text/code or raster image).
+     */
+    public static function readVersionForDiff(
+        string $projectRoot,
+        string $mediaDir,
+        string $relPath,
+        string $versionId = '',
+        string $snapshotId = ''
+    ): array {
+        $norm = trim(str_replace('\\', '/', $relPath), '/');
+        $absTarget = PathValidator::sanitizeFile($norm, $mediaDir);
+        if (!$absTarget || !is_file($absTarget)) {
+            return ['success' => false, 'status' => 404, 'error' => 'Current file not found.'];
+        }
+
+        $oldPath = null;
+        $oldMeta = [];
+        if ($versionId !== '') {
+            $bucketDir = self::getVersionsRoot($projectRoot) . '/' . sha1(strtolower($norm));
+            $indexPath = $bucketDir . '/index.json';
+            $history = is_file($indexPath) ? (@json_decode((string)@file_get_contents($indexPath), true) ?: []) : [];
+            foreach ($history as $v) {
+                if (($v['version_id'] ?? '') === $versionId) {
+                    $oldPath = self::resolveVersionPayloadPath($projectRoot, $bucketDir, $v);
+                    $oldMeta = [
+                        'version_id' => $versionId,
+                        'created_at' => (int)($v['created_at'] ?? 0),
+                        'actor'      => (string)($v['actor'] ?? ''),
+                        'sha256'     => (string)($v['sha256'] ?? ''),
+                        'size_bytes' => (int)($v['size_bytes'] ?? 0)
+                    ];
+                    break;
+                }
+            }
+        } elseif ($snapshotId !== '') {
+            $snap = self::getSnapshot($projectRoot, $snapshotId);
+            if ($snap && is_array($snap['files'] ?? null)) {
+                $tp = trim(str_replace('\\', '/', (string)($snap['target_path'] ?? '')), '/');
+                $lookupKey = (($snap['target_type'] ?? 'file') === 'file')
+                    ? basename($norm)
+                    : ($tp !== '' && stripos($norm, $tp . '/') === 0 ? substr($norm, strlen($tp) + 1) : $norm);
+                $fMeta = $snap['files'][$lookupKey] ?? null;
+                if (is_array($fMeta) && !empty($fMeta['sha256'])) {
+                    $oldPath = self::getCasBlobPath($projectRoot, (string)$fMeta['sha256']);
+                    $oldMeta = [
+                        'snapshot_id' => $snapshotId,
+                        'label'       => (string)($snap['label'] ?? ''),
+                        'created_at'  => (int)($snap['created_at'] ?? 0),
+                        'actor'       => (string)($snap['actor'] ?? ''),
+                        'sha256'      => (string)$fMeta['sha256'],
+                        'size_bytes'  => (int)($fMeta['size_bytes'] ?? 0)
+                    ];
+                }
+            }
+        }
+
+        if (!$oldPath || !is_file($oldPath)) {
+            return ['success' => false, 'status' => 404, 'error' => 'Requested historical revision not found.'];
+        }
+
+        $ext = strtolower((string)pathinfo($absTarget, PATHINFO_EXTENSION));
+        $curSize = (int)@filesize($absTarget);
+        $oldSize = (int)@filesize($oldPath);
+        $curSha = strtolower((string)@hash_file('sha256', $absTarget));
+
+        if (in_array($ext, self::TEXT_DIFF_EXTS, true)) {
+            $fpOld = @fopen($oldPath, 'rb');
+            $oldText = $fpOld ? (string)@fread($fpOld, self::MAX_DIFF_TEXT_BYTES) : '';
+            if ($fpOld) fclose($fpOld);
+
+            $fpNew = @fopen($absTarget, 'rb');
+            $newText = $fpNew ? (string)@fread($fpNew, self::MAX_DIFF_TEXT_BYTES) : '';
+            if ($fpNew) fclose($fpNew);
+
+            return [
+                'success'       => true,
+                'status'        => 200,
+                'mode'          => 'text',
+                'file_path'     => $norm,
+                'filename'      => basename($absTarget),
+                'identical'     => ($curSha !== '' && $curSha === strtolower((string)($oldMeta['sha256'] ?? ''))),
+                'truncated'     => ($oldSize > self::MAX_DIFF_TEXT_BYTES || $curSize > self::MAX_DIFF_TEXT_BYTES),
+                'old_meta'      => $oldMeta,
+                'current_meta'  => ['size_bytes' => $curSize, 'sha256' => $curSha],
+                'old_text'      => $oldText,
+                'current_text'  => $newText
+            ];
+        }
+
+        if (isset(self::IMAGE_DIFF_MIMES[$ext])) {
+            $mime = self::IMAGE_DIFF_MIMES[$ext];
+            if ($oldSize > self::MAX_DIFF_IMAGE_BYTES || $curSize > self::MAX_DIFF_IMAGE_BYTES) {
+                return [
+                    'success'      => true,
+                    'status'       => 200,
+                    'mode'         => 'binary',
+                    'file_path'    => $norm,
+                    'filename'     => basename($absTarget),
+                    'identical'    => ($curSha !== '' && $curSha === strtolower((string)($oldMeta['sha256'] ?? ''))),
+                    'old_meta'     => $oldMeta,
+                    'current_meta' => ['size_bytes' => $curSize, 'sha256' => $curSha],
+                    'reason'       => 'Image exceeds 4 MB inline comparator limit.'
+                ];
+            }
+            $oldRaw = @file_get_contents($oldPath);
+            $newRaw = @file_get_contents($absTarget);
+            return [
+                'success'          => true,
+                'status'           => 200,
+                'mode'             => 'image',
+                'mime'             => $mime,
+                'file_path'        => $norm,
+                'filename'         => basename($absTarget),
+                'identical'        => ($curSha !== '' && $curSha === strtolower((string)($oldMeta['sha256'] ?? ''))),
+                'old_meta'         => $oldMeta,
+                'current_meta'     => ['size_bytes' => $curSize, 'sha256' => $curSha],
+                'old_data_url'     => 'data:' . $mime . ';base64,' . base64_encode((string)$oldRaw),
+                'current_data_url' => 'data:' . $mime . ';base64,' . base64_encode((string)$newRaw)
+            ];
+        }
+
+        return [
+            'success'      => true,
+            'status'       => 200,
+            'mode'         => 'binary',
+            'file_path'    => $norm,
+            'filename'     => basename($absTarget),
+            'identical'    => ($curSha !== '' && $curSha === strtolower((string)($oldMeta['sha256'] ?? ''))),
+            'old_meta'     => $oldMeta,
+            'current_meta' => ['size_bytes' => $curSize, 'sha256' => $curSha]
+        ];
+    }
+
+    // -------------------------------------------------------------------------
+    // CAS DEDUPLICATION STATS & GARBAGE COLLECTION
+    // -------------------------------------------------------------------------
+
+    private static function collectReferencedCasHashes(string $projectRoot): array {
+        $refs = []; // sha256 => ['count' => int, 'logical_bytes' => int]
+        $addRef = function (string $sha, int $size) use (&$refs): void {
+            $clean = strtolower(trim($sha));
+            if (!self::isValidSha256($clean)) return;
+            if (!isset($refs[$clean])) {
+                $refs[$clean] = ['count' => 0, 'logical_bytes' => 0];
+            }
+            $refs[$clean]['count']++;
+            $refs[$clean]['logical_bytes'] += max(0, $size);
+        };
+
+        // 1. Scan all file version buckets
+        $verRoot = self::getVersionsRoot($projectRoot);
+        foreach (@scandir($verRoot) ?: [] as $bucket) {
+            if ($bucket === '.' || $bucket === '..' || $bucket === '.htaccess') continue;
+            $idx = $verRoot . '/' . $bucket . '/index.json';
+            if (!is_file($idx)) continue;
+            $hist = @json_decode((string)@file_get_contents($idx), true);
+            if (!is_array($hist)) continue;
+            foreach ($hist as $v) {
+                if (is_array($v) && !empty($v['sha256'])) {
+                    $addRef((string)$v['sha256'], (int)($v['size_bytes'] ?? 0));
+                }
+            }
+        }
+
+        // 2. Scan all snapshot manifests
+        $snapsRoot = self::getSnapshotsRoot($projectRoot);
+        foreach (@scandir($snapsRoot) ?: [] as $f) {
+            if ($f === '.' || $f === '..' || substr($f, -5) !== '.json') continue;
+            $snap = @json_decode((string)@file_get_contents($snapsRoot . '/' . $f), true);
+            if (!is_array($snap) || !is_array($snap['files'] ?? null)) continue;
+            foreach ($snap['files'] as $meta) {
+                if (is_array($meta) && !empty($meta['sha256'])) {
+                    $addRef((string)$meta['sha256'], (int)($meta['size_bytes'] ?? 0));
+                }
+            }
+        }
+
+        return $refs;
+    }
+
+    public static function getCasStats(string $projectRoot): array {
+        $refs = self::collectReferencedCasHashes($projectRoot);
+        $objectsRoot = self::getCasObjectsRoot($projectRoot);
+        $uniqueBlobs = 0;
+        $physicalBytes = 0;
+        $orphanBlobs = 0;
+
+        foreach (@scandir($objectsRoot) ?: [] as $shard) {
+            if ($shard === '.' || $shard === '..' || $shard === '.htaccess') continue;
+            $shardAbs = $objectsRoot . '/' . $shard;
+            if (!is_dir($shardAbs)) continue;
+            foreach (@scandir($shardAbs) ?: [] as $obj) {
+                if ($obj === '.' || $obj === '..') continue;
+                $objAbs = $shardAbs . '/' . $obj;
+                if (!is_file($objAbs) || !self::isValidSha256($obj)) continue;
+                $uniqueBlobs++;
+                $physicalBytes += (int)@filesize($objAbs);
+                if (!isset($refs[strtolower($obj)])) {
+                    $orphanBlobs++;
+                }
+            }
+        }
+
+        $totalRefs = 0;
+        $logicalBytes = 0;
+        foreach ($refs as $r) {
+            $totalRefs += $r['count'];
+            $logicalBytes += $r['logical_bytes'];
+        }
+
+        return [
+            'unique_blobs'   => $uniqueBlobs,
+            'total_refs'     => $totalRefs,
+            'orphan_blobs'   => $orphanBlobs,
+            'physical_bytes' => $physicalBytes,
+            'logical_bytes'  => $logicalBytes,
+            'saved_bytes'    => max(0, $logicalBytes - $physicalBytes)
+        ];
+    }
+
+    /**
+     * Garbage-collects unreferenced SHA-256 CAS blobs (safe: keeps every hash referenced by any version or snapshot).
+     */
+    public static function gcUnreferencedCasBlobs(string $projectRoot): array {
+        $refs = self::collectReferencedCasHashes($projectRoot);
+        $objectsRoot = self::getCasObjectsRoot($projectRoot);
+        $checked = 0;
+        $removed = 0;
+        $freedBytes = 0;
+
+        foreach (@scandir($objectsRoot) ?: [] as $shard) {
+            if ($shard === '.' || $shard === '..' || $shard === '.htaccess') continue;
+            $shardAbs = $objectsRoot . '/' . $shard;
+            if (!is_dir($shardAbs)) continue;
+            foreach (@scandir($shardAbs) ?: [] as $obj) {
+                if ($obj === '.' || $obj === '..') continue;
+                $objAbs = $shardAbs . '/' . $obj;
+                if (!is_file($objAbs) || !self::isValidSha256($obj)) continue;
+                $checked++;
+                if (!isset($refs[strtolower($obj)])) {
+                    $sz = (int)@filesize($objAbs);
+                    if (@unlink($objAbs)) {
+                        $removed++;
+                        $freedBytes += $sz;
+                    }
+                }
+            }
+        }
+
+        AuditLogger::log($projectRoot, 'cas_gc', 'storage/cas', 'ok', [
+            'checked'     => $checked,
+            'removed'     => $removed,
+            'freed_bytes' => $freedBytes
+        ]);
+
+        return [
+            'success'     => true,
+            'checked'     => $checked,
+            'removed'     => $removed,
+            'kept'        => $checked - $removed,
+            'freed_bytes' => $freedBytes
+        ];
     }
 }

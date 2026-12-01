@@ -3279,6 +3279,63 @@ try {
     JSON.stringify(Object.keys(setFrH2).sort()) === JSON.stringify(Object.keys(setJaH2).sort()) &&
     Boolean(setFrH2['settings.tab_automations'] && setEnH2['settings.tab_automations'] && setJaH2['settings.tab_automations'])
   );
+
+  // =========================================================================
+  // Phase H — Lot 3 : Time Machine (CAS SHA-256, Jalons & Diff Visuel) UI
+  // =========================================================================
+  const expTmPath = path.join(appsDir, 'explorer', 'scripts', 'explorer-timemachine.js');
+  const expTmSrc = fs.existsSync(expTmPath) ? fs.readFileSync(expTmPath, 'utf8') : '';
+  const expInspH3Src = fs.readFileSync(path.join(appsDir, 'explorer', 'scripts', 'explorer-inspector.js'), 'utf8');
+  const expCssH3Src = fs.readFileSync(path.join(appsDir, 'explorer', 'explorer.css'), 'utf8');
+  const expManH3 = JSON.parse(fs.readFileSync(path.join(appsDir, 'explorer', 'manifest.json'), 'utf8'));
+  const expFrH3 = JSON.parse(fs.readFileSync(path.join(appsDir, 'explorer', 'locales', 'fr.json'), 'utf8'));
+  const expEnH3 = JSON.parse(fs.readFileSync(path.join(appsDir, 'explorer', 'locales', 'en.json'), 'utf8'));
+  const expJaH3 = JSON.parse(fs.readFileSync(path.join(appsDir, 'explorer', 'locales', 'ja.json'), 'utf8'));
+
+  const tmWin = {};
+  if (expTmSrc) {
+    new Function('window', 'document', expTmSrc)(tmWin, {});
+  }
+  const diffRes = (tmWin.ExplorerTimeMachine && typeof tmWin.ExplorerTimeMachine.computeLineDiff === 'function')
+    ? tmWin.ExplorerTimeMachine.computeLineDiff("line1\nold_line\nline3\nline4", "line1\nnew_a\nnew_b\nline3\nline4")
+    : null;
+  const diffOpsOk = Boolean(
+    diffRes &&
+    diffRes.stats &&
+    diffRes.stats.added === 2 &&
+    diffRes.stats.removed === 1 &&
+    diffRes.stats.unchanged === 3 &&
+    diffRes.ops.some(o => o.type === 'del' && o.text === 'old_line') &&
+    diffRes.ops.some(o => o.type === 'add' && o.text === 'new_a') &&
+    diffRes.ops.some(o => o.type === 'add' && o.text === 'new_b')
+  );
+  const h3TmKeys = [
+    'explorer.tm_snapshots_title', 'explorer.tm_snap_create_btn', 'explorer.tm_diff_btn',
+    'explorer.tm_diff_before', 'explorer.tm_diff_changes_only', 'explorer.tm_snap_label_prompt'
+  ];
+  const h3LocaleParity = (
+    JSON.stringify(Object.keys(expFrH3).sort()) === JSON.stringify(Object.keys(expEnH3).sort()) &&
+    JSON.stringify(Object.keys(expFrH3).sort()) === JSON.stringify(Object.keys(expJaH3).sort()) &&
+    h3TmKeys.every(k => Boolean(expFrH3[k] && expEnH3[k] && expJaH3[k]))
+  );
+
+  assert("Phase H (Lot 3): Time Machine Explorateur (diff ligne-à-ligne JS pur, slider Avant/Après, jalons, zéro fetch/fallback & parité FR/EN/JA)",
+    fs.existsSync(expTmPath) &&
+    Array.isArray(expManH3.scripts) && expManH3.scripts.includes('scripts/explorer-timemachine.js') &&
+    diffOpsOk &&
+    !/\bfetch\s*\(/.test(expTmSrc) &&
+    !/\bt\s*\([^)]*\)\s*\|\|\s*['"`]/.test(expTmSrc) &&
+    expTmSrc.includes('get_version_diff') &&
+    expTmSrc.includes('create_snapshot') &&
+    expTmSrc.includes('tm-img-stage') &&
+    expInspH3Src.includes('list_snapshots') &&
+    expInspH3Src.includes('restore_snapshot') &&
+    expInspH3Src.includes('delete_snapshot') &&
+    expInspH3Src.includes('ExplorerTimeMachine') &&
+    expCssH3Src.includes('.tm-diff-table') &&
+    expCssH3Src.includes('.tm-img-stage') &&
+    h3LocaleParity
+  );
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }

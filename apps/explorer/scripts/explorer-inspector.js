@@ -555,7 +555,7 @@
     }
 
     // -------------------------------------------------------------
-    // TAB 3: FILE VERSION HISTORY
+    // TAB 3: TIME MACHINE — CAS VERSIONS, NAMED SNAPSHOTS & VISUAL DIFF (Phase H Lot 3)
     // -------------------------------------------------------------
     async loadVersionsForSelection(force = false) {
       const root = this.inst.el && this.inst.el.inspectorDrawer;
@@ -563,58 +563,204 @@
       if (!listHost) return;
 
       const resolved = this._resolveSelectedObjects();
-      if (resolved.length !== 1 || resolved[0].type !== 'file') {
+      let targetPath = '';
+      let targetType = 'dir';
+      if (resolved.length === 1) {
+        targetPath = resolved[0].path || '';
+        targetType = resolved[0].type === 'file' ? 'file' : 'dir';
+      } else if (resolved.length === 0) {
+        targetPath = this.inst.state.currentPath || '';
+        targetType = 'dir';
+      } else {
         this._lastVersionsPath = null;
         listHost.innerHTML = `<div class="inspector-muted-note">${this.inst.escapeHtml(this.inst.t('explorer.versions_folder_unsupported'))}</div>`;
         return;
       }
 
-      const filePath = resolved[0].path;
-      if (String(filePath).startsWith('ext://')) {
+      if (String(targetPath).startsWith('ext://')) {
         this._lastVersionsPath = null;
         listHost.innerHTML = `<div class="inspector-muted-note">${this.inst.escapeHtml(this.inst.t('explorer.versions_external_unsupported'))}</div>`;
         return;
       }
 
-      if (!force && this._lastVersionsPath === filePath) return;
-      this._lastVersionsPath = filePath;
+      const cacheKey = `${targetType}:${targetPath}`;
+      if (!force && this._lastVersionsPath === cacheKey) return;
+      this._lastVersionsPath = cacheKey;
 
       listHost.innerHTML = `<div class="inspector-muted-note">${this.inst.escapeHtml(this.inst.t('explorer.versions_loading'))}</div>`;
 
       try {
-        const res = await window.sys.api.get('list_file_versions', { file: filePath });
-        const versions = (res && res.success && Array.isArray(res.versions)) ? res.versions : [];
-        if (versions.length === 0) {
-          listHost.innerHTML = `<div class="inspector-muted-note">${this.inst.escapeHtml(this.inst.t('explorer.versions_empty'))}</div>`;
-          return;
+        const requests = [window.sys.api.get('list_snapshots', { path: targetPath })];
+        if (targetType === 'file') {
+          requests.push(window.sys.api.get('list_file_versions', { file: targetPath }));
         }
+        const [snapRes, verRes] = await Promise.all(requests);
+        const snapshots = (snapRes && snapRes.success && Array.isArray(snapRes.snapshots)) ? snapRes.snapshots : [];
+        const versions = (verRes && verRes.success && Array.isArray(verRes.versions)) ? verRes.versions : [];
 
-        const canRestore = this.inst.state.isAdmin || (this.inst.state.userRights && this.inst.state.userRights.can_upload);
+        const canWrite = this.inst.state.isAdmin || (this.inst.state.userRights && this.inst.state.userRights.can_upload);
+        const isLoggedIn = Boolean(window.ATELIER_CURRENT_USER || this.inst.state.isAdmin);
         const fmtSize = (b) => this.inst.stateManager ? this.inst.stateManager.formatBytes(b) : `${b} B`;
 
-        listHost.innerHTML = versions.map(v => {
-          const dt = v.created_at ? new Date(v.created_at * 1000).toLocaleString() : '—';
-          const hashShort = v.sha256 ? String(v.sha256).slice(0, 8) : '';
-          const actorStr = v.actor ? this.inst.t('explorer.versions_actor', { actor: v.actor }) : '';
-          return `
-            <div class="inspector-version-row">
-              <div class="inspector-version-meta">
-                <div class="inspector-version-date">🕓 ${this.inst.escapeHtml(dt)}</div>
-                <div class="inspector-version-sub">
-                  <span>${this.inst.escapeHtml(fmtSize(v.size_bytes || 0))}</span>
-                  ${actorStr ? `<span>· ${this.inst.escapeHtml(actorStr)}</span>` : ''}
-                  ${hashShort ? `<code>${this.inst.escapeHtml(hashShort)}</code>` : ''}
-                </div>
-              </div>
-              ${canRestore ? `<button type="button" class="inspector-version-restore-btn" data-version-id="${this.inst.escapeHtml(v.version_id)}">↩️ ${this.inst.escapeHtml(this.inst.t('explorer.versions_restore_btn'))}</button>` : ''}
-            </div>`;
-        }).join('');
+        const snapsHtml = snapshots.length === 0
+          ? `<div class="inspector-muted-note">${this.inst.escapeHtml(this.inst.t('explorer.tm_snap_empty'))}</div>`
+          : snapshots.map(s => {
+              const dt = s.created_at ? new Date(s.created_at * 1000).toLocaleString() : '—';
+              const badge = s.target_type === 'dir'
+                ? `📁 ${this.inst.t('explorer.tm_snap_files_count', { count: s.file_count || 0 })}`
+                : '📄';
+              return `
+                <div class="inspector-version-row tm-snapshot-card">
+                  <div class="inspector-version-meta">
+                    <div class="inspector-version-date">🏷️ <strong>${this.inst.escapeHtml(s.label)}</strong></div>
+                    ${s.note ? `<div class="tm-snapshot-note">${this.inst.escapeHtml(s.note)}</div>` : ''}
+                    <div class="inspector-version-sub">
+                      <span>${this.inst.escapeHtml(badge)}</span>
+                      <span>· ${this.inst.escapeHtml(fmtSize(s.total_bytes || 0))}</span>
+                      <span>· ${this.inst.escapeHtml(dt)}</span>
+                    </div>
+                  </div>
+                  <div class="tm-row-actions">
+                    ${targetType === 'file' ? `<button type="button" class="inspector-version-diff-btn" data-snap-diff="${this.inst.escapeHtml(s.snapshot_id)}" title="${this.inst.escapeHtml(this.inst.t('explorer.tm_diff_btn'))}">🔍</button>` : ''}
+                    ${canWrite ? `<button type="button" class="inspector-version-restore-btn" data-snap-restore="${this.inst.escapeHtml(s.snapshot_id)}" title="${this.inst.escapeHtml(this.inst.t('explorer.versions_restore_btn'))}">↩️</button>` : ''}
+                    ${canWrite ? `<button type="button" class="inspector-version-del-btn" data-snap-delete="${this.inst.escapeHtml(s.snapshot_id)}" title="${this.inst.escapeHtml(this.inst.t('explorer.tm_snap_delete_btn'))}">🗑️</button>` : ''}
+                  </div>
+                </div>`;
+            }).join('');
 
-        listHost.querySelectorAll('.inspector-version-restore-btn').forEach(btn => {
-          btn.onclick = () => this.restoreVersion(filePath, btn.dataset.versionId || '');
+        let versionsSectionHtml = '';
+        if (targetType === 'file') {
+          const verListHtml = versions.length === 0
+            ? `<div class="inspector-muted-note">${this.inst.escapeHtml(this.inst.t('explorer.versions_empty'))}</div>`
+            : versions.map(v => {
+                const dt = v.created_at ? new Date(v.created_at * 1000).toLocaleString() : '—';
+                const hashShort = v.sha256 ? String(v.sha256).slice(0, 8) : '';
+                const actorStr = v.actor ? this.inst.t('explorer.versions_actor', { actor: v.actor }) : '';
+                return `
+                  <div class="inspector-version-row">
+                    <div class="inspector-version-meta">
+                      <div class="inspector-version-date">🕓 ${this.inst.escapeHtml(dt)}</div>
+                      <div class="inspector-version-sub">
+                        <span>${this.inst.escapeHtml(fmtSize(v.size_bytes || 0))}</span>
+                        ${actorStr ? `<span>· ${this.inst.escapeHtml(actorStr)}</span>` : ''}
+                        ${hashShort ? `<code>${this.inst.escapeHtml(hashShort)}</code>` : ''}
+                      </div>
+                    </div>
+                    <div class="tm-row-actions">
+                      <button type="button" class="inspector-version-diff-btn" data-ver-diff="${this.inst.escapeHtml(v.version_id)}" title="${this.inst.escapeHtml(this.inst.t('explorer.tm_diff_btn'))}">🔍</button>
+                      ${canWrite ? `<button type="button" class="inspector-version-restore-btn" data-version-id="${this.inst.escapeHtml(v.version_id)}" title="${this.inst.escapeHtml(this.inst.t('explorer.versions_restore_btn'))}">↩️</button>` : ''}
+                    </div>
+                  </div>`;
+              }).join('');
+
+          versionsSectionHtml = `
+            <div class="tm-section-header" style="margin-top:12px;">
+              <span>🕓 ${this.inst.escapeHtml(this.inst.t('explorer.tm_revisions_title'))} (${versions.length})</span>
+            </div>
+            ${verListHtml}`;
+        }
+
+        listHost.innerHTML = `
+          <div class="tm-section-header">
+            <span>📸 ${this.inst.escapeHtml(this.inst.t('explorer.tm_snapshots_title'))} (${snapshots.length})</span>
+            ${(canWrite && isLoggedIn) ? `<button type="button" class="tm-create-snap-btn" id="tmCreateSnapBtn">+ ${this.inst.escapeHtml(this.inst.t('explorer.tm_snap_create_btn'))}</button>` : ''}
+          </div>
+          ${snapsHtml}
+          ${versionsSectionHtml}
+        `;
+
+        const createBtn = listHost.querySelector('#tmCreateSnapBtn');
+        if (createBtn && window.ExplorerTimeMachine) {
+          createBtn.onclick = async () => {
+            const ok = await window.ExplorerTimeMachine.promptCreateSnapshot(this.inst, targetPath, targetType);
+            if (ok) await this.loadVersionsForSelection(true);
+          };
+        }
+
+        listHost.querySelectorAll('[data-ver-diff]').forEach(btn => {
+          btn.onclick = () => {
+            const vid = btn.dataset.verDiff || '';
+            if (window.ExplorerTimeMachine) {
+              window.ExplorerTimeMachine.openDiffModal(this.inst, targetPath, {
+                versionId: vid,
+                onRestore: canWrite ? () => this.restoreVersion(targetPath, vid) : null
+              });
+            }
+          };
+        });
+
+        listHost.querySelectorAll('[data-snap-diff]').forEach(btn => {
+          btn.onclick = () => {
+            const sid = btn.dataset.snapDiff || '';
+            if (window.ExplorerTimeMachine) {
+              window.ExplorerTimeMachine.openDiffModal(this.inst, targetPath, {
+                snapshotId: sid,
+                onRestore: canWrite ? () => this.restoreSnapshot(sid) : null
+              });
+            }
+          };
+        });
+
+        listHost.querySelectorAll('[data-version-id]').forEach(btn => {
+          btn.onclick = () => this.restoreVersion(targetPath, btn.dataset.versionId || '');
+        });
+
+        listHost.querySelectorAll('[data-snap-restore]').forEach(btn => {
+          btn.onclick = () => this.restoreSnapshot(btn.dataset.snapRestore || '');
+        });
+
+        listHost.querySelectorAll('[data-snap-delete]').forEach(btn => {
+          btn.onclick = () => this.deleteSnapshot(btn.dataset.snapDelete || '');
         });
       } catch (err) {
         listHost.innerHTML = `<div class="inspector-muted-note">⚠️ ${this.inst.escapeHtml(err.message)}</div>`;
+      }
+    }
+
+    async restoreSnapshot(snapshotId) {
+      if (!snapshotId || !window.sys || !window.sys.api) return;
+      const confirmMsg = this.inst.t('explorer.tm_snap_restore_confirm');
+      const confirmed = (window.sys.dialog && typeof window.sys.dialog.confirm === 'function')
+        ? await window.sys.dialog.confirm(confirmMsg, this.inst.t('explorer.tm_snapshots_title'))
+        : window.confirm(confirmMsg);
+      if (!confirmed) return;
+
+      try {
+        const res = await window.sys.api.post('restore_snapshot', { snapshot_id: snapshotId });
+        if (res && res.success) {
+          this.inst.showToast(this.inst.t('explorer.tm_snap_restored', { count: res.restored_files || 0 }), 'success');
+          if (window.EventBus) {
+            window.EventBus.emit('fs:changed', { action: 'restore_snapshot', snapshotId });
+          } else {
+            await this.inst.loadDirectory(this.inst.state.currentPath);
+          }
+          await this.loadVersionsForSelection(true);
+        } else {
+          this.inst.showToast('⚠️ ' + ((res && res.error) || this.inst.t('api.err_save_failed')), 'error');
+        }
+      } catch (err) {
+        this.inst.showToast('⚠️ ' + this.inst.t('explorer.err_network', { message: err.message }), 'error');
+      }
+    }
+
+    async deleteSnapshot(snapshotId) {
+      if (!snapshotId || !window.sys || !window.sys.api) return;
+      const confirmMsg = this.inst.t('explorer.tm_snap_delete_confirm');
+      const confirmed = (window.sys.dialog && typeof window.sys.dialog.confirm === 'function')
+        ? await window.sys.dialog.confirm(confirmMsg, this.inst.t('explorer.tm_snap_delete_btn'), true)
+        : window.confirm(confirmMsg);
+      if (!confirmed) return;
+
+      try {
+        const res = await window.sys.api.post('delete_snapshot', { snapshot_id: snapshotId });
+        if (res && res.success) {
+          this.inst.showToast(this.inst.t('explorer.tm_snap_deleted'), 'success');
+          await this.loadVersionsForSelection(true);
+        } else {
+          this.inst.showToast('⚠️ ' + ((res && res.error) || this.inst.t('api.err_save_failed')), 'error');
+        }
+      } catch (err) {
+        this.inst.showToast('⚠️ ' + this.inst.t('explorer.err_network', { message: err.message }), 'error');
       }
     }
 

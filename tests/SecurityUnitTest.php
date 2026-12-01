@@ -116,6 +116,7 @@ class SecurityUnitTestSuite {
         $this->testSecurityAuditFixes();
         $this->testPhaseILot1SystemUpdates();
         $this->testPhaseHLot2Automations();
+        $this->testPhaseHLot3TimeMachine();
 
         $_SESSION = $saved_session;
 
@@ -3829,6 +3830,207 @@ HTACCESS;
             strpos($capturedLlmBody, '[UNTRUSTED_FILE_CONTENT]') !== false &&
             ($aiRun2['result']['status'] ?? '') === 'skipped' &&
             count($runsLog) >= 2
+        );
+
+        $_SESSION = $saved_sess;
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+    }
+
+    /**
+     * 17. PHASE H LOT 3: TIME MACHINE (SHA-256 CAS, NAMED SNAPSHOTS, GC & VISUAL DIFF)
+     */
+    private function testPhaseHLot3TimeMachine(): void {
+        echo "\n🔍 [17] Phase H Lot 3: Time Machine CAS SHA-256, Jalons & Diff Visuel\n";
+        $saved_sess = $_SESSION ?? [];
+        $_SESSION = [];
+
+        $tm_root = $this->temp_test_dir . '/phase_h_lot3_tm';
+        $tm_media = $tm_root . '/storage';
+        @mkdir($tm_media . '/users/alice/proj', 0755, true);
+        @mkdir($tm_media . '/users/bob/docs', 0755, true);
+        @mkdir($tm_root . '/config', 0755, true);
+
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+        $aliceRes = \Atelier\Kernel\Auth\UserManager::createUser($tm_root, $tm_media, [
+            'username' => 'alice', 'display_name' => 'Alice', 'email' => 'alice@tm.local',
+            'password' => 'AlicePass2026!', 'role' => 'user'
+        ]);
+        $bobRes = \Atelier\Kernel\Auth\UserManager::createUser($tm_root, $tm_media, [
+            'username' => 'bob', 'display_name' => 'Bob', 'email' => 'bob@tm.local',
+            'password' => 'BobPass2026!', 'role' => 'user'
+        ]);
+        $alice = $aliceRes['user'];
+        $bob = $bobRes['user'];
+
+        // 1. CSRF & Access Control (anonymous 403, non-admin 403 on CAS admin endpoints)
+        $mutating = ['create_snapshot', 'restore_snapshot', 'delete_snapshot', 'gc_cas_blobs'];
+        $csrfOk = true;
+        foreach ($mutating as $act) {
+            if (!\Atelier\Kernel\Actions\ActionRouter::isMutatingAction($act, $tm_root)) {
+                $csrfOk = false;
+            }
+        }
+        $anonCreate = \Atelier\Kernel\Actions\StorageActions::handle('create_snapshot', [], [
+            'project_root' => $tm_root, 'base_dir' => $tm_media, 'raw_body' => ['path' => 'users/alice/proj', 'label' => 'Anon']
+        ]);
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($alice, $tm_root);
+        $aliceCasStats = \Atelier\Kernel\Actions\StorageActions::handle('get_cas_stats', [], [
+            'project_root' => $tm_root, 'base_dir' => $tm_media
+        ]);
+        $aliceCasGc = \Atelier\Kernel\Actions\StorageActions::handle('gc_cas_blobs', [], [
+            'project_root' => $tm_root, 'base_dir' => $tm_media
+        ]);
+        $this->assert("Phase H Lot 3: Actions mutantes protégées par CSRF, accès anonyme refusé (403) & stats/GC CAS réservés admin (403)",
+            $csrfOk &&
+            ($anonCreate['status'] ?? 0) === 403 &&
+            ($aliceCasStats['status'] ?? 0) === 403 &&
+            ($aliceCasGc['status'] ?? 0) === 403
+        );
+
+        // 2. SHA-256 CAS Deduplication & 30-revision retention ceiling
+        $bodyA = str_repeat("Atelier Content-Addressed Store Line A\n", 40);
+        $bodyB = str_repeat("Atelier Content-Addressed Store Line B\n", 40);
+        $f1Rel = 'users/alice/proj/copy1.txt';
+        $f2Rel = 'users/alice/proj/copy2.txt';
+        $f1Abs = $tm_media . '/' . $f1Rel;
+        $f2Abs = $tm_media . '/' . $f2Rel;
+        file_put_contents($f2Abs, $bodyA);
+
+        // Alternate A/B 7 times on copy1.txt -> 7 revisions (> legacy limit 5), only 2 unique CAS blobs!
+        for ($i = 0; $i < 7; $i++) {
+            file_put_contents($f1Abs, ($i % 2 === 0) ? $bodyA : $bodyB);
+            \Atelier\Kernel\FS\TrashAndVersioningManager::snapshotBeforeOverwrite($tm_root, $f1Abs, $f1Rel, 'save');
+        }
+        // Also snapshot copy2.txt with identical bodyA -> reuses existing CAS blob
+        \Atelier\Kernel\FS\TrashAndVersioningManager::snapshotBeforeOverwrite($tm_root, $f2Abs, $f2Rel, 'save');
+        $vListF1 = \Atelier\Kernel\FS\TrashAndVersioningManager::listVersions($tm_root, $f1Rel);
+        $casStats = \Atelier\Kernel\FS\TrashAndVersioningManager::getCasStats($tm_root);
+        $this->assert("Phase H Lot 3: Stockage CAS SHA-256 dédupliqué (unique_blobs=2, total_refs=8, saved_bytes>0) & rétention portée à 30 révisions",
+            \Atelier\Kernel\FS\TrashAndVersioningManager::MAX_VERSIONS_PER_FILE === 30 &&
+            count($vListF1) === 7 &&
+            ($vListF1[0]['storage'] ?? '') === 'cas' &&
+            ($casStats['unique_blobs'] ?? 0) === 2 &&
+            ($casStats['total_refs'] ?? 0) === 8 &&
+            ($casStats['saved_bytes'] ?? 0) > 0
+        );
+
+        // 3. Named Folder Snapshot + Non-Destructive Restore + Orphan Blob GC
+        $specRel = 'users/alice/proj/spec.md';
+        $imgRel  = 'users/alice/proj/banner.png';
+        // Valid 1x1 red PNG & 1x1 blue PNG
+        $pngV1 = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==');
+        $pngV2 = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==');
+        file_put_contents($tm_media . '/' . $specRel, "# Spec v1\nLine A\nLine B\n");
+        file_put_contents($tm_media . '/' . $imgRel, $pngV1);
+
+        $snapRes = \Atelier\Kernel\Actions\StorageActions::handle('create_snapshot', [], [
+            'project_root' => $tm_root,
+            'base_dir'     => $tm_media,
+            'raw_body'     => ['path' => 'users/alice/proj', 'label' => 'Release v1.0', 'note' => 'Baseline before edit']
+        ]);
+        $snapId = (string)($snapRes['data']['snapshot']['snapshot_id'] ?? '');
+
+        // Mutate folder: overwrite spec.md with v2, overwrite banner.png with v2 (after snapshotting v1), delete copy2.txt
+        file_put_contents($tm_media . '/' . $specRel, "# Spec v2\nLine A\nLine B modified\nLine C added\n");
+        \Atelier\Kernel\FS\TrashAndVersioningManager::snapshotBeforeOverwrite($tm_root, $tm_media . '/' . $imgRel, $imgRel, 'edit');
+        file_put_contents($tm_media . '/' . $imgRel, $pngV2);
+        @unlink($tm_media . '/' . $f2Rel);
+
+        // Snapshot img v1 version ID for visual diff test later
+        $imgVersions = \Atelier\Kernel\FS\TrashAndVersioningManager::listVersions($tm_root, $imgRel);
+        $imgV1Id = (string)($imgVersions[0]['version_id'] ?? '');
+
+        // Restore folder snapshot Release v1.0
+        $restoreRes = \Atelier\Kernel\Actions\StorageActions::handle('restore_snapshot', [], [
+            'project_root' => $tm_root,
+            'base_dir'     => $tm_media,
+            'raw_body'     => ['snapshot_id' => $snapId]
+        ]);
+        $specAfterRestore = (string)@file_get_contents($tm_media . '/' . $specRel);
+        $copy2Restored = is_file($tm_media . '/' . $f2Rel);
+        $specVersions = \Atelier\Kernel\FS\TrashAndVersioningManager::listVersions($tm_root, $specRel);
+        $specPreRestoreVerId = (string)($specVersions[0]['version_id'] ?? '');
+
+        // Create & delete a throwaway snapshot with unique blob, then run GC as admin
+        $tmpRel = 'users/alice/proj/throwaway.txt';
+        file_put_contents($tm_media . '/' . $tmpRel, 'Unique ephemeral payload ' . bin2hex(random_bytes(8)));
+        $tmpSnap = \Atelier\Kernel\Actions\StorageActions::handle('create_snapshot', [], [
+            'project_root' => $tm_root, 'base_dir' => $tm_media, 'raw_body' => ['path' => $tmpRel, 'label' => 'Temp']
+        ]);
+        $tmpSnapId = (string)($tmpSnap['data']['snapshot']['snapshot_id'] ?? '');
+        $delTmpSnap = \Atelier\Kernel\Actions\StorageActions::handle('delete_snapshot', [], [
+            'project_root' => $tm_root, 'base_dir' => $tm_media, 'raw_body' => ['snapshot_id' => $tmpSnapId]
+        ]);
+
+        \Atelier\Kernel\Auth\AuthManager::logoutSession();
+        $_SESSION['is_admin'] = true;
+        $_SESSION['atelier_admin_logged'] = true;
+        $gcRes = \Atelier\Kernel\Actions\StorageActions::handle('gc_cas_blobs', [], [
+            'project_root' => $tm_root, 'base_dir' => $tm_media
+        ]);
+        $this->assert("Phase H Lot 3: Jalons dossier nommés (création, restauration non-destructive, suppression & GC blobs orphelins)",
+            ($snapRes['status'] ?? 0) === 200 && $snapId !== '' &&
+            ($restoreRes['status'] ?? 0) === 200 &&
+            strpos($specAfterRestore, '# Spec v1') !== false &&
+            $copy2Restored === true &&
+            $specPreRestoreVerId !== '' &&
+            ($delTmpSnap['status'] ?? 0) === 200 &&
+            ($gcRes['status'] ?? 0) === 200 &&
+            ((int)($gcRes['data']['removed'] ?? 0)) === 1 &&
+            ((int)($gcRes['data']['kept'] ?? 0)) >= 3
+        );
+
+        // 4. Visual Diff (text + raster image) & strict cross-user ACL isolation (Bob -> 403 on Alice)
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($alice, $tm_root);
+        // Put banner.png back to v2 so diff vs v1 shows both versions distinctly
+        file_put_contents($tm_media . '/' . $imgRel, $pngV2);
+
+        $textDiff = \Atelier\Kernel\Actions\StorageActions::handle('get_version_diff', [], [
+            'project_root' => $tm_root, 'base_dir' => $tm_media,
+            'raw_body' => ['file' => $specRel, 'version_id' => $specPreRestoreVerId]
+        ]);
+        $imgDiff = \Atelier\Kernel\Actions\StorageActions::handle('get_version_diff', [], [
+            'project_root' => $tm_root, 'base_dir' => $tm_media,
+            'raw_body' => ['file' => $imgRel, 'version_id' => $imgV1Id]
+        ]);
+
+        // Switch to Bob: must get 403 on Alice's diff, list_snapshots(alice), restore_snapshot, delete_snapshot, and 0 leaked items on root list_snapshots
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($bob, $tm_root);
+        $bobDiff403 = \Atelier\Kernel\Actions\StorageActions::handle('get_version_diff', [], [
+            'project_root' => $tm_root, 'base_dir' => $tm_media,
+            'raw_body' => ['file' => $specRel, 'version_id' => $specPreRestoreVerId]
+        ]);
+        $bobListAlice403 = \Atelier\Kernel\Actions\StorageActions::handle('list_snapshots', [], [
+            'project_root' => $tm_root, 'base_dir' => $tm_media,
+            'raw_body' => ['path' => 'users/alice/proj']
+        ]);
+        $bobListRoot = \Atelier\Kernel\Actions\StorageActions::handle('list_snapshots', [], [
+            'project_root' => $tm_root, 'base_dir' => $tm_media,
+            'raw_body' => ['path' => '']
+        ]);
+        $bobRestore403 = \Atelier\Kernel\Actions\StorageActions::handle('restore_snapshot', [], [
+            'project_root' => $tm_root, 'base_dir' => $tm_media,
+            'raw_body' => ['snapshot_id' => $snapId]
+        ]);
+        $bobDelete403 = \Atelier\Kernel\Actions\StorageActions::handle('delete_snapshot', [], [
+            'project_root' => $tm_root, 'base_dir' => $tm_media,
+            'raw_body' => ['snapshot_id' => $snapId]
+        ]);
+
+        $this->assert("Phase H Lot 3: Diff visuel (texte + image PNG data URL) & cloisonnement ACL inter-utilisateurs (Bob bloqué 403 sur Alice)",
+            ($textDiff['status'] ?? 0) === 200 &&
+            ($textDiff['data']['mode'] ?? '') === 'text' &&
+            strpos((string)($textDiff['data']['old_text'] ?? ''), 'Line C added') !== false &&
+            strpos((string)($textDiff['data']['current_text'] ?? ''), '# Spec v1') !== false &&
+            ($imgDiff['status'] ?? 0) === 200 &&
+            ($imgDiff['data']['mode'] ?? '') === 'image' &&
+            strpos((string)($imgDiff['data']['old_data_url'] ?? ''), 'data:image/png;base64,') === 0 &&
+            strpos((string)($imgDiff['data']['current_data_url'] ?? ''), 'data:image/png;base64,') === 0 &&
+            ($bobDiff403['status'] ?? 0) === 403 &&
+            ($bobListAlice403['status'] ?? 0) === 403 &&
+            count($bobListRoot['data']['snapshots'] ?? []) === 0 &&
+            ($bobRestore403['status'] ?? 0) === 403 &&
+            ($bobDelete403['status'] ?? 0) === 403
         );
 
         $_SESSION = $saved_sess;

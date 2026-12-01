@@ -358,6 +358,153 @@ class StorageActions {
             return ['status' => $res['status'], 'data' => $res];
         }
 
+        // Phase H (Lot 3): Time Machine Visual Diff, Named Snapshots (File/Dir) & CAS GC
+        if ($action === 'get_version_diff') {
+            $fileParam = trim((string)($in['file'] ?? $in['path'] ?? ''));
+            $versionId = trim((string)($in['version_id'] ?? ''));
+            $snapshotId = trim((string)($in['snapshot_id'] ?? ''));
+            $abs = PathValidator::sanitizeFile($fileParam, $base_dir);
+            if (!$abs || !is_file($abs)) {
+                return ['status' => 404, 'data' => ['success' => false, 'error' => __t('api.err_file_not_found')]];
+            }
+            $rel = PathValidator::getRelativePath($abs, $base_dir);
+            $isUsersNs = (strcasecmp($rel, 'users') === 0 || stripos($rel, 'users/') === 0);
+            if (!DotfileManager::isDirAccessible(dirname($abs), $base_dir) || ($isUsersNs && !AuthManager::isAdminLoggedIn() && !\Atelier\Kernel\Auth\ShareManager::canReadPath($rel, $base_dir))) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $res = TrashAndVersioningManager::readVersionForDiff($project_root, $base_dir, $rel, $versionId, $snapshotId);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'list_snapshots') {
+            $targetParam = trim((string)($in['path'] ?? $in['file'] ?? $in['dir'] ?? ''), '/');
+            if ($targetParam !== '') {
+                $abs = PathValidator::sanitizePath($targetParam, $base_dir, true)
+                    ?: PathValidator::sanitizeFile($targetParam, $base_dir);
+                if (!$abs) {
+                    return ['status' => 404, 'data' => ['success' => false, 'error' => __t('api.err_file_not_found')]];
+                }
+                $rel = PathValidator::getRelativePath($abs, $base_dir);
+                $checkDir = is_dir($abs) ? $abs : dirname($abs);
+                $isUsersNs = (strcasecmp($rel, 'users') === 0 || stripos($rel, 'users/') === 0);
+                if (!DotfileManager::isDirAccessible($checkDir, $base_dir) || ($isUsersNs && !AuthManager::isAdminLoggedIn() && !\Atelier\Kernel\Auth\ShareManager::canReadPath($rel, $base_dir))) {
+                    return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+                }
+                $snaps = TrashAndVersioningManager::listSnapshots($project_root, $rel, true);
+            } else {
+                $snaps = TrashAndVersioningManager::listSnapshots($project_root, '', true);
+                if (!AuthManager::isAdminLoggedIn()) {
+                    $snaps = array_values(array_filter($snaps, function (array $s) use ($base_dir): bool {
+                        $sRel = trim((string)($s['target_path'] ?? ''), '/');
+                        if ($sRel === '') {
+                            return DotfileManager::isDirAccessible($base_dir, $base_dir);
+                        }
+                        $isU = (strcasecmp($sRel, 'users') === 0 || stripos($sRel, 'users/') === 0);
+                        if ($isU && !\Atelier\Kernel\Auth\ShareManager::canReadPath($sRel, $base_dir)) {
+                            return false;
+                        }
+                        $sAbs = PathValidator::sanitizePath($sRel, $base_dir, false)
+                            ?: PathValidator::sanitizeFile($sRel, $base_dir);
+                        if (!$sAbs) return false;
+                        $cDir = is_dir($sAbs) ? $sAbs : dirname($sAbs);
+                        return is_dir($cDir) ? DotfileManager::isDirAccessible($cDir, $base_dir) : true;
+                    }));
+                }
+            }
+            return ['status' => 200, 'data' => [
+                'success'   => true,
+                'path'      => $targetParam,
+                'snapshots' => $snaps
+            ]];
+        }
+
+        if ($action === 'create_snapshot') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $targetParam = trim((string)($in['path'] ?? $in['file'] ?? $in['dir'] ?? ''), '/');
+            $label = (string)($in['label'] ?? '');
+            $note = (string)($in['note'] ?? '');
+            $abs = $targetParam === ''
+                ? realpath($base_dir)
+                : (PathValidator::sanitizePath($targetParam, $base_dir, true) ?: PathValidator::sanitizeFile($targetParam, $base_dir));
+            if (!$abs || (!is_file($abs) && !is_dir($abs))) {
+                return ['status' => 404, 'data' => ['success' => false, 'error' => __t('api.err_file_not_found')]];
+            }
+            $rel = $targetParam === '' ? '' : PathValidator::getRelativePath($abs, $base_dir);
+            $checkDir = is_dir($abs) ? $abs : dirname($abs);
+            if (!AuthManager::isAdminLoggedIn()) {
+                if (!DotfileManager::isDirAccessible($checkDir, $base_dir) || (!\Atelier\Kernel\Auth\ShareManager::canWritePath($rel, $base_dir) && !PermissionsManager::hasPermission('can_upload', $base_dir, $rel))) {
+                    return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_save_denied')]];
+                }
+            }
+            $res = TrashAndVersioningManager::createSnapshot($project_root, $base_dir, $rel, $label, $note);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'restore_snapshot') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $snapId = trim((string)($in['snapshot_id'] ?? $in['id'] ?? ''));
+            $snap = TrashAndVersioningManager::getSnapshot($project_root, $snapId);
+            if (!$snap) {
+                return ['status' => 404, 'data' => ['success' => false, 'error' => 'Snapshot not found.']];
+            }
+            $rel = trim((string)($snap['target_path'] ?? ''), '/');
+            if (!AuthManager::isAdminLoggedIn()) {
+                if (!\Atelier\Kernel\Auth\ShareManager::canWritePath($rel, $base_dir) && !PermissionsManager::hasPermission('can_upload', $base_dir, $rel)) {
+                    return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_save_denied')]];
+                }
+            }
+            $res = TrashAndVersioningManager::restoreSnapshot($project_root, $base_dir, $snapId);
+            if (!empty($res['success'])) {
+                $targetAbs = $rel === ''
+                    ? realpath($base_dir)
+                    : (PathValidator::sanitizePath($rel, $base_dir, false) ?: PathValidator::sanitizeFile($rel, $base_dir));
+                if ($targetAbs) {
+                    $invDir = is_dir($targetAbs) ? $targetAbs : dirname($targetAbs);
+                    CacheManager::invalidateDirCache($invDir, $base_dir, $thumbnail_dir);
+                }
+            }
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'delete_snapshot') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $snapId = trim((string)($in['snapshot_id'] ?? $in['id'] ?? ''));
+            $snap = TrashAndVersioningManager::getSnapshot($project_root, $snapId);
+            if (!$snap) {
+                return ['status' => 404, 'data' => ['success' => false, 'error' => 'Snapshot not found.']];
+            }
+            $rel = trim((string)($snap['target_path'] ?? ''), '/');
+            if (!AuthManager::isAdminLoggedIn() && !\Atelier\Kernel\Auth\ShareManager::canWritePath($rel, $base_dir) && !PermissionsManager::hasPermission('can_delete', $base_dir, $rel)) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $res = TrashAndVersioningManager::deleteSnapshot($project_root, $snapId);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'get_cas_stats') {
+            if (!AuthManager::isAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            return ['status' => 200, 'data' => [
+                'success' => true,
+                'stats'   => TrashAndVersioningManager::getCasStats($project_root)
+            ]];
+        }
+
+        if ($action === 'gc_cas_blobs') {
+            if (!AuthManager::isAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $res = TrashAndVersioningManager::gcUnreferencedCasBlobs($project_root);
+            return ['status' => 200, 'data' => $res];
+        }
+
         // ---------------------------------------------------------------------
         // 5. SQLITE INCREMENTAL FILE INDEX
         // ---------------------------------------------------------------------

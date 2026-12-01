@@ -33,6 +33,7 @@
     "scripts/explorer-operations.js",
     "scripts/explorer-context-menu.js",
     "scripts/explorer-inspector.js",
+    "scripts/explorer-timemachine.js",
     "scripts/explorer-search.js",
     "scripts/explorer-navigation.js",
     "scripts/explorer-sidebar.js",
