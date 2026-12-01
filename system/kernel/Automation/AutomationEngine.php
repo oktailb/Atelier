@@ -589,20 +589,34 @@ class AutomationEngine {
         if (empty($tagsToAdd)) {
             return ['success' => true, 'status' => 'skipped', 'summary' => 'No tags configured.'];
         }
+        $extractTagNames = function (array $rows): array {
+            $names = [];
+            foreach ($rows as $row) {
+                if (is_array($row)) {
+                    $n = trim((string)($row['name'] ?? $row['slug'] ?? ''));
+                    if ($n !== '') $names[] = $n;
+                } elseif (is_string($row) && trim($row) !== '') {
+                    $names[] = trim($row);
+                }
+            }
+            return array_values(array_unique($names));
+        };
+
         $append = !isset($cfg['append']) || !empty($cfg['append']);
         $finalTags = $tagsToAdd;
         if ($append) {
-            $existing = ShareManager::getItemTags($projectRoot, $targetPath);
-            $finalTags = array_values(array_unique(array_merge($existing, $tagsToAdd)));
+            $existingNames = $extractTagNames(ShareManager::getItemTags($projectRoot, $targetPath));
+            $finalTags = array_values(array_unique(array_merge($existingNames, $tagsToAdd)));
         }
         $saved = ShareManager::setItemTags($projectRoot, $targetPath, $finalTags);
+        $savedNames = $extractTagNames($saved);
         FileIndexManager::updateTagsText($projectRoot, $targetPath, $saved);
 
         return [
             'success' => true,
             'status'  => 'completed',
-            'tags'    => $saved,
-            'summary' => 'Tags applied: ' . implode(', ', $saved)
+            'tags'    => $savedNames,
+            'summary' => 'Tags applied: ' . implode(', ', $savedNames)
         ];
     }
 
@@ -695,8 +709,8 @@ class AutomationEngine {
         $newRel = ($destDirRel !== '' ? ($destDirRel . '/') : '') . $newName;
         FileIndexManager::removePath($projectRoot, $targetPath);
         FileIndexManager::upsertFile($projectRoot, $mediaDir, $destAbs);
-        CacheManager::invalidateDirCache(dirname($srcAbs), $mediaDir);
-        CacheManager::invalidateDirCache($realDestDir, $mediaDir);
+        CacheManager::invalidateDirCache(dirname($srcAbs), $mediaDir, '.thumbnails');
+        CacheManager::invalidateDirCache($realDestDir, $mediaDir, '.thumbnails');
 
         return [
             'success'  => true,
@@ -799,6 +813,7 @@ class AutomationEngine {
             $profile,
             $messages,
             [],
+            [],
             !empty($policy['allow_private_lan']),
             (array)($policy['allowed_domains'] ?? []),
             $transport
@@ -851,7 +866,7 @@ class AutomationEngine {
         }
         @chmod($outAbs, 0644);
         FileIndexManager::upsertFile($projectRoot, $mediaDir, $outAbs);
-        CacheManager::invalidateDirCache($realOutDir, $mediaDir);
+        CacheManager::invalidateDirCache($realOutDir, $mediaDir, '.thumbnails');
 
         $outRel = ($outDirRel !== '' ? ($outDirRel . '/') : '') . $outName;
         return [

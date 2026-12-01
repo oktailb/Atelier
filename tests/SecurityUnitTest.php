@@ -3682,6 +3682,7 @@ HTACCESS;
         $runIds = \Atelier\Kernel\Automation\AutomationEngine::dispatchEvent($auto_root, $auto_media, 'on_upload', ['path' => $sampleRel], 0);
         $jobTag = \Atelier\Kernel\Jobs\JobQueueManager::runNextJob($auto_root, $auto_media);
         $tagsAfter = \Atelier\Kernel\Auth\ShareManager::getItemTags($auto_root, $sampleRel);
+        $tagNamesAfter = array_map(function ($t) { return is_array($t) ? (string)($t['name'] ?? $t['slug'] ?? '') : (string)$t; }, $tagsAfter);
 
         $runIdsMove = \Atelier\Kernel\Automation\AutomationEngine::dispatchEvent($auto_root, $auto_media, 'on_tag_added', ['path' => $sampleRel, 'tags' => ['archive-me']], 0);
         $jobMove = \Atelier\Kernel\Jobs\JobQueueManager::runNextJob($auto_root, $auto_media);
@@ -3701,7 +3702,7 @@ HTACCESS;
         $this->assert("Phase H Lot 2: Exécution asynchrone worker (on_upload -> auto_tag, on_tag_added -> vfs_move_rename) & blocage renommage .php",
             !empty($tagRule['success']) && !empty($moveRule['success']) &&
             count($runIds) === 1 && ($jobTag['status'] ?? '') === 'completed' &&
-            in_array('facture', $tagsAfter, true) && in_array('inbox', $tagsAfter, true) &&
+            in_array('facture', $tagNamesAfter, true) && in_array('inbox', $tagNamesAfter, true) &&
             count($runIdsMove) === 1 && ($jobMove['status'] ?? '') === 'completed' &&
             $movedExists && !is_file($auto_media . '/' . $sampleRel) &&
             empty($evilTest['success']) && !is_file($auto_media . '/users/alice/archive/ok_facture01.php')
@@ -3796,14 +3797,14 @@ HTACCESS;
         ], (int)$alice['id'], false);
 
         $capturedLlmBody = '';
-        $mockTransport = function (string $method, string $url, array $headers, ?string $body) use (&$capturedLlmBody) {
-            $capturedLlmBody = (string)$body;
+        $mockTransport = function (string $method, string $url, array $headers, ?array $body) use (&$capturedLlmBody) {
+            $capturedLlmBody = json_encode($body) ?: '';
             return [
                 'success' => true,
                 'status'  => 200,
-                'body'    => json_encode([
-                    'choices' => [['message' => ['role' => 'assistant', 'content' => '- Fournisseur: ACME\n- Montant: 450 EUR']]]
-                ])
+                'json'    => [
+                    'choices' => [['message' => ['role' => 'assistant', 'content' => "- Fournisseur: ACME\n- Montant: 450 EUR"]]]
+                ]
             ];
         };
 

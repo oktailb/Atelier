@@ -363,10 +363,22 @@ class UserActions {
             if (is_string($tags)) {
                 $tags = json_decode($tags, true) ?: array_map('trim', explode(',', $tags));
             }
-            $prevTags = ShareManager::getItemTags($project_root, $rel);
+            $extractTagNames = function (array $rows): array {
+                $out = [];
+                foreach ($rows as $row) {
+                    if (is_array($row)) {
+                        $n = trim((string)($row['name'] ?? $row['slug'] ?? ''));
+                        if ($n !== '') $out[] = $n;
+                    } elseif (is_string($row) && trim($row) !== '') {
+                        $out[] = trim($row);
+                    }
+                }
+                return array_values(array_unique($out));
+            };
+            $prevTagNames = $extractTagNames(ShareManager::getItemTags($project_root, $rel));
             $savedTags = ShareManager::setItemTags($project_root, $rel, is_array($tags) ? $tags : []);
             \Atelier\Kernel\FS\FileIndexManager::updateTagsText($project_root, $rel, $savedTags);
-            $addedTags = array_values(array_diff($savedTags, $prevTags));
+            $addedTags = array_values(array_diff($extractTagNames($savedTags), $prevTagNames));
             if (!empty($addedTags)) {
                 try {
                     \Atelier\Kernel\Automation\AutomationEngine::dispatchEvent($project_root, $base_dir, 'on_tag_added', [
