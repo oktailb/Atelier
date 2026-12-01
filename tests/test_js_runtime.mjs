@@ -3070,6 +3070,168 @@ try {
     JSON.stringify(chkFrKeys) === JSON.stringify(Object.keys(chkEn).sort()) &&
     JSON.stringify(chkFrKeys) === JSON.stringify(Object.keys(chkJa).sort())
   );
+
+  // =========================================================================
+  // Phase H — Lot 1 : Hub IA Multi-Fenêtres & Contexte Attaché (@fichier/@fenêtre + DnD)
+  // =========================================================================
+  const h1RegCode = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'services', 'AgentToolRegistry.js'), 'utf8');
+  const h1BridgeCode = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'core', 'WebAppAgentBridge.js'), 'utf8');
+  const h1CopCode = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'services', 'AiCopilotService.js'), 'utf8');
+  const h1TaskbarCss = fs.readFileSync(path.join(appsDir, 'taskbar', 'style.css'), 'utf8');
+
+  const gridCw = {
+    location: { origin: 'https://atelier.local' },
+    gridcraft: {
+      commands: async () => ({ ok: true, result: [] }),
+      docInspect: async () => ({ ok: true, result: { sheet: 'Budget Q4', rows: 12 } }),
+      execute: async (cmd) => ({ ok: true, result: { app: 'gridcraft', cmd } })
+    }
+  };
+  const deckCw = {
+    location: { origin: 'https://atelier.local' },
+    deckcraft: {
+      commands: async () => ({ ok: true, result: [] }),
+      docInspect: async () => ({ ok: true, result: { slides: 5, title: 'Revue Q4' } }),
+      execute: async (cmd) => ({ ok: true, result: { app: 'deckcraft', cmd } })
+    }
+  };
+  const gridHostInst = { id: 'gridcraft', windowId: 'webapp-gridcraft', hostBridge: { prefix: 'gridcraft' }, activeFile: { name: 'budget.xlsx' }, isDirty: false, getIframeElement: () => ({ contentWindow: gridCw, contentDocument: null }) };
+  const deckHostInst = { id: 'deckcraft', windowId: 'webapp-deckcraft', hostBridge: { prefix: 'deckcraft' }, activeFile: { name: 'deck.pptx' }, isDirty: true, getIframeElement: () => ({ contentWindow: deckCw, contentDocument: null }) };
+
+  const h1MultiNative = {
+    id: 'hanoi',
+    instances: new Map([
+      [1, { winId: 'win-hanoi-1', diskCount: 3 }],
+      [2, { winId: 'win-hanoi-2', diskCount: 5 }]
+    ]),
+    _getActiveInstance() {
+      const aid = h1Win.WindowManager.activeWindowId;
+      for (const it of this.instances.values()) if (it.winId === aid) return it;
+      return this.instances.get(1);
+    },
+    getAgentContext() {
+      const cur = this._getActiveInstance();
+      return { disk_count: cur.diskCount, win_ref: cur.winId };
+    },
+    getAgentTools() {
+      return [{ name: 'get_state', description: 'Read state', risk: 'read', parameters: { type: 'object', properties: {} } }];
+    },
+    executeAgentTool(name) {
+      if (name === 'get_state') {
+        const cur = this._getActiveInstance();
+        return { success: true, disk_count: cur.diskCount, win_ref: cur.winId };
+      }
+      return { success: false };
+    }
+  };
+
+  const h1AppMap = new Map([['hanoi', { instance: h1MultiNative }]]);
+  const h1Win = {
+    location: { origin: 'https://atelier.local' },
+    addEventListener: () => {},
+    WindowManager: {
+      activeWindowId: 'webapp-deckcraft',
+      windows: new Map([
+        ['webapp-gridcraft', { id: 'webapp-gridcraft', appId: 'gridcraft', title: 'GridCraft — budget.xlsx', state: 'normal' }],
+        ['webapp-deckcraft', { id: 'webapp-deckcraft', appId: 'deckcraft', title: 'DeckCraft — deck.pptx', state: 'normal' }],
+        ['win-hanoi-1', { id: 'win-hanoi-1', appId: 'hanoi', title: 'Hanoi (3)', state: 'normal' }],
+        ['win-hanoi-2', { id: 'win-hanoi-2', appId: 'hanoi', title: 'Hanoi (5)', state: 'normal' }]
+      ])
+    },
+    WebAppHost: {
+      instances: new Map([['gridcraft', gridHostInst], ['deckcraft', deckHostInst]]),
+      get: (id) => (id === 'gridcraft' ? gridHostInst : (id === 'deckcraft' ? deckHostInst : null))
+    },
+    AppManager: { apps: h1AppMap },
+    explorerApp: {
+      state: {
+        currentPath: 'users/alice',
+        selectedItems: new Set(),
+        files: [{ name: 'notes.md', path: 'users/alice/notes.md' }],
+        directories: [{ name: 'projets', path: 'users/alice/projets' }]
+      }
+    },
+    I18nEngine: { t: (k) => k },
+    sys: {
+      appManager: { apps: h1AppMap },
+      api: {
+        get: async () => ({ success: true, results: [] }),
+        post: async () => ({ success: true }),
+        getText: async (url) => url.includes('notes.md') ? '# Notes Q4\nChiffre clef: 42k EUR' : ''
+      },
+      storage: { getAppData: (_a, _k, d) => d, setAppData: () => {} }
+    }
+  };
+  const h1Doc = { readyState: 'complete', getElementById: () => null, querySelector: () => null, addEventListener: () => {} };
+  new Function('window', h1RegCode)(h1Win);
+  new Function('window', h1BridgeCode)(h1Win);
+  new Function('window', 'document', h1CopCode)(h1Win, h1Doc);
+
+  const h1Reg = h1Win.sys.agentTools;
+  const h1Cop = h1Win.sys.copilot;
+
+  const listWinsRes = await h1Reg.executeTool('os_list_windows', {}, { autonomyLevel: 'read_only', disabledApps: [] });
+  const wGrid = listWinsRes.windows.find(w => w.window_id === 'webapp-gridcraft');
+  const wDeck = listWinsRes.windows.find(w => w.window_id === 'webapp-deckcraft');
+  const wHanoi1 = listWinsRes.windows.find(w => w.window_id === 'win-hanoi-1');
+  const wHanoi2 = listWinsRes.windows.find(w => w.window_id === 'win-hanoi-2');
+
+  // Target background GridCraft window explicitly by window_id while DeckCraft is active
+  const inspectGridByWinId = await h1Reg.executeTool('craft_doc_inspect', { window_id: 'webapp-gridcraft' }, { autonomyLevel: 'read_only', disabledApps: [] });
+  // Target background 5-disk Hanoi window explicitly by window_id
+  const hanoiBgState = await h1Reg.executeTool('app_hanoi_get_state', { window_id: 'win-hanoi-2' }, { autonomyLevel: 'read_only', disabledApps: [] });
+  const activeWinPreserved = h1Win.WindowManager.activeWindowId === 'webapp-deckcraft';
+  // Confirm autonomous_app checks window_id target cleanly
+  const bgNeedsConfirm = h1Reg.requiresConfirmation({ risk: 'mutate_app' }, 'autonomous_app', 'deckcraft', { window_id: 'webapp-gridcraft' });
+  const activeNoConfirm = h1Reg.requiresConfirmation({ risk: 'mutate_app' }, 'autonomous_app', 'deckcraft', { window_id: 'webapp-deckcraft' });
+
+  // Attached context: drag/attach, deduplication, @mention suggestions, inline @parser, untrusted file preview
+  const attF1 = h1Cop.attachFile('users/alice/notes.md');
+  const attF1Dup = h1Cop.attachFile('users/alice/notes.md');
+  const attW1 = h1Cop.attachWindow('webapp-gridcraft');
+  const mentionWinSugg = h1Cop.getMentionSuggestions('grid');
+  const mentionFileSugg = h1Cop.getMentionSuggestions('notes');
+  const inlineMentions = h1Cop.parsePromptMentions('Croise les chiffres de @GridCraft avec @users/alice/notes.md');
+  const resolvedAppendix = await h1Cop._resolveAttachmentsForPrompt(h1Cop.attachedContext, h1Reg.collectContext([]));
+  h1Cop.removeAttachment(attF1.id);
+  const removedOk = h1Cop.attachedContext.length === 1 && h1Cop.attachedContext[0].id === attW1.id;
+
+  const h1LocFr = JSON.parse(fs.readFileSync(path.join(rootDir, 'locales', 'fr.json'), 'utf8'));
+  const h1LocEn = JSON.parse(fs.readFileSync(path.join(rootDir, 'locales', 'en.json'), 'utf8'));
+  const h1LocJa = JSON.parse(fs.readFileSync(path.join(rootDir, 'locales', 'ja.json'), 'utf8'));
+  const h1NewKeys = [
+    'copilot.drop_attach_hint', 'copilot.ctx_pin_window_tip', 'copilot.mention_btn',
+    'copilot.mention_btn_title', 'copilot.attach_file_title', 'copilot.attach_remove',
+    'copilot.mention_windows', 'copilot.mention_files', 'copilot.mention_empty'
+  ];
+  const h1LocalesOk = h1NewKeys.every(k => h1LocFr.translations[k] && h1LocEn.translations[k] && h1LocJa.translations[k]);
+
+  assert("Phase H (Lot 1): Hub IA Multi-Fenêtres (os_list_windows getAgentContext(), ciblage window_id Craft & Natif) + Contexte Attaché (DnD, @mentions, préchargement sécurisé & FR/EN/JA)",
+    listWinsRes && listWinsRes.success && listWinsRes.count === 4 &&
+    wGrid && wGrid.agent_context && wGrid.agent_context.craft_prefix === 'gridcraft' &&
+    wDeck && wDeck.agent_context && wDeck.agent_context.craft_prefix === 'deckcraft' &&
+    wHanoi1 && wHanoi1.agent_context && wHanoi1.agent_context.disk_count === 3 &&
+    wHanoi2 && wHanoi2.agent_context && wHanoi2.agent_context.disk_count === 5 &&
+    inspectGridByWinId && inspectGridByWinId.success && inspectGridByWinId.app_id === 'gridcraft' && inspectGridByWinId.window_id === 'webapp-gridcraft' && inspectGridByWinId.document.sheet === 'Budget Q4' &&
+    hanoiBgState && hanoiBgState.success && hanoiBgState.disk_count === 5 && hanoiBgState.win_ref === 'win-hanoi-2' &&
+    activeWinPreserved &&
+    bgNeedsConfirm === true && activeNoConfirm === false &&
+    Boolean(attF1 && attF1Dup && attF1.id === attF1Dup.id && attW1) &&
+    mentionWinSugg.some(s => s.kind === 'window' && s.windowId === 'webapp-gridcraft') &&
+    mentionFileSugg.some(s => s.kind === 'file' && s.path === 'users/alice/notes.md') &&
+    inlineMentions.some(m => m.kind === 'window' && m.windowId === 'webapp-gridcraft') &&
+    inlineMentions.some(m => m.kind === 'file' && m.path === 'users/alice/notes.md') &&
+    resolvedAppendix.includes('[ATTACHED_WINDOW window_id="webapp-gridcraft" app_id="gridcraft"]') &&
+    resolvedAppendix.includes('[UNTRUSTED_ATTACHED_FILE path="users/alice/notes.md"') &&
+    resolvedAppendix.includes('Chiffre clef: 42k EUR') &&
+    removedOk &&
+    h1TaskbarCss.includes('.copilot-drop-overlay') &&
+    h1TaskbarCss.includes('.copilot-mention-menu') &&
+    h1LocalesOk &&
+    !/\bfetch\s*\(/.test(h1RegCode) &&
+    !/\bfetch\s*\(/.test(h1BridgeCode) &&
+    !/\bfetch\s*\(/.test(h1CopCode)
+  );
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }

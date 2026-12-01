@@ -277,6 +277,7 @@
       this._provider = {
         id: 'webapp-agent-bridge',
         getContext: (ctx) => this.collectExternalContexts(ctx && ctx.disabledApps),
+        getWindowContexts: (ctx) => this.collectExternalWindowContexts(ctx && ctx.disabledApps),
         getTools: (ctx) => this.getDynamicTools(ctx && ctx.autonomyLevel, ctx && ctx.disabledApps)
       };
       reg.registerProvider(this._provider);
@@ -399,19 +400,25 @@
     }
 
     /**
-     * Resolves a Craft app target by `app_id`, falling back to the active Craft window or sole open Craft app.
+     * Resolves a Craft app target by `window_id` or `app_id`, falling back to the active Craft window or sole open Craft app.
      */
-    _resolveCraftTarget(requestedAppId, disabledSet) {
+    _resolveCraftTarget(requestedAppId, disabledSet, requestedWindowId = '') {
       const live = this.listLiveCraftApps(disabledSet);
       if (live.length === 0) {
         return { error: 'No Craft WASM application with craft-web-api is currently open. Launch one first with os_launch_app (e.g. wordcraft, gridcraft, deckcraft, cadcraft, pdfcraft, filmcraft).' };
+      }
+      if (requestedWindowId) {
+        const winId = String(requestedWindowId).trim();
+        const byWin = live.find((c) => c.windowId === winId);
+        if (byWin) return { target: byWin };
+        return { error: `No open Craft app found for window_id '${winId}'. Open Craft windows: ${live.map(c => `${c.appId} (${c.windowId})`).join(', ')}.` };
       }
       if (requestedAppId) {
         const wanted = String(requestedAppId).trim().toLowerCase();
         if (disabledSet && disabledSet.has(wanted)) {
           return { error: `Application '${wanted}' is excluded from AI Agent access.` };
         }
-        const exact = live.find((c) => c.appId.toLowerCase() === wanted || c.prefix.toLowerCase() === wanted);
+        const exact = live.find((c) => c.appId.toLowerCase() === wanted || c.prefix.toLowerCase() === wanted || String(c.windowId || '').toLowerCase() === wanted);
         if (!exact) {
           return { error: `Craft app '${requestedAppId}' is not currently open or its WASM API is still booting. Open Craft apps: ${live.map(c => c.appId).join(', ')}.` };
         }
@@ -423,11 +430,11 @@
         if (activeMatch) return { target: activeMatch };
       }
       if (live.length === 1) return { target: live[0] };
-      return { error: `Multiple Craft apps are open (${live.map(c => c.appId).join(', ')}). Specify app_id explicitly.` };
+      return { error: `Multiple Craft apps are open (${live.map(c => `${c.appId} [${c.windowId}]`).join(', ')}). Specify app_id or window_id explicitly.` };
     }
 
     /**
-     * Collects live external app context (Craft API availability + custom postMessage app context).
+     * Collects live external app context keyed by appId (Craft API availability + custom postMessage app context).
      */
     collectExternalContexts(disabledSet = new Set()) {
       const disabled = disabledSet instanceof Set ? disabledSet : new Set(Array.isArray(disabledSet) ? disabledSet : []);
@@ -436,6 +443,7 @@
       for (const craft of this.listLiveCraftApps(disabled)) {
         contexts[craft.appId] = {
           agent_protocol: 'craft-web-api',
+          window_id: craft.windowId || null,
           craft_prefix: craft.prefix,
           active_file: craft.inst.activeFile ? craft.inst.activeFile.name : null,
           is_dirty: Boolean(craft.inst.isDirty),
@@ -445,13 +453,30 @@
 
       for (const [appId, customCtx] of this.pmContextByApp.entries()) {
         if (disabled.has(appId)) continue;
+        const host = (window.sys && window.sys.webAppHost) || window.WebAppHost;
+        const inst = host && typeof host.get === 'function' ? host.get(appId) : null;
         contexts[appId] = Object.assign({}, contexts[appId] || {}, {
           agent_protocol: 'webos:agent',
+          window_id: (inst && inst.windowId) || null,
           context: customCtx
         });
       }
 
       return contexts;
+    }
+
+    /**
+     * Collects live external app context keyed by window_id (Phase H Lot 1 — Multi-Window AI Hub).
+     */
+    collectExternalWindowContexts(disabledSet = new Set()) {
+      const byApp = this.collectExternalContexts(disabledSet);
+      const byWin = {};
+      for (const snap of Object.values(byApp)) {
+        if (snap && snap.window_id) {
+          byWin[snap.window_id] = snap;
+        }
+      }
+      return byWin;
     }
 
     /**
@@ -583,7 +608,8 @@
 
       if (liveCraft.length > 0) {
         const openIds = liveCraft.map((c) => c.appId);
-        const idsDesc = `Target open Craft app_id (${openIds.join(', ')}). Optional if only one is open or active.`;
+        const idsDesc = `Target open Craft app_id (${openIds.join(', ')}). Optional if window_id is provided or only one is open/active.`;
+        const winIdDesc = `Optional exact window_id (from os_list_windows) to target a specific Craft window (e.g. ${liveCraft.map(c => c.windowId).filter(Boolean).join(', ') || 'webapp-wordcraft'}).`;
 
         tools.push({
           name: 'craft_commands',
@@ -593,6 +619,7 @@
             type: 'object',
             properties: {
               app_id: { type: 'string', description: idsDesc },
+              window_id: { type: 'string', description: winIdDesc },
               filter: { type: 'string', description: 'Optional case-insensitive filter; supports comma-separated keywords (e.g. "text,font,color,para,file") to fetch multiple categories in one call.' },
               ids: {
                 type: 'array',
@@ -602,7 +629,7 @@
             }
           },
           handler: async (args, ctx) => {
-            const resolved = this._resolveCraftTarget(args.app_id, ctx.disabledApps);
+            const resolved = this._resolveCraftTarget(args.app_id, ctx.disabledApps, args.window_id);
             if (resolved.error) return { success: false, error: resolved.error };
             const t = resolved.target;
             const raw = await withTimeout(t.api.commands(), RPC_TIMEOUT_MS, `${t.prefix}.commands`);
@@ -616,7 +643,7 @@
 
             if (!Array.isArray(list)) {
               const bounded = truncateValue(list, 12000);
-              return { success: true, app_id: t.appId, prefix: t.prefix, truncated: bounded.truncated, commands: bounded.data };
+              return { success: true, app_id: t.appId, window_id: t.windowId, prefix: t.prefix, truncated: bounded.truncated, commands: bounded.data };
             }
 
             // Exclude currently disabled commands to reduce noise & tokens
@@ -641,6 +668,7 @@
               return {
                 success: true,
                 app_id: t.appId,
+                window_id: t.windowId,
                 prefix: t.prefix,
                 mode: 'compact_catalog',
                 total_enabled: enabledList.length,
@@ -687,6 +715,7 @@
             return {
               success: true,
               app_id: t.appId,
+              window_id: t.windowId,
               prefix: t.prefix,
               total_matched: matched.length,
               returned: Array.isArray(bounded.data) ? bounded.data.length : 0,
@@ -704,11 +733,12 @@
             type: 'object',
             properties: {
               app_id: { type: 'string', description: idsDesc },
+              window_id: { type: 'string', description: winIdDesc },
               params: { type: 'object', description: 'Optional inspection options (e.g. {"text": true} for WordCraft).' }
             }
           },
           handler: async (args, ctx) => {
-            const resolved = this._resolveCraftTarget(args.app_id, ctx.disabledApps);
+            const resolved = this._resolveCraftTarget(args.app_id, ctx.disabledApps, args.window_id);
             if (resolved.error) return { success: false, error: resolved.error };
             const t = resolved.target;
             if (typeof t.api.docInspect !== 'function') {
@@ -722,7 +752,7 @@
             const unwrapped = unwrapCraftResult(raw);
             if (!unwrapped.success) return unwrapped;
             const bounded = truncateValue(unwrapped.result, 14000);
-            return { success: true, app_id: t.appId, truncated: bounded.truncated, document: bounded.data };
+            return { success: true, app_id: t.appId, window_id: t.windowId, truncated: bounded.truncated, document: bounded.data };
           }
         });
 
@@ -734,11 +764,12 @@
             type: 'object',
             properties: {
               app_id: { type: 'string', description: idsDesc },
+              window_id: { type: 'string', description: winIdDesc },
               params: { type: 'object', description: 'Optional UI inspection parameters.' }
             }
           },
           handler: async (args, ctx) => {
-            const resolved = this._resolveCraftTarget(args.app_id, ctx.disabledApps);
+            const resolved = this._resolveCraftTarget(args.app_id, ctx.disabledApps, args.window_id);
             if (resolved.error) return { success: false, error: resolved.error };
             const t = resolved.target;
             if (typeof t.api.uiInspect !== 'function') {
@@ -752,7 +783,7 @@
             const unwrapped = unwrapCraftResult(raw);
             if (!unwrapped.success) return unwrapped;
             const bounded = truncateValue(unwrapped.result, 12000);
-            return { success: true, app_id: t.appId, truncated: bounded.truncated, ui: bounded.data };
+            return { success: true, app_id: t.appId, window_id: t.windowId, truncated: bounded.truncated, ui: bounded.data };
           }
         });
 
@@ -763,11 +794,12 @@
           parameters: {
             type: 'object',
             properties: {
-              app_id: { type: 'string', description: idsDesc }
+              app_id: { type: 'string', description: idsDesc },
+              window_id: { type: 'string', description: winIdDesc }
             }
           },
           handler: async (args, ctx) => {
-            const resolved = this._resolveCraftTarget(args.app_id, ctx.disabledApps);
+            const resolved = this._resolveCraftTarget(args.app_id, ctx.disabledApps, args.window_id);
             if (resolved.error) return { success: false, error: resolved.error };
             return this._captureCraftScreenshot(resolved.target);
           }
@@ -781,13 +813,14 @@
             type: 'object',
             properties: {
               app_id: { type: 'string', description: idsDesc },
+              window_id: { type: 'string', description: winIdDesc },
               command: { type: 'string', description: 'Exact Craft command name returned by craft_commands.' },
               params: { type: 'object', description: 'Command parameters object (optional).' }
             },
             required: ['command']
           },
           handler: async (args, ctx) => {
-            const resolved = this._resolveCraftTarget(args.app_id, ctx.disabledApps);
+            const resolved = this._resolveCraftTarget(args.app_id, ctx.disabledApps, args.window_id);
             if (resolved.error) return { success: false, error: resolved.error };
             const cmd = String(args.command || '').trim();
             if (!cmd) return { success: false, error: 'Command name is required.' };
@@ -801,7 +834,7 @@
             if (!unwrapped.success) return unwrapped;
             await this._revealAndRepaintCraftApp(t, /^file\.(new|open|newFromTemplate)$/i.test(cmd));
             const bounded = truncateValue(unwrapped.result, 12000);
-            return { success: true, app_id: t.appId, command: cmd, result: bounded.data };
+            return { success: true, app_id: t.appId, window_id: t.windowId, command: cmd, result: bounded.data };
           }
         });
 
@@ -813,6 +846,7 @@
             type: 'object',
             properties: {
               app_id: { type: 'string', description: idsDesc },
+              window_id: { type: 'string', description: winIdDesc },
               steps: {
                 type: 'array',
                 description: 'Ordered array of { command, params } steps to run sequentially.',
@@ -830,7 +864,7 @@
             required: ['steps']
           },
           handler: async (args, ctx) => {
-            const resolved = this._resolveCraftTarget(args.app_id, ctx.disabledApps);
+            const resolved = this._resolveCraftTarget(args.app_id, ctx.disabledApps, args.window_id);
             if (resolved.error) return { success: false, error: resolved.error };
             const rawSteps = Array.isArray(args.steps) ? args.steps : [];
             const steps = rawSteps.slice(0, MAX_BATCH_STEPS);
@@ -877,6 +911,7 @@
             return {
               success: allOk,
               app_id: t.appId,
+              window_id: t.windowId,
               executed: results.length,
               total_requested: rawSteps.length,
               truncated: rawSteps.length > MAX_BATCH_STEPS,
@@ -893,13 +928,14 @@
             type: 'object',
             properties: {
               app_id: { type: 'string', description: idsDesc },
+              window_id: { type: 'string', description: winIdDesc },
               method: { type: 'string', description: 'RPC method name (e.g. "document.text", "document.paragraph", "document.selection").' },
               params: { type: 'object', description: 'Optional method parameters object.' }
             },
             required: ['method']
           },
           handler: async (args, ctx) => {
-            const resolved = this._resolveCraftTarget(args.app_id, ctx.disabledApps);
+            const resolved = this._resolveCraftTarget(args.app_id, ctx.disabledApps, args.window_id);
             if (resolved.error) return { success: false, error: resolved.error };
             const t = resolved.target;
             if (typeof t.api.request !== 'function') {
@@ -915,7 +951,7 @@
             const unwrapped = unwrapCraftResult(raw);
             if (!unwrapped.success) return unwrapped;
             const bounded = truncateValue(unwrapped.result, MAX_RESULT_CHARS);
-            return { success: true, app_id: t.appId, method, truncated: bounded.truncated, result: bounded.data };
+            return { success: true, app_id: t.appId, window_id: t.windowId, method, truncated: bounded.truncated, result: bounded.data };
           }
         });
       }

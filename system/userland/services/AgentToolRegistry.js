@@ -64,6 +64,19 @@
     }
 
     /**
+     * Resolves an open window's app_id from WindowManager by window_id.
+     */
+    resolveWindowAppId(windowId) {
+      if (!windowId) return null;
+      const wm = window.WindowManager;
+      if (!wm || !wm.windows) return null;
+      const w = (wm.windows instanceof Map)
+        ? wm.windows.get(windowId)
+        : Array.from(wm.windows).find(item => item && item.id === windowId);
+      return w ? (w.appId || w.id || null) : null;
+    }
+
+    /**
      * Evaluates whether executing `tool` requires explicit user confirmation (Human-in-the-Loop).
      */
     requiresConfirmation(tool, autonomyLevel = 'assisted', activeAppId = null, toolArgs = null) {
@@ -71,7 +84,10 @@
       if (risk === 'read') return false;
       if (risk === 'destructive' || risk === 'mutate_fs') return true;
       // risk === 'mutate_app'
-      const targetAppId = (tool && tool.appId) || (toolArgs && typeof toolArgs === 'object' && toolArgs.app_id) || null;
+      const targetAppId = (tool && tool.appId)
+        || (toolArgs && typeof toolArgs === 'object' && toolArgs.app_id)
+        || (toolArgs && typeof toolArgs === 'object' && toolArgs.window_id && this.resolveWindowAppId(toolArgs.window_id))
+        || null;
       if (autonomyLevel === 'autonomous_app') {
         if (!targetAppId || !activeAppId || targetAppId === activeAppId) {
           return false;
@@ -82,7 +98,8 @@
     }
 
     /**
-     * Collects live desktop, active window, Explorer folder, and registered app context.
+     * Collects live desktop, active window, Explorer folder, and registered app context
+     * enriched per open window (Phase H Lot 1 — Multi-Window AI Hub).
      */
     collectContext(disabledApps = []) {
       const disabled = new Set(Array.isArray(disabledApps) ? disabledApps : []);
@@ -118,15 +135,34 @@
       }
 
       const appContexts = {};
+      const windowContexts = {};
       this.dynamicProviders.forEach(prov => {
-        if (typeof prov.getContext !== 'function') return;
-        try {
-          const c = prov.getContext({ disabledApps: disabled, activeWindow, windows });
-          if (c && typeof c === 'object') {
-            Object.assign(appContexts, c);
-          }
-        } catch (e) { }
+        if (typeof prov.getContext === 'function') {
+          try {
+            const c = prov.getContext({ disabledApps: disabled, activeWindow, windows });
+            if (c && typeof c === 'object') {
+              Object.assign(appContexts, c);
+            }
+          } catch (e) { }
+        }
+        if (typeof prov.getWindowContexts === 'function') {
+          try {
+            const wc = prov.getWindowContexts({ disabledApps: disabled, activeWindow, windows });
+            if (wc && typeof wc === 'object') {
+              Object.assign(windowContexts, wc);
+            }
+          } catch (e) { }
+        }
       });
+
+      // Attach live agent_context & agent_protocol onto each open window entry
+      for (const entry of windows) {
+        const ctxForWin = windowContexts[entry.window_id] || appContexts[entry.app_id] || null;
+        if (ctxForWin && typeof ctxForWin === 'object') {
+          entry.agent_protocol = ctxForWin.agent_protocol || 'webos-native';
+          entry.agent_context = ctxForWin;
+        }
+      }
 
       return {
         user: window.ATELIER_CURRENT_USER ? {
@@ -216,15 +252,61 @@
     // BUILT-IN OS & WINDOW MANAGER TOOLS
     // -------------------------------------------------------------------------
     _registerCoreOsTools() {
+      const listWindowsHandler = (args, ctx) => {
+        const live = this.collectContext(Array.from(ctx.disabledApps));
+        const includeCtx = !(args && args.include_context === false);
+        const filterWinId = args && args.window_id ? String(args.window_id).trim() : '';
+        const filterAppId = args && args.app_id ? String(args.app_id).trim().toLowerCase() : '';
+        const allTools = this.getAvailableTools(ctx.autonomyLevel || 'assisted', Array.from(ctx.disabledApps || []));
+
+        let wins = live.open_windows.map(w => {
+          const appTools = allTools
+            .filter(t => t.appId === w.app_id || (w.agent_protocol === 'craft-web-api' && t.name.startsWith('craft_')))
+            .map(t => t.name);
+          const item = {
+            window_id: w.window_id,
+            app_id: w.app_id,
+            title: w.title,
+            state: w.state,
+            is_active: w.is_active,
+            agent_protocol: w.agent_protocol || null,
+            available_tools: appTools
+          };
+          if (includeCtx && w.agent_context) {
+            item.agent_context = w.agent_context;
+          }
+          return item;
+        });
+
+        if (filterWinId) {
+          wins = wins.filter(w => w.window_id === filterWinId);
+        }
+        if (filterAppId) {
+          wins = wins.filter(w => String(w.app_id || '').toLowerCase() === filterAppId);
+        }
+
+        return {
+          success: true,
+          count: wins.length,
+          active_window: live.active_window,
+          windows: wins,
+          app_contexts: includeCtx ? live.app_contexts : undefined
+        };
+      };
+
       this.registerTool({
         name: 'os_list_windows',
-        description: 'Lists currently open windows on the Atelier desktop (ID, app ID, title, active/minimized state).',
+        description: 'Lists ALL currently open windows on the Atelier desktop together with each window\'s live getAgentContext(), agent_protocol, and available tools. Use window_id from this list to target a specific window when working across multiple apps (e.g. GridCraft -> DeckCraft/WordCraft).',
         risk: 'read',
-        parameters: { type: 'object', properties: {} },
-        handler: (_args, ctx) => {
-          const live = this.collectContext(Array.from(ctx.disabledApps));
-          return { success: true, active_window: live.active_window, windows: live.open_windows };
-        }
+        parameters: {
+          type: 'object',
+          properties: {
+            window_id: { type: 'string', description: 'Optional filter to inspect one specific window_id' },
+            app_id: { type: 'string', description: 'Optional filter by app_id' },
+            include_context: { type: 'boolean', description: 'Include live getAgentContext() snapshot for each window (default true)' }
+          }
+        },
+        handler: listWindowsHandler
       });
 
       this.registerTool({
@@ -723,6 +805,35 @@
           });
           return contexts;
         },
+        getWindowContexts: (ctx) => {
+          const disabled = (ctx && ctx.disabledApps instanceof Set) ? ctx.disabledApps : new Set();
+          const windows = (ctx && Array.isArray(ctx.windows)) ? ctx.windows : [];
+          const apps = this._collectNativeAppInstances();
+          const wm = window.WindowManager;
+          const byWin = {};
+
+          for (const w of windows) {
+            if (!w || !w.window_id || disabled.has(w.app_id)) continue;
+            const inst = apps.get(w.app_id);
+            if (!inst || typeof inst.getAgentContext !== 'function') continue;
+
+            // Temporarily align WindowManager.activeWindowId when probing a background multi-instance window
+            // so apps using `_getActiveInstance()` return THAT specific window's live context cleanly.
+            const prevActiveId = wm ? wm.activeWindowId : undefined;
+            const canSwitch = Boolean(wm && inst.instances && typeof inst.instances.size === 'number' && inst.instances.size > 1 && prevActiveId !== w.window_id);
+            try {
+              if (canSwitch) wm.activeWindowId = w.window_id;
+              const snap = inst.getAgentContext(w.window_id);
+              if (snap && typeof snap === 'object') {
+                byWin[w.window_id] = Object.assign({ agent_protocol: 'webos-native', window_id: w.window_id }, snap);
+              }
+            } catch (e) {
+            } finally {
+              if (canSwitch) wm.activeWindowId = prevActiveId;
+            }
+          }
+          return byWin;
+        },
         getTools: (ctx) => {
           const disabled = (ctx && ctx.disabledApps instanceof Set) ? ctx.disabledApps : new Set();
           const tools = [];
@@ -742,20 +853,40 @@
               const shortName = String(d.name);
               const fullName = shortName.startsWith(`app_${safeApp}_`) ? shortName : `app_${safeApp}_${sanitizePart(shortName)}`;
               const risk = ['read', 'mutate_app', 'mutate_fs', 'destructive'].includes(d.risk) ? d.risk : 'mutate_app';
+              const baseParams = (d.parameters && typeof d.parameters === 'object')
+                ? Object.assign({}, d.parameters)
+                : { type: 'object', properties: {} };
+              const props = Object.assign({}, baseParams.properties || {});
+              if (!props.window_id) {
+                props.window_id = { type: 'string', description: 'Optional target window_id (from os_list_windows) when multiple windows of this app are open.' };
+              }
+              baseParams.type = 'object';
+              baseParams.properties = props;
+
               tools.push({
                 name: fullName,
                 description: `[${appId}] ${d.description || shortName}`,
-                parameters: (d.parameters && typeof d.parameters === 'object') ? d.parameters : { type: 'object', properties: {} },
+                parameters: baseParams,
                 risk,
                 appId,
                 handler: async (args, execCtx) => {
-                  if (typeof d.handler === 'function') {
-                    return d.handler(args, execCtx);
+                  const targetWinId = args && args.window_id ? String(args.window_id).trim() : '';
+                  const wm = window.WindowManager;
+                  const prevActiveId = wm ? wm.activeWindowId : undefined;
+                  const canSwitch = Boolean(targetWinId && wm && wm.windows && prevActiveId !== targetWinId);
+                  const enrichedCtx = Object.assign({}, execCtx || {}, targetWinId ? { windowId: targetWinId } : {});
+                  try {
+                    if (canSwitch) wm.activeWindowId = targetWinId;
+                    if (typeof d.handler === 'function') {
+                      return await d.handler(args, enrichedCtx);
+                    }
+                    if (typeof inst.executeAgentTool === 'function') {
+                      return await inst.executeAgentTool(shortName, args, enrichedCtx);
+                    }
+                    return { success: false, error: `Tool '${shortName}' has no handler on '${appId}'.` };
+                  } finally {
+                    if (canSwitch) wm.activeWindowId = prevActiveId;
                   }
-                  if (typeof inst.executeAgentTool === 'function') {
-                    return inst.executeAgentTool(shortName, args, execCtx);
-                  }
-                  return { success: false, error: `Tool '${shortName}' has no handler on '${appId}'.` };
                 }
               });
             }

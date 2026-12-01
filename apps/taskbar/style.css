@@ -646,6 +646,182 @@ body.no-taskbar #webosDesktop {
   border-color: rgba(245, 158, 11, 0.75);
   box-shadow: 0 18px 46px rgba(0, 0, 0, 0.45), 0 0 0 2px rgba(245, 158, 11, 0.35);
 }
+.taskbar-copilot-popup.copilot-drop-active {
+  border-color: var(--accent-primary, #6366f1);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.45), 0 0 0 2px rgba(99, 102, 241, 0.55);
+}
+.copilot-drop-overlay {
+  display: none;
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  border-radius: inherit;
+  background: rgba(15, 23, 42, 0.84);
+  backdrop-filter: blur(4px);
+  border: 2px dashed var(--accent-primary, #6366f1);
+  color: #f8fafc;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.86rem;
+  font-weight: 600;
+  pointer-events: none;
+  text-align: center;
+  padding: 20px;
+}
+.taskbar-copilot-popup.copilot-drop-active .copilot-drop-overlay {
+  display: flex;
+}
+.copilot-chip-clickable {
+  cursor: pointer;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.14));
+  background: var(--bg-main, rgba(255, 255, 255, 0.06));
+  color: var(--text-main, #e2e8f0);
+  transition: border-color 0.15s, background 0.15s;
+}
+.copilot-chip-clickable:hover,
+.copilot-chip-clickable.attached {
+  border-color: var(--accent-primary, #6366f1);
+  background: rgba(99, 102, 241, 0.22);
+}
+.copilot-attachments-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.copilot-att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 190px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 0.71rem;
+  background: rgba(99, 102, 241, 0.18);
+  border: 1px solid rgba(99, 102, 241, 0.45);
+  color: var(--text-main, #f8fafc);
+}
+.copilot-att-chip.kind-window {
+  background: rgba(14, 165, 233, 0.16);
+  border-color: rgba(14, 165, 233, 0.45);
+}
+.copilot-att-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.copilot-att-remove {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 0.72rem;
+  opacity: 0.75;
+  line-height: 1;
+}
+.copilot-att-remove:hover {
+  opacity: 1;
+}
+.copilot-attach-trigger {
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.14));
+  background: var(--bg-main, rgba(255, 255, 255, 0.05));
+  color: var(--text-muted, #94a3b8);
+  cursor: pointer;
+  font-size: 0.72rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.copilot-attach-trigger:hover {
+  color: var(--text-main, #f8fafc);
+  border-color: var(--accent-primary, #6366f1);
+}
+.copilot-footer {
+  position: relative;
+}
+.copilot-mention-menu {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: calc(100% + 4px);
+  max-height: 210px;
+  overflow-y: auto;
+  border-radius: 10px;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.18));
+  background: var(--window-bg, rgba(15, 23, 42, 0.96));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+  padding: 4px;
+  z-index: 25;
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+}
+.copilot-mention-menu.open {
+  display: flex;
+}
+.copilot-mention-section {
+  font-size: 0.66rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted, #94a3b8);
+  padding: 4px 8px 2px;
+}
+.copilot-mention-item {
+  width: 100%;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-main, #f8fafc);
+  padding: 5px 8px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  text-align: left;
+  font-size: 0.76rem;
+}
+.copilot-mention-item:hover,
+.copilot-mention-item.active {
+  background: rgba(99, 102, 241, 0.24);
+}
+.copilot-mention-meta {
+  margin-left: auto;
+  font-size: 0.68rem;
+  color: var(--text-muted, #94a3b8);
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.copilot-mention-empty {
+  padding: 8px 10px;
+  font-size: 0.74rem;
+  color: var(--text-muted, #94a3b8);
+  text-align: center;
+}
+.copilot-msg-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 5px;
+}
+.copilot-msg-att-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+}
 .copilot-send-btn {
   width: 32px;
   height: 29px;

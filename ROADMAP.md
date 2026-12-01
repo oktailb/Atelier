@@ -73,9 +73,9 @@ flowchart TB
 *Objectif : transformer Atelier en un poste de travail ultra-productif en exploitant les briques déjà présentes (`bin/worker.php`, `LlmGateway`, `TrashAndVersioningManager`, `AgentToolRegistry`, `AtelierStore`), tout en restant 100 % fidèle à la stack légère PHP + SQLite + JS Vanilla.*
 *(Hors périmètre assumé : la co-édition temps réel CRDT multi-curseurs, trop dépendante du cœur interne de chaque application tierce WASM et inadaptée au modèle PHP stateless, est remplacée par un verrouillage doux léger).*
 
-- [ ] **Lot 1 — Hub IA Multi-Fenêtres & Contexte Attaché** *(effort `S`)* :
-  - Enrichir `os_list_open_windows` pour exposer le `getAgentContext()` de **toutes** les fenêtres ouvertes et permettre à `Compagnon` de cibler une fenêtre spécifique par `window_id` (ex. transférer/croiser des données entre *GridCraft* et *DeckCraft* / *WordCraft*).
-  - **Contexte attaché dans le chat Compagnon** : glisser-déposer un fichier depuis l'Explorateur dans la popup Compagnon ou mentionner `@fichier` / `@fenêtre`.
+- [x] **Lot 1 — Hub IA Multi-Fenêtres & Contexte Attaché** *(effort `S` — livré & testé)* :
+  - `os_list_windows` et `AgentToolRegistry.collectContext()` enrichis avec le `getAgentContext()`, le protocole et les outils disponibles de **toutes** les fenêtres ouvertes ; ciblage explicite par `window_id` dans `WebAppAgentBridge` (`craft_*`) et les outils natifs `app_*` (y compris multi-instances).
+  - **Contexte attaché dans Compagnon** : glisser-déposer de fichiers/dossiers depuis l'Explorateur vers la barre ou la popup Compagnon, autocomplétion clavier/souris `@fichier` / `@fenêtre` (avec recherche VFS asynchrone), puces cliquables des fenêtres ouvertes, sélecteur VFS `📎` et préchargement sécurisé `[UNTRUSTED_ATTACHED_FILE]` des fichiers texte.
 - [ ] **Lot 2 — Automatisations (« Workflow Studio » / IFTTT intégré)** *(effort `M`)* :
   - Tables SQLite `automation_rules` et `automation_runs` dans `AtelierStore`, exécutées de manière asynchrone par `bin/worker.php`.
   - **Déclencheurs** : `on_upload` (dossier + glob/extension), `on_dropbox_upload` (boîte de dépôt `/s/<token>`), `on_tag_added`, `schedule` (cron simple dans le worker).

@@ -980,6 +980,15 @@
     "copilot.memory_notes_desc": "Persistent facts remembered by Compagnon across sessions (editable anytime).",
     "copilot.memory_add_ph": "e.g. I mostly work in /work…",
     "copilot.memory_add_btn": "Save",
-    "copilot.memory_empty": "No memory notes saved yet."
+    "copilot.memory_empty": "No memory notes saved yet.",
+    "copilot.drop_attach_hint": "Drop to attach to Compagnon context",
+    "copilot.ctx_pin_window_tip": "Click to attach or detach this window for the next message",
+    "copilot.mention_btn": "Mention",
+    "copilot.mention_btn_title": "Mention an open window (@window) or file (@file)",
+    "copilot.attach_file_title": "Attach a gallery file to context",
+    "copilot.attach_remove": "Remove from context",
+    "copilot.mention_windows": "Open Windows",
+    "copilot.mention_files": "Files & Folders",
+    "copilot.mention_empty": "No matching window or file."
   }
 }

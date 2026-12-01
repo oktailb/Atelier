@@ -980,6 +980,15 @@
     "copilot.memory_notes_desc": "Faits persistants retenus par Compagnon entre vos sessions (modifiables à tout moment).",
     "copilot.memory_add_ph": "Ex. Je travaille surtout dans /boulot…",
     "copilot.memory_add_btn": "Retenir",
-    "copilot.memory_empty": "Aucun fait enregistré en mémoire."
+    "copilot.memory_empty": "Aucun fait enregistré en mémoire.",
+    "copilot.drop_attach_hint": "Déposez pour attacher au contexte Compagnon",
+    "copilot.ctx_pin_window_tip": "Cliquer pour attacher ou détacher cette fenêtre au prochain message",
+    "copilot.mention_btn": "Mentionner",
+    "copilot.mention_btn_title": "Mentionner une fenêtre ouverte (@fenêtre) ou un fichier (@fichier)",
+    "copilot.attach_file_title": "Attacher un fichier de la galerie au contexte",
+    "copilot.attach_remove": "Retirer du contexte",
+    "copilot.mention_windows": "Fenêtres ouvertes",
+    "copilot.mention_files": "Fichiers & Dossiers",
+    "copilot.mention_empty": "Aucune fenêtre ni fichier correspondant."
   }
 }

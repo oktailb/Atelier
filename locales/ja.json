@@ -980,6 +980,15 @@
     "copilot.memory_notes_desc": "セッションをまたいで記憶するメモ（いつでも編集・削除できます）。",
     "copilot.memory_add_ph": "例：主に /work フォルダで作業します…",
     "copilot.memory_add_btn": "記憶",
-    "copilot.memory_empty": "メモリに保存された項目はありません。"
+    "copilot.memory_empty": "メモリに保存された項目はありません。",
+    "copilot.drop_attach_hint": "ドロップして Compagnon のコンテキストに添付",
+    "copilot.ctx_pin_window_tip": "クリックして次のメッセージにこのウィンドウを添付／解除",
+    "copilot.mention_btn": "メンション",
+    "copilot.mention_btn_title": "開いているウィンドウ (@ウィンドウ) やファイル (@ファイル) を指定",
+    "copilot.attach_file_title": "ギャラリーのファイルをコンテキストに添付",
+    "copilot.attach_remove": "添付を外す",
+    "copilot.mention_windows": "開いているウィンドウ",
+    "copilot.mention_files": "ファイル・フォルダ",
+    "copilot.mention_empty": "一致するウィンドウやファイルがありません。"
   }
 }
