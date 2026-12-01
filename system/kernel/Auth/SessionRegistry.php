@@ -105,7 +105,7 @@ class SessionRegistry {
         $curHash = !empty($_SESSION['atelier_session_token']) ? self::hashToken((string)$_SESSION['atelier_session_token']) : '';
         $store = AtelierStore::forRoot($projectRoot);
         $where = $includeAll ? [] : ['user_id' => $userId];
-        $rows = $store->select('user_sessions', $where, ['last_seen_at' => 'DESC'], 100);
+        $rows = $store->select('user_sessions', $where, ['last_seen_at' => 'DESC', 'id' => 'DESC'], 100);
 
         $out = [];
         foreach ($rows as $r) {
@@ -122,6 +122,15 @@ class SessionRegistry {
                 'is_current'   => ($curHash !== '' && hash_equals($curHash, (string)($r['session_token_hash'] ?? '')))
             ];
         }
+        usort($out, function ($a, $b) {
+            if ($a['is_current'] !== $b['is_current']) {
+                return $a['is_current'] ? -1 : 1;
+            }
+            if ($a['last_seen_at'] !== $b['last_seen_at']) {
+                return $b['last_seen_at'] <=> $a['last_seen_at'];
+            }
+            return $b['id'] <=> $a['id'];
+        });
         return $out;
     }
 
