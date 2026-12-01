@@ -87,10 +87,17 @@
       else this.open();
     }
 
+    _norm(str) {
+      return String(str == null ? '' : str)
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '');
+    }
+
     _scoreMatch(query, text) {
       if (!query) return 1;
-      const q = query.toLowerCase().trim();
-      const s = String(text || '').toLowerCase();
+      const q = this._norm(query).trim();
+      const s = this._norm(text);
       if (!q) return 1;
       if (s === q) return 100;
       if (s.startsWith(q)) return 80;
@@ -104,6 +111,10 @@
       return qi === q.length ? 25 : 0;
     }
 
+    _getExplorerApp() {
+      return window.explorerApp || window.ExplorerApp || null;
+    }
+
     collectStaticCommands() {
       const cmds = [];
       const catApps = t('palette.cat_apps');
@@ -113,26 +124,29 @@
 
       // 1. Registered Applications
       const appMgr = window.sys && window.sys.appManager;
-      const apps = (appMgr && typeof appMgr.getAllApps === 'function') ? appMgr.getAllApps() : [];
-      apps.forEach((app) => {
-        if (!app || app.id === 'taskbar') return;
-        const title = (appMgr && typeof appMgr.getAppTitle === 'function')
-          ? appMgr.getAppTitle(app.id)
-          : (app.name || app.id);
-        cmds.push({
-          id: `app:${app.id}`,
-          category: catApps,
-          icon: app.icon || '🗔',
-          title,
-          subtitle: app.description || app.id,
-          keywords: `${app.id} ${title} ${app.category || ''}`,
-          run: () => {
-            if (appMgr && typeof appMgr.launchApp === 'function') {
-              appMgr.launchApp(app.id);
+      try {
+        const apps = (appMgr && typeof appMgr.getAllApps === 'function') ? appMgr.getAllApps() : [];
+        apps.forEach((raw) => {
+          const app = (raw && raw.manifest) ? raw.manifest : raw;
+          if (!app || !app.id || app.id === 'taskbar') return;
+          const title = (appMgr && typeof appMgr.getAppTitle === 'function')
+            ? appMgr.getAppTitle(app.id)
+            : (app.name || app.id);
+          cmds.push({
+            id: `app:${app.id}`,
+            category: catApps,
+            icon: app.icon || '🗔',
+            title,
+            subtitle: app.description || app.id,
+            keywords: `${app.id} ${title} ${app.category || ''}`,
+            run: () => {
+              if (appMgr && typeof appMgr.launchApp === 'function') {
+                appMgr.launchApp(app.id);
+              }
             }
-          }
+          });
         });
-      });
+      } catch (e) {}
 
       // 2. Quick System & Productivity Actions
       cmds.push({
@@ -141,10 +155,11 @@
         icon: '🗂️',
         title: t('palette.act_new_explorer'),
         subtitle: t('palette.act_new_explorer_desc'),
-        keywords: 'explorer window new folder files',
+        keywords: 'explorer window new folder files explorateur fenetre',
         run: () => {
-          if (window.ExplorerApp && typeof window.ExplorerApp.open === 'function') {
-            window.ExplorerApp.open({ newWindow: true });
+          const exp = this._getExplorerApp();
+          if (exp && typeof exp.open === 'function') {
+            exp.open({ newWindow: true });
           } else if (appMgr) {
             appMgr.launchApp('explorer', { newWindow: true });
           }
@@ -159,13 +174,14 @@
         subtitle: t('palette.act_new_template_desc'),
         keywords: 'template modele document markdown csv nouveau',
         run: () => {
-          const inst = window.ExplorerApp && typeof window.ExplorerApp.getActiveInstance === 'function'
-            ? window.ExplorerApp.getActiveInstance()
+          const exp = this._getExplorerApp();
+          const inst = exp && typeof exp.getActiveInstance === 'function'
+            ? exp.getActiveInstance()
             : null;
           if (inst && typeof inst.openTemplatePickerModal === 'function') {
             inst.openTemplatePickerModal();
-          } else if (window.ExplorerApp && typeof window.ExplorerApp.open === 'function') {
-            const created = window.ExplorerApp.open();
+          } else if (exp && typeof exp.open === 'function') {
+            const created = exp.open();
             if (created && typeof created.openTemplatePickerModal === 'function') {
               setTimeout(() => created.openTemplatePickerModal(), 250);
             }
@@ -179,7 +195,7 @@
         icon: '🍅',
         title: t('palette.act_focus'),
         subtitle: t('palette.act_focus_desc'),
-        keywords: 'focus pomodoro timer sound rain wind pink ambiance',
+        keywords: 'focus pomodoro timer sound rain wind pink ambiance pluie vent bruit rose',
         run: () => {
           if (window.sys && window.sys.focus && typeof window.sys.focus.togglePopover === 'function') {
             window.sys.focus.togglePopover();
@@ -209,9 +225,10 @@
         subtitle: t('palette.act_open_trash_desc'),
         keywords: 'corbeille trash deleted restore',
         run: () => {
-          const inst = window.ExplorerApp && typeof window.ExplorerApp.getActiveInstance === 'function'
-            ? window.ExplorerApp.getActiveInstance()
-            : (window.ExplorerApp && typeof window.ExplorerApp.open === 'function' ? window.ExplorerApp.open() : null);
+          const exp = this._getExplorerApp();
+          const inst = exp && typeof exp.getActiveInstance === 'function'
+            ? exp.getActiveInstance()
+            : (exp && typeof exp.open === 'function' ? exp.open() : null);
           if (inst && typeof inst.openTrashView === 'function') {
             inst.openTrashView();
           }
@@ -251,8 +268,9 @@
           subtitle: vm.id,
           keywords: `view vue explorer ${vm.id} ${label}`,
           run: () => {
-            const inst = window.ExplorerApp && typeof window.ExplorerApp.getActiveInstance === 'function'
-              ? window.ExplorerApp.getActiveInstance()
+            const exp = this._getExplorerApp();
+            const inst = exp && typeof exp.getActiveInstance === 'function'
+              ? exp.getActiveInstance()
               : null;
             if (inst && typeof inst.setViewMode === 'function') {
               inst.setViewMode(vm.id);
@@ -261,30 +279,38 @@
         });
       });
 
-      // 4. Themes
-      const themeEngine = (window.desktop && window.desktop.themeEngine) || (window.ThemeEngine ? new window.ThemeEngine() : null);
-      const themes = (themeEngine && Array.isArray(themeEngine.themes)) ? themeEngine.themes : [];
-      themes.forEach((th) => {
-        cmds.push({
-          id: `theme:${th.id}`,
-          category: catThemes,
-          icon: '🎨',
-          title: t('palette.switch_theme', { theme: th.name || th.id }),
-          subtitle: th.id,
-          keywords: `theme couleur dark light ${th.id} ${th.name || ''}`,
-          run: () => {
-            if (window.desktop && window.desktop.themeEngine && typeof window.desktop.themeEngine.applyTheme === 'function') {
-              window.desktop.themeEngine.applyTheme(th.id);
-            } else if (themeEngine && typeof themeEngine.applyTheme === 'function') {
-              themeEngine.applyTheme(th.id);
-            } else {
-              document.documentElement.setAttribute('data-theme', th.id);
-              document.body.setAttribute('data-theme', th.id);
-              try { localStorage.setItem('atelier_active_theme', th.id); } catch (e) {}
+      // 4. Themes (`window.sys.theme` / `window.ThemeEngine` is already an instance, not a class)
+      try {
+        const themeEngine =
+          (window.sys && window.sys.theme) ||
+          (window.desktop && window.desktop.themeEngine) ||
+          (typeof window.ThemeEngine === 'function' ? new window.ThemeEngine() : window.ThemeEngine) ||
+          null;
+        const themes = (themeEngine && typeof themeEngine.getThemes === 'function')
+          ? themeEngine.getThemes()
+          : ((themeEngine && Array.isArray(themeEngine.themes)) ? themeEngine.themes : []);
+        themes.forEach((th) => {
+          cmds.push({
+            id: `theme:${th.id}`,
+            category: catThemes,
+            icon: '🎨',
+            title: t('palette.switch_theme', { theme: th.name || th.id }),
+            subtitle: th.id,
+            keywords: `theme couleur dark light ${th.id} ${th.name || ''}`,
+            run: () => {
+              if (window.SettingsApp && typeof window.SettingsApp.setTheme === 'function') {
+                window.SettingsApp.setTheme(th.id);
+              } else if (window.desktop && window.desktop.themeEngine && typeof window.desktop.themeEngine.applyTheme === 'function') {
+                window.desktop.themeEngine.applyTheme(th.id);
+              } else {
+                document.documentElement.setAttribute('data-theme', th.id);
+                document.body.setAttribute('data-theme', th.id);
+                try { localStorage.setItem('atelier_active_theme', th.id); } catch (e) {}
+              }
             }
-          }
+          });
         });
-      });
+      } catch (e) {}
 
       // 5. Custom registered commands
       this._customCommands.forEach((c) => cmds.push(c));
