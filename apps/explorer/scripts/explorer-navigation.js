@@ -201,6 +201,7 @@
       if (el.navNewBtn) el.navNewBtn.style.display = (canCreate || canUpload) ? 'inline-flex' : 'none';
       if (el.navNewFolderItem) el.navNewFolderItem.style.display = canCreate ? 'flex' : 'none';
       if (el.navNewFileItem) el.navNewFileItem.style.display = canUpload ? 'flex' : 'none';
+      if (el.navNewTemplateItem) el.navNewTemplateItem.style.display = canUpload ? 'flex' : 'none';
       if (el.navUploadItem) el.navUploadItem.style.display = canUpload ? 'flex' : 'none';
     }
 

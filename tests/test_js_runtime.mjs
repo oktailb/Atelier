@@ -3403,15 +3403,20 @@ try {
   const h4Win = {
     addEventListener() {},
     I18nEngine: { t: (k) => k },
+    // Match real browser shape: window.ThemeEngine & window.sys.theme are INSTANCES (not constructors!)
+    ThemeEngine: {
+      themes: [{ id: 'dark-glass', name: 'Dark Glass' }, { id: 'light-minimal', name: 'Light Minimal' }],
+      getThemes() { return this.themes; }
+    },
     sys: {
       appManager: {
         getAllApps: () => [{ id: 'explorer', name: 'Explorateur', icon: '🗂️' }, { id: 'settings', name: 'Paramètres', icon: '⚙️' }],
         getAppTitle: (id) => id === 'explorer' ? 'Explorateur' : 'Paramètres'
       },
       shortcuts: { register() {} }
-    },
-    desktop: { themeEngine: { themes: [{ id: 'dark-glass', name: 'Dark Glass' }, { id: 'light-minimal', name: 'Light Minimal' }] } }
+    }
   };
+  h4Win.sys.theme = h4Win.ThemeEngine;
   const h4Doc = { readyState: 'complete', getElementById: () => null, addEventListener() {} };
   new Function('window', 'document', cpSrc)(h4Win, h4Doc);
   new Function('window', 'document', focusSrc)(h4Win, h4Doc);
@@ -3419,6 +3424,7 @@ try {
 
   const cpFilteredTheme = h4Win.sys.commandPalette.filterCommands('light');
   const cpFilteredApp = h4Win.sys.commandPalette.filterCommands('explorateur');
+  const cpFilteredAccent = h4Win.sys.commandPalette.filterCommands('modele');
   const focusSvc = h4Win.sys.focus;
   const focusInitFmt = focusSvc.formatTime(focusSvc.remainingSeconds);
   focusSvc.setMode('short');
@@ -3461,6 +3467,9 @@ try {
     webAppHostH4.includes('window.sys.presence') &&
     cpFilteredTheme.some(c => c.id === 'theme:light-minimal') &&
     cpFilteredApp.some(c => c.id === 'app:explorer') &&
+    cpFilteredAccent.some(c => c.id === 'act:new-template') &&
+    expCtxSrc.includes('openTemplatePickerModal') &&
+    explorerJs.includes('newFromTemplateBtn') &&
     focusInitFmt === '25:00' &&
     focusShortSec === 300 &&
     focusLongSec === 900 &&

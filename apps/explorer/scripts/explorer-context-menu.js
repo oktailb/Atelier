@@ -679,6 +679,7 @@
       }
       if (canUpload) {
         this._addItem(menu, '📄', this.inst.t('explorer.nav_new_file'), () => this.inst.createNewFile());
+        this._addItem(menu, '✨', this.inst.t('explorer.nav_new_from_template'), () => this.inst.openTemplatePickerModal());
         this._addItem(menu, '📤', this.inst.t('explorer.nav_upload'), () => {
           if (this.inst.el.navUploadInput) this.inst.el.navUploadInput.click();
         });

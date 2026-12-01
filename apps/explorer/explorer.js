@@ -2429,6 +2429,9 @@
             <button id="createFolderBtn" class="btn-toggle" title="${this.escapeHtml(this.t('nav.create_folder'))}" style="${(activeState.isAdmin || (activeState.userRights && activeState.userRights.can_create_folder)) ? 'display:inline-flex;' : 'display:none;'}">
               <span>📁+</span>
             </button>
+            <button id="newFromTemplateBtn" class="btn-toggle" title="${this.escapeHtml(this.t('explorer.nav_new_from_template'))}" style="${(activeState.isAdmin || (activeState.userRights && activeState.userRights.can_upload)) ? 'display:inline-flex;' : 'display:none;'}">
+              <span>✨</span>
+            </button>
             <button id="uploadMediaBtn" class="btn-toggle" title="${this.escapeHtml(this.t('nav.upload_media'))}" style="${(activeState.isAdmin || (activeState.userRights && activeState.userRights.can_upload)) ? 'display:inline-flex;' : 'display:none;'}">
               <span>📤</span>
             </button>
@@ -2457,6 +2460,7 @@
       const dlArchiveBtn = document.getElementById('downloadArchiveBtn');
       const viewSelectorBtn = document.getElementById('viewSelectorBtn');
       const createFolderBtn = document.getElementById('createFolderBtn');
+      const newFromTemplateBtn = document.getElementById('newFromTemplateBtn');
       const uploadMediaBtn = document.getElementById('uploadMediaBtn');
       const uploadFileInput = document.getElementById('uploadFileInput');
       const folderSettingsBtn = document.getElementById('folderSettingsBtn');
@@ -2549,6 +2553,15 @@
         };
       }
 
+      if (newFromTemplateBtn) {
+        newFromTemplateBtn.onclick = () => {
+          const active = this.getActiveInstance();
+          if (active && typeof active.openTemplatePickerModal === 'function') {
+            active.openTemplatePickerModal();
+          }
+        };
+      }
+
       if (uploadMediaBtn) {
         uploadMediaBtn.onclick = () => {
           if (uploadFileInput) uploadFileInput.click();
@@ -2607,6 +2620,15 @@
       }
       if (icon) icon.textContent = this.getViewModeIcon(active.state.viewMode);
       if (label) label.textContent = this.getViewModeLabel(active.state.viewMode);
+
+      const canCreate = !!(active.state.isAdmin || (active.state.userRights && active.state.userRights.can_create_folder));
+      const canUpload = !!(active.state.isAdmin || (active.state.userRights && active.state.userRights.can_upload));
+      const createBtn = document.getElementById('createFolderBtn');
+      const tplBtn = document.getElementById('newFromTemplateBtn');
+      const upBtn = document.getElementById('uploadMediaBtn');
+      if (createBtn) createBtn.style.display = canCreate ? 'inline-flex' : 'none';
+      if (tplBtn) tplBtn.style.display = canUpload ? 'inline-flex' : 'none';
+      if (upBtn) upBtn.style.display = canUpload ? 'inline-flex' : 'none';
 
       this.updateArchiveMenuUI();
     }
