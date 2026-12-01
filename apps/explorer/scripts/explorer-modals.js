@@ -137,6 +137,9 @@
         if (json && json.success) {
           this.closeDeleteConfirmModal();
           this.inst.showToast(json.message || this.inst.t('api.success_deleted'), 'success');
+          if (this.inst.sidebarManager && typeof this.inst.sidebarManager.refreshOrganizationMeta === 'function') {
+            this.inst.sidebarManager.refreshOrganizationMeta();
+          }
           if (window.EventBus) {
             window.EventBus.emit('fs:changed', { action: 'delete_item', target_path: path });
           } else {
@@ -150,15 +153,16 @@
       }
     }
 
-    deleteSelection() {
-      if (!this.inst.state.selectedPaths || this.inst.state.selectedPaths.size === 0) return;
+    deletePaths(paths) {
+      const selected = Array.from(new Set((Array.isArray(paths) ? paths : []).filter(p => typeof p === 'string' && p.trim().length > 0)));
+      if (selected.length === 0) return;
+
       const canDelete = this.inst.state.isAdmin || (this.inst.state.userRights && this.inst.state.userRights.can_delete);
       if (!canDelete) {
         this.inst.showToast('⚠️ ' + this.inst.t('explorer.err_delete_denied'), 'error');
         return;
       }
 
-      const selected = Array.from(this.inst.state.selectedPaths);
       if (selected.length === 1) {
         const first = selected[0];
         const name = first.split('/').pop();
@@ -174,14 +178,25 @@
         window.sys.dialog.confirm(message, title, true).then(async (confirmed) => {
           if (!confirmed) return;
           let deletedCount = 0;
+          let lastError = null;
           for (const p of selected) {
             try {
               const res = await window.sys.api.fs.deleteItem(p);
               if (res && res.success) deletedCount++;
-            } catch (err) { }
+              else if (res && res.error) lastError = res.error;
+            } catch (err) {
+              lastError = err.message;
+            }
           }
           this.inst.clearSelection();
-          this.inst.showToast(this.inst.t('explorer.items_deleted', { count: deletedCount }), 'success');
+          if (deletedCount > 0) {
+            this.inst.showToast(this.inst.t('explorer.items_deleted', { count: deletedCount }), 'success');
+          } else {
+            this.inst.showToast('⚠️ ' + (lastError || this.inst.t('explorer.err_delete_failed')), 'error');
+          }
+          if (this.inst.sidebarManager && typeof this.inst.sidebarManager.refreshOrganizationMeta === 'function') {
+            this.inst.sidebarManager.refreshOrganizationMeta();
+          }
           if (window.EventBus) {
             window.EventBus.emit('fs:changed', { action: 'delete_item', dir: this.inst.state.currentPath });
           } else {
@@ -189,6 +204,11 @@
           }
         });
       }
+    }
+
+    deleteSelection() {
+      if (!this.inst.state.selectedPaths || this.inst.state.selectedPaths.size === 0) return;
+      this.deletePaths(Array.from(this.inst.state.selectedPaths));
     }
 
     // -------------------------------------------------------------

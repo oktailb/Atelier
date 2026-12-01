@@ -324,13 +324,17 @@
         });
       }
 
+      const selectedPaths = this.inst.state.selectedPaths;
+      const isMultiTarget = Boolean(selectedPaths && selectedPaths.size > 1 && selectedPaths.has(file.path));
+      const countSuffix = isMultiTarget ? ` (${selectedPaths.size})` : '';
+
       this._addSep(menu);
       if (canMove) {
         this._addItem(menu, '✏️', this.inst.t('explorer.ctx_rename'), () => this.inst.renameItem(file.path, file.name));
         this._addItem(menu, '📄', this.inst.t('explorer.ctx_duplicate'), () => this.inst.duplicateItem(file.path));
       }
-      this._addItem(menu, '📋', this.inst.t('explorer.ctx_copy'), () => {
-        if (!this.inst.state.selectedPaths.has(file.path)) {
+      this._addItem(menu, '📋', this.inst.t('explorer.ctx_copy') + countSuffix, () => {
+        if (!selectedPaths || !selectedPaths.has(file.path)) {
           this.inst.state.selectedPaths.clear();
           this.inst.state.selectedPaths.add(file.path);
           this.inst.updateSelectionUI();
@@ -338,8 +342,8 @@
         this.inst.copySelection();
       });
       if (canMove) {
-        this._addItem(menu, '✂️', this.inst.t('explorer.ctx_cut'), () => {
-          if (!this.inst.state.selectedPaths.has(file.path)) {
+        this._addItem(menu, '✂️', this.inst.t('explorer.ctx_cut') + countSuffix, () => {
+          if (!selectedPaths || !selectedPaths.has(file.path)) {
             this.inst.state.selectedPaths.clear();
             this.inst.state.selectedPaths.add(file.path);
             this.inst.updateSelectionUI();
@@ -371,8 +375,12 @@
       }
       if (canDelete) {
         this._addSep(menu);
-        this._addItem(menu, '🗑️', this.inst.t('explorer.ctx_delete'), () => {
-          this.inst.openDeleteConfirmModal(file.path, file.name, 'file');
+        this._addItem(menu, '🗑️', this.inst.t('explorer.ctx_delete') + countSuffix, () => {
+          if (isMultiTarget) {
+            this.inst.deleteSelection();
+          } else {
+            this.inst.openDeleteConfirmModal(file.path, file.name, 'file');
+          }
         }, { danger: true });
       }
 
@@ -407,19 +415,27 @@
         });
       }
 
+      const selectedPaths = this.inst.state.selectedPaths;
+      const isMultiTarget = Boolean(selectedPaths && selectedPaths.size > 1 && selectedPaths.has(folder.path));
+      const countSuffix = isMultiTarget ? ` (${selectedPaths.size})` : '';
+
       this._addSep(menu);
       if (canMove) {
         this._addItem(menu, '✏️', this.inst.t('explorer.ctx_rename'), () => this.inst.renameItem(folder.path, folder.name));
       }
-      this._addItem(menu, '📋', this.inst.t('explorer.ctx_copy'), () => {
-        if (window.sys && window.sys.clipboard) {
+      this._addItem(menu, '📋', this.inst.t('explorer.ctx_copy') + countSuffix, () => {
+        if (isMultiTarget) {
+          this.inst.copySelection();
+        } else if (window.sys && window.sys.clipboard) {
           window.sys.clipboard.copyFiles([{ ...folder, is_folder: true }]);
           this.inst.showToast(this.inst.t('clipboard.items_copied', { count: 1 }), 'info');
         }
       });
       if (canMove) {
-        this._addItem(menu, '✂️', this.inst.t('explorer.ctx_cut'), () => {
-          if (window.sys && window.sys.clipboard) {
+        this._addItem(menu, '✂️', this.inst.t('explorer.ctx_cut') + countSuffix, () => {
+          if (isMultiTarget) {
+            this.inst.cutSelection();
+          } else if (window.sys && window.sys.clipboard) {
             window.sys.clipboard.cutFiles([{ ...folder, is_folder: true }]);
             this.inst.showToast(this.inst.t('clipboard.items_cut', { count: 1 }), 'info');
           }
@@ -459,8 +475,12 @@
       }
       if (canDelete) {
         this._addSep(menu);
-        this._addItem(menu, '🗑️', this.inst.t('explorer.ctx_delete'), () => {
-          this.inst.openDeleteConfirmModal(folder.path, folder.name, 'folder');
+        this._addItem(menu, '🗑️', this.inst.t('explorer.ctx_delete') + countSuffix, () => {
+          if (isMultiTarget) {
+            this.inst.deleteSelection();
+          } else {
+            this.inst.openDeleteConfirmModal(folder.path, folder.name, 'folder');
+          }
         }, { danger: true });
       }
 

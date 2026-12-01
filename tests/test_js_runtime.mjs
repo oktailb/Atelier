@@ -3336,6 +3336,53 @@ try {
     expCssH3Src.includes('.tm-img-stage') &&
     h3LocaleParity
   );
+
+  // Regression: Multi-selection right-click "Mettre à la corbeille" on file/folder delegates to deleteSelection()
+  const multiCtxButtons = [];
+  const multiCtxWin = {
+    IS_ADMIN: true,
+    ATELIER_CURRENT_USER: { username: 'admin' },
+    document: {
+      addEventListener() {}, removeEventListener() {}, querySelectorAll() { return []; },
+      body: { appendChild() {} },
+      createElement(tag) {
+        const el = {
+          tagName: tag.toUpperCase(), style: {}, innerHTML: '', textContent: '', className: '',
+          classList: { add() {} }, addEventListener() {}, remove() {},
+          appendChild(child) { if (child && child.tagName === 'BUTTON') multiCtxButtons.push(child); return child; },
+          getBoundingClientRect() { return { width: 200, height: 220 }; }
+        };
+        return el;
+      }
+    },
+    innerWidth: 1280, innerHeight: 800
+  };
+  new Function('window', 'document', expCtxSrc)(multiCtxWin, multiCtxWin.document);
+  let multiDeleteCalled = 0;
+  let singleDeleteCalled = 0;
+  const multiCtxInst = {
+    state: {
+      isAdmin: true,
+      userRights: { can_delete: true, can_move: true },
+      favorites: [],
+      selectedPaths: new Set(['docs/a.txt', 'docs/b.txt', 'docs/sub'])
+    },
+    t: k => k,
+    escapeHtml: s => String(s || ''),
+    deleteSelection() { multiDeleteCalled++; },
+    openDeleteConfirmModal() { singleDeleteCalled++; }
+  };
+  const multiCtxMgr = new multiCtxWin.ExplorerContextMenuManager(multiCtxInst);
+  multiCtxMgr.showFileContextMenu({ path: 'docs/a.txt', name: 'a.txt' }, 0, 100, 100);
+  const fileDelBtn = multiCtxButtons.find(b => b.innerHTML.includes('explorer.ctx_delete (3)'));
+  if (fileDelBtn && typeof fileDelBtn.onclick === 'function') fileDelBtn.onclick({ stopPropagation() {} });
+  multiCtxButtons.length = 0;
+  multiCtxMgr.showFolderContextMenu({ path: 'docs/sub', name: 'sub' }, 100, 100);
+  const folderDelBtn = multiCtxButtons.find(b => b.innerHTML.includes('explorer.ctx_delete (3)'));
+  if (folderDelBtn && typeof folderDelBtn.onclick === 'function') folderDelBtn.onclick({ stopPropagation() {} });
+  assert("Explorer (Fix): Clic droit « Mettre à la corbeille » sur sélection multiple (fichiers & dossiers) supprime toute la sélection",
+    Boolean(fileDelBtn && folderDelBtn) && multiDeleteCalled === 2 && singleDeleteCalled === 0
+  );
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }

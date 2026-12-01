@@ -371,6 +371,36 @@
             this.inst.openTrashView();
           }
         };
+        btn.ondragover = (e) => {
+          const hasInternal = !!window.ATELIER_DRAGGING_PATHS || !!(this.inst.state && this.inst.state.draggingPaths);
+          if (!hasInternal) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'move';
+        };
+        btn.ondragenter = (e) => {
+          const hasInternal = !!window.ATELIER_DRAGGING_PATHS || !!(this.inst.state && this.inst.state.draggingPaths);
+          if (!hasInternal) return;
+          e.preventDefault();
+          btn.classList.add('drag-over');
+        };
+        btn.ondragleave = (e) => {
+          if (!btn.contains(e.relatedTarget)) {
+            btn.classList.remove('drag-over');
+          }
+        };
+        btn.ondrop = (e) => {
+          btn.classList.remove('drag-over');
+          if (!this.inst.dragDropManager) return;
+          const paths = this.inst.dragDropManager.extractDraggedPaths(e);
+          if (paths.length === 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          window.ATELIER_DRAGGING_PATHS = null;
+          this.inst.state.draggingPaths = null;
+          if (this.inst.modalsManager && typeof this.inst.modalsManager.deletePaths === 'function') {
+            this.inst.modalsManager.deletePaths(paths);
+          }
+        };
       });
 
       host.querySelectorAll('[data-tag-name]').forEach(btn => {
