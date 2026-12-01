@@ -173,6 +173,133 @@
       }
     }
 
+    async openTemplatePickerModal(targetDir = null) {
+      const canUpload = this.inst.state.isAdmin || (this.inst.state.userRights && this.inst.state.userRights.can_upload);
+      if (!canUpload) {
+        this.inst.showToast('⚠️ ' + this.inst.t('explorer.err_upload_denied'), 'error');
+        return;
+      }
+
+      const destDir = (targetDir !== null && typeof targetDir === 'string') ? targetDir : (this.inst.state.currentPath || '');
+      const locale = (window.I18nEngine && window.I18nEngine.currentLocale) || 'fr';
+
+      let templates = [];
+      try {
+        const res = await window.sys.api.get('list_document_templates', { dir: destDir, locale });
+        if (res && res.success && Array.isArray(res.templates)) {
+          templates = res.templates;
+        }
+      } catch (err) {
+        this.inst.showToast('⚠️ ' + this.inst.t('explorer.err_network', { message: err.message }), 'error');
+        return;
+      }
+
+      if (templates.length === 0) {
+        this.inst.showToast(this.inst.t('explorer.tpl_empty'), 'info');
+        return;
+      }
+
+      const backdrop = document.createElement('div');
+      backdrop.className = 'tm-modal-backdrop';
+      backdrop.setAttribute('role', 'dialog');
+      backdrop.setAttribute('aria-modal', 'true');
+
+      let selectedTpl = templates[0];
+      const renderCards = () => templates.map((tpl, idx) => `
+        <button type="button" class="tpl-picker-card${tpl.id === selectedTpl.id ? ' active' : ''}" data-tpl-idx="${idx}">
+          <span class="tpl-picker-icon">${tpl.icon || '📄'}</span>
+          <span class="tpl-picker-info">
+            <span class="tpl-picker-title">${this.inst.escapeHtml(tpl.title)}</span>
+            <span class="tpl-picker-desc">${this.inst.escapeHtml(tpl.description || tpl.default_name)}</span>
+          </span>
+          <span class="tpl-picker-badge">${this.inst.escapeHtml(tpl.source === 'builtin' ? this.inst.t('explorer.tpl_source_builtin') : '.templates/')}</span>
+        </button>`).join('');
+
+      backdrop.innerHTML = `
+        <div class="tm-modal-card tpl-picker-modal">
+          <div class="tm-modal-header">
+            <div class="tm-modal-title">✨ ${this.inst.escapeHtml(this.inst.t('explorer.tpl_modal_title'))}</div>
+            <button type="button" class="tm-modal-close" aria-label="${this.inst.escapeHtml(this.inst.t('common.close'))}">✕</button>
+          </div>
+          <div class="tpl-picker-body">
+            <div class="tpl-picker-hint">${this.inst.escapeHtml(this.inst.t('explorer.tpl_modal_hint'))}</div>
+            <div class="tpl-picker-grid">${renderCards()}</div>
+            <label class="tpl-picker-name-row">
+              <span>${this.inst.escapeHtml(this.inst.t('explorer.tpl_filename_label'))}</span>
+              <input type="text" class="tpl-picker-filename-input" value="${this.inst.escapeHtml(selectedTpl.default_name || 'document.md')}" />
+            </label>
+          </div>
+          <div class="tpl-picker-footer">
+            <button type="button" class="tpl-btn-cancel">${this.inst.escapeHtml(this.inst.t('common.cancel'))}</button>
+            <button type="button" class="tpl-btn-create">✨ ${this.inst.escapeHtml(this.inst.t('explorer.tpl_create_btn'))}</button>
+          </div>
+        </div>
+      `;
+
+      const close = () => { if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop); };
+      backdrop.addEventListener('click', (e) => { if (e.target === backdrop) close(); });
+      const closeBtn = backdrop.querySelector('.tm-modal-close');
+      const cancelBtn = backdrop.querySelector('.tpl-btn-cancel');
+      const createBtn = backdrop.querySelector('.tpl-btn-create');
+      const nameInput = backdrop.querySelector('.tpl-picker-filename-input');
+      const grid = backdrop.querySelector('.tpl-picker-grid');
+
+      if (closeBtn) closeBtn.onclick = close;
+      if (cancelBtn) cancelBtn.onclick = close;
+
+      grid.querySelectorAll('.tpl-picker-card').forEach((card) => {
+        card.onclick = () => {
+          const idx = parseInt(card.dataset.tplIdx, 10) || 0;
+          selectedTpl = templates[idx] || templates[0];
+          grid.querySelectorAll('.tpl-picker-card').forEach(c => c.classList.remove('active'));
+          card.classList.add('active');
+          if (nameInput) nameInput.value = selectedTpl.default_name || 'document.md';
+        };
+      });
+
+      const submit = async () => {
+        const fname = (nameInput ? nameInput.value : '').trim();
+        if (!fname || !selectedTpl) return;
+        if (createBtn) createBtn.disabled = true;
+        try {
+          const res = await window.sys.api.post('create_from_template', {
+            template_id: selectedTpl.id,
+            dir: destDir,
+            filename: fname,
+            locale
+          });
+          if (res && res.success) {
+            close();
+            this.inst.showToast(this.inst.t('explorer.tpl_created_ok', { name: res.file.name }), 'success');
+            if (window.EventBus) {
+              window.EventBus.emit('fs:changed', { action: 'create_file', dir: destDir, file: res.file.path });
+            } else {
+              await this.inst.loadDirectory(this.inst.state.currentPath);
+            }
+          } else {
+            if (createBtn) createBtn.disabled = false;
+            this.inst.showToast('⚠️ ' + ((res && res.error) || this.inst.t('api.err_save_failed')), 'error');
+          }
+        } catch (err) {
+          if (createBtn) createBtn.disabled = false;
+          this.inst.showToast('⚠️ ' + this.inst.t('explorer.err_network', { message: err.message }), 'error');
+        }
+      };
+
+      if (createBtn) createBtn.onclick = submit;
+      if (nameInput) {
+        nameInput.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') { e.preventDefault(); submit(); }
+          else if (e.key === 'Escape') { e.preventDefault(); close(); }
+        });
+      }
+
+      document.body.appendChild(backdrop);
+      if (nameInput) {
+        setTimeout(() => { nameInput.focus(); nameInput.select(); }, 20);
+      }
+    }
+
     async duplicateItem(itemPath) {
       if (!itemPath) return;
       const parent = this.inst.stateManager ? this.inst.stateManager.getParentPath(itemPath) : '';

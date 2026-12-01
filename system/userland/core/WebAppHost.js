@@ -673,7 +673,24 @@
     open(fileOrParams = {}, options = {}) {
       const file = this.extractFileArg(fileOrParams, options);
       if (file) {
+        if (this._softLockPath && this._softLockPath !== file.path && window.sys && window.sys.presence) {
+          window.sys.presence.release(this._softLockPath);
+          this._softLockPath = null;
+        }
         this.activeFile = file;
+        if (file.path && this.isHostBridgeActive() && window.sys && window.sys.presence && typeof window.sys.presence.checkAndAcquire === 'function') {
+          const targetPath = file.path;
+          window.sys.presence.checkAndAcquire(targetPath, { appId: this.id }).then((lockRes) => {
+            if (!lockRes) return;
+            if (lockRes.mode === 'edit') {
+              this._softLockPath = targetPath;
+            } else if (lockRes.mode === 'duplicate' && lockRes.duplicatedPath) {
+              this.open({ path: lockRes.duplicatedPath, name: lockRes.duplicatedPath.split('/').pop() });
+            } else if (lockRes.mode === 'readonly' && window.sys && window.sys.toast && typeof window.sys.toast.info === 'function') {
+              window.sys.toast.info('👁️ ' + this.t('presence.readonly_active'));
+            }
+          });
+        }
       }
 
       if (fileOrParams && typeof fileOrParams === 'object' && typeof fileOrParams.renderer === 'string') {
@@ -782,6 +799,10 @@
         onClose: () => {
           if (this._slowTimer) clearTimeout(this._slowTimer);
           if (this._bootPollTimer) clearInterval(this._bootPollTimer);
+          if (this._softLockPath && window.sys && window.sys.presence && typeof window.sys.presence.release === 'function') {
+            window.sys.presence.release(this._softLockPath);
+            this._softLockPath = null;
+          }
           this.cleanupHostBridge();
           if (window.sys && window.sys.webAppAgentBridge && typeof window.sys.webAppAgentBridge.detachApp === 'function') {
             window.sys.webAppAgentBridge.detachApp(this.id);

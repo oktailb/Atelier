@@ -100,6 +100,9 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
   <script src="system/userland/services/AgentToolRegistry.js?v=<?php echo filemtime(__DIR__ . '/system/userland/services/AgentToolRegistry.js'); ?>" defer></script>
   <script src="system/userland/core/WebAppAgentBridge.js?v=<?php echo filemtime(__DIR__ . '/system/userland/core/WebAppAgentBridge.js'); ?>" defer></script>
   <script src="system/userland/services/AiCopilotService.js?v=<?php echo filemtime(__DIR__ . '/system/userland/services/AiCopilotService.js'); ?>" defer></script>
+  <script src="system/userland/services/CommandPaletteService.js?v=<?php echo filemtime(__DIR__ . '/system/userland/services/CommandPaletteService.js'); ?>" defer></script>
+  <script src="system/userland/services/FocusPomodoroService.js?v=<?php echo filemtime(__DIR__ . '/system/userland/services/FocusPomodoroService.js'); ?>" defer></script>
+  <script src="system/userland/services/FilePresenceService.js?v=<?php echo filemtime(__DIR__ . '/system/userland/services/FilePresenceService.js'); ?>" defer></script>
 
 
   <script src="system/userland/ui/MetadataInspector.js" defer></script>
@@ -245,6 +248,9 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
 
       <!-- 3. OS System Tray (Universal Settings, Language, Admin) -->
       <div class="system-tray-section">
+        <button type="button" id="commandPaletteHeaderBtn" class="btn-toggle" title="<?php echo htmlspecialchars(__t('palette.trigger_title'), ENT_QUOTES, 'UTF-8'); ?>" data-i18n-title="palette.trigger_title">
+          <span aria-hidden="true">⌘</span>
+        </button>
         <!-- Language Selector Dropdown -->
         <div class="lang-selector-container" id="langSelectorContainer">
           <button type="button" id="langSelectorBtn" class="btn-toggle lang-btn" title="Changer la langue" data-i18n-title="nav.switch_lang">

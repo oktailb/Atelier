@@ -200,5 +200,13 @@
   "explorer.tm_diff_identical": "2つのバージョンは完全に同一です。",
   "explorer.tm_diff_truncated": "先頭 256 KB まで表示しています。",
   "explorer.tm_diff_binary": "バイナリファイル：SHA-256 ハッシュとサイズで比較します。",
-  "explorer.tm_diff_error": "比較データを読み込めませんでした。"
+  "explorer.tm_diff_error": "比較データを読み込めませんでした。",
+  "explorer.nav_new_from_template": "テンプレートから作成…",
+  "explorer.tpl_modal_title": "テンプレートから新規作成",
+  "explorer.tpl_modal_hint": "標準テンプレートまたは .templates/ フォルダのカスタムファイルを選択します。",
+  "explorer.tpl_source_builtin": "標準",
+  "explorer.tpl_filename_label": "新規ファイル名：",
+  "explorer.tpl_create_btn": "作成する",
+  "explorer.tpl_created_ok": "テンプレートから「{name}」を作成しました。",
+  "explorer.tpl_empty": "利用可能なテンプレートがありません。"
 }

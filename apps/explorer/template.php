@@ -45,6 +45,9 @@
             <button type="button" class="explorer-new-menu-item explorer-new-file-item">
               <span>📄</span> <span data-i18n="explorer.nav_new_file"><?php echo htmlspecialchars(__t('explorer.nav_new_file'), ENT_QUOTES, 'UTF-8'); ?></span>
             </button>
+            <button type="button" class="explorer-new-menu-item explorer-new-template-item">
+              <span>✨</span> <span data-i18n="explorer.nav_new_from_template"><?php echo htmlspecialchars(__t('explorer.nav_new_from_template'), ENT_QUOTES, 'UTF-8'); ?></span>
+            </button>
             <button type="button" class="explorer-new-menu-item explorer-new-upload-item">
               <span>📤</span> <span data-i18n="explorer.nav_upload"><?php echo htmlspecialchars(__t('explorer.nav_upload'), ENT_QUOTES, 'UTF-8'); ?></span>
             </button>

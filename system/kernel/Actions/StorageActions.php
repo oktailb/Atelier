@@ -12,8 +12,10 @@ use Atelier\Kernel\Backup\InstanceBackupService;
 use Atelier\Kernel\Config\ConfigStore;
 use Atelier\Kernel\FS\CacheManager;
 use Atelier\Kernel\FS\ChunkedUploadManager;
+use Atelier\Kernel\FS\DocumentTemplateManager;
 use Atelier\Kernel\FS\DotfileManager;
 use Atelier\Kernel\FS\FileIndexManager;
+use Atelier\Kernel\FS\FileLockManager;
 use Atelier\Kernel\FS\PermissionsManager;
 use Atelier\Kernel\FS\TrashAndVersioningManager;
 use Atelier\Kernel\Jobs\JobQueueManager;
@@ -503,6 +505,107 @@ class StorageActions {
             }
             $res = TrashAndVersioningManager::gcUnreferencedCasBlobs($project_root);
             return ['status' => 200, 'data' => $res];
+        }
+
+        // ---------------------------------------------------------------------
+        // 4b. PHASE H (LOT 4): DOCUMENT TEMPLATES (.templates/) & SOFT-LOCK PRESENCE
+        // ---------------------------------------------------------------------
+        if ($action === 'list_document_templates') {
+            $curDir = trim((string)($in['dir'] ?? $in['path'] ?? ''), '/');
+            $locale = trim((string)($in['locale'] ?? ($_COOKIE['atelier_lang'] ?? 'fr')));
+            $templates = DocumentTemplateManager::listTemplates($base_dir, $curDir, $locale);
+            return ['status' => 200, 'data' => [
+                'success'   => true,
+                'templates' => $templates
+            ]];
+        }
+
+        if ($action === 'create_from_template') {
+            if (!AuthManager::isLoggedIn() && !PermissionsManager::hasPermission('can_upload', $base_dir, trim((string)($in['dir'] ?? ''), '/'))) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_save_denied')]];
+            }
+            $tplId = trim((string)($in['template_id'] ?? ''));
+            $dir = trim((string)($in['dir'] ?? ''), '/');
+            $filename = trim((string)($in['filename'] ?? $in['name'] ?? ''));
+            $locale = trim((string)($in['locale'] ?? ($_COOKIE['atelier_lang'] ?? 'fr')));
+            $res = DocumentTemplateManager::createFromTemplate($project_root, $base_dir, $tplId, $dir, $filename, $locale, $media_types);
+            if (!empty($res['success'])) {
+                $absDir = $dir === '' ? realpath($base_dir) : PathValidator::sanitizePath($dir, $base_dir, false);
+                if ($absDir && is_dir($absDir)) {
+                    CacheManager::invalidateDirCache($absDir, $base_dir, $thumbnail_dir);
+                }
+            }
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'file_lock_status') {
+            $fileParam = trim((string)($in['file'] ?? $in['path'] ?? ''), '/');
+            $abs = PathValidator::sanitizeFile($fileParam, $base_dir);
+            if (!$abs || !is_file($abs)) {
+                return ['status' => 404, 'data' => ['success' => false, 'error' => __t('api.err_file_not_found')]];
+            }
+            $rel = PathValidator::getRelativePath($abs, $base_dir);
+            $isUsersNs = (strcasecmp($rel, 'users') === 0 || stripos($rel, 'users/') === 0);
+            if (!DotfileManager::isDirAccessible(dirname($abs), $base_dir) || ($isUsersNs && !AuthManager::isAdminLoggedIn() && !\Atelier\Kernel\Auth\ShareManager::canReadPath($rel, $base_dir))) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $res = FileLockManager::getLockStatus($project_root, $rel);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'file_lock_acquire') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $fileParam = trim((string)($in['file'] ?? $in['path'] ?? ''), '/');
+            $appId = trim((string)($in['app_id'] ?? 'editor'));
+            $force = !empty($in['force']);
+            $abs = PathValidator::sanitizeFile($fileParam, $base_dir);
+            if (!$abs || !is_file($abs)) {
+                return ['status' => 404, 'data' => ['success' => false, 'error' => __t('api.err_file_not_found')]];
+            }
+            $rel = PathValidator::getRelativePath($abs, $base_dir);
+            $isUsersNs = (strcasecmp($rel, 'users') === 0 || stripos($rel, 'users/') === 0);
+            if (!DotfileManager::isDirAccessible(dirname($abs), $base_dir) || ($isUsersNs && !AuthManager::isAdminLoggedIn() && !\Atelier\Kernel\Auth\ShareManager::canReadPath($rel, $base_dir))) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            if (!AuthManager::isAdminLoggedIn() && !PermissionsManager::hasPermission('can_upload', $base_dir, $rel) && !\Atelier\Kernel\Auth\ShareManager::canWritePath($rel, $base_dir)) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_save_denied')]];
+            }
+            $res = FileLockManager::acquireLock($project_root, $rel, $appId, $force);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'file_lock_release') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $fileParam = trim((string)($in['file'] ?? $in['path'] ?? ''), '/');
+            $abs = PathValidator::sanitizeFile($fileParam, $base_dir);
+            $rel = $abs ? PathValidator::getRelativePath($abs, $base_dir) : trim(str_replace('\\', '/', $fileParam), '/');
+            $res = FileLockManager::releaseLock($project_root, $rel);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'list_active_locks') {
+            $dirParam = trim((string)($in['dir'] ?? $in['path'] ?? ''), '/');
+            $locks = FileLockManager::listActiveLocks($project_root, $dirParam);
+            if (!AuthManager::isAdminLoggedIn()) {
+                $locks = array_values(array_filter($locks, function (array $l) use ($base_dir): bool {
+                    $p = trim((string)($l['path'] ?? ''), '/');
+                    if ($p === '') return false;
+                    $isU = (strcasecmp($p, 'users') === 0 || stripos($p, 'users/') === 0);
+                    if ($isU && !\Atelier\Kernel\Auth\ShareManager::canReadPath($p, $base_dir)) {
+                        return false;
+                    }
+                    $abs = PathValidator::sanitizeFile($p, $base_dir);
+                    return $abs ? DotfileManager::isDirAccessible(dirname($abs), $base_dir) : false;
+                }));
+            }
+            return ['status' => 200, 'data' => [
+                'success' => true,
+                'locks'   => $locks
+            ]];
         }
 
         // ---------------------------------------------------------------------

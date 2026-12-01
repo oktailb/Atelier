@@ -200,5 +200,13 @@
   "explorer.tm_diff_identical": "Les deux versions sont strictement identiques.",
   "explorer.tm_diff_truncated": "Diff tronqué aux premiers 256 Ko.",
   "explorer.tm_diff_binary": "Fichier binaire : comparaison par empreinte SHA-256 et taille.",
-  "explorer.tm_diff_error": "Impossible de charger la comparaison."
+  "explorer.tm_diff_error": "Impossible de charger la comparaison.",
+  "explorer.nav_new_from_template": "Depuis un modèle…",
+  "explorer.tpl_modal_title": "Nouveau document depuis un modèle",
+  "explorer.tpl_modal_hint": "Choisissez un modèle intégré ou un fichier de votre dossier .templates/.",
+  "explorer.tpl_source_builtin": "Intégré",
+  "explorer.tpl_filename_label": "Nom du nouveau fichier :",
+  "explorer.tpl_create_btn": "Créer le document",
+  "explorer.tpl_created_ok": "Document « {name} » créé depuis le modèle.",
+  "explorer.tpl_empty": "Aucun modèle disponible."
 }

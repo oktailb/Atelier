@@ -117,6 +117,7 @@ class SecurityUnitTestSuite {
         $this->testPhaseILot1SystemUpdates();
         $this->testPhaseHLot2Automations();
         $this->testPhaseHLot3TimeMachine();
+        $this->testPhaseHLot4ProductivityAndPresence();
 
         $_SESSION = $saved_session;
 
@@ -4031,6 +4032,169 @@ HTACCESS;
             count($bobListRoot['data']['snapshots'] ?? []) === 0 &&
             ($bobRestore403['status'] ?? 0) === 403 &&
             ($bobDelete403['status'] ?? 0) === 403
+        );
+
+        $_SESSION = $saved_sess;
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+    }
+
+    /**
+     * 18. PHASE H LOT 4: DOCUMENT TEMPLATES (.templates/) & COLLABORATIVE SOFT-LOCK PRESENCE
+     */
+    private function testPhaseHLot4ProductivityAndPresence(): void {
+        echo "\n🔍 [18] Phase H Lot 4: Modèles (.templates/) & Verrouillage Doux Collaboratif\n";
+        $saved_sess = $_SESSION ?? [];
+        $_SESSION = [];
+
+        $p4_root = $this->temp_test_dir . '/phase_h_lot4_prod';
+        $p4_media = $p4_root;
+        $p4_users = $p4_root . '/storage/users';
+        @mkdir($p4_users . '/alice/.templates', 0755, true);
+        @mkdir($p4_users . '/alice/shared', 0755, true);
+        @mkdir($p4_users . '/bob', 0755, true);
+        @mkdir($p4_root . '/config', 0755, true);
+
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+        $alice = \Atelier\Kernel\Auth\UserManager::createUser($p4_root, $p4_media, [
+            'username' => 'alice', 'display_name' => 'Alice Studio', 'email' => 'alice@p4.local',
+            'password' => 'AlicePass2026!', 'role' => 'user'
+        ])['user'];
+        $bob = \Atelier\Kernel\Auth\UserManager::createUser($p4_root, $p4_media, [
+            'username' => 'bob', 'display_name' => 'Bob Studio', 'email' => 'bob@p4.local',
+            'password' => 'BobPass2026!', 'role' => 'user'
+        ])['user'];
+
+        // 1. CSRF & Anonymous 403
+        $mut = ['create_from_template', 'file_lock_acquire', 'file_lock_release'];
+        $csrfOk = true;
+        foreach ($mut as $a) {
+            if (!\Atelier\Kernel\Actions\ActionRouter::isMutatingAction($a, $p4_root)) $csrfOk = false;
+        }
+        $anonTpl = \Atelier\Kernel\Actions\StorageActions::handle('create_from_template', [], [
+            'project_root' => $p4_root, 'base_dir' => $p4_media,
+            'raw_body' => ['template_id' => 'builtin:meeting_notes', 'dir' => 'users/alice', 'filename' => 'x.md']
+        ]);
+        $anonLock = \Atelier\Kernel\Actions\StorageActions::handle('file_lock_acquire', [], [
+            'project_root' => $p4_root, 'base_dir' => $p4_media, 'raw_body' => ['path' => 'users/alice/a.md']
+        ]);
+        $this->assert("Phase H Lot 4: Actions mutantes protégées par CSRF & accès anonyme refusé (403)",
+            $csrfOk && ($anonTpl['status'] ?? 0) === 403 && ($anonLock['status'] ?? 0) === 403
+        );
+
+        // 2. Document Templates (.templates/) discovery, instantiation, placeholder substitution & security guards
+        file_put_contents($p4_users . '/alice/.templates/client-brief.md', "# {{title}}\nClient brief by {{author}} on {{date}}\n");
+        file_put_contents($p4_users . '/alice/.templates/evil.php', '<?php echo 1;');
+        file_put_contents($p4_users . '/alice/secret.txt', 'TOP SECRET');
+
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($alice, $p4_root);
+        $listRes = \Atelier\Kernel\Actions\StorageActions::handle('list_document_templates', [], [
+            'project_root' => $p4_root, 'base_dir' => $p4_media, 'raw_body' => ['dir' => 'users/alice', 'locale' => 'fr']
+        ]);
+        $tplIds = array_column($listRes['data']['templates'] ?? [], 'id');
+        $hasBuiltins = in_array('builtin:meeting_notes', $tplIds, true) && in_array('builtin:budget_sheet', $tplIds, true);
+        $hasCustom = in_array('custom:users/alice/.templates/client-brief.md', $tplIds, true);
+        $noEvilPhp = !in_array('custom:users/alice/.templates/evil.php', $tplIds, true);
+
+        $mkBuiltIn = \Atelier\Kernel\Actions\StorageActions::handle('create_from_template', [], [
+            'project_root' => $p4_root, 'base_dir' => $p4_media,
+            'raw_body' => ['template_id' => 'builtin:meeting_notes', 'dir' => 'users/alice', 'filename' => 'kickoff.md', 'locale' => 'fr']
+        ]);
+        $mkCustom = \Atelier\Kernel\Actions\StorageActions::handle('create_from_template', [], [
+            'project_root' => $p4_root, 'base_dir' => $p4_media,
+            'raw_body' => ['template_id' => 'custom:users/alice/.templates/client-brief.md', 'dir' => 'users/alice', 'filename' => 'acme-brief.md', 'locale' => 'fr']
+        ]);
+        $mkDup409 = \Atelier\Kernel\Actions\StorageActions::handle('create_from_template', [], [
+            'project_root' => $p4_root, 'base_dir' => $p4_media,
+            'raw_body' => ['template_id' => 'builtin:meeting_notes', 'dir' => 'users/alice', 'filename' => 'kickoff.md', 'locale' => 'fr']
+        ]);
+        $mkPhp403 = \Atelier\Kernel\Actions\StorageActions::handle('create_from_template', [], [
+            'project_root' => $p4_root, 'base_dir' => $p4_media,
+            'raw_body' => ['template_id' => 'builtin:structured_note', 'dir' => 'users/alice', 'filename' => 'shell.php']
+        ]);
+        $mkArbitrary403 = \Atelier\Kernel\Actions\StorageActions::handle('create_from_template', [], [
+            'project_root' => $p4_root, 'base_dir' => $p4_media,
+            'raw_body' => ['template_id' => 'custom:users/alice/secret.txt', 'dir' => 'users/alice', 'filename' => 'leaked.txt']
+        ]);
+
+        // Bob must be blocked from using Alice's private .templates/ file
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($bob, $p4_root);
+        $bobStealTpl403 = \Atelier\Kernel\Actions\StorageActions::handle('create_from_template', [], [
+            'project_root' => $p4_root, 'base_dir' => $p4_media,
+            'raw_body' => ['template_id' => 'custom:users/alice/.templates/client-brief.md', 'dir' => 'users/bob', 'filename' => 'stolen.md']
+        ]);
+
+        $briefBody = (string)@file_get_contents($p4_users . '/alice/acme-brief.md');
+        $this->assert("Phase H Lot 4: Modèles intégrés + .templates/ (substitution {{title}}/{{author}}, 409 doublon, blocage .php/hors-.templates & isolation ACL)",
+            $hasBuiltins && $hasCustom && $noEvilPhp &&
+            ($mkBuiltIn['status'] ?? 0) === 200 &&
+            ($mkCustom['status'] ?? 0) === 200 &&
+            strpos($briefBody, 'Alice Studio') !== false &&
+            strpos($briefBody, 'Acme brief') !== false &&
+            ($mkDup409['status'] ?? 0) === 409 &&
+            ($mkPhp403['status'] ?? 0) === 403 &&
+            ($mkArbitrary403['status'] ?? 0) === 403 &&
+            ($bobStealTpl403['status'] ?? 0) === 403
+        );
+
+        // 3. Collaborative Soft-Lock & Lightweight Presence (non-blocking conflict, force takeover, TTL expiry & ACL isolation)
+        file_put_contents($p4_users . '/alice/shared/plan.md', "# Shared Plan\n");
+        file_put_contents($p4_users . '/alice/private.md', "# Alice Private\n");
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($alice, $p4_root);
+        \Atelier\Kernel\Auth\ShareManager::createUserShare($p4_root, $p4_media, [
+            'owner_id' => (int)$alice['id'], 'source_path' => 'users/alice/shared',
+            'target_type' => 'user', 'target_id' => (int)$bob['id'], 'permission' => 'write'
+        ]);
+        $aliceLockShared = \Atelier\Kernel\Actions\StorageActions::handle('file_lock_acquire', [], [
+            'project_root' => $p4_root, 'base_dir' => $p4_media,
+            'raw_body' => ['path' => 'users/alice/shared/plan.md', 'app_id' => 'doc-viewer']
+        ]);
+        $aliceLockPriv = \Atelier\Kernel\Actions\StorageActions::handle('file_lock_acquire', [], [
+            'project_root' => $p4_root, 'base_dir' => $p4_media,
+            'raw_body' => ['path' => 'users/alice/private.md', 'app_id' => 'doc-viewer']
+        ]);
+
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($bob, $p4_root);
+        // Non-blocking soft-lock warning on shared file
+        $bobConflict = \Atelier\Kernel\Actions\StorageActions::handle('file_lock_acquire', [], [
+            'project_root' => $p4_root, 'base_dir' => $p4_media,
+            'raw_body' => ['path' => 'users/alice/shared/plan.md', 'app_id' => 'doc-viewer', 'force' => false]
+        ]);
+        // Bob cannot release Alice's lock, cannot probe Alice's private file, and list_active_locks hides private.md
+        $bobRelease403 = \Atelier\Kernel\Actions\StorageActions::handle('file_lock_release', [], [
+            'project_root' => $p4_root, 'base_dir' => $p4_media,
+            'raw_body' => ['path' => 'users/alice/shared/plan.md']
+        ]);
+        $bobPrivStatus403 = \Atelier\Kernel\Actions\StorageActions::handle('file_lock_status', [], [
+            'project_root' => $p4_root, 'base_dir' => $p4_media,
+            'raw_body' => ['path' => 'users/alice/private.md']
+        ]);
+        $bobListLocks = \Atelier\Kernel\Actions\StorageActions::handle('list_active_locks', [], [
+            'project_root' => $p4_root, 'base_dir' => $p4_media
+        ]);
+        $bobVisibleLockPaths = array_column($bobListLocks['data']['locks'] ?? [], 'path');
+
+        // Force takeover works when user explicitly chooses "Edit Anyway"
+        $bobForce = \Atelier\Kernel\Actions\StorageActions::handle('file_lock_acquire', [], [
+            'project_root' => $p4_root, 'base_dir' => $p4_media,
+            'raw_body' => ['path' => 'users/alice/shared/plan.md', 'app_id' => 'doc-viewer', 'force' => true]
+        ]);
+        // Auto-expiry after TTL (> 90s)
+        $afterTtl = \Atelier\Kernel\FS\FileLockManager::getLockStatus($p4_root, 'users/alice/shared/plan.md', time() + 180);
+
+        $this->assert("Phase H Lot 4: Soft-Lock collaboratif (conflit non-bloquant, 403 release/privé, masquage list_active_locks, force takeover & expiration TTL)",
+            !empty($aliceLockShared['data']['acquired']) &&
+            !empty($aliceLockPriv['data']['acquired']) &&
+            ($bobConflict['status'] ?? 0) === 200 &&
+            empty($bobConflict['data']['acquired']) &&
+            !empty($bobConflict['data']['locked_by_other']) &&
+            ($bobConflict['data']['lock']['holder_username'] ?? '') === 'alice' &&
+            ($bobRelease403['status'] ?? 0) === 403 &&
+            ($bobPrivStatus403['status'] ?? 0) === 403 &&
+            in_array('users/alice/shared/plan.md', $bobVisibleLockPaths, true) &&
+            !in_array('users/alice/private.md', $bobVisibleLockPaths, true) &&
+            !empty($bobForce['data']['acquired']) &&
+            ($bobForce['data']['lock']['holder_username'] ?? '') === 'bob' &&
+            ($afterTtl['locked'] ?? true) === false
         );
 
         $_SESSION = $saved_sess;

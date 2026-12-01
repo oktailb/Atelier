@@ -1089,6 +1089,27 @@
         const toggleEditor = async (forceState) => {
           if (!canEdit) return;
           const nextState = (forceState !== undefined) ? forceState : !isEditing;
+
+          // Phase H (Lot 4): Collaborative Soft-Lock check when entering Edit mode
+          if (nextState && !isEditing && file && file.path && window.sys && window.sys.presence && typeof window.sys.presence.checkAndAcquire === 'function') {
+            const lockRes = await window.sys.presence.checkAndAcquire(file.path, { appId: 'doc-viewer' });
+            if (lockRes && (lockRes.mode === 'readonly' || lockRes.mode === 'cancel')) {
+              return;
+            }
+            if (lockRes && lockRes.mode === 'duplicate' && lockRes.duplicatedPath) {
+              if (window.sys && typeof window.sys.openFile === 'function') {
+                window.sys.openFile({
+                  path: lockRes.duplicatedPath,
+                  name: lockRes.duplicatedPath.split('/').pop(),
+                  category: 'doc'
+                });
+              }
+              return;
+            }
+          } else if (!nextState && isEditing && file && file.path && window.sys && window.sys.presence && typeof window.sys.presence.release === 'function') {
+            window.sys.presence.release(file.path);
+          }
+
           isEditing = nextState;
 
           const readerToolbar = document.getElementById(`docReaderToolbar-${cleanPathId}`);
@@ -1165,6 +1186,9 @@
             }
           },
           onClose: () => {
+            if (isEditing && file && file.path && window.sys && window.sys.presence && typeof window.sys.presence.release === 'function') {
+              window.sys.presence.release(file.path);
+            }
             DocViewerPlugin.instances.delete(winId);
           }
         });

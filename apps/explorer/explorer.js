@@ -210,6 +210,7 @@
         navNewMenu: root.querySelector('.explorer-new-menu'),
         navNewFolderItem: root.querySelector('.explorer-new-folder-item'),
         navNewFileItem: root.querySelector('.explorer-new-file-item'),
+        navNewTemplateItem: root.querySelector('.explorer-new-template-item'),
         navUploadItem: root.querySelector('.explorer-new-upload-item'),
         navUploadInput: root.querySelector('.explorer-nav-upload-input'),
         transferPanel: root.querySelector('.explorer-transfer-panel'),
@@ -1551,6 +1552,12 @@
 
     async duplicateItem(itemPath) {
       if (this.operationsManager) return this.operationsManager.duplicateItem(itemPath);
+    }
+
+    async openTemplatePickerModal(targetDir = null) {
+      if (this.operationsManager && typeof this.operationsManager.openTemplatePickerModal === 'function') {
+        return this.operationsManager.openTemplatePickerModal(targetDir);
+      }
     }
 
     async copyPathToClipboard(path) {

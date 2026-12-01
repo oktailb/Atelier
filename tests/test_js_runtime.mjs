@@ -3383,6 +3383,97 @@ try {
   assert("Explorer (Fix): Clic droit « Mettre à la corbeille » sur sélection multiple (fichiers & dossiers) supprime toute la sélection",
     Boolean(fileDelBtn && folderDelBtn) && multiDeleteCalled === 2 && singleDeleteCalled === 0
   );
+
+  // =========================================================================
+  // Phase H — Lot 4 : Palette Ctrl+Shift+P, Modèles .templates/, Soft-Lock & Focus/Pomodoro
+  // =========================================================================
+  const cpPath = path.join(rootDir, 'system', 'userland', 'services', 'CommandPaletteService.js');
+  const focusPath = path.join(rootDir, 'system', 'userland', 'services', 'FocusPomodoroService.js');
+  const presPath = path.join(rootDir, 'system', 'userland', 'services', 'FilePresenceService.js');
+  const cpSrc = fs.existsSync(cpPath) ? fs.readFileSync(cpPath, 'utf8') : '';
+  const focusSrc = fs.existsSync(focusPath) ? fs.readFileSync(focusPath, 'utf8') : '';
+  const presSrc = fs.existsSync(presPath) ? fs.readFileSync(presPath, 'utf8') : '';
+  const indexPhpH4 = fs.readFileSync(path.join(rootDir, 'index.php'), 'utf8');
+  const docViewerH4 = fs.readFileSync(path.join(appsDir, 'doc-viewer', 'viewer.js'), 'utf8');
+  const webAppHostH4 = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'core', 'WebAppHost.js'), 'utf8');
+  const expOpsH4 = fs.readFileSync(path.join(appsDir, 'explorer', 'scripts', 'explorer-operations.js'), 'utf8');
+  const expTplH4 = fs.readFileSync(path.join(appsDir, 'explorer', 'template.php'), 'utf8');
+  const tbTplH4 = fs.readFileSync(path.join(appsDir, 'taskbar', 'template.php'), 'utf8');
+
+  const h4Win = {
+    addEventListener() {},
+    I18nEngine: { t: (k) => k },
+    sys: {
+      appManager: {
+        getAllApps: () => [{ id: 'explorer', name: 'Explorateur', icon: '🗂️' }, { id: 'settings', name: 'Paramètres', icon: '⚙️' }],
+        getAppTitle: (id) => id === 'explorer' ? 'Explorateur' : 'Paramètres'
+      },
+      shortcuts: { register() {} }
+    },
+    desktop: { themeEngine: { themes: [{ id: 'dark-glass', name: 'Dark Glass' }, { id: 'light-minimal', name: 'Light Minimal' }] } }
+  };
+  const h4Doc = { readyState: 'complete', getElementById: () => null, addEventListener() {} };
+  new Function('window', 'document', cpSrc)(h4Win, h4Doc);
+  new Function('window', 'document', focusSrc)(h4Win, h4Doc);
+  new Function('window', 'document', presSrc)(h4Win, h4Doc);
+
+  const cpFilteredTheme = h4Win.sys.commandPalette.filterCommands('light');
+  const cpFilteredApp = h4Win.sys.commandPalette.filterCommands('explorateur');
+  const focusSvc = h4Win.sys.focus;
+  const focusInitFmt = focusSvc.formatTime(focusSvc.remainingSeconds);
+  focusSvc.setMode('short');
+  const focusShortSec = focusSvc.remainingSeconds;
+  focusSvc.setMode('long');
+  const focusLongSec = focusSvc.remainingSeconds;
+  focusSvc.setSound('rain');
+  const focusSoundRain = focusSvc.soundMode;
+  focusSvc.stopSound();
+  const focusSoundOff = focusSvc.soundMode;
+
+  const h4CoreFr = JSON.parse(fs.readFileSync(path.join(rootDir, 'locales', 'fr.json'), 'utf8')).translations;
+  const h4CoreEn = JSON.parse(fs.readFileSync(path.join(rootDir, 'locales', 'en.json'), 'utf8')).translations;
+  const h4CoreJa = JSON.parse(fs.readFileSync(path.join(rootDir, 'locales', 'ja.json'), 'utf8')).translations;
+  const h4ExpFr = JSON.parse(fs.readFileSync(path.join(appsDir, 'explorer', 'locales', 'fr.json'), 'utf8'));
+  const h4ExpEn = JSON.parse(fs.readFileSync(path.join(appsDir, 'explorer', 'locales', 'en.json'), 'utf8'));
+  const h4ExpJa = JSON.parse(fs.readFileSync(path.join(appsDir, 'explorer', 'locales', 'ja.json'), 'utf8'));
+  const h4LocalesParity = (
+    JSON.stringify(Object.keys(h4CoreFr).sort()) === JSON.stringify(Object.keys(h4CoreEn).sort()) &&
+    JSON.stringify(Object.keys(h4CoreFr).sort()) === JSON.stringify(Object.keys(h4CoreJa).sort()) &&
+    JSON.stringify(Object.keys(h4ExpFr).sort()) === JSON.stringify(Object.keys(h4ExpEn).sort()) &&
+    JSON.stringify(Object.keys(h4ExpFr).sort()) === JSON.stringify(Object.keys(h4ExpJa).sort()) &&
+    Boolean(h4CoreFr['palette.title'] && h4CoreEn['palette.title'] && h4CoreJa['palette.title']) &&
+    Boolean(h4CoreFr['focus.sound_rain'] && h4CoreEn['focus.sound_rain'] && h4CoreJa['focus.sound_rain']) &&
+    Boolean(h4CoreFr['presence.conflict_title'] && h4CoreEn['presence.conflict_title'] && h4CoreJa['presence.conflict_title']) &&
+    Boolean(h4ExpFr['explorer.nav_new_from_template'] && h4ExpEn['explorer.nav_new_from_template'] && h4ExpJa['explorer.nav_new_from_template'])
+  );
+
+  assert("Phase H (Lot 4): Palette Ctrl+Shift+P, Focus/Pomodoro Web Audio, Modèles .templates/, Soft-Lock présence, zéro fetch/fallback & parité FR/EN/JA",
+    fs.existsSync(cpPath) && fs.existsSync(focusPath) && fs.existsSync(presPath) &&
+    indexPhpH4.includes('CommandPaletteService.js') &&
+    indexPhpH4.includes('FocusPomodoroService.js') &&
+    indexPhpH4.includes('FilePresenceService.js') &&
+    tbTplH4.includes('taskbarFocusBtn') &&
+    tbTplH4.includes('taskbarFocusPopover') &&
+    expTplH4.includes('explorer-new-template-item') &&
+    expOpsH4.includes('openTemplatePickerModal') &&
+    expOpsH4.includes('create_from_template') &&
+    docViewerH4.includes('window.sys.presence') &&
+    webAppHostH4.includes('window.sys.presence') &&
+    cpFilteredTheme.some(c => c.id === 'theme:light-minimal') &&
+    cpFilteredApp.some(c => c.id === 'app:explorer') &&
+    focusInitFmt === '25:00' &&
+    focusShortSec === 300 &&
+    focusLongSec === 900 &&
+    focusSoundRain === 'rain' &&
+    focusSoundOff === 'off' &&
+    !/\bfetch\s*\(/.test(cpSrc) &&
+    !/\bfetch\s*\(/.test(focusSrc) &&
+    !/\bfetch\s*\(/.test(presSrc) &&
+    !/\bt\s*\([^)]*\)\s*\|\|\s*['"`]/.test(cpSrc) &&
+    !/\bt\s*\([^)]*\)\s*\|\|\s*['"`]/.test(focusSrc) &&
+    !/\bt\s*\([^)]*\)\s*\|\|\s*['"`]/.test(presSrc) &&
+    h4LocalesParity
+  );
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }

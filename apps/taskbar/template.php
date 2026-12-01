@@ -21,8 +21,13 @@
   <!-- Center: Running Applications & Pinned Apps -->
   <div class="taskbar-apps-container" id="taskbarAppsContainer"></div>
 
-  <!-- Right: System Tray (Telemetry, Clock, Show Desktop) -->
+  <!-- Right: System Tray (Focus/Pomodoro, Telemetry, Clock, Show Desktop) -->
   <div class="taskbar-tray-container" id="taskbarTrayContainer">
+    <button type="button" class="taskbar-tray-btn" id="taskbarFocusBtn" title="<?php echo htmlspecialchars(__t('focus.title'), ENT_QUOTES, 'UTF-8'); ?>" data-i18n-title="focus.title">
+      <span class="taskbar-tray-icon">🍅</span>
+      <span id="taskbarFocusPill" class="taskbar-tray-pill" style="display: none;"></span>
+    </button>
+
     <button type="button" class="taskbar-tray-btn" id="taskbarSysmonBtn" title="Moniteur Système (Télémétrie)">
       <span class="taskbar-tray-icon">📊</span>
       <span id="taskbarFpsPill" class="taskbar-tray-pill">60 FPS</span>
@@ -42,6 +47,9 @@
 
 <!-- Mini Calendar Popover -->
 <div id="taskbarCalendarPopover" class="taskbar-calendar-popover" style="display: none;"></div>
+
+<!-- Focus / Pomodoro & Ambient Soundscapes Popover (Phase H Lot 4) -->
+<div id="taskbarFocusPopover" class="taskbar-focus-popover" role="dialog" aria-label="Focus" style="display: none;"></div>
 
 <!-- Bottom-Left Attached Compagnon AI Popover (Phase E Lot 2) -->
 <aside id="taskbarCopilotPopup" class="taskbar-copilot-popup" role="dialog" aria-label="Compagnon" style="display: none;"></aside>

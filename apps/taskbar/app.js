@@ -63,6 +63,9 @@
       if (window.sys && window.sys.copilot && typeof window.sys.copilot.init === 'function') {
         window.sys.copilot.init();
       }
+      if (window.sys && window.sys.focus && typeof window.sys.focus.init === 'function') {
+        window.sys.focus.init();
+      }
 
       if (window.WindowManager) {
         this.updateWindows(window.WindowManager.windows, window.WindowManager.activeWindowId);

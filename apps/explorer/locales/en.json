@@ -200,5 +200,13 @@
   "explorer.tm_diff_identical": "Both versions are strictly identical.",
   "explorer.tm_diff_truncated": "Diff truncated to first 256 KB.",
   "explorer.tm_diff_binary": "Binary file: comparison by SHA-256 fingerprint and size.",
-  "explorer.tm_diff_error": "Unable to load visual comparison."
+  "explorer.tm_diff_error": "Unable to load visual comparison.",
+  "explorer.nav_new_from_template": "From template…",
+  "explorer.tpl_modal_title": "New Document from Template",
+  "explorer.tpl_modal_hint": "Choose a built-in template or a custom file from your .templates/ folder.",
+  "explorer.tpl_source_builtin": "Built-in",
+  "explorer.tpl_filename_label": "New filename:",
+  "explorer.tpl_create_btn": "Create Document",
+  "explorer.tpl_created_ok": "Created \"{name}\" from template.",
+  "explorer.tpl_empty": "No templates available."
 }

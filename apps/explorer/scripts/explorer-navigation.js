@@ -408,6 +408,12 @@
           this.inst.createNewFile();
         };
       }
+      if (el.navNewTemplateItem) {
+        el.navNewTemplateItem.onclick = () => {
+          if (el.navNewMenu) el.navNewMenu.style.display = 'none';
+          this.inst.openTemplatePickerModal();
+        };
+      }
       if (el.navUploadItem && el.navUploadInput) {
         el.navUploadItem.onclick = () => {
           if (el.navNewMenu) el.navNewMenu.style.display = 'none';
