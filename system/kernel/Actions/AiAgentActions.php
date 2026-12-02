@@ -213,6 +213,32 @@ class AiAgentActions {
             return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
         }
 
+        if ($action === 'ai_get_history') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            if (!AiSettings::canCurrentUserUseAgent($project_root, $base_dir)) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => 'AI Agent is disabled for your account.']];
+            }
+            $history = AiSettings::loadUserCopilotHistory($project_root);
+            return [
+                'status' => 200,
+                'data'   => array_merge(['success' => true], $history)
+            ];
+        }
+
+        if ($action === 'ai_save_history') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            if (!AiSettings::canCurrentUserUseAgent($project_root, $base_dir)) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => 'AI Agent is disabled for your account.']];
+            }
+            $payload = isset($in['history']) && is_array($in['history']) ? $in['history'] : $in;
+            $res = AiSettings::saveUserCopilotHistory($project_root, $payload);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
         return null;
     }
 }

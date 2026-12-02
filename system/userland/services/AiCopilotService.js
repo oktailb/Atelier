@@ -183,8 +183,30 @@
       this.attachedContext = []; // [{ id, kind: 'file'|'window', path?, name?, isDir?, windowId?, appId?, title? }]
       this._mentionState = { open: false, startIdx: -1, query: '', items: [], activeIdx: 0, searchTimer: null };
       this.pendingApproval = null; // { id, toolName, risk, args, resolve }
+      this._historyUpdatedAt = 0;
+      this._serverSyncTimer = null;
       this._bound = false;
       this._boundEvents = false;
+    }
+
+    _storageGet(key, defaultValue = null) {
+      try {
+        const st = window.sys && window.sys.storage;
+        if (!st) return defaultValue;
+        if (typeof st.getAppData === 'function') return st.getAppData('copilot', key, defaultValue);
+        if (typeof st.get === 'function') return st.get('copilot', key, defaultValue);
+      } catch (e) {}
+      return defaultValue;
+    }
+
+    _storageSet(key, value) {
+      try {
+        const st = window.sys && window.sys.storage;
+        if (!st) return false;
+        if (typeof st.setAppData === 'function') return st.setAppData('copilot', key, value);
+        if (typeof st.set === 'function') return st.set('copilot', key, value);
+      } catch (e) {}
+      return false;
     }
 
     t(key, params) {
@@ -199,15 +221,22 @@
         this._boundEvents = true;
         window.EventBus.on('auth:changed', () => {
           this.stop();
+          if (this._serverSyncTimer) {
+            clearTimeout(this._serverSyncTimer);
+            this._serverSyncTimer = null;
+          }
           this.messages = [];
           this.conversations = [];
           this.activeConversationId = null;
           this.memoryNotes = [];
+          this.memorySuggestions = [];
           this.attachedContext = [];
           this.showHistoryPanel = false;
+          this._historyUpdatedAt = 0;
           this.configLoaded = false;
-          this.loadConfig().then(() => {
+          this.loadConfig().then(async () => {
             this.loadSavedHistory();
+            await this.loadRemoteHistory();
             this.renderAll();
             this.updateTaskbarVisibility();
           });
@@ -230,8 +259,10 @@
 
       this.bindDom();
       this.loadSavedHistory();
-      this.loadConfig().then(() => {
+      this.loadConfig().then(async () => {
+        await this.loadRemoteHistory();
         this.updateTaskbarVisibility();
+        this._refreshHeaderMeta();
         if (this.isOpen) this.renderAll();
       });
     }
@@ -435,50 +466,153 @@
 
     loadSavedHistory() {
       try {
-        if (window.sys && window.sys.storage && typeof window.sys.storage.getAppData === 'function') {
-          const savedPin = window.sys.storage.getAppData('copilot', 'pinned', true);
-          this.isPinned = savedPin !== false;
-          const savedRecall = window.sys.storage.getAppData('copilot', 'remember_history', true);
-          this.rememberHistory = savedRecall !== false;
-          const savedMem = window.sys.storage.getAppData('copilot', 'memory_notes', []);
-          this.memoryNotes = Array.isArray(savedMem) ? savedMem.slice(0, MAX_MEMORY_NOTES) : [];
+        const savedPin = this._storageGet('pinned', true);
+        this.isPinned = savedPin !== false;
+        const savedRecall = this._storageGet('remember_history', true);
+        this.rememberHistory = savedRecall !== false;
+        const savedMem = this._storageGet('memory_notes', []);
+        this.memoryNotes = Array.isArray(savedMem) ? savedMem.slice(0, MAX_MEMORY_NOTES) : [];
+        this._historyUpdatedAt = Number(this._storageGet('history_updated_at', 0)) || 0;
 
-          let convs = window.sys.storage.getAppData('copilot', 'conversations', null);
-          if (!Array.isArray(convs)) {
-            convs = [];
-            // Seamless one-time migration from legacy single-thread `messages`
-            const legacyMsgs = window.sys.storage.getAppData('copilot', 'messages', []);
-            if (Array.isArray(legacyMsgs) && legacyMsgs.length > 0) {
-              const firstUser = legacyMsgs.find(m => m && m.role === 'user' && m.content);
-              const now = Date.now();
-              convs.push({
-                id: makeConvId(),
-                title: deriveConvTitle(firstUser ? firstUser.content : '', this.t('copilot.history_untitled')),
-                createdAt: now,
-                updatedAt: now,
-                pinned: false,
-                messages: legacyMsgs.slice(-MAX_MESSAGES_PER_CONVERSATION)
-              });
-            }
+        let convs = this._storageGet('conversations', null);
+        if (!Array.isArray(convs)) {
+          convs = [];
+          // Seamless one-time migration from legacy single-thread `messages`
+          const legacyMsgs = this._storageGet('messages', []);
+          if (Array.isArray(legacyMsgs) && legacyMsgs.length > 0) {
+            const firstUser = legacyMsgs.find(m => m && m.role === 'user' && m.content);
+            const now = Date.now();
+            convs.push({
+              id: makeConvId(),
+              title: deriveConvTitle(firstUser ? firstUser.content : '', this.t('copilot.history_untitled')),
+              createdAt: now,
+              updatedAt: now,
+              pinned: false,
+              messages: legacyMsgs.slice(-MAX_MESSAGES_PER_CONVERSATION)
+            });
           }
-          this.conversations = convs.slice(0, MAX_CONVERSATIONS);
+        }
+        this.conversations = convs.slice(0, MAX_CONVERSATIONS);
 
-          const savedActiveId = window.sys.storage.getAppData('copilot', 'active_conversation_id', null);
-          const activeConv = this.conversations.find(c => c.id === savedActiveId) || this.conversations[0] || null;
-          if (activeConv) {
-            this.activeConversationId = activeConv.id;
-            this.messages = Array.isArray(activeConv.messages) ? activeConv.messages.slice(-MAX_MESSAGES_PER_CONVERSATION) : [];
-          } else {
-            this.activeConversationId = null;
-            this.messages = [];
-          }
+        const savedActiveId = this._storageGet('active_conversation_id', null);
+        const activeConv = this.conversations.find(c => c.id === savedActiveId) || this.conversations[0] || null;
+        if (activeConv) {
+          this.activeConversationId = activeConv.id;
+          this.messages = Array.isArray(activeConv.messages) ? activeConv.messages.slice(-MAX_MESSAGES_PER_CONVERSATION) : [];
+        } else {
+          this.activeConversationId = null;
+          this.messages = [];
         }
       } catch (e) {
         this.conversations = [];
         this.activeConversationId = null;
         this.messages = [];
         this.memoryNotes = [];
+        this._historyUpdatedAt = 0;
       }
+    }
+
+    async loadRemoteHistory() {
+      const isLoggedIn = Boolean(window.ATELIER_CURRENT_USER || window.IS_ADMIN);
+      if (!isLoggedIn || !this.canUse || !window.sys || !window.sys.api || typeof window.sys.api.get !== 'function') {
+        return false;
+      }
+      try {
+        const res = await window.sys.api.get('ai_get_history');
+        if (!res || !res.success) return false;
+
+        const remoteUpdated = Number(res.updated_at) || 0;
+        const remoteConvs = Array.isArray(res.conversations) ? res.conversations.slice(0, MAX_CONVERSATIONS) : [];
+        const remoteNotes = Array.isArray(res.memory_notes) ? res.memory_notes.slice(0, MAX_MEMORY_NOTES) : [];
+        const localEmpty = this.conversations.length === 0 && this.memoryNotes.length === 0 && this.messages.length === 0;
+
+        if (remoteUpdated > 0 && (remoteUpdated >= this._historyUpdatedAt || localEmpty)) {
+          this.conversations = remoteConvs;
+          this._sortConversations();
+          this.memoryNotes = remoteNotes;
+          if (typeof res.remember_history === 'boolean') this.rememberHistory = res.remember_history;
+          if (typeof res.pinned === 'boolean') this.isPinned = res.pinned;
+          this._historyUpdatedAt = remoteUpdated;
+
+          if (!this.isRunning) {
+            const targetId = res.active_conversation_id || null;
+            const activeConv = (targetId && this.conversations.find(c => c.id === targetId)) || this.conversations[0] || null;
+            if (activeConv) {
+              this.activeConversationId = activeConv.id;
+              this.messages = Array.isArray(activeConv.messages) ? activeConv.messages.slice(-MAX_MESSAGES_PER_CONVERSATION) : [];
+            } else {
+              this.activeConversationId = null;
+              this.messages = [];
+            }
+          }
+          this._writeLocalHistory();
+          this._refreshHeaderMeta();
+          if (this.isOpen) this.renderAll();
+          return true;
+        }
+
+        // One-time push if browser has local history/memory that isn't on the server yet
+        if (remoteUpdated === 0 && (this.conversations.length > 0 || this.memoryNotes.length > 0)) {
+          this._scheduleServerHistorySync(true);
+        }
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    _writeLocalHistory() {
+      this._storageSet('conversations', this.conversations.slice(0, MAX_CONVERSATIONS));
+      this._storageSet('active_conversation_id', this.activeConversationId);
+      this._storageSet('messages', this.messages.slice(-MAX_MESSAGES_PER_CONVERSATION));
+      this._storageSet('remember_history', this.rememberHistory);
+      this._storageSet('memory_notes', this.memoryNotes.slice(0, MAX_MEMORY_NOTES));
+      this._storageSet('pinned', this.isPinned);
+      this._storageSet('history_updated_at', this._historyUpdatedAt);
+    }
+
+    _scheduleServerHistorySync(immediate = false) {
+      const isLoggedIn = Boolean(window.ATELIER_CURRENT_USER || window.IS_ADMIN);
+      if (!isLoggedIn || !this.canUse || !window.sys || !window.sys.api || typeof window.sys.api.post !== 'function') {
+        return;
+      }
+      if (this._serverSyncTimer) {
+        clearTimeout(this._serverSyncTimer);
+        this._serverSyncTimer = null;
+      }
+      if (immediate) {
+        this._flushServerHistorySync();
+        return;
+      }
+      this._serverSyncTimer = setTimeout(() => {
+        this._serverSyncTimer = null;
+        this._flushServerHistorySync();
+      }, 350);
+    }
+
+    async _flushServerHistorySync() {
+      const isLoggedIn = Boolean(window.ATELIER_CURRENT_USER || window.IS_ADMIN);
+      if (!isLoggedIn || !this.canUse || !window.sys || !window.sys.api || typeof window.sys.api.post !== 'function') {
+        return false;
+      }
+      try {
+        const res = await window.sys.api.post('ai_save_history', {
+          history: {
+            conversations: this.conversations.slice(0, MAX_CONVERSATIONS),
+            active_conversation_id: this.activeConversationId,
+            remember_history: this.rememberHistory,
+            memory_notes: this.memoryNotes.slice(0, MAX_MEMORY_NOTES),
+            pinned: this.isPinned,
+            updated_at: this._historyUpdatedAt || Date.now()
+          }
+        });
+        if (res && res.success && res.updated_at) {
+          this._historyUpdatedAt = Number(res.updated_at) || this._historyUpdatedAt;
+          this._storageSet('history_updated_at', this._historyUpdatedAt);
+          return true;
+        }
+      } catch (e) {}
+      return false;
     }
 
     _sortConversations() {
@@ -518,15 +652,13 @@
       }
     }
 
-    persistHistory() {
+    persistHistory(opts = {}) {
       try {
         this._syncActiveConversation();
-        if (window.sys && window.sys.storage && typeof window.sys.storage.setAppData === 'function') {
-          window.sys.storage.setAppData('copilot', 'conversations', this.conversations.slice(0, MAX_CONVERSATIONS));
-          window.sys.storage.setAppData('copilot', 'active_conversation_id', this.activeConversationId);
-          window.sys.storage.setAppData('copilot', 'messages', this.messages.slice(-MAX_MESSAGES_PER_CONVERSATION));
-          window.sys.storage.setAppData('copilot', 'remember_history', this.rememberHistory);
-          window.sys.storage.setAppData('copilot', 'memory_notes', this.memoryNotes.slice(0, MAX_MEMORY_NOTES));
+        this._historyUpdatedAt = Date.now();
+        this._writeLocalHistory();
+        if (!(opts && opts.skipServer)) {
+          this._scheduleServerHistorySync(Boolean(opts && opts.immediate));
         }
       } catch (e) {}
     }
@@ -538,17 +670,14 @@
     startNewConversation() {
       this.stop();
       if (this.messages.length > 0) {
-        this.persistHistory();
+        this.persistHistory({ skipServer: true });
       }
       this.activeConversationId = null;
       this.messages = [];
       this.showHistoryPanel = false;
-      try {
-        if (window.sys && window.sys.storage && typeof window.sys.storage.setAppData === 'function') {
-          window.sys.storage.setAppData('copilot', 'active_conversation_id', null);
-          window.sys.storage.setAppData('copilot', 'messages', []);
-        }
-      } catch (e) {}
+      this._historyUpdatedAt = Date.now();
+      this._writeLocalHistory();
+      this._scheduleServerHistorySync(false);
       this.renderAll();
       setTimeout(() => {
         const ta = document.getElementById('copilotPromptInput');
@@ -563,12 +692,9 @@
       this.activeConversationId = conv.id;
       this.messages = Array.isArray(conv.messages) ? conv.messages.slice(-MAX_MESSAGES_PER_CONVERSATION) : [];
       this.showHistoryPanel = false;
-      try {
-        if (window.sys && window.sys.storage && typeof window.sys.storage.setAppData === 'function') {
-          window.sys.storage.setAppData('copilot', 'active_conversation_id', conv.id);
-          window.sys.storage.setAppData('copilot', 'messages', this.messages);
-        }
-      } catch (e) {}
+      this._historyUpdatedAt = Date.now();
+      this._writeLocalHistory();
+      this._scheduleServerHistorySync(false);
       this.renderAll();
     }
 
@@ -695,7 +821,7 @@
       if (this.memoryNotes.length > MAX_MEMORY_NOTES) {
         this.memoryNotes = this.memoryNotes.slice(0, MAX_MEMORY_NOTES);
       }
-      this.persistHistory();
+      this.persistHistory({ immediate: true });
       if (this.showHistoryPanel) this.renderHistoryPanel();
       return note;
     }
@@ -704,7 +830,7 @@
       const before = this.memoryNotes.length;
       this.memoryNotes = this.memoryNotes.filter(n => n.id !== noteId);
       if (this.memoryNotes.length !== before) {
-        this.persistHistory();
+        this.persistHistory({ immediate: true });
         if (this.showHistoryPanel) this.renderHistoryPanel();
       }
     }
@@ -1442,11 +1568,10 @@
         this.isPinned = !this.isPinned;
         const btn = document.getElementById('copilotPinBtn');
         if (btn) btn.classList.toggle('active', this.isPinned);
-        try {
-          if (window.sys && window.sys.storage && typeof window.sys.storage.setAppData === 'function') {
-            window.sys.storage.setAppData('copilot', 'pinned', this.isPinned);
-          }
-        } catch (e) {}
+        this._historyUpdatedAt = Date.now();
+        this._storageSet('pinned', this.isPinned);
+        this._storageSet('history_updated_at', this._historyUpdatedAt);
+        this._scheduleServerHistorySync(false);
       });
       bind('copilotCloseBtn', () => this.close());
 
@@ -2310,7 +2435,7 @@
       } finally {
         this.isRunning = false;
         this.pendingApproval = null;
-        this.persistHistory();
+        this.persistHistory({ immediate: true });
         this._refreshHeaderMeta();
         this.renderContextBar();
         this.renderPopupBody();

@@ -3658,6 +3658,104 @@ try {
     JSON.stringify(Object.keys(h5SetFr).sort()) === JSON.stringify(Object.keys(h5SetEn).sort()) &&
     JSON.stringify(Object.keys(h5SetFr).sort()) === JSON.stringify(Object.keys(h5SetJa).sort())
   );
+
+  // Compagnon Persistence Fix (Real WebOSServices StorageService + Page Refresh + Multi-Device Sync)
+  const webOsSvcSrc = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'services', 'WebOSServices.js'), 'utf8');
+  const makeLocalStorage = () => {
+    const store = new Map();
+    return {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(String(k), String(v)); },
+      removeItem: (k) => { store.delete(k); },
+      get length() { return store.size; },
+      key: (i) => Array.from(store.keys())[i] || null
+    };
+  };
+  let remoteServerHistory = null;
+  const makeBrowserEnv = (ls) => {
+    const win = {
+      ATELIER_CURRENT_USER: { id: 42, username: 'alice' },
+      localStorage: ls,
+      addEventListener() {},
+      dispatchEvent() {},
+      I18nEngine: { t: (k) => k },
+      sys: {
+        api: {
+          get: async (action) => {
+            if (action === 'ai_get_history') {
+              return remoteServerHistory
+                ? Object.assign({ success: true }, remoteServerHistory)
+                : { success: true, conversations: [], memory_notes: [], active_conversation_id: null, remember_history: true, pinned: true, updated_at: 0 };
+            }
+            return { success: true };
+          },
+          post: async (action, payload) => {
+            if (action === 'ai_save_history' && payload && payload.history) {
+              remoteServerHistory = JSON.parse(JSON.stringify(payload.history));
+              remoteServerHistory.updated_at = Number(remoteServerHistory.updated_at || Date.now()) + 5;
+              return { success: true, updated_at: remoteServerHistory.updated_at };
+            }
+            return { success: true };
+          }
+        }
+      }
+    };
+    const doc = { readyState: 'loading', getElementById: () => null, addEventListener() {} };
+    new Function('window', 'document', 'localStorage', webOsSvcSrc)(win, doc, ls);
+    new Function('window', 'document', 'localStorage', h5CopSrc)(win, doc, ls);
+    return win;
+  };
+
+  // Device 1: write conversation + memory note via REAL WebOSServices.StorageService
+  const lsDevice1 = makeLocalStorage();
+  const dev1Win = makeBrowserEnv(lsDevice1);
+  const dev1Cop = dev1Win.sys.copilot;
+  dev1Cop.canUse = true;
+  dev1Cop.messages = [
+    { role: 'user', content: 'Rappelle-toi de mon dossier /boulot' },
+    { role: 'assistant', content: 'Noté, je garde /boulot en mémoire.' }
+  ];
+  dev1Cop.addMemoryNote('Travaille dans /boulot');
+  // Flush sync promise microtask
+  await new Promise(r => setTimeout(r, 20));
+
+  // Device 1 after F5 refresh (same localStorage, brand-new Copilot instance)
+  const dev1RefreshWin = makeBrowserEnv(lsDevice1);
+  dev1RefreshWin.sys.copilot.loadSavedHistory();
+  const refreshRestoredOk = (
+    dev1RefreshWin.sys.copilot.conversations.length === 1 &&
+    dev1RefreshWin.sys.copilot.messages.length === 2 &&
+    dev1RefreshWin.sys.copilot.memoryNotes.length === 1 &&
+    dev1RefreshWin.sys.copilot.memoryNotes[0].text === 'Travaille dans /boulot'
+  );
+
+  // Device 2 (empty localStorage, different PC/browser -> hydrates from ai_get_history!)
+  const lsDevice2 = makeLocalStorage();
+  const dev2Win = makeBrowserEnv(lsDevice2);
+  dev2Win.sys.copilot.canUse = true;
+  dev2Win.sys.copilot.loadSavedHistory();
+  const dev2EmptyBefore = dev2Win.sys.copilot.conversations.length === 0 && dev2Win.sys.copilot.memoryNotes.length === 0;
+  await dev2Win.sys.copilot.loadRemoteHistory();
+  const dev2SyncedOk = (
+    dev2Win.sys.copilot.conversations.length === 1 &&
+    dev2Win.sys.copilot.messages.length === 2 &&
+    dev2Win.sys.copilot.memoryNotes.length === 1 &&
+    dev2Win.sys.copilot.memoryNotes[0].text === 'Travaille dans /boulot'
+  );
+
+  const mpChecks = {
+    has_getAppData: typeof dev1Win.sys.storage.getAppData === 'function',
+    has_setAppData: typeof dev1Win.sys.storage.setAppData === 'function',
+    refresh_restored: refreshRestoredOk,
+    dev2_empty_before: dev2EmptyBefore,
+    dev2_synced: dev2SyncedOk,
+    no_fetch_copilot: !/\bfetch\s*\(/.test(h5CopSrc)
+  };
+  const mpFailed = Object.entries(mpChecks).filter(([, v]) => !v).map(([k]) => k);
+  assert("Compagnon Persistance & Multi-Postes: StorageService getAppData/setAppData réel, survie au refresh F5 & synchronisation inter-postes (ai_get_history/ai_save_history)",
+    mpFailed.length === 0,
+    mpFailed.length > 0 ? 'failed=' + mpFailed.join(',') : ''
+  );
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }

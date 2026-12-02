@@ -593,4 +593,220 @@ class AiSettings {
         }
         return $out;
     }
+
+    // -------------------------------------------------------------------------
+    // Per-User Multi-Device Compagnon History & Memory (`<scope>.history.enc.json`)
+    // -------------------------------------------------------------------------
+
+    private const MAX_COPILOT_CONVERSATIONS = 40;
+    private const MAX_COPILOT_MESSAGES = 60;
+    private const MAX_COPILOT_MEMORY_NOTES = 30;
+    private const MAX_COPILOT_HISTORY_BYTES = 1572864; // 1.5 MB cap per user
+
+    private static function getUserHistoryPath(string $projectRoot, string $scope): string {
+        $safeScope = preg_replace('/[^a-zA-Z0-9_-]/', '', $scope);
+        return self::getProfilesDir($projectRoot) . '/' . $safeScope . '.history.enc.json';
+    }
+
+    public static function getDefaultCopilotHistory(): array {
+        return [
+            'conversations'          => [],
+            'active_conversation_id' => null,
+            'remember_history'       => true,
+            'memory_notes'           => [],
+            'pinned'                 => true,
+            'updated_at'             => 0
+        ];
+    }
+
+    public static function loadUserCopilotHistory(string $projectRoot, ?string $scope = null): array {
+        $defaults = self::getDefaultCopilotHistory();
+        $actorScope = $scope ?? self::getCurrentActorScope();
+        if ($actorScope === null || $actorScope === '') {
+            return $defaults;
+        }
+        $path = self::getUserHistoryPath($projectRoot, $actorScope);
+        if (!is_file($path)) {
+            return $defaults;
+        }
+        $raw = (string)@file_get_contents($path);
+        if ($raw === '') {
+            return $defaults;
+        }
+        $dec = CredentialVault::decryptJson($projectRoot, $raw);
+        if (!is_array($dec)) {
+            return $defaults;
+        }
+        return [
+            'conversations'          => is_array($dec['conversations'] ?? null) ? array_values($dec['conversations']) : [],
+            'active_conversation_id' => isset($dec['active_conversation_id']) && is_string($dec['active_conversation_id']) && $dec['active_conversation_id'] !== ''
+                ? $dec['active_conversation_id'] : null,
+            'remember_history'       => array_key_exists('remember_history', $dec) ? (bool)$dec['remember_history'] : true,
+            'memory_notes'           => is_array($dec['memory_notes'] ?? null) ? array_values($dec['memory_notes']) : [],
+            'pinned'                 => array_key_exists('pinned', $dec) ? (bool)$dec['pinned'] : true,
+            'updated_at'             => max(0, (int)($dec['updated_at'] ?? 0))
+        ];
+    }
+
+    public static function saveUserCopilotHistory(string $projectRoot, array $input, ?string $scope = null): array {
+        $actorScope = $scope ?? self::getCurrentActorScope();
+        if ($actorScope === null || $actorScope === '') {
+            return ['success' => false, 'status' => 403, 'error' => 'Authentication required.'];
+        }
+
+        // Sanitize memory notes
+        $cleanNotes = [];
+        $seenNoteTexts = [];
+        if (is_array($input['memory_notes'] ?? null)) {
+            foreach ($input['memory_notes'] as $rawNote) {
+                if (!is_array($rawNote)) continue;
+                $text = trim((string)preg_replace('/\s+/u', ' ', (string)($rawNote['text'] ?? '')));
+                $text = mb_substr($text, 0, 280);
+                if ($text === '') continue;
+                $lower = mb_strtolower($text);
+                if (isset($seenNoteTexts[$lower])) continue;
+                $seenNoteTexts[$lower] = true;
+                $id = preg_replace('/[^a-zA-Z0-9_-]/', '', (string)($rawNote['id'] ?? ''));
+                if ($id === '') $id = 'mem_' . bin2hex(random_bytes(4));
+                $cleanNotes[] = [
+                    'id'        => mb_substr($id, 0, 64),
+                    'text'      => $text,
+                    'createdAt' => max(0, (int)($rawNote['createdAt'] ?? (time() * 1000)))
+                ];
+                if (count($cleanNotes) >= self::MAX_COPILOT_MEMORY_NOTES) break;
+            }
+        }
+
+        // Sanitize conversations
+        $cleanConvs = [];
+        $seenConvIds = [];
+        if (is_array($input['conversations'] ?? null)) {
+            foreach ($input['conversations'] as $rawConv) {
+                if (!is_array($rawConv)) continue;
+                $cid = preg_replace('/[^a-zA-Z0-9_-]/', '', (string)($rawConv['id'] ?? ''));
+                if ($cid === '') $cid = 'conv_' . bin2hex(random_bytes(5));
+                $cid = mb_substr($cid, 0, 64);
+                if (isset($seenConvIds[$cid])) continue;
+                $seenConvIds[$cid] = true;
+
+                $msgsOut = [];
+                if (is_array($rawConv['messages'] ?? null)) {
+                    $slice = array_slice($rawConv['messages'], -self::MAX_COPILOT_MESSAGES);
+                    foreach ($slice as $m) {
+                        if (!is_array($m)) continue;
+                        $role = (string)($m['role'] ?? '');
+                        if (!in_array($role, ['user', 'assistant', 'tool_trace', 'error'], true)) continue;
+                        if ($role === 'tool_trace') {
+                            $argsJson = json_encode($m['args'] ?? new \stdClass(), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}';
+                            $resJson = json_encode($m['result'] ?? new \stdClass(), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}';
+                            $entry = [
+                                'role'   => 'tool_trace',
+                                'name'   => mb_substr(preg_replace('/[^a-zA-Z0-9._-]/', '', (string)($m['name'] ?? '')), 0, 80),
+                                'status' => in_array((string)($m['status'] ?? 'ok'), ['ok', 'error', 'denied'], true) ? (string)$m['status'] : 'ok',
+                                'args'   => strlen($argsJson) <= 2000 ? ($m['args'] ?? []) : ['_truncated' => true],
+                                'result' => strlen($resJson) <= 4000 ? ($m['result'] ?? []) : ['success' => !empty($m['result']['success']), '_truncated' => true]
+                            ];
+                            $msgsOut[] = $entry;
+                        } else {
+                            $content = mb_substr((string)($m['content'] ?? ''), 0, 12000);
+                            $entry = [
+                                'role'    => $role,
+                                'content' => $content
+                            ];
+                            if ($role === 'user' && is_array($m['attachments'] ?? null) && !empty($m['attachments'])) {
+                                $atts = [];
+                                foreach (array_slice($m['attachments'], 0, 8) as $att) {
+                                    if (!is_array($att)) continue;
+                                    $kind = (($att['kind'] ?? '') === 'window') ? 'window' : 'file';
+                                    if ($kind === 'window') {
+                                        $atts[] = [
+                                            'kind'     => 'window',
+                                            'windowId' => mb_substr((string)($att['windowId'] ?? ''), 0, 80),
+                                            'appId'    => mb_substr((string)($att['appId'] ?? ''), 0, 64),
+                                            'title'    => mb_substr((string)($att['title'] ?? ''), 0, 120)
+                                        ];
+                                    } else {
+                                        $atts[] = [
+                                            'kind'  => 'file',
+                                            'path'  => mb_substr((string)($att['path'] ?? ''), 0, 300),
+                                            'name'  => mb_substr((string)($att['name'] ?? ''), 0, 120),
+                                            'isDir' => !empty($att['isDir'])
+                                        ];
+                                    }
+                                }
+                                if (!empty($atts)) $entry['attachments'] = $atts;
+                            }
+                            $msgsOut[] = $entry;
+                        }
+                    }
+                }
+
+                $cleanConvs[] = [
+                    'id'        => $cid,
+                    'title'     => mb_substr(trim((string)($rawConv['title'] ?? 'Discussion')) ?: 'Discussion', 0, 120),
+                    'createdAt' => max(0, (int)($rawConv['createdAt'] ?? (time() * 1000))),
+                    'updatedAt' => max(0, (int)($rawConv['updatedAt'] ?? (time() * 1000))),
+                    'pinned'    => !empty($rawConv['pinned']),
+                    'messages'  => $msgsOut
+                ];
+                if (count($cleanConvs) >= self::MAX_COPILOT_CONVERSATIONS) break;
+            }
+        }
+
+        // Keep pinned first, newest updatedAt first
+        usort($cleanConvs, static function (array $a, array $b): int {
+            if ($a['pinned'] !== $b['pinned']) return $a['pinned'] ? -1 : 1;
+            return $b['updatedAt'] <=> $a['updatedAt'];
+        });
+
+        $activeId = isset($input['active_conversation_id']) && is_string($input['active_conversation_id'])
+            ? preg_replace('/[^a-zA-Z0-9_-]/', '', $input['active_conversation_id'])
+            : '';
+        if ($activeId === '' || !isset($seenConvIds[$activeId])) {
+            $activeId = null;
+        }
+
+        $nowMs = (int)round(microtime(true) * 1000);
+        $clientUpdatedAt = isset($input['updated_at']) ? max(0, (int)$input['updated_at']) : 0;
+        $updatedAt = max($nowMs, $clientUpdatedAt);
+
+        $payload = [
+            'conversations'          => $cleanConvs,
+            'active_conversation_id' => $activeId,
+            'remember_history'       => array_key_exists('remember_history', $input) ? (bool)$input['remember_history'] : true,
+            'memory_notes'           => $cleanNotes,
+            'pinned'                 => array_key_exists('pinned', $input) ? (bool)$input['pinned'] : true,
+            'updated_at'             => $updatedAt
+        ];
+
+        // Enforce total payload size cap by trimming oldest conversations if needed
+        while (count($payload['conversations']) > 1 && strlen((string)json_encode($payload, JSON_UNESCAPED_UNICODE)) > self::MAX_COPILOT_HISTORY_BYTES) {
+            array_pop($payload['conversations']);
+        }
+
+        $enc = CredentialVault::encryptJson($projectRoot, $payload);
+        if ($enc === '') {
+            return ['success' => false, 'status' => 500, 'error' => 'Failed to encrypt Copilot history.'];
+        }
+
+        $path = self::getUserHistoryPath($projectRoot, $actorScope);
+        $tmp = $path . '.tmp.' . bin2hex(random_bytes(4));
+        if (@file_put_contents($tmp, $enc, LOCK_EX) === false) {
+            return ['success' => false, 'status' => 500, 'error' => 'Failed to write Copilot history.'];
+        }
+        @chmod($tmp, 0600);
+        if (!@rename($tmp, $path)) {
+            @unlink($tmp);
+            return ['success' => false, 'status' => 500, 'error' => 'Failed to commit Copilot history.'];
+        }
+        @chmod($path, 0600);
+
+        return [
+            'success'             => true,
+            'status'              => 200,
+            'updated_at'          => $updatedAt,
+            'conversations_count' => count($payload['conversations']),
+            'memory_count'        => count($payload['memory_notes'])
+        ];
+    }
 }

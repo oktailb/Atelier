@@ -101,9 +101,33 @@ flowchart TB
 
 ---
 
-### 📦 Phase I — Gestion des Packages, Cycle de Vie & Mises à Jour en Production
-*Objectif : industrialiser la maintenance en production (VPS bare-metal `git pull` et conteneurs Docker GHCR) et unifier la gestion du cycle de vie des paquets (noyau Atelier, applications externes, thèmes et vues) sans recourir systématiquement au SSH, tout en maintenant un niveau de sécurité maximal (SuperAdmin uniquement, zéro `docker.sock`).*
+### 📦 Phase I — Interactivité Native « Compagnon-First », Packages & Cycle de Vie en Production
+*Objectif : hisser l'ensemble des applications natives WebOS au niveau d'interactivité « Compagnon-First » de référence (`games/checkers`), industrialiser la maintenance en production (VPS bare-metal `git pull` et conteneurs Docker GHCR) et unifier la gestion du cycle de vie des paquets (noyau Atelier, applications externes, thèmes et vues) sans recourir systématiquement au SSH, tout en maintenant un niveau de sécurité maximal (SuperAdmin uniquement, zéro `docker.sock`).*
 
+- [ ] **Lot 0 — Mise à niveau « Compagnon-First » des applications natives (standard *Checkers*)** *(effort `M–L`)* :
+  - **Contrat cible** (calqué sur `games/checkers`) : `getAgentContext()` auto-suffisant (état structuré + vue synthétique + actions légales avec IDs courts), exécution 1-appel (`executeAgentTool()`), feedback visuel/bulle de commentaire directement dans la fenêtre de l'app, ciblage `window_id` multi-fenêtres et séparation stricte des risques (`read` / `mutate_app` fluide en `autonomous_app` / `mutate_fs` & `destructive` toujours HITL).
+  - **Sous-lot 0.A — Harmonisation des 6 apps déjà branchées** :
+    - `doc-viewer` (`get_content` borné, édition/insertion Markdown avec respect Soft-Lock, surbrillance commentée),
+    - `maps` (`list_markers`, `focus_marker`, `measure_route` et bulle d'info carte),
+    - `graphing-calc` (`analyze_function` racines/extremums/intersections + commentaire pédagogique in-app),
+    - `games/hanoi` & `games/8queens` (bulle de commentaire Compagnon in-app + mode coach fluide),
+    - `explorer` (feedback visuel discret sur fenêtre ciblée `window_id`).
+  - **Sous-lot 0.B — Médias & Archives** :
+    - `image-viewer` (`get_state` EXIF/zoom/album, `inspect_current` connecté à la Vision, `navigate`, `edit_image`, `set_caption` HITL),
+    - `audio-player` (`get_state`, `control` play/pause/next/prev/seek/volume/shuffle, `load_tracks`),
+    - `video-player` (`get_state`, `control`, `capture_frame` vers Vision Compagnon, `load_videos`),
+    - `archive-manager` (`list_entries`, `search_entries`, `extract_entries` HITL, `create_archive` HITL).
+  - **Sous-lot 0.C — Jeux natifs restants** :
+    - `games/pipe` (grille ASCII + orientations, `get_state`, `rotate_tile` 1-call + commentaire, `hint`, `new_game`),
+    - `games/foot` (`get_state`, `configure_match`, `control`, `post_commentary` commentateur in-app),
+    - `games/jdr` (assistant Co-MJ : état/chat, jets de dés, brouillons de narration/PNJ).
+  - **Sous-lot 0.D — Système, Communication & Gabarit** :
+    - `system-monitor` (`get_telemetry`, `manage_process`, `clear_caches` HITL),
+    - `tribune` (`get_recent_posts` borné `[UNTRUSTED_TRIBUNE_POSTS]`, `draft_post`, `post_message`/`schedule_post` HITL, `switch_board`),
+    - `autorun-editor` (`get_config`, `update_rule`, `save_config` HITL),
+    - `browser` (volontairement sobre anti-SSRF/quota : `get_state` URL/titre, `open_url` HITL, `manage_tabs`),
+    - `template-app` (squelette modèle *Compagnon-First* prêt à l'emploi pour les futures apps).
+  - *(Exception sécurité conservée : `settings` reste strictement bloqué dans `FORBIDDEN_APP_IDS`.)*
 - [x] **Lot 1 — Veille & Mises à Jour Système 1-Clic (SuperAdmin)** *(effort `S–M` — livré)* :
   - **Détection universelle (`SystemUpdateService`)** : détection automatique du mode d'installation (**dépôt Git** via `.git`, **conteneur Docker** via `BUILD_INFO.json` / `ARG` injectés au build dans `Dockerfile` & `.github/workflows/docker-publish.yml`, ou **archive**).
   - **Comparaison & Changelog différentiel** : interrogation mise en cache (30 min) via `UrlValidator::safeCurlFetch` (`GitHub Compare API` ou `git fetch` + `git log HEAD..origin/<branch>`) exposant commits en retard, auteurs, dates, messages et liens GitHub.

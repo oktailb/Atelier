@@ -82,6 +82,15 @@
         }
       } catch (e) {}
     },
+    getAppData(appId, key, defaultValue = null) {
+      return this.get(appId, key, defaultValue);
+    },
+    setAppData(appId, key, value) {
+      return this.set(appId, key, value);
+    },
+    removeAppData(appId, key) {
+      return this.remove(appId, key);
+    },
     getPref(key, defaultValue = null, legacyLocalKey = null) {
       try {
         const scope = this.getUserScope();

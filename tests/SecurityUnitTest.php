@@ -4289,6 +4289,61 @@ HTACCESS;
             ])
         );
 
+        // 2. Multi-device Compagnon history & memory persistence (CSRF, AES-256-GCM at rest, strict per-user isolation)
+        \Atelier\Kernel\Auth\AuthManager::logoutSession();
+        $anonGetH = \Atelier\Kernel\Actions\AiAgentActions::handle('ai_get_history', [], ['project_root' => $p5_root, 'base_dir' => $p5_media]);
+        $anonSaveH = \Atelier\Kernel\Actions\AiAgentActions::handle('ai_save_history', [], ['project_root' => $p5_root, 'base_dir' => $p5_media, 'raw_body' => []]);
+
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($alice, $p5_root);
+        $secretNote = 'Alice travaille sur le projet Confidentiel_Orion_2026';
+        $saveH = \Atelier\Kernel\Actions\AiAgentActions::handle('ai_save_history', [], [
+            'project_root' => $p5_root, 'base_dir' => $p5_media,
+            'raw_body' => [
+                'history' => [
+                    'conversations' => [[
+                        'id' => 'conv_alice_1',
+                        'title' => 'Projet Orion',
+                        'createdAt' => 1760000000000,
+                        'updatedAt' => 1760000001000,
+                        'pinned' => true,
+                        'messages' => [
+                            ['role' => 'user', 'content' => 'Bonjour Compagnon'],
+                            ['role' => 'assistant', 'content' => 'Bonjour Alice !']
+                        ]
+                    ]],
+                    'active_conversation_id' => 'conv_alice_1',
+                    'remember_history' => true,
+                    'pinned' => true,
+                    'memory_notes' => [
+                        ['id' => 'mem_1', 'text' => $secretNote, 'createdAt' => 1760000000000]
+                    ]
+                ]
+            ]
+        ]);
+        $getAliceH = \Atelier\Kernel\Actions\AiAgentActions::handle('ai_get_history', [], ['project_root' => $p5_root, 'base_dir' => $p5_media]);
+        $encFile = $p5_root . '/storage/ai_profiles/u_' . (int)$alice['id'] . '.history.enc.json';
+        $rawEnc = is_file($encFile) ? (string)@file_get_contents($encFile) : '';
+
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($bob, $p5_root);
+        $getBobH = \Atelier\Kernel\Actions\AiAgentActions::handle('ai_get_history', [], ['project_root' => $p5_root, 'base_dir' => $p5_media]);
+
+        $this->assert("Compagnon Multi-Postes: Persistance chiffrée AES-256-GCM (CSRF ai_save_history, 403 anonyme, restitution Alice & isolation Bob)",
+            in_array('ai_save_history', \Atelier\Kernel\Actions\ActionRouter::MUTATING_ACTIONS, true) &&
+            ($anonGetH['status'] ?? 0) === 403 &&
+            ($anonSaveH['status'] ?? 0) === 403 &&
+            ($saveH['status'] ?? 0) === 200 &&
+            !empty($saveH['data']['success']) &&
+            is_file($encFile) &&
+            strpos($rawEnc, 'Confidentiel_Orion_2026') === false &&
+            ($getAliceH['status'] ?? 0) === 200 &&
+            count($getAliceH['data']['conversations'] ?? []) === 1 &&
+            ($getAliceH['data']['active_conversation_id'] ?? '') === 'conv_alice_1' &&
+            (($getAliceH['data']['memory_notes'][0]['text'] ?? '') === $secretNote) &&
+            ($getBobH['status'] ?? 0) === 200 &&
+            count($getBobH['data']['conversations'] ?? []) === 0 &&
+            count($getBobH['data']['memory_notes'] ?? []) === 0
+        );
+
         $_SESSION = $saved_sess;
         \Atelier\Kernel\Data\AtelierStore::resetCache();
     }
