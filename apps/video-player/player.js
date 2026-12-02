@@ -18,6 +18,19 @@
     supportsFullscreen: true,
     supportsPip: true,
     cssPath: 'apps/video-player/player.css',
+    instances: new Map(),
+
+    _parseTimeSec(val) {
+      if (typeof val === 'number' && Number.isFinite(val)) return Math.max(0, val);
+      const s = String(val || '').trim();
+      if (!s) return NaN;
+      if (/^\d+(?:\.\d+)?$/.test(s)) return Number(s);
+      const parts = s.split(':').map(Number);
+      if (parts.some((n) => !Number.isFinite(n))) return NaN;
+      if (parts.length === 2) return parts[0] * 60 + parts[1];
+      if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+      return NaN;
+    },
 
     open(file, options = {}, ctx = null) {
       const effectiveCtx = (ctx && ctx.state) ? ctx : (
@@ -33,6 +46,17 @@
           escapeHtml: (s) => (s ? String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') : '')
         }
       );
+
+      if (file && !file.file_url && file.path) {
+        file.file_url = `system/endpoints/thumb.php?file=${encodeURIComponent(file.path)}&raw=1`;
+      }
+      const allVids = (Array.isArray(options.playlist) && options.playlist.length > 0)
+        ? options.playlist
+        : ((effectiveCtx.state && Array.isArray(effectiveCtx.state.filteredFiles))
+          ? effectiveCtx.state.filteredFiles.filter((f) => f && (f.category === 'video' || this.extensions.includes(String(f.extension || '').toLowerCase())))
+          : [file]);
+      const playlist = allVids.length > 0 ? allVids : [file];
+      const currentIndex = Math.max(0, playlist.findIndex((f) => f && f.path === file.path));
 
       const canDownloadItem = effectiveCtx.state.isAdmin || (effectiveCtx.state.userRights ? effectiveCtx.state.userRights.can_download_item !== false : true);
       const controlsListAttr = canDownloadItem ? '' : 'controlsList="nodownload"';
@@ -55,7 +79,7 @@
           width: 720,
           height: 480,
           content: `
-            <div class="webos-video-container" style="width:100%;height:100%;background:#000;display:flex;align-items:center;justify-content:center;">
+            <div class="webos-video-container" id="videoContainer-${cleanPathId}" style="width:100%;height:100%;background:#000;display:flex;align-items:center;justify-content:center;position:relative;">
               <video id="video-${cleanPathId}" src="${file.file_url}" controls ${controlsListAttr} autoplay playsinline style="width:100%;height:100%;object-fit:contain;"></video>
             </div>
           `,
@@ -65,19 +89,22 @@
               vid.pause();
               vid.src = '';
             }
+            this.instances.delete(winId);
           },
           onFocus: () => {
             if (window.MenuBarManager) {
               window.MenuBarManager.registerAppMenu('video-player', (container) => {
+                const inst = this.instances.get(winId);
+                const curFile = (inst && inst.file) || file;
                 container.innerHTML = `
                   <div class="app-menu-left">
-                    <span class="app-menu-pill active" style="font-weight:600;">🎬 ${ctx.escapeHtml(file.name)}</span>
+                    <span class="app-menu-pill active" style="font-weight:600;">🎬 ${effectiveCtx.escapeHtml(curFile.name)}</span>
                     <button type="button" class="app-menu-pill" id="menuVidPlayPauseBtn">⏯️ Lecture / Pause</button>
                     <button type="button" class="app-menu-pill" id="menuVidMuteBtn">🔊 Muet</button>
-                    <button type="button" class="app-menu-pill" id="menuVidInfoBtn">ℹ️ ${ctx.escapeHtml(ctx.t('lightbox.metadata_btn'))}</button>
+                    <button type="button" class="app-menu-pill" id="menuVidInfoBtn">ℹ️ ${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.metadata_btn'))}</button>
                   </div>
                   <div class="app-menu-right">
-                    <button type="button" class="app-menu-pill" id="menuVidFullscreenBtn">⛶ ${ctx.escapeHtml(ctx.t('lightbox.fullscreen'))}</button>
+                    <button type="button" class="app-menu-pill" id="menuVidFullscreenBtn">⛶ ${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.fullscreen'))}</button>
                   </div>
                 `;
                 const vid = document.getElementById(`video-${cleanPathId}`);
@@ -88,7 +115,7 @@
                   const fsBtn = container.querySelector('#menuVidFullscreenBtn');
                   if (ppBtn) ppBtn.onclick = () => { if (vid.paused) vid.play(); else vid.pause(); };
                   if (muteBtn) muteBtn.onclick = () => { vid.muted = !vid.muted; muteBtn.textContent = vid.muted ? '🔇 Rétablir son' : '🔊 Muet'; };
-                  if (infoBtn) infoBtn.onclick = () => { if (window.sys && window.sys.showMetadata) window.sys.showMetadata(file); };
+                  if (infoBtn) infoBtn.onclick = () => { if (window.sys && window.sys.showMetadata) window.sys.showMetadata(curFile); };
                   if (fsBtn) fsBtn.onclick = () => { if (vid.requestFullscreen) vid.requestFullscreen(); };
                 }
               });
@@ -97,12 +124,23 @@
           }
         });
 
+        this.instances.set(winId, {
+          winId,
+          win,
+          cleanPathId,
+          file,
+          playlist,
+          currentIndex,
+          getVideo: () => document.getElementById(`video-${cleanPathId}`)
+        });
+
         // Shortcut I
         const keyHandler = (e) => {
           if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
           if (e.key === 'i' || e.key === 'I') {
             if (win.element && win.element.classList.contains('active')) {
-              if (window.sys && window.sys.showMetadata) window.sys.showMetadata(file);
+              const inst = this.instances.get(winId);
+              if (window.sys && window.sys.showMetadata) window.sys.showMetadata((inst && inst.file) || file);
             }
           }
         };
@@ -111,20 +149,20 @@
       }
 
       // 2. Legacy PiP Fallback Mode
-      if (!ctx.el || !ctx.el.pipWidget || !ctx.el.pipMediaContainer) return false;
-      ctx.state.currentPipFile = file;
-      if (ctx.el.pipTitle) ctx.el.pipTitle.innerText = file.comment || file.name;
-      ctx.el.pipWidget.style.display = 'flex';
-      ctx.el.pipWidget.classList.remove('minimized');
-      if (ctx.el.pipInfoPanel) ctx.el.pipInfoPanel.style.display = 'none';
+      if (!effectiveCtx.el || !effectiveCtx.el.pipWidget || !effectiveCtx.el.pipMediaContainer) return false;
+      effectiveCtx.state.currentPipFile = file;
+      if (effectiveCtx.el.pipTitle) effectiveCtx.el.pipTitle.innerText = file.comment || file.name;
+      effectiveCtx.el.pipWidget.style.display = 'flex';
+      effectiveCtx.el.pipWidget.classList.remove('minimized');
+      if (effectiveCtx.el.pipInfoPanel) effectiveCtx.el.pipInfoPanel.style.display = 'none';
 
-      ctx.el.pipMediaContainer.innerHTML = `
+      effectiveCtx.el.pipMediaContainer.innerHTML = `
         <div class="video-pip-content">
           <video id="pipActiveVideo" src="${file.file_url}" controls ${controlsListAttr} autoplay playsinline style="width:100%;height:100%;object-fit:contain;"></video>
         </div>
       `;
 
-      this.bindVideoShortcuts(ctx);
+      this.bindVideoShortcuts(effectiveCtx);
       return true;
     },
 
@@ -165,6 +203,229 @@
       };
 
       window.addEventListener('keydown', keyHandler);
+    },
+
+    // -------------------------------------------------------------------------
+    // UNIVERSAL AI AGENT CONTRACT (Phase I — Lot 0.B Compagnon-First)
+    // -------------------------------------------------------------------------
+    isWindowOpen() {
+      return (this.instances && this.instances.size > 0)
+        || Boolean(document.getElementById('pipActiveVideo'))
+        || Boolean(document.getElementById('videowallStage'));
+    },
+
+    _resolveAgentInstance(winId = null) {
+      if (winId && this.instances && this.instances.has(winId)) return this.instances.get(winId);
+      const wm = window.WindowManager;
+      if (wm && wm.activeWindowId && this.instances && this.instances.has(wm.activeWindowId)) {
+        return this.instances.get(wm.activeWindowId);
+      }
+      if (this.instances && this.instances.size > 0) return Array.from(this.instances.values()).pop();
+      return null;
+    },
+
+    _showCompanionBanner(inst, msg) {
+      const clean = String(msg || '').trim();
+      if (!clean || !inst) return;
+      const host = (inst.cleanPathId && document.getElementById(`videoContainer-${inst.cleanPathId}`))
+        || (inst.win && inst.win.element ? inst.win.element.querySelector('.window-content') : null);
+      if (!host) return;
+      let bar = host.querySelector('.video-companion-banner');
+      if (!bar) {
+        bar = document.createElement('div');
+        bar.className = 'video-companion-banner';
+        bar.style.cssText = 'position:absolute;top:0;left:0;right:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 12px;font-size:0.78rem;background:rgba(15,23,42,0.86);backdrop-filter:blur(8px);border-bottom:1px solid rgba(99,102,241,0.45);color:#f8fafc;';
+        host.appendChild(bar);
+      }
+      bar.innerHTML = '';
+      const span = document.createElement('span');
+      span.textContent = `✨ ${clean}`;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = '✕';
+      btn.style.cssText = 'background:transparent;border:none;color:inherit;cursor:pointer;font-size:0.78rem;opacity:0.75;';
+      btn.onclick = () => bar.remove();
+      bar.appendChild(span);
+      bar.appendChild(btn);
+    },
+
+    getAgentContext() {
+      const winId = arguments.length > 0 ? arguments[0] : null;
+      const inst = this._resolveAgentInstance(winId);
+      if (!inst) return null;
+      const vid = typeof inst.getVideo === 'function' ? inst.getVideo() : null;
+      return {
+        window_id: inst.winId || null,
+        file_name: inst.file ? inst.file.name : '',
+        file_path: inst.file ? inst.file.path : '',
+        paused: vid ? Boolean(vid.paused) : true,
+        current_time: vid ? Number((vid.currentTime || 0).toFixed(1)) : 0,
+        duration: vid && Number.isFinite(vid.duration) ? Number(vid.duration.toFixed(1)) : null,
+        volume: vid ? Number((vid.volume ?? 1).toFixed(2)) : 1,
+        muted: vid ? Boolean(vid.muted) : false,
+        playback_rate: vid ? Number((vid.playbackRate || 1).toFixed(2)) : 1,
+        dimensions: vid && vid.videoWidth ? { width: vid.videoWidth, height: vid.videoHeight } : null,
+        playlist_index: (inst.currentIndex || 0) + 1,
+        playlist_count: Array.isArray(inst.playlist) ? inst.playlist.length : 1
+      };
+    },
+
+    getAgentTools() {
+      return [
+        {
+          name: 'get_state',
+          description: 'Reads the active Video Player state (filename, VFS path, timecode, duration, paused, playback rate, dimensions, and playlist).',
+          risk: 'read',
+          parameters: { type: 'object', properties: {} }
+        },
+        {
+          name: 'control',
+          description: 'Controls Video Player playback (play, pause, toggle, seek, volume, mute, playback_rate, next, prev).',
+          risk: 'mutate_app',
+          parameters: {
+            type: 'object',
+            properties: {
+              action: { type: 'string', enum: ['play', 'pause', 'toggle', 'seek', 'volume', 'mute', 'playback_rate', 'next', 'prev'] },
+              time: { type: 'string', description: 'Target time in seconds or MM:SS when action=seek' },
+              volume: { type: 'number', description: 'Volume 0.0 to 1.0 when action=volume' },
+              speed: { type: 'number', description: 'Playback speed 0.25 to 4.0 when action=playback_rate' },
+              enabled: { type: 'boolean', description: 'Optional boolean for mute' },
+              commentary: { type: 'string', description: 'Optional short note displayed inside the Video Player window' }
+            },
+            required: ['action']
+          }
+        },
+        {
+          name: 'capture_frame',
+          description: 'Captures the current video frame as a resized JPEG for direct multimodal Vision inspection (gated on Vision setting).',
+          risk: 'read',
+          parameters: {
+            type: 'object',
+            properties: {
+              max_dim: { type: 'integer', description: 'Optional max frame dimension in pixels (256-1024, default 1024)' }
+            }
+          }
+        },
+        {
+          name: 'load_videos',
+          description: 'Loads video file(s) from a VFS folder or explicit paths into Video Player.',
+          risk: 'mutate_app',
+          parameters: {
+            type: 'object',
+            properties: {
+              dir: { type: 'string', description: 'VFS directory path to load videos from' },
+              paths: { type: 'array', items: { type: 'string' }, description: 'Optional explicit VFS video file paths' },
+              commentary: { type: 'string', description: 'Optional short note shown in Video Player' }
+            }
+          }
+        }
+      ];
+    },
+
+    async executeAgentTool(name, args = {}, ctx = {}) {
+      const targetWinId = (args && args.window_id) || (ctx && ctx.windowId) || null;
+      const inst = this._resolveAgentInstance(targetWinId);
+
+      if (name === 'load_videos') {
+        const api = ctx.api || (window.sys && window.sys.api);
+        let vids = [];
+        if (Array.isArray(args.paths) && args.paths.length > 0) {
+          vids = args.paths.map((p) => {
+            const clean = String(p || '').replace(/\\/g, '/').replace(/^\/+/, '');
+            const nm = clean.split('/').pop() || clean;
+            return { name: nm, path: clean, category: 'video', file_url: `system/endpoints/thumb.php?file=${encodeURIComponent(clean)}&raw=1` };
+          }).filter((v) => v.path);
+        } else if (args.dir !== undefined && api && typeof api.get === 'function') {
+          const res = await api.get('get_gallery', { dir: String(args.dir || '') });
+          if (!res || !res.success) return { success: false, error: (res && res.error) || 'Failed to read video directory.' };
+          vids = (res.files || []).filter((f) => f && (f.category === 'video' || (!f.category && this.extensions.includes(String(f.extension || '').toLowerCase()))));
+        }
+        if (vids.length === 0) return { success: false, rejected: true, error: 'No video files found to load.' };
+        this.open(vids[0], { playlist: vids });
+        const newInst = this._resolveAgentInstance();
+        if (args.commentary && newInst) this._showCompanionBanner(newInst, args.commentary);
+        return { success: true, loaded_count: vids.length, current_video: vids[0].name };
+      }
+
+      if (!inst) return { success: false, error: 'No open Video Player window.' };
+      const vid = typeof inst.getVideo === 'function' ? inst.getVideo() : null;
+      const showNote = () => { if (args && args.commentary) this._showCompanionBanner(inst, args.commentary); };
+
+      if (name === 'get_state') {
+        return Object.assign({
+          success: true,
+          playlist: (inst.playlist || []).slice(0, 20).map((v, i) => ({ id: `v${i + 1}`, name: v.name, path: v.path }))
+        }, this.getAgentContext(inst.winId));
+      }
+
+      if (name === 'capture_frame') {
+        if (!vid || !vid.videoWidth || !vid.videoHeight) {
+          return { success: false, rejected: true, error: 'Video frame is not ready yet (video has not loaded dimensions).' };
+        }
+        try {
+          const maxDim = Math.max(256, Math.min(1024, parseInt(args.max_dim, 10) || 1024));
+          const scale = Math.min(1, maxDim / Math.max(vid.videoWidth, vid.videoHeight));
+          const w = Math.max(1, Math.round(vid.videoWidth * scale));
+          const h = Math.max(1, Math.round(vid.videoHeight * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          canvas.getContext('2d').drawImage(vid, 0, 0, w, h);
+          const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+          const b64 = dataUrl.split(',')[1] || '';
+          return {
+            success: true,
+            file_path: inst.file ? inst.file.path : '',
+            timecode: Number((vid.currentTime || 0).toFixed(1)),
+            width: w,
+            height: h,
+            _vision_image: { mime_type: 'image/jpeg', data: b64, label: `${inst.file ? inst.file.name : 'video'} @ ${(vid.currentTime || 0).toFixed(1)}s` }
+          };
+        } catch (err) {
+          return { success: false, error: err && err.message ? err.message : 'Unable to capture video frame.' };
+        }
+      }
+
+      if (name === 'control') {
+        const act = String(args.action || '').toLowerCase();
+        if (act === 'play') {
+          if (vid && vid.play) { try { const p = vid.play(); if (p && p.catch) p.catch(() => {}); } catch (_e) {} }
+        } else if (act === 'pause') {
+          if (vid && vid.pause) vid.pause();
+        } else if (act === 'toggle') {
+          if (vid) { if (vid.paused) { const p = vid.play && vid.play(); if (p && p.catch) p.catch(() => {}); } else if (vid.pause) vid.pause(); }
+        } else if (act === 'seek') {
+          const sec = this._parseTimeSec(args.time);
+          if (!Number.isFinite(sec)) return { success: false, rejected: true, error: 'Valid time (seconds or MM:SS) required.' };
+          if (vid) vid.currentTime = Math.max(0, Number.isFinite(vid.duration) ? Math.min(vid.duration, sec) : sec);
+        } else if (act === 'volume') {
+          const v = Number(args.volume);
+          if (!Number.isFinite(v) || v < 0 || v > 1) return { success: false, rejected: true, error: 'Volume must be between 0.0 and 1.0.' };
+          if (vid) vid.volume = v;
+        } else if (act === 'mute') {
+          if (vid) vid.muted = typeof args.enabled === 'boolean' ? args.enabled : !vid.muted;
+        } else if (act === 'playback_rate') {
+          const sp = Number(args.speed);
+          if (!Number.isFinite(sp) || sp < 0.25 || sp > 4) return { success: false, rejected: true, error: 'Playback speed must be between 0.25 and 4.0.' };
+          if (vid) vid.playbackRate = sp;
+        } else if (act === 'next' || act === 'prev') {
+          const list = inst.playlist || [];
+          if (list.length <= 1) return { success: false, rejected: true, error: 'Only one video in current playlist.' };
+          const delta = act === 'next' ? 1 : -1;
+          const nextIdx = ((inst.currentIndex || 0) + delta + list.length) % list.length;
+          const nextVid = list[nextIdx];
+          inst.currentIndex = nextIdx;
+          inst.file = nextVid;
+          if (!nextVid.file_url && nextVid.path) nextVid.file_url = `system/endpoints/thumb.php?file=${encodeURIComponent(nextVid.path)}&raw=1`;
+          if (vid) { vid.src = nextVid.file_url; if (vid.play) { const p = vid.play(); if (p && p.catch) p.catch(() => {}); } }
+        } else {
+          return { success: false, rejected: true, error: `Unknown video control action '${act}'.` };
+        }
+        showNote();
+        return Object.assign({ success: true, action: act }, this.getAgentContext(inst.winId));
+      }
+
+      return { success: false, error: `Unknown video-player tool '${name}'.` };
     }
   };
 

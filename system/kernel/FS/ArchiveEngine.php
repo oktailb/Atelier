@@ -196,4 +196,216 @@ class ArchiveEngine {
 
         return false;
     }
+
+    /**
+     * Safely extracts entries from a ZIP archive into $dest_dir.
+     * Enforces strict anti-Zip-Slip, symlink rejection, dotfile/dot-directory blocking,
+     * forbidden & allowed extension filtering, and streaming anti-Zip-Bomb limits.
+     *
+     * @param string $zip_path Absolute path to source .zip file
+     * @param string $dest_dir Absolute path to destination directory (created if missing)
+     * @param array<int, string> $only_entries Optional subset of entry names or directory prefixes
+     * @param int $max_files Maximum extracted files (default 200)
+     * @param int $max_bytes Maximum total extracted bytes (default 50 MB)
+     * @param array<int, string>|null $allowed_exts Optional whitelist of allowed file extensions
+     * @return array{success: bool, error?: string, extracted?: array<int, string>, skipped?: array<int, array{entry: string, reason: string}>, extracted_count?: int, total_bytes?: int}
+     */
+    public static function extractZipEntries(
+        string $zip_path,
+        string $dest_dir,
+        array $only_entries = [],
+        int $max_files = 200,
+        int $max_bytes = 52428800,
+        ?array $allowed_exts = null
+    ): array {
+        if (!is_file($zip_path) || !is_readable($zip_path)) {
+            return ['success' => false, 'error' => 'Archive file not found or unreadable.'];
+        }
+        if (!class_exists('ZipArchive')) {
+            return ['success' => false, 'error' => 'PHP ZipArchive extension is not available on this server.'];
+        }
+        if (!is_dir($dest_dir) && !@mkdir($dest_dir, 0755, true)) {
+            return ['success' => false, 'error' => 'Unable to create extraction destination directory.'];
+        }
+        $real_dest = realpath($dest_dir);
+        if (!$real_dest) {
+            return ['success' => false, 'error' => 'Destination directory could not be resolved.'];
+        }
+        $real_dest = rtrim(str_replace('\\', '/', $real_dest), '/');
+
+        $zip = new ZipArchive();
+        if ($zip->open($zip_path) !== true) {
+            return ['success' => false, 'error' => 'Failed to open ZIP archive (corrupted or unsupported format).'];
+        }
+
+        // Normalize requested entry filter
+        $filter_set = [];
+        foreach ($only_entries as $req) {
+            $norm = ltrim(str_replace('\\', '/', trim((string)$req)), '/');
+            $norm = preg_replace('#^\./+#', '', $norm);
+            if ($norm !== '') {
+                $filter_set[] = $norm;
+            }
+        }
+
+        $allowed_map = null;
+        if (is_array($allowed_exts)) {
+            $allowed_map = array_flip(array_map('strtolower', $allowed_exts));
+        }
+
+        $extracted = [];
+        $skipped = [];
+        $total_bytes = 0;
+        $num = $zip->numFiles;
+
+        try {
+            for ($i = 0; $i < $num; $i++) {
+                $stat = $zip->statIndex($i);
+                if (!is_array($stat) || !isset($stat['name'])) continue;
+
+                $raw_name = str_replace('\\', '/', (string)$stat['name']);
+                $norm_name = ltrim($raw_name, '/');
+                $norm_name = preg_replace('#^\./+#', '', $norm_name);
+                if ($norm_name === '') continue;
+
+                $is_dir = substr($norm_name, -1) === '/';
+                $clean_rel = rtrim($norm_name, '/');
+
+                // Apply optional entry filter
+                if (!empty($filter_set)) {
+                    $matched = false;
+                    foreach ($filter_set as $f) {
+                        $f_trim = rtrim($f, '/');
+                        if ($clean_rel === $f_trim || strpos($clean_rel, $f_trim . '/') === 0) {
+                            $matched = true;
+                            break;
+                        }
+                    }
+                    if (!$matched) continue;
+                }
+
+                // Reject control chars, drive letters, traversal, dotfiles, and __MACOSX
+                if (
+                    preg_match('/[\x00-\x1f\x7f]/', $clean_rel) ||
+                    preg_match('/^[a-zA-Z]:/', $clean_rel)
+                ) {
+                    $skipped[] = ['entry' => $norm_name, 'reason' => 'unsafe_path'];
+                    continue;
+                }
+
+                $segments = explode('/', $clean_rel);
+                $bad_segment = false;
+                foreach ($segments as $seg) {
+                    if ($seg === '' || $seg === '.' || $seg === '..' || $seg[0] === '.' || $seg === '__MACOSX') {
+                        $bad_segment = true;
+                        break;
+                    }
+                }
+                if ($bad_segment) {
+                    $skipped[] = ['entry' => $norm_name, 'reason' => 'hidden_or_traversal'];
+                    continue;
+                }
+
+                // Reject POSIX symlinks stored in ZIP external attributes
+                $opsys = 0;
+                $attr = 0;
+                if (method_exists($zip, 'getExternalAttributesIndex') && $zip->getExternalAttributesIndex($i, $opsys, $attr)) {
+                    $posix_type = (($attr >> 16) & 0xF000);
+                    if ($posix_type === 0xA000) {
+                        $skipped[] = ['entry' => $norm_name, 'reason' => 'symlink_blocked'];
+                        continue;
+                    }
+                }
+
+                if ($is_dir) {
+                    $sub_dir = $real_dest . '/' . $clean_rel;
+                    if (!is_dir($sub_dir)) {
+                        @mkdir($sub_dir, 0755, true);
+                    }
+                    continue;
+                }
+
+                if (count($extracted) >= $max_files) {
+                    $skipped[] = ['entry' => $norm_name, 'reason' => 'max_files_limit'];
+                    continue;
+                }
+
+                $ext = strtolower(pathinfo($clean_rel, PATHINFO_EXTENSION));
+                if ($ext === '' || in_array($ext, self::FORBIDDEN_EXTS, true)) {
+                    $skipped[] = ['entry' => $norm_name, 'reason' => 'forbidden_extension'];
+                    continue;
+                }
+                if ($allowed_map !== null && !isset($allowed_map[$ext])) {
+                    $skipped[] = ['entry' => $norm_name, 'reason' => 'disallowed_extension'];
+                    continue;
+                }
+
+                $out_path = $real_dest . '/' . $clean_rel;
+                $out_parent = dirname($out_path);
+                if (!is_dir($out_parent) && !@mkdir($out_parent, 0755, true)) {
+                    $skipped[] = ['entry' => $norm_name, 'reason' => 'mkdir_failed'];
+                    continue;
+                }
+                $real_parent = realpath($out_parent);
+                if (!$real_parent) {
+                    $skipped[] = ['entry' => $norm_name, 'reason' => 'invalid_parent'];
+                    continue;
+                }
+                $real_parent_norm = rtrim(str_replace('\\', '/', $real_parent), '/');
+                if ($real_parent_norm !== $real_dest && strpos($real_parent_norm, $real_dest . '/') !== 0) {
+                    $skipped[] = ['entry' => $norm_name, 'reason' => 'zip_slip_blocked'];
+                    continue;
+                }
+
+                $in_stream = $zip->getStream($stat['name']);
+                if (!$in_stream) {
+                    $skipped[] = ['entry' => $norm_name, 'reason' => 'stream_read_failed'];
+                    continue;
+                }
+
+                $out_fp = @fopen($out_path, 'wb');
+                if (!$out_fp) {
+                    @fclose($in_stream);
+                    $skipped[] = ['entry' => $norm_name, 'reason' => 'write_open_failed'];
+                    continue;
+                }
+
+                $entry_bytes = 0;
+                $limit_exceeded = false;
+                while (!feof($in_stream)) {
+                    $chunk = fread($in_stream, 8192);
+                    if ($chunk === false) break;
+                    $chunk_len = strlen($chunk);
+                    if ($chunk_len === 0) continue;
+                    if (($total_bytes + $entry_bytes + $chunk_len) > $max_bytes) {
+                        $limit_exceeded = true;
+                        break;
+                    }
+                    fwrite($out_fp, $chunk);
+                    $entry_bytes += $chunk_len;
+                }
+                @fclose($in_stream);
+                @fclose($out_fp);
+
+                if ($limit_exceeded) {
+                    @unlink($out_path);
+                    $skipped[] = ['entry' => $norm_name, 'reason' => 'max_bytes_or_quota_limit'];
+                    break;
+                }
+
+                $total_bytes += $entry_bytes;
+                $extracted[] = $clean_rel;
+            }
+        } finally {
+            $zip->close();
+        }
+
+        return [
+            'success'         => true,
+            'extracted'       => $extracted,
+            'skipped'         => $skipped,
+            'extracted_count' => count($extracted),
+            'total_bytes'     => $total_bytes
+        ];
+    }
 }

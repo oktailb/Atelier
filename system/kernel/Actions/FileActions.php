@@ -1197,6 +1197,115 @@ class FileActions {
             return ['status' => 500, 'data' => ['success' => false, 'error' => __t('api.err_file_save_failed')]];
         }
 
+        if ($action === 'extract_archive') {
+            $req_path = trim((string)($raw_body['path'] ?? $_POST['path'] ?? ''));
+            $dest_dir_param = trim((string)($raw_body['dest_dir'] ?? $_POST['dest_dir'] ?? ''));
+            $subfolder_param = $raw_body['subfolder'] ?? $_POST['subfolder'] ?? null;
+            $entries_raw = $raw_body['entries'] ?? $_POST['entries'] ?? [];
+            if (is_string($entries_raw) && $entries_raw !== '') {
+                $decoded = @json_decode($entries_raw, true);
+                $entries_raw = is_array($decoded) ? $decoded : [$entries_raw];
+            }
+            $only_entries = is_array($entries_raw) ? array_values(array_filter(array_map('strval', $entries_raw))) : [];
+
+            $archive_abs = PathValidator::sanitizeFile($req_path, $base_dir);
+            if (!$archive_abs || !is_file($archive_abs)) {
+                return ['status' => 404, 'data' => ['success' => false, 'error' => __t('api.err_file_not_found')]];
+            }
+            if (!DotfileManager::isDirAccessible(dirname($archive_abs), $base_dir)) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+
+            $ext = strtolower(pathinfo($archive_abs, PATHINFO_EXTENSION));
+            if ($ext !== 'zip') {
+                return ['status' => 400, 'data' => [
+                    'success' => false,
+                    'error'   => "In-VFS extraction currently supports .zip archives only (got .{$ext})."
+                ]];
+            }
+
+            // Default destination directory to archive's parent folder if omitted
+            if ($dest_dir_param === '') {
+                $dest_dir_param = PathValidator::getRelativePath(dirname($archive_abs), $base_dir);
+            }
+
+            if (
+                !AuthManager::isAdminLoggedIn() &&
+                (!PermissionsManager::hasPermission('can_upload', $base_dir, $dest_dir_param) ||
+                 !PermissionsManager::hasPermission('can_create_folder', $base_dir, $dest_dir_param))
+            ) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+
+            $dest_parent = PathValidator::sanitizeDirectory($dest_dir_param, $base_dir);
+            if (!$dest_parent || !is_dir($dest_parent)) {
+                return ['status' => 404, 'data' => ['success' => false, 'error' => __t('api.err_folder_not_found')]];
+            }
+            if (!DotfileManager::isDirAccessible($dest_parent, $base_dir)) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+
+            $final_dest = $dest_parent;
+            if ($subfolder_param !== '') {
+                $default_sub = pathinfo($archive_abs, PATHINFO_FILENAME) . '_extracted';
+                $raw_sub = ($subfolder_param === null) ? $default_sub : trim((string)$subfolder_param);
+                $clean_sub = preg_replace('/[\/\\\\:\*\?"<>\|]+/', '_', basename($raw_sub));
+                $clean_sub = ltrim($clean_sub, '.');
+                if ($clean_sub === '') {
+                    return ['status' => 400, 'data' => ['success' => false, 'error' => __t('api.err_invalid_folder_name')]];
+                }
+                $final_dest = $dest_parent . '/' . $clean_sub;
+            }
+
+            // Enforce personal disk quota ceiling if extracting inside users/<username>
+            $max_bytes = 52428800; // 50 MB hard ceiling per extraction
+            $rel_dest_parent = PathValidator::getRelativePath($dest_parent, $base_dir);
+            if (preg_match('#^users/([^/]+)(?:/|$)#i', $rel_dest_parent, $um)) {
+                $owner = \Atelier\Kernel\Auth\UserManager::findByUsername($project_root, $um[1]);
+                if ($owner && (int)($owner['quota_bytes'] ?? 0) > 0) {
+                    $quotaInfo = \Atelier\Kernel\Auth\UserManager::getUserQuotaInfo($project_root, $base_dir, $owner);
+                    $remaining = max(0, (int)$quotaInfo['quota_bytes'] - (int)$quotaInfo['used_bytes']);
+                    if ($remaining <= 0) {
+                        return ['status' => 413, 'data' => [
+                            'success' => false,
+                            'error'   => 'Quota disque dépassé pour cet espace personnel.'
+                        ]];
+                    }
+                    $max_bytes = min($max_bytes, $remaining);
+                }
+            }
+
+            $allowed_exts = FormatRegistry::getAllowedUploadExtensions($project_root, $media_types);
+            $res = \Atelier\Kernel\FS\ArchiveEngine::extractZipEntries(
+                $archive_abs,
+                $final_dest,
+                $only_entries,
+                200,
+                $max_bytes,
+                $allowed_exts
+            );
+
+            if (empty($res['success'])) {
+                return ['status' => 400, 'data' => $res];
+            }
+
+            CacheManager::invalidateDirCache($dest_parent, $base_dir, $thumb_dir_name);
+            if (is_dir($final_dest)) {
+                CacheManager::invalidateDirCache($final_dest, $base_dir, $thumb_dir_name);
+            }
+
+            $rel_final = is_dir($final_dest) ? PathValidator::getRelativePath($final_dest, $base_dir) : $rel_dest_parent;
+            return ['status' => 200, 'data' => [
+                'success'         => true,
+                'dest_dir'        => $rel_final,
+                'extracted_count' => (int)($res['extracted_count'] ?? 0),
+                'total_bytes'     => (int)($res['total_bytes'] ?? 0),
+                'extracted'       => array_slice($res['extracted'] ?? [], 0, 50),
+                'skipped_count'   => count($res['skipped'] ?? []),
+                'skipped'         => array_slice($res['skipped'] ?? [], 0, 30)
+            ]];
+        }
+
         return null;
     }
 

@@ -104,7 +104,7 @@ flowchart TB
 ### 📦 Phase I — Interactivité Native « Compagnon-First », Packages & Cycle de Vie en Production
 *Objectif : hisser l'ensemble des applications natives WebOS au niveau d'interactivité « Compagnon-First » de référence (`games/checkers`), industrialiser la maintenance en production (VPS bare-metal `git pull` et conteneurs Docker GHCR) et unifier la gestion du cycle de vie des paquets (noyau Atelier, applications externes, thèmes et vues) sans recourir systématiquement au SSH, tout en maintenant un niveau de sécurité maximal (SuperAdmin uniquement, zéro `docker.sock`).*
 
-- [ ] **Lot 0 — Mise à niveau « Compagnon-First » des applications natives (standard *Checkers*)** *(effort `M–L` — Sous-lot 0.A livré & testé)* :
+- [ ] **Lot 0 — Mise à niveau « Compagnon-First » des applications natives (standard *Checkers*)** *(effort `M–L` — Sous-lots 0.A & 0.B livrés & testés)* :
   - **Contrat cible & *Lessons Learned* (`games/checkers`)** : `getAgentContext()` auto-suffisant (état structuré + vue synthétique + actions légales avec IDs courts), exécution 1-appel (`executeAgentTool()`), tolérance de formatage des IDs (`"m1:18-23"`), rejet explicite (`rejected: true` + options valides + bandeau d'alerte in-app), relance corrective automatique si le LLM répond en prose sans appeler l'outil, file d'attente anti-drop quand Compagnon est occupé, notification explicite de fin de partie (victoire/défaite/nul), ciblage `window_id` multi-fenêtres et règle système anti-prose (`AiCopilotService`).
   - [x] **Sous-lot 0.A — Harmonisation des 6 apps déjà branchées + fiabilisation `checkers`** *(livré & testé)* :
     - `games/checkers` (résolution `"m1:18-23"`, file d'attente anti-drop, relance corrective 1-fois si coup non exécuté, diagnostic clair des refus/prises obligatoires & notification auto de victoire/défaite/nul à Compagnon),
@@ -113,11 +113,11 @@ flowchart TB
     - `graphing-calc` (`analyze_function` racines/extremums/intersections numériques & bandeau pédagogique in-app),
     - `games/hanoi` & `games/8queens` (`legal_moves` / damier ASCII, refus explicites `rejected: true`, `victory_notice` & bandeau Compagnon in-app),
     - `explorer` (ciblage `window_id` & bandeau de feedback discret auto-masqué).
-  - **Sous-lot 0.B — Médias & Archives** :
-    - `image-viewer` (`get_state` EXIF/zoom/album, `inspect_current` connecté à la Vision, `navigate`, `edit_image`, `set_caption` HITL),
-    - `audio-player` (`get_state`, `control` play/pause/next/prev/seek/volume/shuffle, `load_tracks`),
-    - `video-player` (`get_state`, `control`, `capture_frame` vers Vision Compagnon, `load_videos`),
-    - `archive-manager` (`list_entries`, `search_entries`, `extract_entries` HITL, `create_archive` HITL).
+  - [x] **Sous-lot 0.B — Médias & Archives** *(livré & testé)* :
+    - `image-viewer` (`get_state` EXIF/zoom/album `i1..iN`, `inspect_current` connecté à la Vision avec refus `.svg`, `navigate`, `edit_image`, `set_caption` HITL `save_comment` + `set_item_tags` & bandeau ✨ in-app),
+    - `audio-player` (`get_state`, `control` play/pause/toggle/next/prev/seek/volume/mute/playback_rate/loop/shuffle/select_track `t1..tN`, `load_tracks` & bandeau ✨ in-app),
+    - `video-player` (`get_state`, `control`, `capture_frame` vers Vision Compagnon via canvas offscreen, `load_videos` & bandeau ✨ in-app),
+    - `archive-manager` (`list_entries` `e1..eN`, `search_entries` avec filtre UI live, `extract_entries` HITL vers endpoint sécurisé `extract_archive` anti-Zip-Slip/quota/extensions interdites, `create_archive` HITL `enqueue_job` `build_zip_archive` & bandeau ✨ in-app).
   - **Sous-lot 0.C — Jeux natifs restants** :
     - `games/pipe` (grille ASCII + orientations, `get_state`, `rotate_tile` 1-call + commentaire, `hint`, `new_game`),
     - `games/foot` (`get_state`, `configure_match`, `control`, `post_commentary` commentateur in-app),

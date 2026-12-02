@@ -4478,6 +4478,56 @@ HTACCESS;
             $e2eOk
         );
 
+        // Phase I (Lot 0.B): ArchiveEngine::extractZipEntries security (Zip-Slip, forbidden .php, dotfile, max_bytes & CSRF MUTATING_ACTIONS)
+        $lot0BZipOk = true;
+        if (class_exists('\ZipArchive')) {
+            $zipTestDir = $this->temp_test_dir . '/lot0b_zip_sec';
+            @mkdir($zipTestDir . '/out', 0755, true);
+            $testZip = $zipTestDir . '/mixed.zip';
+            $za = new \ZipArchive();
+            if ($za->open($testZip, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) === true) {
+                $za->addFromString('docs/readme.txt', 'Hello Atelier');
+                $za->addFromString('docs/second.txt', 'Second file');
+                $za->addFromString('../escape.txt', 'ZIP_SLIP_PAYLOAD');
+                $za->addFromString('evil.php', '<?php system($_GET["c"]);');
+                $za->addFromString('.htaccess', 'AddHandler application/x-httpd-php .txt');
+                $za->close();
+            }
+            $exRes = \Atelier\Kernel\FS\ArchiveEngine::extractZipEntries(
+                $testZip,
+                $zipTestDir . '/out',
+                [],
+                50,
+                1048576,
+                ['txt', 'md', 'jpg']
+            );
+            $exSel = \Atelier\Kernel\FS\ArchiveEngine::extractZipEntries(
+                $testZip,
+                $zipTestDir . '/out_sel',
+                ['docs/readme.txt'],
+                50,
+                1048576,
+                ['txt']
+            );
+            $lot0BZipOk = (
+                !empty($exRes['success']) &&
+                ($exRes['extracted_count'] ?? 0) === 2 &&
+                is_file($zipTestDir . '/out/docs/readme.txt') &&
+                !is_file($zipTestDir . '/escape.txt') &&
+                !is_file($zipTestDir . '/out/evil.php') &&
+                !is_file($zipTestDir . '/out/.htaccess') &&
+                count($exRes['skipped'] ?? []) === 3 &&
+                !empty($exSel['success']) &&
+                ($exSel['extracted_count'] ?? 0) === 1 &&
+                is_file($zipTestDir . '/out_sel/docs/readme.txt') &&
+                !is_file($zipTestDir . '/out_sel/docs/second.txt')
+            );
+        }
+        $this->assert("Phase I (Lot 0.B): extract_archive dans MUTATING_ACTIONS (CSRF) & ArchiveEngine::extractZipEntries bloque Zip-Slip, .php et .htaccess",
+            in_array('extract_archive', \Atelier\Kernel\Actions\ActionRouter::MUTATING_ACTIONS, true) &&
+            $lot0BZipOk
+        );
+
         $_SESSION = $saved_sess;
     }
 }

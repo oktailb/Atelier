@@ -185,11 +185,17 @@
     getAvailableTools(autonomyLevel = 'assisted', disabledApps = [], opts = {}) {
       const disabled = new Set(Array.isArray(disabledApps) ? disabledApps : []);
       const allowVision = !(opts && opts.allowVision === false);
+      const visionTools = new Set([
+        'vfs_view_image',
+        'craft_screenshot',
+        'app_image_viewer_inspect_current',
+        'app_video_player_capture_frame'
+      ]);
       const all = [];
 
       for (const tool of this.tools.values()) {
         if (tool.appId && disabled.has(tool.appId)) continue;
-        if (!allowVision && (tool.name === 'vfs_view_image' || tool.name === 'craft_screenshot')) continue;
+        if (!allowVision && visionTools.has(tool.name)) continue;
         if (autonomyLevel === 'read_only' && tool.risk !== 'read') continue;
         all.push(tool);
       }
@@ -201,7 +207,7 @@
           for (const t of list) {
             if (!t || !t.name || typeof t.handler !== 'function') continue;
             if (t.appId && disabled.has(t.appId)) continue;
-            if (!allowVision && t.name === 'craft_screenshot') continue;
+            if (!allowVision && visionTools.has(t.name)) continue;
             if (autonomyLevel === 'read_only' && t.risk !== 'read') continue;
             all.push(t);
           }
@@ -758,6 +764,9 @@
         ['explorer', window.explorerApp],
         ['doc-viewer', window.DocViewerApp],
         ['image-viewer', window.ImageViewerApp],
+        ['audio-player', window.AudioPlayerApp],
+        ['video-player', window.VideoPlayerApp],
+        ['archive-manager', window.ArchiveManagerApp],
         ['maps', window.MapsApp],
         ['graphing-calc', window.GraphingCalcApp],
         ['hanoi', window.HanoiApp],
@@ -971,7 +980,7 @@
       const sub = cap.subsystems;
       const lines = [
         'PLATFORM CAPABILITIES MANIFEST (live auto-discovered):',
-        `- Vision: ${cap.vision_enabled ? 'ENABLED — call vfs_view_image to inspect raster images directly from VFS; launching any Craft app (' + (sub.craft_dynamic_apps.slice(0, 8).join(', ') || 'WordCraft/GridCraft/DeckCraft/PhotoCraft/CADCraft') + ') also unlocks craft_screenshot and craft_* tools automatically.' : 'DISABLED by user settings.'}`,
+        `- Vision: ${cap.vision_enabled ? 'ENABLED — call vfs_view_image to inspect raster images directly from VFS, app_image_viewer_inspect_current in Image Viewer, app_video_player_capture_frame in Video Player; launching any Craft app (' + (sub.craft_dynamic_apps.slice(0, 8).join(', ') || 'WordCraft/GridCraft/DeckCraft/PhotoCraft/CADCraft') + ') also unlocks craft_screenshot and craft_* tools automatically.' : 'DISABLED by user settings.'}`,
         '- Time Machine (CAS SHA-256, 30 revisions + named snapshots + visual diff): use tm_list_versions to inspect history and tm_create_snapshot to create a non-destructive safety checkpoint before risky edits.',
         '- Workflow Studio Automations (IFTTT): triggers [on_upload, on_file_saved, on_dropbox_upload, on_tag_added, schedule]; actions [auto_tag, vfs_move_rename, ai_summarize_md, send_email, webhook]. Use automation_list to inspect rules/runs and automation_create to propose a new opt-in rule (always requires user confirmation).',
         '- Document Templates (.templates/ + built-ins meeting_notes, project_tracker, budget_sheet, structured_note): use vfs_list_templates and vfs_create_from_template.',

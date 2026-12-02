@@ -3850,6 +3850,254 @@ try {
     lot0AFailed.length === 0,
     lot0AFailed.length > 0 ? 'failed=' + lot0AFailed.join(',') : ''
   );
+
+  // =========================================================================
+  // Phase I (Lot 0.B): Médias & Archives Compagnon-First + Vision Gating
+  // =========================================================================
+  const imgViewer0BSrc = fs.readFileSync(path.join(appsDir, 'image-viewer', 'viewer.js'), 'utf8');
+  const audio0BSrc = fs.readFileSync(path.join(appsDir, 'audio-player', 'player.js'), 'utf8');
+  const video0BSrc = fs.readFileSync(path.join(appsDir, 'video-player', 'player.js'), 'utf8');
+  const archive0BSrc = fs.readFileSync(path.join(appsDir, 'archive-manager', 'manager.js'), 'utf8');
+  const reg0BSrc = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'services', 'AgentToolRegistry.js'), 'utf8');
+
+  const apiCalls0B = [];
+  const fakeCanvas0B = {
+    width: 0,
+    height: 0,
+    getContext: () => ({ drawImage() {} }),
+    toDataURL: (mime) => `data:${mime || 'image/jpeg'};base64,AAAA`
+  };
+  const docElMap0B = new Map();
+  const makeFakeEl0B = (id) => {
+    const el = {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      style: {},
+      classList: { contains: () => false, add() {}, remove() {} },
+      querySelector: () => null,
+      addEventListener() {},
+      removeEventListener() {}
+    };
+    docElMap0B.set(id, el);
+    return el;
+  };
+  const fakeDoc0B = {
+    getElementById: (id) => docElMap0B.get(id) || null,
+    createElement: (tag) => (tag === 'canvas' ? Object.assign({}, fakeCanvas0B) : makeFakeEl0B(tag)),
+    querySelector: () => null,
+    addEventListener() {}
+  };
+  const lot0BWin = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    IS_ADMIN: true,
+    I18nEngine: { t: (k) => k },
+    addEventListener() {},
+    removeEventListener() {},
+    WindowManager: {
+      activeWindowId: null,
+      windows: new Map(),
+      createWindow(cfg) {
+        const w = { id: cfg.id, appId: cfg.appId, title: cfg.title, element: makeFakeEl0B(`win-${cfg.id}`) };
+        this.windows.set(cfg.id, w);
+        this.activeWindowId = cfg.id;
+        return w;
+      }
+    },
+    sys: {
+      appManager: {
+        apps: new Map(),
+        registerInstance(id, inst) { this.apps.set(id, { instance: inst }); },
+        getAppTitle: (id) => id
+      },
+      eventBus: { emit() {} },
+      api: {
+        get: async (action, params) => {
+          apiCalls0B.push({ method: 'GET', action, params });
+          if (action === 'get_gallery') {
+            return {
+              success: true,
+              files: [
+                { name: 'song1.mp3', path: 'music/song1.mp3', category: 'audio', extension: 'mp3', file_url: '/song1.mp3' },
+                { name: 'song2.ogg', path: 'music/song2.ogg', category: 'audio', extension: 'ogg', file_url: '/song2.ogg' },
+                { name: 'clip1.mp4', path: 'videos/clip1.mp4', category: 'video', extension: 'mp4', file_url: '/clip1.mp4' }
+              ]
+            };
+          }
+          return { success: true };
+        },
+        post: async (action, body) => {
+          apiCalls0B.push({ method: 'POST', action, body });
+          if (action === 'extract_archive') {
+            return { success: true, dest_dir: 'archives/demo_extracted', extracted_count: 1, total_bytes: 120, extracted: ['docs/readme.txt'], skipped_count: 0, skipped: [] };
+          }
+          if (action === 'enqueue_job') {
+            return { success: true, job: { id: 77, job_type: body.job_type, status: 'pending' } };
+          }
+          return { success: true };
+        }
+      }
+    }
+  };
+  new Function('window', 'document', imgViewer0BSrc)(lot0BWin, fakeDoc0B);
+  new Function('window', 'document', audio0BSrc)(lot0BWin, fakeDoc0B);
+  new Function('window', 'document', video0BSrc)(lot0BWin, fakeDoc0B);
+  new Function('window', 'document', archive0BSrc)(lot0BWin, fakeDoc0B);
+  new Function('window', reg0BSrc)(lot0BWin);
+
+  // 1) ImageViewerApp synthetic open instance
+  const imgEl0B = Object.assign(makeFakeEl0B('imgExplorer-photo1'), { complete: true, naturalWidth: 1200, naturalHeight: 800 });
+  const imgExpCtx0B = {
+    state: {
+      isAdmin: true,
+      filteredFiles: [
+        { name: 'photo1.jpg', path: 'album/photo1.jpg', category: 'image', extension: 'jpg', file_url: '/photo1.jpg' },
+        { name: 'photo2.png', path: 'album/photo2.png', category: 'image', extension: 'png', file_url: '/photo2.png' },
+        { name: 'vector.svg', path: 'album/vector.svg', category: 'image', extension: 'svg', file_url: '/vector.svg' }
+      ]
+    },
+    t: (k) => k,
+    escapeHtml: (s) => String(s || '')
+  };
+  lot0BWin.ImageViewerApp.instances.set('viewer-photo1', {
+    winId: 'viewer-photo1',
+    cleanPathId: 'photo1',
+    file: imgExpCtx0B.state.filteredFiles[0],
+    filesList: imgExpCtx0B.state.filteredFiles,
+    ctx: imgExpCtx0B
+  });
+  lot0BWin.WindowManager.windows.set('viewer-photo1', { id: 'viewer-photo1', appId: 'image-viewer', title: 'photo1.jpg' });
+
+  const imgCtx0B = lot0BWin.ImageViewerApp.getAgentContext('viewer-photo1');
+  const imgState0B = await lot0BWin.ImageViewerApp.executeAgentTool('get_state', { window_id: 'viewer-photo1' }, { api: lot0BWin.sys.api });
+  const imgInspectOk = await lot0BWin.ImageViewerApp.executeAgentTool('inspect_current', { window_id: 'viewer-photo1' }, { api: lot0BWin.sys.api });
+  const imgNavOk = await lot0BWin.ImageViewerApp.executeAgentTool('navigate', { window_id: 'viewer-photo1', action: 'goto', target: 'i2' }, { api: lot0BWin.sys.api });
+  const imgEditOk = await lot0BWin.ImageViewerApp.executeAgentTool('edit_image', { window_id: 'viewer-photo1', action: 'rotate', commentary: 'Rotation 90°' }, { api: lot0BWin.sys.api });
+  const imgCapOk = await lot0BWin.ImageViewerApp.executeAgentTool('set_caption', { window_id: 'viewer-photo1', caption: 'Vue de Kobe', tags: ['japon', 'voyage'] }, { api: lot0BWin.sys.api });
+
+  // SVG must be rejected for Vision inspection
+  lot0BWin.ImageViewerApp.instances.get('viewer-photo1').file = imgExpCtx0B.state.filteredFiles[2];
+  const imgSvgRejected = await lot0BWin.ImageViewerApp.executeAgentTool('inspect_current', { window_id: 'viewer-photo1' }, { api: lot0BWin.sys.api });
+  lot0BWin.ImageViewerApp.instances.get('viewer-photo1').file = imgExpCtx0B.state.filteredFiles[0];
+
+  // 2) AudioPlayerApp synthetic open instance
+  const fakeAudioEl0B = {
+    paused: true,
+    currentTime: 0,
+    duration: 240,
+    volume: 0.8,
+    muted: false,
+    playbackRate: 1,
+    loop: false,
+    src: '/song1.mp3',
+    play: async () => { fakeAudioEl0B.paused = false; },
+    pause: () => { fakeAudioEl0B.paused = true; },
+    load() {}
+  };
+  const audioInst0B = {
+    winId: 'audio-main',
+    cleanPathId: 'audio1',
+    getAudio: () => fakeAudioEl0B,
+    playlist: [
+      { name: 'song1.mp3', path: 'music/song1.mp3', category: 'audio', file_url: '/song1.mp3' },
+      { name: 'song2.ogg', path: 'music/song2.ogg', category: 'audio', file_url: '/song2.ogg' }
+    ],
+    currentIndex: 0,
+    shuffle: false
+  };
+  lot0BWin.AudioPlayerApp.instances.set('audio-main', audioInst0B);
+  lot0BWin.WindowManager.windows.set('audio-main', { id: 'audio-main', appId: 'audio-player', title: 'song1.mp3' });
+
+  const audCtx0B = lot0BWin.AudioPlayerApp.getAgentContext('audio-main');
+  const audSeekOk = await lot0BWin.AudioPlayerApp.executeAgentTool('control', { window_id: 'audio-main', action: 'seek', time: '01:30' }, { api: lot0BWin.sys.api });
+  const audSelectOk = await lot0BWin.AudioPlayerApp.executeAgentTool('control', { window_id: 'audio-main', action: 'select_track', track: 't2' }, { api: lot0BWin.sys.api });
+  const audBadVol = await lot0BWin.AudioPlayerApp.executeAgentTool('control', { window_id: 'audio-main', action: 'volume', volume: 5 }, { api: lot0BWin.sys.api });
+  const audLoadOk = await lot0BWin.AudioPlayerApp.executeAgentTool('load_tracks', { window_id: 'audio-main', dir: 'music' }, { api: lot0BWin.sys.api });
+
+  // 3) VideoPlayerApp synthetic open instance
+  const fakeVideoEl0B = {
+    paused: true,
+    currentTime: 12,
+    duration: 300,
+    volume: 1,
+    muted: false,
+    playbackRate: 1,
+    videoWidth: 1920,
+    videoHeight: 1080,
+    readyState: 4,
+    src: '/clip1.mp4',
+    play: async () => { fakeVideoEl0B.paused = false; },
+    pause: () => { fakeVideoEl0B.paused = true; },
+    load() {}
+  };
+  lot0BWin.VideoPlayerApp.instances.set('video-main', {
+    winId: 'video-main',
+    cleanPathId: 'video1',
+    file: { name: 'clip1.mp4', path: 'videos/clip1.mp4', category: 'video', file_url: '/clip1.mp4' },
+    getVideo: () => fakeVideoEl0B,
+    playlist: [{ name: 'clip1.mp4', path: 'videos/clip1.mp4', category: 'video', file_url: '/clip1.mp4' }],
+    currentIndex: 0
+  });
+  lot0BWin.WindowManager.windows.set('video-main', { id: 'video-main', appId: 'video-player', title: 'clip1.mp4' });
+
+  const vidCtx0B = lot0BWin.VideoPlayerApp.getAgentContext('video-main');
+  const vidRateOk = await lot0BWin.VideoPlayerApp.executeAgentTool('control', { window_id: 'video-main', action: 'playback_rate', speed: 1.5 }, { api: lot0BWin.sys.api });
+  const vidFrameOk = await lot0BWin.VideoPlayerApp.executeAgentTool('capture_frame', { window_id: 'video-main', max_dim: 640 }, { api: lot0BWin.sys.api });
+  const vidLoadOk = await lot0BWin.VideoPlayerApp.executeAgentTool('load_videos', { window_id: 'video-main', dir: 'videos' }, { api: lot0BWin.sys.api });
+
+  // 4) ArchiveManagerApp synthetic open instance
+  const archFilterInput0B = makeFakeEl0B('archiveFilterInput-demo');
+  let archRenderedCount = 0;
+  lot0BWin.ArchiveManagerApp.instances.set('archive-demo', {
+    winId: 'archive-demo',
+    cleanPathId: 'demo',
+    file: { name: 'demo.zip', path: 'archives/demo.zip', size_formatted: '24 KB' },
+    loaded: true,
+    stats: { compressed_size: '24 KB', uncompressed_size: '60 KB', files_count: 2, compression_ratio: '60%' },
+    rawItems: [{ name: 'docs/readme.txt', size_formatted: '1 KB' }, { name: 'img/pic.jpg', size_formatted: '59 KB' }],
+    entries: [
+      { id: 'e1', name: 'docs/readme.txt', size: 1024, size_formatted: '1 KB', is_dir: false },
+      { id: 'e2', name: 'img/pic.jpg', size: 60416, size_formatted: '59 KB', is_dir: false }
+    ],
+    filterQuery: '',
+    filterInput: archFilterInput0B,
+    renderFileList: (items) => { archRenderedCount = items.length; }
+  });
+  lot0BWin.WindowManager.windows.set('archive-demo', { id: 'archive-demo', appId: 'archive-manager', title: 'demo.zip' });
+
+  const archCtx0B = lot0BWin.ArchiveManagerApp.getAgentContext('archive-demo');
+  const archListOk = await lot0BWin.ArchiveManagerApp.executeAgentTool('list_entries', { window_id: 'archive-demo' }, { api: lot0BWin.sys.api });
+  const archSearchOk = await lot0BWin.ArchiveManagerApp.executeAgentTool('search_entries', { window_id: 'archive-demo', query: 'readme' }, { api: lot0BWin.sys.api });
+  const archBadExt = await lot0BWin.ArchiveManagerApp.executeAgentTool('extract_entries', { window_id: 'archive-demo', entries: ['../evil.php'] }, { api: lot0BWin.sys.api });
+  const archExtOk = await lot0BWin.ArchiveManagerApp.executeAgentTool('extract_entries', { window_id: 'archive-demo', entries: ['e1:docs/readme.txt'] }, { api: lot0BWin.sys.api });
+  const archCreateOk = await lot0BWin.ArchiveManagerApp.executeAgentTool('create_archive', { dir: 'users/alice/docs' }, { api: lot0BWin.sys.api });
+
+  // 5) AgentToolRegistry Vision gating + HITL confirmation checks
+  const reg0B = lot0BWin.sys.agentTools;
+  const toolsVisionOn = reg0B.getAvailableTools('assisted', [], { allowVision: true }).map(t => t.name);
+  const toolsVisionOff = reg0B.getAvailableTools('assisted', [], { allowVision: false }).map(t => t.name);
+  const tImgCap = reg0B.findTool('app_image_viewer_set_caption', 'assisted', []);
+  const tArchExt = reg0B.findTool('app_archive_manager_extract_entries', 'assisted', []);
+  const tArchCreate = reg0B.findTool('app_archive_manager_create_archive', 'assisted', []);
+
+  const lot0BChecks = {
+    img_ctx_tools: Boolean(imgCtx0B && imgCtx0B.file_name === 'photo1.jpg' && imgCtx0B.album_total === 3 && imgState0B && imgState0B.success && Array.isArray(imgState0B.album_items) && imgState0B.album_items.length === 3),
+    img_vision_and_svg_guard: Boolean(imgInspectOk && imgInspectOk.success && imgInspectOk._vision_image && imgInspectOk._vision_image.data === 'AAAA' && imgSvgRejected && imgSvgRejected.rejected === true),
+    img_nav_edit_cap: Boolean(imgNavOk.success && imgNavOk.file_name === 'photo2.png' && imgEditOk.success && imgEditOk.rotation === 90 && imgCapOk.success && apiCalls0B.some(c => c.action === 'save_comment') && apiCalls0B.some(c => c.action === 'set_item_tags')),
+    audio_0b: Boolean(audCtx0B && audCtx0B.window_id === 'audio-main' && audSeekOk.success && fakeAudioEl0B.currentTime === 90 && audSelectOk.success && audSelectOk.playlist_index === 2 && audBadVol.rejected === true && audLoadOk.success && audLoadOk.loaded_count === 2),
+    video_0b: Boolean(vidCtx0B && vidCtx0B.window_id === 'video-main' && vidRateOk.success && fakeVideoEl0B.playbackRate === 1.5 && vidFrameOk.success && vidFrameOk._vision_image && vidFrameOk._vision_image.data === 'AAAA' && vidLoadOk.success && vidLoadOk.loaded_count === 1),
+    archive_0b: Boolean(archCtx0B && archCtx0B.app_id === 'archive-manager' && archListOk.success && archListOk.entries.length === 2 && archSearchOk.success && archSearchOk.total_matches === 1 && archRenderedCount === 1 && archFilterInput0B.value === 'readme' && archBadExt.rejected === true && archExtOk.success && archExtOk.extracted_count === 1 && archCreateOk.success && apiCalls0B.some(c => c.action === 'enqueue_job' && c.body.job_type === 'build_zip_archive')),
+    vision_gating: toolsVisionOn.includes('app_image_viewer_inspect_current') && toolsVisionOn.includes('app_video_player_capture_frame') && !toolsVisionOff.includes('app_image_viewer_inspect_current') && !toolsVisionOff.includes('app_video_player_capture_frame'),
+    hitl_mutate_fs: Boolean(tImgCap && tImgCap.risk === 'mutate_fs' && reg0B.requiresConfirmation(tImgCap, 'autonomous_app') && tArchExt && tArchExt.risk === 'mutate_fs' && reg0B.requiresConfirmation(tArchExt, 'autonomous_app') && tArchCreate && tArchCreate.risk === 'mutate_fs' && reg0B.requiresConfirmation(tArchCreate, 'autonomous_app')),
+    zero_fetch: !/\bfetch\s*\(/.test(imgViewer0BSrc) && !/\bfetch\s*\(/.test(audio0BSrc) && !/\bfetch\s*\(/.test(video0BSrc) && !/\bfetch\s*\(/.test(archive0BSrc) && !/\bfetch\s*\(/.test(reg0BSrc)
+  };
+  const lot0BFailed = Object.entries(lot0BChecks).filter(([, v]) => !v).map(([k]) => k);
+  assert("Phase I (Lot 0.B): Médias & Archives Compagnon-First (image-viewer, audio-player, video-player, archive-manager, Vision gating & HITL mutate_fs)",
+    lot0BFailed.length === 0,
+    lot0BFailed.length > 0 ? 'failed=' + lot0BFailed.join(',') : ''
+  );
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }

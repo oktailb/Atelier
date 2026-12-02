@@ -15,6 +15,7 @@
     supportsFullscreen: true,
     supportsPip: false,
     cssPath: 'apps/image-viewer/viewer.css',
+    instances: new Map(),
 
     // Internal Explorer State
     zoomState: {
@@ -95,7 +96,7 @@
         const defaultH = Math.min(640, Math.max(360, Math.round(window.innerHeight * 0.70)));
         const appTitle = (window.sys && window.sys.appManager)
           ? window.sys.appManager.getAppTitle('image-viewer')
-          : (ctx.t('apps.image-viewer.title'));
+          : (effectiveCtx.t('apps.image-viewer.title'));
 
         const win = window.WindowManager.createWindow({
           id: winId,
@@ -111,34 +112,43 @@
           content: `
             <div class="webos-image-window-content" id="imgWinContent-${cleanPathId}" style="width:100%;height:100%;display:flex;flex-direction:column;position:relative;overflow:hidden;background:var(--window-bg, var(--bg-main, #090a0f));">
               <div class="image-viewer-container" id="imageViewerContainer-${cleanPathId}" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden;cursor:grab;">
-                <img id="imgExplorer-${cleanPathId}" src="${file.file_url}" alt="${ctx.escapeHtml(file.name)}" class="explorer-img" style="max-width:100%;max-height:100%;object-fit:contain;user-select:none;transition:transform 0.15s cubic-bezier(0.2,0,0,1);" draggable="false" ${canDownloadItem ? '' : 'oncontextmenu="return false;"'} />
+                <img id="imgExplorer-${cleanPathId}" src="${file.file_url}" alt="${effectiveCtx.escapeHtml(file.name)}" class="explorer-img" style="max-width:100%;max-height:100%;object-fit:contain;user-select:none;transition:transform 0.15s cubic-bezier(0.2,0,0,1);" draggable="false" ${canDownloadItem ? '' : 'oncontextmenu="return false;"'} />
               </div>
               <div class="image-floating-toolbar" style="position:absolute;bottom:14px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:6px;background:var(--menu-bar-bg, var(--bg-card, rgba(15,23,42,0.85)));backdrop-filter:blur(16px);padding:4px 10px;border-radius:9999px;border:1px solid var(--border-color, rgba(255,255,255,0.15));box-shadow:0 10px 25px rgba(0,0,0,0.5);z-index:10;">
-                <button type="button" class="image-explorer-btn" id="imgZoomIn-${cleanPathId}" data-i18n-title="lightbox.zoom_in" title="${ctx.escapeHtml(ctx.t('lightbox.zoom_in'))}">➕</button>
-                <button type="button" class="image-explorer-btn" id="imgZoomOut-${cleanPathId}" data-i18n-title="lightbox.zoom_out" title="${ctx.escapeHtml(ctx.t('lightbox.zoom_out'))}">➖</button>
-                <button type="button" class="image-explorer-btn" id="imgReset-${cleanPathId}" data-i18n-title="lightbox.reset_zoom" title="${ctx.escapeHtml(ctx.t('lightbox.reset_zoom'))}">🔄</button>
-                <button type="button" class="image-explorer-btn" id="imgRotate-${cleanPathId}" data-i18n-title="lightbox.rotate" title="${ctx.escapeHtml(ctx.t('lightbox.rotate'))}">⟳</button>
+                <button type="button" class="image-explorer-btn" id="imgZoomIn-${cleanPathId}" data-i18n-title="lightbox.zoom_in" title="${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.zoom_in'))}">➕</button>
+                <button type="button" class="image-explorer-btn" id="imgZoomOut-${cleanPathId}" data-i18n-title="lightbox.zoom_out" title="${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.zoom_out'))}">➖</button>
+                <button type="button" class="image-explorer-btn" id="imgReset-${cleanPathId}" data-i18n-title="lightbox.reset_zoom" title="${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.reset_zoom'))}">🔄</button>
+                <button type="button" class="image-explorer-btn" id="imgRotate-${cleanPathId}" data-i18n-title="lightbox.rotate" title="${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.rotate'))}">⟳</button>
                 <span id="imgZoomBadge-${cleanPathId}" style="font-size:0.75rem;font-weight:700;color:var(--text-main, #f8fafc);padding:0 4px;">100%</span>
-                <button type="button" class="image-explorer-btn" id="imgInfoBtn-${cleanPathId}" data-i18n-title="lightbox.metadata_btn" title="${ctx.escapeHtml(ctx.t('lightbox.metadata_btn'))}">ℹ️</button>
-                ${isEditableImage ? `<button type="button" class="image-explorer-btn" id="imgEdit-${cleanPathId}" data-i18n-title="lightbox.edit_image" style="background:var(--accent-primary,#6366f1);color:#fff;border-radius:12px;padding:0 8px;width:auto;font-size:0.75rem;font-weight:600;" title="${ctx.escapeHtml(ctx.t('lightbox.edit_image'))}"><span data-i18n="lightbox.edit_image_btn">🎨 ${ctx.escapeHtml(ctx.t('lightbox.edit_image_btn'))}</span></button>` : ''}
+                <button type="button" class="image-explorer-btn" id="imgInfoBtn-${cleanPathId}" data-i18n-title="lightbox.metadata_btn" title="${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.metadata_btn'))}">ℹ️</button>
+                ${isEditableImage ? `<button type="button" class="image-explorer-btn" id="imgEdit-${cleanPathId}" data-i18n-title="lightbox.edit_image" style="background:var(--accent-primary,#6366f1);color:#fff;border-radius:12px;padding:0 8px;width:auto;font-size:0.75rem;font-weight:600;" title="${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.edit_image'))}"><span data-i18n="lightbox.edit_image_btn">🎨 ${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.edit_image_btn'))}</span></button>` : ''}
               </div>
             </div>
           `,
+          onClose: () => {
+            this.instances.delete(winId);
+            if (this.currentFile && this.currentFile.path === file.path && this.instances.size === 0) {
+              this.currentFile = null;
+            }
+          },
           onFocus: () => {
+            this.currentFile = file;
+            this.currentIndex = index;
+            this.currentCtx = effectiveCtx;
             if (window.MenuBarManager) {
               window.MenuBarManager.registerAppMenu('image-viewer', (container) => {
                 container.innerHTML = `
                   <div class="app-menu-left">
-                    <span class="app-menu-pill active" style="font-weight:600;">🖼️ ${ctx.escapeHtml(file.name)}</span>
-                    <button type="button" class="app-menu-pill" id="menuImgZoomInBtn">➕ ${ctx.escapeHtml(ctx.t('lightbox.zoom_in'))}</button>
-                    <button type="button" class="app-menu-pill" id="menuImgZoomOutBtn">➖ ${ctx.escapeHtml(ctx.t('lightbox.zoom_out'))}</button>
-                    <button type="button" class="app-menu-pill" id="menuImgResetBtn">🔄 ${ctx.escapeHtml(ctx.t('lightbox.reset_zoom'))}</button>
-                    <button type="button" class="app-menu-pill" id="menuImgRotateBtn">⟳ ${ctx.escapeHtml(ctx.t('lightbox.rotate'))}</button>
-                    <button type="button" class="app-menu-pill" id="menuImgInfoBtn">ℹ️ ${ctx.escapeHtml(ctx.t('lightbox.metadata_btn'))}</button>
-                    ${isEditableImage ? `<button type="button" class="app-menu-pill" id="menuImgEditBtn" style="background:var(--accent-primary,#6366f1);color:#fff;">🎨 ${ctx.escapeHtml(ctx.t('lightbox.edit_image_btn'))}</button>` : ''}
+                    <span class="app-menu-pill active" style="font-weight:600;">🖼️ ${effectiveCtx.escapeHtml(file.name)}</span>
+                    <button type="button" class="app-menu-pill" id="menuImgZoomInBtn">➕ ${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.zoom_in'))}</button>
+                    <button type="button" class="app-menu-pill" id="menuImgZoomOutBtn">➖ ${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.zoom_out'))}</button>
+                    <button type="button" class="app-menu-pill" id="menuImgResetBtn">🔄 ${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.reset_zoom'))}</button>
+                    <button type="button" class="app-menu-pill" id="menuImgRotateBtn">⟳ ${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.rotate'))}</button>
+                    <button type="button" class="app-menu-pill" id="menuImgInfoBtn">ℹ️ ${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.metadata_btn'))}</button>
+                    ${isEditableImage ? `<button type="button" class="app-menu-pill" id="menuImgEditBtn" style="background:var(--accent-primary,#6366f1);color:#fff;">🎨 ${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.edit_image_btn'))}</button>` : ''}
                   </div>
                   <div class="app-menu-right">
-                    <button type="button" class="app-menu-pill" id="menuImgFsBtn">⛶ ${ctx.escapeHtml(ctx.t('lightbox.fullscreen'))}</button>
+                    <button type="button" class="app-menu-pill" id="menuImgFsBtn">⛶ ${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.fullscreen'))}</button>
                   </div>
                 `;
                 const zi = container.querySelector('#menuImgZoomInBtn');
@@ -153,7 +163,7 @@
                 if (rz) rz.onclick = () => this.resetZoom(cleanPathId);
                 if (ro) ro.onclick = () => this.rotateImage(cleanPathId);
                 if (info) info.onclick = () => { if (window.sys && window.sys.showMetadata) window.sys.showMetadata(file); };
-                if (ed) ed.onclick = () => this.openImageEditor(file, ctx);
+                if (ed) ed.onclick = () => this.openImageEditor(file, effectiveCtx);
                 if (fs) fs.onclick = () => { if (window.WindowManager) window.WindowManager.toggleMaximize(winId); };
               });
               window.MenuBarManager.setActiveApp('image-viewer');
@@ -161,7 +171,8 @@
           }
         });
 
-        this.bindWindowImageEvents(win, file, cleanPathId, ctx);
+        this.instances.set(winId, { winId, win, cleanPathId, file, filesList, index, ctx: effectiveCtx });
+        this.bindWindowImageEvents(win, file, cleanPathId, effectiveCtx);
         return true;
       }
 
@@ -964,6 +975,315 @@
         default:
           return false;
       }
+    },
+
+    // -------------------------------------------------------------------------
+    // UNIVERSAL AI AGENT CONTRACT (Phase I — Lot 0.B Compagnon-First)
+    // -------------------------------------------------------------------------
+    isWindowOpen() {
+      return (this.instances && this.instances.size > 0) || Boolean(this.currentFile);
+    },
+
+    _resolveAgentInstance(winId = null) {
+      if (winId && this.instances && this.instances.has(winId)) {
+        return this.instances.get(winId);
+      }
+      const wm = window.WindowManager;
+      if (wm && wm.activeWindowId && this.instances && this.instances.has(wm.activeWindowId)) {
+        return this.instances.get(wm.activeWindowId);
+      }
+      if (this.instances && this.instances.size > 0) {
+        return Array.from(this.instances.values()).pop();
+      }
+      if (this.currentFile) {
+        return {
+          winId: null,
+          win: null,
+          cleanPathId: null,
+          file: this.currentFile,
+          filesList: (this.currentCtx && this.currentCtx.state && Array.isArray(this.currentCtx.state.filteredFiles))
+            ? this.currentCtx.state.filteredFiles
+            : [this.currentFile],
+          index: this.currentIndex || 0,
+          ctx: this.currentCtx
+        };
+      }
+      return null;
+    },
+
+    _showCompanionBanner(inst, msg) {
+      const clean = String(msg || '').trim();
+      if (!clean || !inst) return;
+      const host = (inst.cleanPathId && document.getElementById(`imgWinContent-${inst.cleanPathId}`))
+        || (inst.win && inst.win.element ? inst.win.element.querySelector('.window-content') : null);
+      if (!host) return;
+      let bar = host.querySelector('.img-companion-banner');
+      if (!bar) {
+        bar = document.createElement('div');
+        bar.className = 'img-companion-banner';
+        bar.style.cssText = 'position:absolute;top:0;left:0;right:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 12px;font-size:0.78rem;background:rgba(15,23,42,0.88);backdrop-filter:blur(10px);border-bottom:1px solid rgba(99,102,241,0.45);color:#f8fafc;';
+        host.appendChild(bar);
+      }
+      bar.innerHTML = '';
+      const span = document.createElement('span');
+      span.textContent = `✨ ${clean}`;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = '✕';
+      btn.style.cssText = 'background:transparent;border:none;color:inherit;cursor:pointer;font-size:0.78rem;opacity:0.75;';
+      btn.onclick = () => bar.remove();
+      bar.appendChild(span);
+      bar.appendChild(btn);
+    },
+
+    _getAlbumImages(inst) {
+      const raw = (inst && Array.isArray(inst.filesList) && inst.filesList.length > 0)
+        ? inst.filesList
+        : ((inst && inst.ctx && inst.ctx.state && Array.isArray(inst.ctx.state.filteredFiles)) ? inst.ctx.state.filteredFiles : []);
+      return raw.filter((f) => f && (f.category === 'image' || this.extensions.includes(String(f.extension || '').toLowerCase())));
+    },
+
+    getAgentContext() {
+      const winId = arguments.length > 0 ? arguments[0] : null;
+      const inst = this._resolveAgentInstance(winId);
+      if (!inst || !inst.file) return null;
+      const f = inst.file;
+      const album = this._getAlbumImages(inst);
+      const albumIdx = Math.max(0, album.findIndex((x) => x.path === f.path));
+      const imgEl = (inst.cleanPathId && document.getElementById(`imgExplorer-${inst.cleanPathId}`)) || null;
+      const ext = String(f.extension || (f.name && f.name.split('.').pop()) || '').toLowerCase();
+      return {
+        window_id: inst.winId || null,
+        file_name: f.name || '',
+        file_path: f.path || '',
+        extension: ext,
+        is_svg: ext === 'svg',
+        album_index: albumIdx + 1,
+        album_total: Math.max(1, album.length),
+        scale: Number((this.zoomState.scale || 1).toFixed(2)),
+        rotation: this.zoomState.rotation || 0,
+        caption: f.comment || '',
+        dimensions: imgEl && imgEl.naturalWidth ? { width: imgEl.naturalWidth, height: imgEl.naturalHeight } : null,
+        exif: f.exif || null
+      };
+    },
+
+    getAgentTools() {
+      return [
+        {
+          name: 'get_state',
+          description: 'Reads active Image Viewer state (filename, VFS path, zoom, rotation, EXIF, dimensions, caption, and surrounding album photos with short IDs i1..iN).',
+          risk: 'read',
+          parameters: { type: 'object', properties: {} }
+        },
+        {
+          name: 'inspect_current',
+          description: 'Captures the currently displayed raster image for direct multimodal Vision inspection (resizes up to 1024px; rejects SVG).',
+          risk: 'read',
+          parameters: {
+            type: 'object',
+            properties: {
+              max_dim: { type: 'integer', description: 'Optional max dimension in pixels (256-1024, default 1024)' }
+            }
+          }
+        },
+        {
+          name: 'navigate',
+          description: 'Switches the displayed photo in the album (next, prev, or goto by 1-based index, short ID "i3", or filename).',
+          risk: 'mutate_app',
+          parameters: {
+            type: 'object',
+            properties: {
+              action: { type: 'string', enum: ['next', 'prev', 'goto'], description: 'Navigation direction or goto' },
+              target: { type: 'string', description: 'When action=goto: 1-based index ("3"), ID ("i3"), or filename' },
+              commentary: { type: 'string', description: 'Optional short note displayed inside Image Viewer' }
+            },
+            required: ['action']
+          }
+        },
+        {
+          name: 'edit_image',
+          description: 'Transforms the viewed image (rotate, zoom_in, zoom_out, zoom, reset, open_editor, or apply CSS preview filter: none|grayscale|sepia|invert|vintage).',
+          risk: 'mutate_app',
+          parameters: {
+            type: 'object',
+            properties: {
+              action: { type: 'string', enum: ['rotate', 'zoom_in', 'zoom_out', 'zoom', 'reset', 'open_editor', 'apply_filter'] },
+              factor: { type: 'number', description: 'Zoom scale factor when action=zoom (0.5 to 5)' },
+              filter: { type: 'string', enum: ['none', 'grayscale', 'sepia', 'invert', 'vintage'], description: 'Preview filter when action=apply_filter' },
+              commentary: { type: 'string', description: 'Optional short note displayed inside Image Viewer' }
+            },
+            required: ['action']
+          }
+        },
+        {
+          name: 'set_caption',
+          description: 'Saves a caption (.comment) and/or tags on the currently viewed image in VFS (requires HITL approval).',
+          risk: 'mutate_fs',
+          parameters: {
+            type: 'object',
+            properties: {
+              caption: { type: 'string', description: 'Caption text to save in .comment' },
+              tags: { type: 'array', items: { type: 'string' }, description: 'Optional list of tags to attach to this image' },
+              commentary: { type: 'string', description: 'Optional short confirmation note shown in Image Viewer' }
+            }
+          }
+        }
+      ];
+    },
+
+    async executeAgentTool(name, args = {}, ctx = {}) {
+      const targetWinId = (args && args.window_id) || (ctx && ctx.windowId) || null;
+      const inst = this._resolveAgentInstance(targetWinId);
+      if (!inst || !inst.file) return { success: false, error: 'No open Image Viewer window.' };
+
+      const showNote = () => {
+        if (args && args.commentary) this._showCompanionBanner(inst, args.commentary);
+      };
+
+      if (name === 'get_state') {
+        const album = this._getAlbumImages(inst);
+        return Object.assign({
+          success: true,
+          album_items: album.slice(0, 30).map((f, idx) => ({ id: `i${idx + 1}`, name: f.name, path: f.path }))
+        }, this.getAgentContext(inst.winId));
+      }
+
+      if (name === 'inspect_current') {
+        const ext = String(inst.file.extension || (inst.file.name && inst.file.name.split('.').pop()) || '').toLowerCase();
+        if (ext === 'svg') {
+          return { success: false, rejected: true, error: 'SVG images are vector markup; inspect via vfs_read_text instead of raster Vision.' };
+        }
+        const maxDim = Math.max(256, Math.min(1024, parseInt(args.max_dim, 10) || 1024));
+        const imgEl = (inst.cleanPathId && document.getElementById(`imgExplorer-${inst.cleanPathId}`)) || null;
+        if (imgEl && imgEl.complete && imgEl.naturalWidth > 0 && typeof document !== 'undefined') {
+          try {
+            const scale = Math.min(1, maxDim / Math.max(imgEl.naturalWidth, imgEl.naturalHeight));
+            const w = Math.max(1, Math.round(imgEl.naturalWidth * scale));
+            const h = Math.max(1, Math.round(imgEl.naturalHeight * scale));
+            const canvas = document.createElement('canvas');
+            canvas.width = w;
+            canvas.height = h;
+            const c2d = canvas.getContext('2d');
+            c2d.drawImage(imgEl, 0, 0, w, h);
+            const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+            const b64 = dataUrl.split(',')[1] || '';
+            return {
+              success: true,
+              file_path: inst.file.path,
+              width: w,
+              height: h,
+              _vision_image: { mime_type: 'image/jpeg', data: b64, label: inst.file.name }
+            };
+          } catch (_e) {}
+        }
+        // Fallback to vfs_view_image tool if image element isn't rendered in canvas-readable form
+        if (window.sys && window.sys.agentTools && typeof window.sys.agentTools.executeTool === 'function') {
+          return await window.sys.agentTools.executeTool('vfs_view_image', { path: inst.file.path, max_dim: maxDim }, { autonomyLevel: 'read_only', allowVision: true });
+        }
+        return { success: false, error: 'Unable to capture image for visual inspection.' };
+      }
+
+      if (name === 'navigate') {
+        const album = this._getAlbumImages(inst);
+        if (album.length === 0) return { success: false, rejected: true, error: 'Album contains no navigable images.' };
+        const curIdx = Math.max(0, album.findIndex((x) => x.path === inst.file.path));
+        const act = String(args.action || '').toLowerCase();
+        let nextIdx = curIdx;
+        if (act === 'next') nextIdx = (curIdx + 1) % album.length;
+        else if (act === 'prev') nextIdx = (curIdx - 1 + album.length) % album.length;
+        else if (act === 'goto') {
+          const ref = String(args.target || '').trim().toLowerCase();
+          const idMatch = /^i?(\d+)$/i.exec(ref);
+          if (idMatch) {
+            const parsed = parseInt(idMatch[1], 10) - 1;
+            if (parsed < 0 || parsed >= album.length) {
+              return { success: false, rejected: true, error: `Index out of range (1..${album.length}).` };
+            }
+            nextIdx = parsed;
+          } else {
+            const byName = album.findIndex((f) => String(f.name || '').toLowerCase() === ref || String(f.name || '').toLowerCase().includes(ref));
+            if (byName < 0) {
+              return { success: false, rejected: true, error: `Image '${args.target || ''}' not found in album.`, valid_items: album.slice(0, 15).map((f, i) => ({ id: `i${i + 1}`, name: f.name })) };
+            }
+            nextIdx = byName;
+          }
+        } else {
+          return { success: false, rejected: true, error: 'Action must be next, prev, or goto.' };
+        }
+        const nextFile = album[nextIdx];
+        this.open(nextFile, { index: nextIdx }, inst.ctx || this.currentCtx);
+        const newInst = this._resolveAgentInstance();
+        if (args.commentary && newInst) this._showCompanionBanner(newInst, args.commentary);
+        return { success: true, album_index: nextIdx + 1, album_total: album.length, file_name: nextFile.name, file_path: nextFile.path };
+      }
+
+      if (name === 'edit_image') {
+        const act = String(args.action || '').toLowerCase();
+        const cid = inst.cleanPathId || null;
+        if (act === 'rotate') this.rotateImage(cid);
+        else if (act === 'zoom_in') this.adjustZoom(0.35, cid);
+        else if (act === 'zoom_out') this.adjustZoom(-0.35, cid);
+        else if (act === 'zoom') {
+          const f = Number(args.factor);
+          if (!Number.isFinite(f) || f < 0.25 || f > 6) return { success: false, rejected: true, error: 'Zoom factor must be between 0.25 and 6.' };
+          this.zoom({ factor: f }, cid);
+        } else if (act === 'reset') {
+          this.resetZoom(cid);
+          const imgEl = cid && document.getElementById(`imgExplorer-${cid}`);
+          if (imgEl) imgEl.style.filter = '';
+        } else if (act === 'open_editor') {
+          if (typeof this.openImageEditor === 'function') this.openImageEditor(inst.file, inst.ctx || this.currentCtx);
+        } else if (act === 'apply_filter') {
+          const fltMap = {
+            none: '',
+            grayscale: 'grayscale(100%)',
+            sepia: 'sepia(80%)',
+            invert: 'invert(100%)',
+            vintage: 'sepia(45%) contrast(110%) saturate(85%)'
+          };
+          const flt = String(args.filter || 'none').toLowerCase();
+          if (!(flt in fltMap)) return { success: false, rejected: true, error: 'Filter must be none, grayscale, sepia, invert, or vintage.' };
+          const imgEl = cid && document.getElementById(`imgExplorer-${cid}`);
+          if (imgEl) imgEl.style.filter = fltMap[flt];
+        } else {
+          return { success: false, rejected: true, error: `Unsupported edit_image action '${act}'.` };
+        }
+        showNote();
+        return { success: true, action: act, scale: this.zoomState.scale, rotation: this.zoomState.rotation };
+      }
+
+      if (name === 'set_caption') {
+        const api = ctx.api || (window.sys && window.sys.api);
+        if (!api) return { success: false, error: 'Syscall API unavailable.' };
+        const fullPath = String(inst.file.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
+        const slash = fullPath.lastIndexOf('/');
+        const dir = slash >= 0 ? fullPath.slice(0, slash) : '';
+        const filename = slash >= 0 ? fullPath.slice(slash + 1) : fullPath;
+        const results = { success: true, file_path: fullPath };
+
+        if (args.caption !== undefined) {
+          const cap = String(args.caption);
+          const cRes = await api.post('save_comment', { dir, filename, comment: cap });
+          if (!cRes || !cRes.success) {
+            return { success: false, error: (cRes && cRes.error) || 'Failed to save caption.' };
+          }
+          inst.file.comment = cap;
+          results.caption = cap;
+        }
+        if (Array.isArray(args.tags)) {
+          const cleanTags = args.tags.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 20);
+          const tRes = await api.post('set_item_tags', { path: fullPath, tags: cleanTags });
+          if (!tRes || !tRes.success) {
+            return { success: false, error: (tRes && tRes.error) || 'Failed to update tags.' };
+          }
+          results.tags = cleanTags;
+        }
+        showNote();
+        return results;
+      }
+
+      return { success: false, error: `Unknown image-viewer tool '${name}'.` };
     }
   };
 
