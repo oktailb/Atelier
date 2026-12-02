@@ -864,18 +864,77 @@
     }
 
     // -------------------------------------------------------------------------
-    // UNIVERSAL AI AGENT CONTRACT (Phase E — Lot 4)
+    // UNIVERSAL AI AGENT CONTRACT (Phase E — Lot 4 + Phase I — Lot 0.A Compagnon-First)
     // -------------------------------------------------------------------------
+    _resolveAgentInstance(winId = null) {
+      if (winId && this.instances) {
+        for (const inst of this.instances.values()) {
+          if (inst && ((inst.win && inst.win.id === winId) || inst.winId === winId)) return inst;
+        }
+      }
+      return this.activeInstance || Array.from(this.instances.values())[0] || null;
+    }
+
+    _getGeoMarkers(inst) {
+      return (inst.currentFiles || [])
+        .filter((f) => f && f.gps && Number.isFinite(Number(f.gps.lat)) && Number.isFinite(Number(f.gps.lng)))
+        .map((f, idx) => ({
+          id: `p${idx + 1}`,
+          name: String(f.name || ''),
+          path: String(f.path || ''),
+          lat: Number(f.gps.lat),
+          lng: Number(f.gps.lng)
+        }));
+    }
+
+    _showCompanionBanner(inst, msg) {
+      const clean = String(msg || '').trim();
+      if (!clean || !inst || !inst.win || !inst.win.element) return;
+      const host = inst.win.element.querySelector('.window-content') || inst.win.element;
+      if (!host) return;
+      let bar = host.querySelector('.maps-companion-banner');
+      if (!bar) {
+        bar = document.createElement('div');
+        bar.className = 'maps-companion-banner';
+        bar.style.cssText = 'position:relative;z-index:500;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 12px;font-size:0.78rem;background:rgba(99,102,241,0.16);border-bottom:1px solid rgba(99,102,241,0.38);color:var(--text-main,#f8fafc);';
+        host.insertBefore(bar, host.firstChild);
+      }
+      bar.innerHTML = '';
+      const span = document.createElement('span');
+      span.textContent = `✨ ${clean}`;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = '✕';
+      btn.style.cssText = 'background:transparent;border:none;color:inherit;cursor:pointer;font-size:0.78rem;opacity:0.75;';
+      btn.onclick = () => bar.remove();
+      bar.appendChild(span);
+      bar.appendChild(btn);
+    }
+
+    _haversineKm(lat1, lng1, lat2, lng2) {
+      const R = 6371.0088;
+      const toRad = (d) => (d * Math.PI) / 180;
+      const dLat = toRad(lat2 - lat1);
+      const dLng = toRad(lng2 - lng1);
+      const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+      return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    }
+
     getAgentContext() {
-      const inst = this.activeInstance || Array.from(this.instances.values())[0];
+      const winId = arguments.length > 0 ? arguments[0] : null;
+      const inst = this._resolveAgentInstance(winId);
       if (!inst) return null;
       const pos = typeof inst.whereIam === 'function' ? inst.whereIam() : null;
+      const markers = this._getGeoMarkers(inst);
       return {
+        window_id: (inst.win && inst.win.id) || null,
         current_path: inst.currentPath || '',
         layer: inst.currentLayer || 'streets',
         mode: inst.mode || 'folder',
         center: pos,
-        files_count: Array.isArray(inst.currentFiles) ? inst.currentFiles.length : 0
+        files_count: Array.isArray(inst.currentFiles) ? inst.currentFiles.length : 0,
+        markers_count: markers.length,
+        markers_preview: markers.slice(0, 12)
       };
     }
 
@@ -883,9 +942,52 @@
       return [
         {
           name: 'get_view',
-          description: 'Returns the current Maps viewport coordinates (lat, lng, zoom), active layer, and geolocated photo markers.',
+          description: 'Returns the current Maps viewport coordinates (lat, lng, zoom), active layer, and geolocated photo markers with short IDs (p1, p2...).',
           risk: 'read',
           parameters: { type: 'object', properties: {} }
+        },
+        {
+          name: 'list_markers',
+          description: 'Lists or filters geolocated photo markers in the active Maps window by optional filename/path query.',
+          risk: 'read',
+          parameters: {
+            type: 'object',
+            properties: {
+              query: { type: 'string', description: 'Optional case-insensitive filter on photo name or path' },
+              limit: { type: 'integer', description: 'Max markers to return (default 40)' }
+            }
+          }
+        },
+        {
+          name: 'focus_marker',
+          description: 'Flies the map to a geolocated photo marker by short ID ("p1") or filename/path, with an optional in-window commentary banner.',
+          risk: 'mutate_app',
+          parameters: {
+            type: 'object',
+            properties: {
+              marker: { type: 'string', description: 'Marker ID ("p1"), filename, or VFS path' },
+              zoom: { type: 'number', description: 'Optional zoom level (default 15)' },
+              commentary: { type: 'string', description: 'Optional short note displayed inside the Maps window' }
+            },
+            required: ['marker']
+          }
+        },
+        {
+          name: 'measure_route',
+          description: 'Computes great-circle distance (km and miles) along a sequence of marker IDs ("p1", "p2"...) or explicit {lat, lng} points.',
+          risk: 'read',
+          parameters: {
+            type: 'object',
+            properties: {
+              markers: { type: 'array', items: { type: 'string' }, description: 'Ordered list of marker IDs or filenames (e.g. ["p1", "p2"])' },
+              points: {
+                type: 'array',
+                description: 'Optional explicit GPS points [{lat, lng, label?}] if markers is omitted',
+                items: { type: 'object', properties: { lat: { type: 'number' }, lng: { type: 'number' }, label: { type: 'string' } } }
+              },
+              commentary: { type: 'string', description: 'Optional short summary displayed in the Maps banner' }
+            }
+          }
         },
         {
           name: 'move_to',
@@ -896,7 +998,8 @@
             properties: {
               lat: { type: 'number', description: 'Latitude (-90 to 90)' },
               lng: { type: 'number', description: 'Longitude (-180 to 180)' },
-              zoom: { type: 'number', description: 'Optional zoom level (2 to 18, default 13)' }
+              zoom: { type: 'number', description: 'Optional zoom level (2 to 18, default 13)' },
+              commentary: { type: 'string', description: 'Optional short note displayed inside the Maps window' }
             },
             required: ['lat', 'lng']
           }
@@ -909,23 +1012,26 @@
             type: 'object',
             properties: {
               layer: { type: 'string', description: 'Tile layer: streets, dark, or satellite' },
-              recenter: { type: 'boolean', description: 'If true, recenters map to fit all markers' }
+              recenter: { type: 'boolean', description: 'If true, recenters map to fit all markers' },
+              commentary: { type: 'string', description: 'Optional short note displayed inside the Maps window' }
             }
           }
         }
       ];
     }
 
-    executeAgentTool(name, args = {}) {
-      const inst = this.activeInstance || Array.from(this.instances.values())[0];
+    executeAgentTool(name, args = {}, ctx = {}) {
+      const targetWinId = (args && args.window_id) || (ctx && ctx.windowId) || null;
+      const inst = this._resolveAgentInstance(targetWinId);
       if (!inst) return { success: false, error: 'No open Maps window.' };
+
+      const showNote = () => {
+        if (args && args.commentary) this._showCompanionBanner(inst, args.commentary);
+      };
 
       if (name === 'get_view') {
         const pos = typeof inst.whereIam === 'function' ? inst.whereIam() : null;
-        const geoFiles = (inst.currentFiles || [])
-          .filter((f) => f && f.gps && Number.isFinite(Number(f.gps.lat)) && Number.isFinite(Number(f.gps.lng)))
-          .slice(0, 30)
-          .map((f) => ({ name: f.name, path: f.path, lat: Number(f.gps.lat), lng: Number(f.gps.lng) }));
+        const geoFiles = this._getGeoMarkers(inst).slice(0, 30);
         return {
           success: true,
           current_path: inst.currentPath || '',
@@ -936,14 +1042,92 @@
         };
       }
 
+      if (name === 'list_markers') {
+        const q = String(args.query || '').trim().toLowerCase();
+        const limit = Math.max(1, Math.min(100, parseInt(args.limit, 10) || 40));
+        let markers = this._getGeoMarkers(inst);
+        if (q) {
+          markers = markers.filter((m) => m.name.toLowerCase().includes(q) || m.path.toLowerCase().includes(q) || m.id.toLowerCase() === q);
+        }
+        return { success: true, total: markers.length, markers: markers.slice(0, limit) };
+      }
+
+      if (name === 'focus_marker') {
+        const ref = String(args.marker || '').trim().toLowerCase();
+        const markers = this._getGeoMarkers(inst);
+        const found = markers.find((m) =>
+          m.id.toLowerCase() === ref ||
+          m.name.toLowerCase() === ref ||
+          m.path.toLowerCase() === ref ||
+          (ref.length >= 2 && m.name.toLowerCase().includes(ref))
+        );
+        if (!found) {
+          return {
+            success: false,
+            rejected: true,
+            error: `Marker '${args.marker || ''}' not found.`,
+            valid_markers: markers.slice(0, 15).map((m) => ({ id: m.id, name: m.name }))
+          };
+        }
+        const zoom = Math.max(2, Math.min(18, Number.isFinite(Number(args.zoom)) ? Number(args.zoom) : 15));
+        if (typeof inst.moveTo === 'function') {
+          inst.moveTo({ lat: found.lat, lng: found.lng, zoom, animate: true });
+        }
+        showNote();
+        return { success: true, focused: found, zoom };
+      }
+
+      if (name === 'measure_route') {
+        const markers = this._getGeoMarkers(inst);
+        const pts = [];
+        if (Array.isArray(args.markers) && args.markers.length > 0) {
+          for (const rawRef of args.markers) {
+            const ref = String(rawRef || '').trim().toLowerCase();
+            const m = markers.find((x) => x.id.toLowerCase() === ref || x.name.toLowerCase() === ref || x.path.toLowerCase() === ref);
+            if (!m) {
+              return { success: false, rejected: true, error: `Unknown marker '${rawRef}'.`, valid_markers: markers.slice(0, 15).map((x) => ({ id: x.id, name: x.name })) };
+            }
+            pts.push({ label: m.name || m.id, lat: m.lat, lng: m.lng });
+          }
+        } else if (Array.isArray(args.points) && args.points.length > 0) {
+          for (const p of args.points) {
+            const lat = Number(p && p.lat);
+            const lng = Number(p && p.lng);
+            if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+              return { success: false, rejected: true, error: 'Each point requires valid lat (-90..90) and lng (-180..180).' };
+            }
+            pts.push({ label: String((p && p.label) || `${lat.toFixed(4)},${lng.toFixed(4)}`), lat, lng });
+          }
+        }
+        if (pts.length < 2) {
+          return { success: false, rejected: true, error: 'At least 2 markers or GPS points are required to measure a route.' };
+        }
+        let totalKm = 0;
+        const segments = [];
+        for (let i = 0; i < pts.length - 1; i++) {
+          const d = this._haversineKm(pts[i].lat, pts[i].lng, pts[i + 1].lat, pts[i + 1].lng);
+          totalKm += d;
+          segments.push({ from: pts[i].label, to: pts[i + 1].label, km: Number(d.toFixed(3)) });
+        }
+        showNote();
+        return {
+          success: true,
+          waypoints: pts.length,
+          total_km: Number(totalKm.toFixed(3)),
+          total_miles: Number((totalKm * 0.621371).toFixed(3)),
+          segments
+        };
+      }
+
       if (name === 'move_to') {
         const lat = Number(args.lat);
         const lng = Number(args.lng);
         const zoom = args.zoom !== undefined ? Number(args.zoom) : 13;
         if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
-          return { success: false, error: 'Valid lat (-90..90) and lng (-180..180) are required.' };
+          return { success: false, rejected: true, error: 'Valid lat (-90..90) and lng (-180..180) are required.' };
         }
         inst.moveTo({ lat, lng, zoom: Math.max(2, Math.min(18, Number.isFinite(zoom) ? zoom : 13)), animate: true });
+        showNote();
         return { success: true, moved_to: { lat, lng, zoom } };
       }
 
@@ -952,6 +1136,9 @@
           inst.recenterMap();
         }
         const layer = String(args.layer || '').toLowerCase();
+        if (layer && !['streets', 'dark', 'satellite'].includes(layer)) {
+          return { success: false, rejected: true, error: 'Layer must be streets, dark, or satellite.' };
+        }
         if (['streets', 'dark', 'satellite'].includes(layer)) {
           if (inst.leafletMap && inst.tileLayers && inst.tileLayers[layer]) {
             Object.values(inst.tileLayers).forEach((l) => {
@@ -967,6 +1154,7 @@
             }
           }
         }
+        showNote();
         return { success: true, layer: inst.currentLayer, recentered: Boolean(args.recenter) };
       }
 

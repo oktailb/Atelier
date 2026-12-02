@@ -3756,6 +3756,100 @@ try {
     mpFailed.length === 0,
     mpFailed.length > 0 ? 'failed=' + mpFailed.join(',') : ''
   );
+
+  // Phase I (Lot 0.A): Checkers reliability fixes + Harmonization of 6 native Compagnon-First apps
+  const lot0AChkEngSrc = fs.readFileSync(path.join(appsDir, 'games', 'checkers', 'engine.js'), 'utf8');
+  const lot0AChkAppSrc = fs.readFileSync(path.join(appsDir, 'games', 'checkers', 'app.js'), 'utf8');
+  const lot0AChkFr = JSON.parse(fs.readFileSync(path.join(appsDir, 'games', 'checkers', 'locales', 'fr.json'), 'utf8'));
+  const lot0AChkEn = JSON.parse(fs.readFileSync(path.join(appsDir, 'games', 'checkers', 'locales', 'en.json'), 'utf8'));
+  const lot0AChkJa = JSON.parse(fs.readFileSync(path.join(appsDir, 'games', 'checkers', 'locales', 'ja.json'), 'utf8'));
+
+  const chkSandboxWin = { addEventListener() {} };
+  new Function('window', lot0AChkEngSrc)(chkSandboxWin);
+  const chkEng = new chkSandboxWin.CheckersEngine('10x10');
+  const firstLegal = chkEng.getLegalMoves()[0];
+  // Verify tolerant move ID parsing ("m1:31-26", "m1 (31-26)", "31-26(K)") + strict rejection of illegal move
+  const resColon = chkEng.resolveMove(`${firstLegal.id}:${firstLegal.notation}`);
+  const resParen = chkEng.resolveMove(`${firstLegal.id} (${firstLegal.notation})`);
+  const resBad = chkEng.resolveMove('1-50');
+
+  // Verify GraphingCalc analyze_function roots & intersections
+  const calcAnalyzeRoots = await l4Reg.executeTool('app_graphing_calc_analyze_function', {
+    expr: 'x^2 - 4',
+    compare_expr: 'x - 2',
+    x_min: -5,
+    x_max: 5
+  }, { autonomyLevel: 'read_only', disabledApps: [] });
+  const rootsFoundOk = Boolean(
+    calcAnalyzeRoots && calcAnalyzeRoots.success &&
+    Array.isArray(calcAnalyzeRoots.roots) &&
+    calcAnalyzeRoots.roots.some(r => Math.abs(r + 2) < 0.01) &&
+    calcAnalyzeRoots.roots.some(r => Math.abs(r - 2) < 0.01) &&
+    Array.isArray(calcAnalyzeRoots.intersections) &&
+    calcAnalyzeRoots.intersections.some(p => Math.abs(p.x - 2) < 0.01) &&
+    calcAnalyzeRoots.y_intercept === -4
+  );
+
+  // Verify Hanoi legal_moves + rejected flag on illegal move
+  fakeHanoiInst.pegs = [[3, 2, 1], [], []];
+  fakeHanoiInst.isWon = false;
+  const hanoiCtx0A = l4Reg.collectContext([]).app_contexts.hanoi;
+  const hanoiMoveById = await l4Reg.executeTool('app_hanoi_move_disk', { move: 'm1' }, { autonomyLevel: 'assisted', disabledApps: [] });
+  const hanoiBadRejected = await l4Reg.executeTool('app_hanoi_move_disk', { from: 'A', to: 'B' }, { autonomyLevel: 'assisted', disabledApps: [] });
+
+  // Verify 8-Queens ASCII board + rejected flag on invalid square
+  const queensCtx0A = l4Reg.collectContext([]).app_contexts['8queens'];
+  const queensBadSq = await l4Reg.executeTool('app_8queens_toggle_queen', { square: 'Z99' }, { autonomyLevel: 'assisted', disabledApps: [] });
+
+  // Verify Maps list_markers, focus_marker, measure_route (Paris -> Lyon ~392 km)
+  const maps0ASrc = fs.readFileSync(path.join(appsDir, 'maps', 'maps.js'), 'utf8');
+  const doc0ASrc = fs.readFileSync(path.join(appsDir, 'doc-viewer', 'viewer.js'), 'utf8');
+  const exp0ASrc = fs.readFileSync(path.join(appsDir, 'explorer', 'explorer.js'), 'utf8');
+  const mapsTestWin = { addEventListener() {}, sys: { appManager: { registerInstance() {} } } };
+  new Function('window', maps0ASrc)(mapsTestWin);
+  let movedCoords = null;
+  mapsTestWin.MapsApp.activeInstance = {
+    currentPath: 'vacances',
+    currentLayer: 'streets',
+    currentFiles: [
+      { name: 'paris.jpg', path: 'vacances/paris.jpg', gps: { lat: 48.8566, lng: 2.3522 } },
+      { name: 'lyon.jpg', path: 'vacances/lyon.jpg', gps: { lat: 45.7640, lng: 4.8357 } }
+    ],
+    whereIam: () => ({ lat: 48.8566, lng: 2.3522, zoom: 12 }),
+    moveTo: (p) => { movedCoords = p; }
+  };
+  const mapsMarkersRes = mapsTestWin.MapsApp.executeAgentTool('list_markers', { query: 'lyon' });
+  const mapsFocusRes = mapsTestWin.MapsApp.executeAgentTool('focus_marker', { marker: 'p2', zoom: 14 });
+  const mapsRouteRes = mapsTestWin.MapsApp.executeAgentTool('measure_route', { markers: ['p1', 'p2'] });
+  const mapsBadRes = mapsTestWin.MapsApp.executeAgentTool('focus_marker', { marker: 'p99' });
+
+  const lot0AChecks = {
+    chk_colon: Boolean(resColon && resColon.move && resColon.move.id === firstLegal.id),
+    chk_paren: Boolean(resParen && resParen.move && resParen.move.id === firstLegal.id),
+    chk_bad_null: Boolean(resBad && resBad.move === null),
+    chk_nudge_and_gameover: lot0AChkAppSrc.includes('notifyCompanionGameOver') && lot0AChkAppSrc.includes('CORRECTION REQUIRED') && lot0AChkAppSrc.includes('outcome_for_companion'),
+    chk_locales_parity: JSON.stringify(Object.keys(lot0AChkFr).sort()) === JSON.stringify(Object.keys(lot0AChkEn).sort()) &&
+      JSON.stringify(Object.keys(lot0AChkFr).sort()) === JSON.stringify(Object.keys(lot0AChkJa).sort()) &&
+      Boolean(lot0AChkFr['games.checkers.companion_rejected_move'] && lot0AChkEn['games.checkers.companion_gameover_lost'] && lot0AChkJa['games.checkers.companion_did_not_play']),
+    copilot_strict_rule: h5CopSrc.includes('STRICT TOOL EXECUTION RULE'),
+    doc_tools: doc0ASrc.includes("name: 'get_content'") && doc0ASrc.includes("name: 'edit_text'") && doc0ASrc.includes("name: 'save_document'") && doc0ASrc.includes('showCompanionBanner'),
+    calc_analyze: rootsFoundOk,
+    hanoi_0a: Boolean(hanoiCtx0A && Array.isArray(hanoiCtx0A.legal_moves) && hanoiCtx0A.legal_moves.length > 0 && hanoiMoveById.success && hanoiBadRejected.rejected === true),
+    queens_0a: Boolean(queensCtx0A && typeof queensCtx0A.ascii_board === 'string' && queensBadSq.rejected === true),
+    maps_0a: Boolean(
+      mapsMarkersRes.success && mapsMarkersRes.total === 1 &&
+      mapsFocusRes.success && movedCoords && Math.abs(movedCoords.lat - 45.7640) < 0.001 &&
+      mapsRouteRes.success && mapsRouteRes.total_km > 380 && mapsRouteRes.total_km < 405 &&
+      mapsBadRes.rejected === true
+    ),
+    explorer_0a: exp0ASrc.includes('_resolveAgentInstance') && exp0ASrc.includes('_showCompanionBanner'),
+    zero_fetch: !/\bfetch\s*\(/.test(lot0AChkAppSrc) && !/\bfetch\s*\(/.test(maps0ASrc) && !/\bfetch\s*\(/.test(doc0ASrc)
+  };
+  const lot0AFailed = Object.entries(lot0AChecks).filter(([, v]) => !v).map(([k]) => k);
+  assert("Phase I (Lot 0.A): Fiabilisation Checkers (IDs tolérants, relance auto, refus clair, fin de partie) & harmonisation Compagnon-First (DocViewer/Maps/Calc/Hanoi/8Queens/Explorer)",
+    lot0AFailed.length === 0,
+    lot0AFailed.length > 0 ? 'failed=' + lot0AFailed.join(',') : ''
+  );
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }

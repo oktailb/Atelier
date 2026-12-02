@@ -2961,14 +2961,60 @@
       ];
     }
 
-    async executeAgentTool(name, args = {}) {
-      const inst = typeof this.getActiveInstance === 'function' ? this.getActiveInstance() : null;
+    _resolveAgentInstance(winId = null) {
+      if (winId && this.instances) {
+        if (this.instances instanceof Map) {
+          if (this.instances.has(winId)) return this.instances.get(winId);
+          for (const inst of this.instances.values()) {
+            if (inst && (inst.winId === winId || (inst.win && inst.win.id === winId))) return inst;
+          }
+        }
+      }
+      return typeof this.getActiveInstance === 'function' ? this.getActiveInstance() : null;
+    }
+
+    _showCompanionBanner(inst, msg) {
+      const clean = String(msg || '').trim();
+      if (!clean || !inst) return;
+      const rootEl = (inst.win && inst.win.element)
+        || (inst.winId && document.getElementById(inst.winId))
+        || null;
+      if (!rootEl) return;
+      const host = rootEl.querySelector('.window-content') || rootEl;
+      let bar = host.querySelector('.explorer-companion-banner');
+      if (!bar) {
+        bar = document.createElement('div');
+        bar.className = 'explorer-companion-banner';
+        bar.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 12px;font-size:0.76rem;background:rgba(99,102,241,0.14);border-bottom:1px solid rgba(99,102,241,0.35);color:var(--text-main,#f8fafc);';
+        host.insertBefore(bar, host.firstChild);
+      }
+      bar.innerHTML = '';
+      const span = document.createElement('span');
+      span.textContent = `✨ ${clean}`;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = '✕';
+      btn.style.cssText = 'background:transparent;border:none;color:inherit;cursor:pointer;font-size:0.76rem;opacity:0.75;';
+      btn.onclick = () => bar.remove();
+      bar.appendChild(span);
+      bar.appendChild(btn);
+      if (bar._hideTimer) clearTimeout(bar._hideTimer);
+      bar._hideTimer = setTimeout(() => { if (bar.parentNode) bar.remove(); }, 6500);
+    }
+
+    async executeAgentTool(name, args = {}, ctx = {}) {
+      const targetWinId = (args && args.window_id) || (ctx && ctx.windowId) || null;
+      const inst = this._resolveAgentInstance(targetWinId);
       if (!inst) return { success: false, error: 'No active Explorer window.' };
+      if (args && args.commentary) {
+        this._showCompanionBanner(inst, args.commentary);
+      }
 
       if (name === 'navigate') {
         const dir = String(args.dir || '');
         if (typeof inst.loadDirectory === 'function') {
           await inst.loadDirectory(dir);
+          if (!args.commentary) this._showCompanionBanner(inst, `📁 ${inst.state.currentPath || dir || '/'}`);
           return { success: true, current_path: inst.state.currentPath || dir };
         }
         return { success: false, error: 'Explorer.loadDirectory unavailable.' };

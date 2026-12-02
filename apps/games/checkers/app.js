@@ -282,6 +282,12 @@
       this.hintMove = null;
       this.companionThinking = false;
       this.companionMessage = '';
+      this.companionStatusKind = 'normal'; // 'normal' | 'warning' | 'victory'
+      this.lastRejectedMove = null;
+      if (this._companionQueueTimer) {
+        clearTimeout(this._companionQueueTimer);
+        this._companionQueueTimer = null;
+      }
       this.renderAll();
 
       if (this.mode === 'vs_local_ai' && !this.isHumanTurn()) {
@@ -373,28 +379,35 @@
 
       this.selectedRC = null;
       this.hintMove = null;
+      this.lastRejectedMove = null;
       if (meta.by === 'companion') {
         this.companionThinking = false;
+        this.companionStatusKind = 'normal';
         if (meta.commentary) {
           this.companionMessage = String(meta.commentary);
+        } else {
+          this.companionMessage = `${res.move.notation}${res.move.promotes ? ' 👑' : ''}`;
         }
       }
 
       if (this.engine.winner) {
         this.sound.playWin();
+        this.companionStatusKind = 'victory';
       } else {
         this.sound.playMove();
       }
 
       this.renderAll();
 
-      // Trigger opponent turn automatically if applicable
+      // Trigger opponent turn OR notify Compagnon explicitly on game over
       if (!this.engine.winner) {
         if (this.mode === 'vs_local_ai' && !this.isHumanTurn()) {
           this.scheduleLocalAiTurn();
         } else if (this.mode === 'vs_companion' && !this.isHumanTurn() && meta.by === 'human' && this.autoCompanion) {
           setTimeout(() => this.triggerCompanionTurn(), 220);
         }
+      } else if (this.mode === 'vs_companion' && meta.by === 'human') {
+        setTimeout(() => this.notifyCompanionGameOver(), 260);
       }
 
       return res;
@@ -430,20 +443,35 @@
       this.renderCompanionCard();
     }
 
-    async triggerCompanionTurn() {
+    async triggerCompanionTurn(queueRetries = 0) {
       if (this.engine.winner || this.companionThinking) return;
       const cop = window.sys && window.sys.copilot;
       if (!cop || typeof cop.sendPrompt !== 'function') {
+        this.companionStatusKind = 'warning';
         this.companionMessage = this.t('games.checkers.companion_unavailable');
         this.renderCompanionCard();
         return;
       }
       if (cop.configLoaded && !cop.canUse) {
+        this.companionStatusKind = 'warning';
         this.companionMessage = this.t('games.checkers.companion_unavailable');
         this.renderCompanionCard();
         return;
       }
-      if (cop.isRunning) return;
+      // Never silently drop the turn if Compagnon is still finishing its previous reply: wait briefly!
+      if (cop.isRunning) {
+        if (queueRetries < 30) {
+          this.companionStatusKind = 'normal';
+          this.companionMessage = this.t('games.checkers.companion_waiting_queue');
+          this.renderCompanionCard();
+          if (this._companionQueueTimer) clearTimeout(this._companionQueueTimer);
+          this._companionQueueTimer = setTimeout(() => {
+            this._companionQueueTimer = null;
+            this.triggerCompanionTurn(queueRetries + 1);
+          }, 400);
+        }
+        return;
+      }
 
       // Focus the Checkers window so `autonomous_app` matches `activeWindow.app_id === 'checkers'`
       if (window.WindowManager && this.win && typeof window.WindowManager.focusWindow === 'function') {
@@ -454,24 +482,92 @@
       if (legal.length === 0) return;
 
       const lastRec = this.engine.moveHistory[this.engine.moveHistory.length - 1];
-      const movesCompact = legal.map(m => `${m.id}:${m.notation}${m.promotes ? '(K)' : ''}`).join(', ');
+      const movesCompact = legal.map(m => `${m.id} (${m.notation}${m.promotes ? ' K' : ''})`).join(', ');
       const sideLabel = this.engine.turn;
+      const moveCountBefore = this.engine.moveHistory.length;
+      const mandatoryNote = legal[0].isCapture ? 'MANDATORY CAPTURE ACTIVE! ' : '';
       const prompt = [
         `Checkers (${this.variant}) — your turn as ${sideLabel}.`,
         lastRec ? `Last move: ${lastRec.color} played ${lastRec.notation}.` : 'Opening move.',
-        `Legal moves: ${movesCompact}.`,
-        `Analyze the board in app_contexts.checkers and immediately play ONE legal move via app_checkers_play_move({ move: "<id or notation>", commentary: "<1 concise sentence in user language>" }).`
+        `${mandatoryNote}Legal move IDs: ${movesCompact}.`,
+        `You MUST execute your move by calling app_checkers_play_move({ move: "<id>", commentary: "<1 concise sentence in user language>" }) where <id> is strictly one of: ${legal.map(m => m.id).join(', ')}. Do NOT only write a move in text.`
       ].join(' ');
 
+      this.lastRejectedMove = null;
+      this.companionStatusKind = 'normal';
       this.companionThinking = true;
       this.renderAll();
 
       try {
         await cop.sendPrompt(prompt);
+
+        // Verify the move was actually committed on the board; if not, issue ONE corrective nudge!
+        if (!this.engine.winner && this.engine.turn === sideLabel && this.engine.moveHistory.length === moveCountBefore && !cop.isRunning) {
+          const freshLegal = this.engine.getLegalMoves();
+          const freshIds = freshLegal.map(m => `${m.id} (${m.notation})`).join(', ');
+          const nudge = this.lastRejectedMove
+            ? `CORRECTION REQUIRED: Your previous move attempt "${this.lastRejectedMove.attempted}" was REJECTED (${this.lastRejectedMove.reason}). Call app_checkers_play_move({ move: "<id>", commentary: "<short note>" }) right now using strictly one legal ID from: ${freshIds}.`
+            : `ACTION REQUIRED: No move was executed on the Checkers board (you only replied in text without invoking the tool). Call app_checkers_play_move({ move: "<id>", commentary: "<short note>" }) right now using strictly one legal ID from: ${freshIds}.`;
+          await cop.sendPrompt(nudge);
+        }
+
+        // Still not played? Surface crystal-clear diagnostic in the Checkers panel
+        if (!this.engine.winner && this.engine.turn === sideLabel && this.engine.moveHistory.length === moveCountBefore) {
+          this.companionStatusKind = 'warning';
+          this.companionMessage = this.lastRejectedMove
+            ? this.t('games.checkers.companion_rejected_move', {
+                attempted: this.lastRejectedMove.attempted || '?',
+                reason: this.lastRejectedMove.reason || ''
+              })
+            : this.t('games.checkers.companion_did_not_play');
+        }
       } finally {
         this.companionThinking = false;
         this.renderAll();
       }
+    }
+
+    async notifyCompanionGameOver(queueRetries = 0) {
+      if (!this.engine.winner || this.mode !== 'vs_companion') return;
+      const cop = window.sys && window.sys.copilot;
+      if (!cop || typeof cop.sendPrompt !== 'function') return;
+      if (cop.configLoaded && !cop.canUse) return;
+      if (cop.isRunning) {
+        if (queueRetries < 25) {
+          setTimeout(() => this.notifyCompanionGameOver(queueRetries + 1), 400);
+        }
+        return;
+      }
+
+      const outcome = this.engine.winner === 'draw'
+        ? 'draw'
+        : (this.engine.winner === this.opponentColor ? 'won' : 'lost');
+      const lastRec = this.engine.moveHistory[this.engine.moveHistory.length - 1];
+      const msgKey = outcome === 'won'
+        ? 'games.checkers.companion_gameover_won'
+        : (outcome === 'lost' ? 'games.checkers.companion_gameover_lost' : 'games.checkers.companion_gameover_draw');
+      this.companionStatusKind = 'victory';
+      this.companionMessage = this.t(msgKey);
+      this.renderCompanionCard();
+
+      const prompt = [
+        `Checkers (${this.variant}) GAME OVER!`,
+        `Winner: ${this.engine.winner} (reason: ${this.engine.endReason || 'end'}).`,
+        `Result for you (${this.opponentColor}): YOU ${outcome.toUpperCase()}.`,
+        lastRec ? `Final move: ${lastRec.color} played ${lastRec.notation}.` : '',
+        `React concisely in 1-2 friendly sentences in the user's language (do NOT call app_checkers_play_move).`
+      ].filter(Boolean).join(' ');
+
+      try {
+        await cop.sendPrompt(prompt);
+        const lastAsst = Array.isArray(cop.messages)
+          ? [...cop.messages].reverse().find(m => m && m.role === 'assistant' && m.content)
+          : null;
+        if (lastAsst && lastAsst.content) {
+          this.companionMessage = String(lastAsst.content).replace(/\s+/g, ' ').trim().slice(0, 220);
+          this.renderCompanionCard();
+        }
+      } catch (e) {}
     }
 
     renderAll() {
@@ -638,11 +734,15 @@
         ? `⏳ ${this.t('games.checkers.companion_thinking')}`
         : (this.companionMessage || this.t('games.checkers.companion_ready'));
 
+      const msgStyle = this.companionStatusKind === 'warning'
+        ? 'color:#f59e0b; border-left:3px solid #f59e0b; padding-left:8px;'
+        : (this.companionStatusKind === 'victory' ? 'color:#22c55e; font-weight:600;' : '');
+
       this.el.companionCard.innerHTML = `
         <div class="checkers-companion-header">
           <span>✨ ${esc(this.t('games.checkers.companion_panel_title'))}</span>
         </div>
-        <div class="checkers-companion-msg">${esc(bodyText)}</div>
+        <div class="checkers-companion-msg" style="${msgStyle}">${esc(bodyText)}</div>
         ${needsFluentTip ? `
           <div class="checkers-autonomy-tip">
             <span>${esc(this.t('games.checkers.companion_autonomy_tip'))}</span>
@@ -687,6 +787,9 @@
 
     buildAgentSnapshot(includeTacticalHint = false) {
       const legal = this.engine.winner ? [] : this.engine.getLegalMoves();
+      const outcome = this.engine.winner
+        ? (this.engine.winner === 'draw' ? 'draw' : (this.engine.winner === this.opponentColor ? 'won' : 'lost'))
+        : null;
       const snap = {
         variant: this.variant,
         mode: this.mode,
@@ -694,8 +797,11 @@
         companion_color: this.opponentColor,
         turn: this.engine.turn,
         move_count: this.engine.moveHistory.length,
+        game_over: Boolean(this.engine.winner),
         winner: this.engine.winner,
+        outcome_for_companion: outcome,
         end_reason: this.engine.endReason,
+        last_rejected_move: this.lastRejectedMove,
         counts: this.engine.getPieceCounts(),
         pieces: this.engine.getPiecesList(),
         ascii_board: this.engine.toAsciiBoard(),
@@ -848,18 +954,51 @@
       }
 
       if (name === 'play_move') {
+        if (inst.engine.winner) {
+          const outcome = inst.engine.winner === 'draw'
+            ? 'draw'
+            : (inst.engine.winner === inst.opponentColor ? 'won' : 'lost');
+          return {
+            success: false,
+            rejected: true,
+            game_over: true,
+            winner: inst.engine.winner,
+            outcome_for_companion: outcome,
+            end_reason: inst.engine.endReason,
+            error: `Game is already over (winner: ${inst.engine.winner}, you ${outcome}). Do not call play_move.`
+          };
+        }
+        if (args.color && String(args.color).toLowerCase() !== inst.engine.turn) {
+          return {
+            success: false,
+            rejected: true,
+            error: `Turn mismatch: it is currently ${inst.engine.turn}'s turn, not ${args.color}'s.`
+          };
+        }
         const res = inst.commitMove(args, {
           by: 'companion',
           commentary: args.commentary ? String(args.commentary) : ''
         });
         if (!res.success) {
+          const attempted = String(args.move || (args.from && args.to ? `${args.from}-${args.to}` : '') || '');
+          const legal = inst.engine.getLegalMoves();
+          inst.lastRejectedMove = { attempted, reason: res.error };
+          inst.companionStatusKind = 'warning';
+          inst.companionMessage = inst.t('games.checkers.companion_rejected_move', {
+            attempted: attempted || '?',
+            reason: res.error
+          });
+          inst.renderCompanionCard();
           return {
             success: false,
+            rejected: true,
+            capture_mandatory: legal.length > 0 && legal[0].isCapture,
             error: res.error,
-            legal_moves: inst.engine.getLegalMoves().map(m => ({ id: m.id, notation: m.notation }))
+            legal_moves: legal.map(m => ({ id: m.id, notation: m.notation }))
           };
         }
-        return Object.assign({
+        const snap = inst.buildAgentSnapshot(false);
+        const out = Object.assign({
           success: true,
           played: {
             notation: res.move.notation,
@@ -868,7 +1007,11 @@
             captures: res.move.captures,
             promotes: res.move.promotes
           }
-        }, inst.buildAgentSnapshot(false));
+        }, snap);
+        if (snap.game_over) {
+          out.game_over_notice = `GAME OVER! Winner: ${snap.winner} (${snap.end_reason || 'end'}). Outcome for you: ${snap.outcome_for_companion}.`;
+        }
+        return out;
       }
 
       if (name === 'new_game') {

@@ -1202,6 +1202,101 @@
           isText,
           currentPage: 1,
           toggleEditor: (forceState) => toggleEditor(forceState),
+          isEditing: () => Boolean(isEditing),
+          getContent: () => {
+            const textarea = document.getElementById(`docCodeTextarea-${cleanPathId}`);
+            if (isEditing && isWysiwygActive && activeEditorInstance && typeof activeEditorInstance.getMarkdown === 'function') {
+              return String(activeEditorInstance.getMarkdown() || '');
+            }
+            if (isEditing && textarea) {
+              return String(textarea.value || '');
+            }
+            if (typeof currentRawText === 'string' && currentRawText.length > 0) {
+              return currentRawText;
+            }
+            const container = document.getElementById(`docWinTextBody-${cleanPathId}`) || document.getElementById(`docWinTextContainer-${cleanPathId}`);
+            return container ? String(container.innerText || container.textContent || '') : '';
+          },
+          applyAgentEdit: async (mode, text, findStr) => {
+            if (!isText && !isMd) {
+              return { success: false, rejected: true, error: 'Current document is binary/PDF and cannot be edited as text.' };
+            }
+            if (!isEditing) {
+              await toggleEditor(true);
+              if (!isEditing) {
+                return { success: false, rejected: true, locked: true, error: 'Unable to enter edit mode (document opened read-only or soft-locked by another user).' };
+              }
+            }
+            const textarea = document.getElementById(`docCodeTextarea-${cleanPathId}`);
+            let cur = '';
+            if (isWysiwygActive && activeEditorInstance && typeof activeEditorInstance.getMarkdown === 'function') {
+              cur = String(activeEditorInstance.getMarkdown() || '');
+            } else if (textarea) {
+              cur = String(textarea.value || '');
+            } else {
+              cur = String(currentRawText || '');
+            }
+            let next = cur;
+            const insertText = String(text == null ? '' : text);
+            if (mode === 'append') {
+              next = cur + (cur.length > 0 && !cur.endsWith('\n') ? '\n' : '') + insertText;
+            } else if (mode === 'prepend') {
+              next = insertText + (insertText.length > 0 && !insertText.endsWith('\n') ? '\n' : '') + cur;
+            } else if (mode === 'replace_match') {
+              const target = String(findStr || '');
+              if (!target || cur.indexOf(target) === -1) {
+                return { success: false, rejected: true, error: `Text to replace not found in document.` };
+              }
+              next = cur.replace(target, insertText);
+            } else if (mode === 'replace_all') {
+              next = insertText;
+            } else {
+              return { success: false, rejected: true, error: `Invalid edit mode '${mode}'. Use append, prepend, replace_match, or replace_all.` };
+            }
+            currentRawText = next;
+            if (isWysiwygActive && activeEditorInstance && typeof activeEditorInstance.setMarkdown === 'function') {
+              activeEditorInstance.setMarkdown(next);
+            }
+            if (textarea) {
+              textarea.value = next;
+              textarea.dispatchEvent(new Event('input'));
+            }
+            if (typeof updateReaderDisplay === 'function' && !isEditing) {
+              updateReaderDisplay();
+            }
+            return { success: true, char_count: next.length, line_count: next.split('\n').length };
+          },
+          saveDocument: async () => {
+            if (!isText && !isMd) {
+              return { success: false, rejected: true, error: 'Current document is not editable.' };
+            }
+            await saveDocument();
+            return { success: true, file_path: file ? file.path : '' };
+          },
+          showCompanionBanner: (msg) => {
+            const cleanMsg = String(msg || '').trim();
+            if (!cleanMsg) return;
+            const host = (win && win.element ? win.element.querySelector('.window-content') : null)
+              || document.getElementById(`docWinTextContainer-${cleanPathId}`);
+            if (!host) return;
+            let bar = host.querySelector('.doc-companion-banner');
+            if (!bar) {
+              bar = document.createElement('div');
+              bar.className = 'doc-companion-banner';
+              bar.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 12px;font-size:0.78rem;background:rgba(99,102,241,0.14);border-bottom:1px solid rgba(99,102,241,0.35);color:var(--text-main,#f8fafc);';
+              host.insertBefore(bar, host.firstChild);
+            }
+            bar.innerHTML = '';
+            const span = document.createElement('span');
+            span.textContent = `✨ ${cleanMsg}`;
+            const closeBtn = document.createElement('button');
+            closeBtn.type = 'button';
+            closeBtn.textContent = '✕';
+            closeBtn.style.cssText = 'background:transparent;border:none;color:inherit;cursor:pointer;font-size:0.78rem;opacity:0.75;';
+            closeBtn.onclick = () => bar.remove();
+            bar.appendChild(span);
+            bar.appendChild(closeBtn);
+          },
           getContainer: () => document.getElementById(`docWinTextBody-${cleanPathId}`) || document.getElementById(`docWinTextContainer-${cleanPathId}`),
           getPdfEmbed: () => document.getElementById(`docPdfEmbed-${cleanPathId}`) || (win.element ? win.element.querySelector('object, iframe') : null)
         });
@@ -1557,19 +1652,51 @@
     },
 
     getAgentContext() {
-      const inst = this.getActiveInstance();
+      const winId = arguments.length > 0 ? arguments[0] : null;
+      const inst = this.getActiveInstance(winId);
       if (!inst) return null;
+      const content = typeof inst.getContent === 'function' ? inst.getContent() : '';
+      const lines = content ? content.split('\n') : [];
+      const headings = [];
+      if (inst.isMd && lines.length > 0) {
+        lines.forEach((ln, idx) => {
+          const m = /^(#{1,4})\s+(.+)$/.exec(ln.trim());
+          if (m && headings.length < 20) {
+            headings.push({ line: idx + 1, level: m[1].length, text: m[2].trim().slice(0, 80) });
+          }
+        });
+      }
       return {
+        window_id: inst.winId || null,
         file_name: inst.file ? inst.file.name : '',
         file_path: inst.file ? inst.file.path : '',
         is_pdf: Boolean(inst.isPdf),
+        is_markdown: Boolean(inst.isMd),
+        is_editable: Boolean(inst.isText || inst.isMd),
+        is_editing: typeof inst.isEditing === 'function' ? inst.isEditing() : false,
         current_page: inst.currentPage || 1,
-        total_pages: inst.totalPages || null
+        total_pages: inst.totalPages || null,
+        char_count: content.length,
+        line_count: lines.length,
+        headings,
+        excerpt: content.slice(0, 600)
       };
     },
 
     getAgentTools() {
       return [
+        {
+          name: 'get_content',
+          description: 'Reads a bounded slice of text/Markdown content (plus Markdown outline headings) from the open Document Viewer window.',
+          risk: 'read',
+          parameters: {
+            type: 'object',
+            properties: {
+              start_line: { type: 'integer', description: '1-based starting line number (default 1)' },
+              max_lines: { type: 'integer', description: 'Maximum lines to return (default 120, max 300)' }
+            }
+          }
+        },
         {
           name: 'search_text',
           description: 'Searches and highlights matching text inside the currently open Document Viewer window.',
@@ -1577,7 +1704,8 @@
           parameters: {
             type: 'object',
             properties: {
-              query: { type: 'string', description: 'Text string to search and highlight' }
+              query: { type: 'string', description: 'Text string to search and highlight' },
+              commentary: { type: 'string', description: 'Optional short note shown in a banner inside Document Viewer' }
             },
             required: ['query']
           }
@@ -1591,33 +1719,104 @@
             properties: {
               action: { type: 'string', description: 'Navigation action: next, prev, or goto' },
               page: { type: 'number', description: 'Target page number when action is goto' },
-              theme: { type: 'string', description: 'Optional reading theme: dark, light, or sepia' }
+              theme: { type: 'string', description: 'Optional reading theme: dark, light, or sepia' },
+              commentary: { type: 'string', description: 'Optional short note shown in a banner inside Document Viewer' }
+            }
+          }
+        },
+        {
+          name: 'edit_text',
+          description: 'Edits the open text/Markdown document buffer inside Document Viewer (respects collaborative Soft-Lock). Does not overwrite disk until save_document is approved.',
+          risk: 'mutate_app',
+          parameters: {
+            type: 'object',
+            properties: {
+              mode: { type: 'string', enum: ['append', 'prepend', 'replace_match', 'replace_all'], description: 'Edit operation mode' },
+              text: { type: 'string', description: 'Text or Markdown to insert/replace with' },
+              find: { type: 'string', description: 'Exact substring to replace when mode is replace_match' },
+              commentary: { type: 'string', description: 'Optional short explanation shown inside Document Viewer' }
+            },
+            required: ['mode', 'text']
+          }
+        },
+        {
+          name: 'save_document',
+          description: 'Saves the currently edited Document Viewer buffer back to VFS (triggers Time Machine snapshot & Soft-Lock safety).',
+          risk: 'mutate_fs',
+          parameters: {
+            type: 'object',
+            properties: {
+              commentary: { type: 'string', description: 'Optional short confirmation note shown inside Document Viewer' }
             }
           }
         }
       ];
     },
 
-    executeAgentTool(name, args = {}) {
-      const inst = this.getActiveInstance();
+    async executeAgentTool(name, args = {}, ctx = {}) {
+      const targetWinId = (args && args.window_id) || (ctx && ctx.windowId) || null;
+      const inst = this.getActiveInstance(targetWinId);
       if (!inst) return { success: false, error: 'No open Document Viewer window.' };
+
+      const showNote = () => {
+        if (args && args.commentary && typeof inst.showCompanionBanner === 'function') {
+          inst.showCompanionBanner(args.commentary);
+        }
+      };
+
+      if (name === 'get_content') {
+        const full = typeof inst.getContent === 'function' ? inst.getContent() : '';
+        const allLines = full ? full.split('\n') : [];
+        const startLine = Math.max(1, parseInt(args.start_line, 10) || 1);
+        const maxLines = Math.max(1, Math.min(300, parseInt(args.max_lines, 10) || 120));
+        const slice = allLines.slice(startLine - 1, startLine - 1 + maxLines).join('\n').slice(0, 8000);
+        return {
+          success: true,
+          file_path: inst.file ? inst.file.path : '',
+          start_line: startLine,
+          returned_lines: slice ? slice.split('\n').length : 0,
+          total_lines: allLines.length,
+          truncated: (startLine - 1 + maxLines) < allLines.length || full.length > 8000,
+          content: slice
+        };
+      }
 
       if (name === 'search_text') {
         const query = String(args.query || '').trim();
-        if (!query) return { success: false, error: 'Search query is required.' };
-        const found = this.searchText({ query });
+        if (!query) return { success: false, rejected: true, error: 'Search query is required.' };
+        const found = this.searchText({ query }, targetWinId);
+        showNote();
         return { success: true, query, found: Boolean(found) };
       }
 
       if (name === 'navigate') {
         const act = String(args.action || '').toLowerCase();
-        if (act === 'next') this.nextPage();
-        else if (act === 'prev') this.prevPage();
-        else if (act === 'goto' && Number.isFinite(Number(args.page))) this.scrollTo({ page: Number(args.page) });
+        if (act === 'next') this.nextPage({}, targetWinId);
+        else if (act === 'prev') this.prevPage({}, targetWinId);
+        else if (act === 'goto' && Number.isFinite(Number(args.page))) this.scrollTo({ page: Number(args.page) }, targetWinId);
         if (args.theme && ['dark', 'light', 'sepia'].includes(String(args.theme).toLowerCase())) {
-          this.setTheme({ theme: String(args.theme).toLowerCase() });
+          this.setTheme({ theme: String(args.theme).toLowerCase() }, targetWinId);
         }
+        showNote();
         return { success: true, current_page: inst.currentPage || 1, theme: args.theme || undefined };
+      }
+
+      if (name === 'edit_text') {
+        if (typeof inst.applyAgentEdit !== 'function') {
+          return { success: false, rejected: true, error: 'Document editor unavailable on this window.' };
+        }
+        const res = await inst.applyAgentEdit(String(args.mode || 'append'), args.text, args.find);
+        if (res && res.success) showNote();
+        return res;
+      }
+
+      if (name === 'save_document') {
+        if (typeof inst.saveDocument !== 'function') {
+          return { success: false, rejected: true, error: 'Document save unavailable on this window.' };
+        }
+        const res = await inst.saveDocument();
+        if (res && res.success) showNote();
+        return res;
       }
 
       return { success: false, error: `Unknown doc-viewer tool '${name}'.` };

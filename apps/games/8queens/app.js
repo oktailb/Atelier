@@ -761,21 +761,66 @@
     }
 
     // -------------------------------------------------------------------------
-    // UNIVERSAL AI AGENT CONTRACT — GAME COACH & PLAYER (Phase E — Lot 4)
+    // UNIVERSAL AI AGENT CONTRACT — GAME COACH & PLAYER (Phase E — Lot 4 + Phase I Lot 0.A)
     // -------------------------------------------------------------------------
+    _buildAsciiBoard(inst) {
+      const n = inst.boardSize;
+      const qSet = new Set(inst.queens.map((q) => `${q.r},${q.c}`));
+      const files = Array.from({ length: n }, (_, i) => String.fromCharCode(65 + i)).join(' ');
+      const lines = [`   ${files}`];
+      for (let r = 0; r < n; r++) {
+        const rank = String(n - r).padStart(2, ' ');
+        const row = [];
+        for (let c = 0; c < n; c++) {
+          row.push(qSet.has(`${r},${c}`) ? 'Q' : '.');
+        }
+        lines.push(`${rank} ${row.join(' ')}`);
+      }
+      return lines.join('\n');
+    }
+
+    _showCompanionBanner(inst, msg, kind = 'normal') {
+      const clean = String(msg || '').trim();
+      if (!clean || !inst || !inst.win || !inst.win.element) return;
+      const host = inst.win.element.querySelector('.window-content') || inst.win.element;
+      if (!host) return;
+      let bar = host.querySelector('.queens-companion-banner');
+      if (!bar) {
+        bar = document.createElement('div');
+        bar.className = 'queens-companion-banner';
+        host.insertBefore(bar, host.firstChild);
+      }
+      const border = kind === 'warning' ? 'rgba(245,158,11,0.55)' : (kind === 'victory' ? 'rgba(34,197,94,0.55)' : 'rgba(99,102,241,0.38)');
+      const bg = kind === 'warning' ? 'rgba(245,158,11,0.14)' : (kind === 'victory' ? 'rgba(34,197,94,0.14)' : 'rgba(99,102,241,0.14)');
+      bar.style.cssText = `display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 12px;font-size:0.78rem;background:${bg};border-bottom:1px solid ${border};color:var(--text-main,#f8fafc);`;
+      bar.innerHTML = '';
+      const span = document.createElement('span');
+      span.textContent = `✨ ${clean}`;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = '✕';
+      btn.style.cssText = 'background:transparent;border:none;color:inherit;cursor:pointer;font-size:0.78rem;opacity:0.75;';
+      btn.onclick = () => bar.remove();
+      bar.appendChild(span);
+      bar.appendChild(btn);
+    }
+
     getAgentContext() {
       const inst = this._getActiveInstance();
       if (!inst) return null;
       const n = inst.boardSize;
       const { count } = inst.getConflicts();
       return {
+        window_id: inst.winId || (inst.win && inst.win.id) || null,
         game: 'N-Queens Puzzle',
         board_size: n,
+        ascii_board: this._buildAsciiBoard(inst),
         queens: inst.queens.map((q) => ({ row: q.r, col: q.c, square: this._toSquare(q.r, q.c, n) })),
         conflicts_count: count,
         moves_count: inst.movesCount,
         total_solutions: inst.allSolutions.length,
-        is_won: Boolean(inst.isWon)
+        is_won: Boolean(inst.isWon),
+        game_over: Boolean(inst.isWon)
       };
     }
 
@@ -783,20 +828,21 @@
       return [
         {
           name: 'get_board',
-          description: 'Reads the current 8 Queens board, queen squares, active conflicts, safe squares, and computes a valid Coach hint square leading to a full solution.',
+          description: 'Reads the current 8 Queens ASCII board, queen squares, active conflicts, safe squares, and computes a valid Coach hint square leading to a full solution.',
           risk: 'read',
           parameters: { type: 'object', properties: {} }
         },
         {
           name: 'toggle_queen',
-          description: 'Places or removes a queen on a square given either chess notation (e.g. square: "D5") or 0-indexed row & col.',
+          description: 'Places or removes a queen on a square given either chess notation (e.g. square: "D5") or 0-indexed row & col, with optional in-window commentary.',
           risk: 'mutate_app',
           parameters: {
             type: 'object',
             properties: {
               square: { type: 'string', description: 'Chess square notation (e.g. "A8", "D5")' },
               row: { type: 'number', description: '0-indexed row (0 = top)' },
-              col: { type: 'number', description: '0-indexed column (0 = left / A)' }
+              col: { type: 'number', description: '0-indexed column (0 = left / A)' },
+              commentary: { type: 'string', description: 'Optional short coach remark shown inside the 8 Queens window' }
             }
           }
         },
@@ -810,7 +856,8 @@
               board_size: { type: 'number', description: 'Board size N (4 to 12)' },
               restart: { type: 'boolean', description: 'If true, clears the board' },
               show_hints: { type: 'boolean', description: 'If true/false, enables/disables safe square highlights' },
-              show_solution: { type: 'boolean', description: 'If true, shows the next valid complete solution' }
+              show_solution: { type: 'boolean', description: 'If true, shows the next valid complete solution' },
+              commentary: { type: 'string', description: 'Optional short coach remark shown inside the 8 Queens window' }
             }
           }
         }
@@ -828,7 +875,6 @@
           const [r, c] = key.split(',').map(Number);
           return { row: r, col: c, square: this._toSquare(r, c, n) };
         });
-        // Find a valid completion matching all currently placed queens (Coach mode)
         let coachSuggestion = null;
         if (conf.count === 0 && inst.queens.length < n) {
           const matchingSol = inst.allSolutions.find((sol) =>
@@ -848,6 +894,7 @@
         return {
           success: true,
           board_size: n,
+          ascii_board: this._buildAsciiBoard(inst),
           queens: inst.queens.map((q) => ({ row: q.r, col: q.c, square: this._toSquare(q.r, q.c, n) })),
           conflicts_count: conf.count,
           conflicts: conf.conflicts.map((c) => ({
@@ -857,7 +904,8 @@
           })),
           safe_squares: safe,
           coach_suggestion: coachSuggestion,
-          is_won: Boolean(inst.isWon)
+          is_won: Boolean(inst.isWon),
+          game_over: Boolean(inst.isWon)
         };
       }
 
@@ -866,22 +914,36 @@
         let c = Number(args.col);
         if (args.square) {
           const parsed = this._parseSquare(args.square, n);
-          if (!parsed) return { success: false, error: `Invalid square '${args.square}' for ${n}x${n} board.` };
+          if (!parsed) {
+            this._showCompanionBanner(inst, `Invalid square '${args.square}' for ${n}x${n} board.`, 'warning');
+            return { success: false, rejected: true, error: `Invalid square '${args.square}' for ${n}x${n} board.` };
+          }
           r = parsed.r;
           c = parsed.c;
         }
         if (!Number.isInteger(r) || !Number.isInteger(c) || r < 0 || r >= n || c < 0 || c >= n) {
-          return { success: false, error: `Coordinates out of range for ${n}x${n} board.` };
+          this._showCompanionBanner(inst, `Coordinates out of range for ${n}x${n} board.`, 'warning');
+          return { success: false, rejected: true, error: `Coordinates out of range for ${n}x${n} board.` };
         }
         inst.onCellClick(r, c);
         const conf = inst.getConflicts();
-        return {
+        if (args.commentary) {
+          this._showCompanionBanner(inst, args.commentary, inst.isWon ? 'victory' : (conf.count > 0 ? 'warning' : 'normal'));
+        } else if (inst.isWon) {
+          this._showCompanionBanner(inst, `🏆 ${n}-Queens solved!`, 'victory');
+        }
+        const out = {
           success: true,
           square: this._toSquare(r, c, n),
           queens_count: inst.queens.length,
           conflicts_count: conf.count,
-          is_won: Boolean(inst.isWon)
+          is_won: Boolean(inst.isWon),
+          game_over: Boolean(inst.isWon)
         };
+        if (inst.isWon) {
+          out.victory_notice = `PUZZLE SOLVED! All ${n} queens placed with zero conflicts!`;
+        }
+        return out;
       }
 
       if (name === 'configure') {
@@ -897,11 +959,13 @@
         if (args.show_solution) {
           inst.showNextSolution();
         }
+        if (args.commentary) this._showCompanionBanner(inst, args.commentary, 'normal');
         return {
           success: true,
           board_size: inst.boardSize,
           queens_count: inst.queens.length,
-          is_won: Boolean(inst.isWon)
+          is_won: Boolean(inst.isWon),
+          game_over: Boolean(inst.isWon)
         };
       }
 

@@ -1031,16 +1031,151 @@
     }
 
     // -------------------------------------------------------------------------
-    // UNIVERSAL AI AGENT CONTRACT (Phase E — Lot 4)
+    // UNIVERSAL AI AGENT CONTRACT (Phase E — Lot 4 + Phase I — Lot 0.A Compagnon-First)
     // -------------------------------------------------------------------------
+    _showCompanionBanner(msg) {
+      const clean = String(msg || '').trim();
+      if (!clean || !this.window || !this.window.element) return;
+      const host = this.window.element.querySelector('.window-content') || this.window.element;
+      if (!host) return;
+      let bar = host.querySelector('.calc-companion-banner');
+      if (!bar) {
+        bar = document.createElement('div');
+        bar.className = 'calc-companion-banner';
+        bar.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;font-size:0.76rem;background:rgba(99,102,241,0.14);border-bottom:1px solid rgba(99,102,241,0.35);color:var(--text-main,#f8fafc);';
+        host.insertBefore(bar, host.firstChild);
+      }
+      bar.innerHTML = '';
+      const span = document.createElement('span');
+      span.textContent = `✨ ${clean}`;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = '✕';
+      btn.style.cssText = 'background:transparent;border:none;color:inherit;cursor:pointer;font-size:0.76rem;opacity:0.75;';
+      btn.onclick = () => bar.remove();
+      bar.appendChild(span);
+      bar.appendChild(btn);
+    }
+
+    _analyzeFunctionNumeric(expr, xMin, xMax, mode, compareExpr = '') {
+      const evalAt = (e, xVal) => {
+        try {
+          const v = this.engine.evaluate(e, { x: xVal, ans: this.lastResult }, mode);
+          return (typeof v === 'number' && Number.isFinite(v)) ? v : NaN;
+        } catch (_e) {
+          return NaN;
+        }
+      };
+      const bisectZero = (fn, a, b) => {
+        let lo = a;
+        let hi = b;
+        let flo = fn(lo);
+        for (let k = 0; k < 28; k++) {
+          const mid = (lo + hi) / 2;
+          const fm = fn(mid);
+          if (!Number.isFinite(fm)) return null;
+          if (Math.abs(fm) < 1e-9) return mid;
+          if ((flo <= 0 && fm <= 0) || (flo >= 0 && fm >= 0)) {
+            lo = mid;
+            flo = fm;
+          } else {
+            hi = mid;
+          }
+        }
+        return (lo + hi) / 2;
+      };
+      const round6 = (n) => Number(n.toFixed(6));
+
+      const N = 400;
+      const step = (xMax - xMin) / N;
+      const xs = [];
+      const ys = [];
+      for (let i = 0; i <= N; i++) {
+        const x = xMin + i * step;
+        xs.push(x);
+        ys.push(evalAt(expr, x));
+      }
+
+      const roots = [];
+      const localMinima = [];
+      const localMaxima = [];
+      let globalMin = null;
+      let globalMax = null;
+
+      for (let i = 0; i <= N; i++) {
+        const y = ys[i];
+        if (!Number.isFinite(y)) continue;
+        if (!globalMin || y < globalMin.y) globalMin = { x: round6(xs[i]), y: round6(y) };
+        if (!globalMax || y > globalMax.y) globalMax = { x: round6(xs[i]), y: round6(y) };
+
+        if (Math.abs(y) < 1e-7 && roots.length < 12) {
+          if (!roots.some((r) => Math.abs(r - xs[i]) < step * 1.5)) roots.push(round6(xs[i]));
+        } else if (i > 0 && Number.isFinite(ys[i - 1]) && ((ys[i - 1] < 0 && y > 0) || (ys[i - 1] > 0 && y < 0))) {
+          if (Math.abs(y - ys[i - 1]) < 1e4 && roots.length < 12) {
+            const r = bisectZero((t) => evalAt(expr, t), xs[i - 1], xs[i]);
+            if (r !== null && Math.abs(evalAt(expr, r)) < 1e-3 && !roots.some((prev) => Math.abs(prev - r) < step)) {
+              roots.push(round6(r));
+            }
+          }
+        }
+
+        if (i > 0 && i < N && Number.isFinite(ys[i - 1]) && Number.isFinite(ys[i + 1])) {
+          if (y < ys[i - 1] && y <= ys[i + 1] && localMinima.length < 8) {
+            localMinima.push({ x: round6(xs[i]), y: round6(y) });
+          } else if (y > ys[i - 1] && y >= ys[i + 1] && localMaxima.length < 8) {
+            localMaxima.push({ x: round6(xs[i]), y: round6(y) });
+          }
+        }
+      }
+
+      const y0 = (xMin <= 0 && xMax >= 0) ? evalAt(expr, 0) : NaN;
+      const result = {
+        expression: expr,
+        interval: [xMin, xMax],
+        angle_mode: mode,
+        y_intercept: Number.isFinite(y0) ? round6(y0) : null,
+        roots,
+        local_minima: localMinima,
+        local_maxima: localMaxima,
+        global_min: globalMin,
+        global_max: globalMax
+      };
+
+      if (compareExpr) {
+        const intersections = [];
+        const diffAt = (t) => evalAt(expr, t) - evalAt(compareExpr, t);
+        let prevD = diffAt(xs[0]);
+        for (let i = 1; i <= N; i++) {
+          const curD = diffAt(xs[i]);
+          if (Number.isFinite(prevD) && Number.isFinite(curD) && ((prevD <= 0 && curD >= 0) || (prevD >= 0 && curD <= 0))) {
+            if (Math.abs(curD - prevD) < 1e4 && intersections.length < 12) {
+              const rx = bisectZero(diffAt, xs[i - 1], xs[i]);
+              if (rx !== null) {
+                const ry = evalAt(expr, rx);
+                if (Number.isFinite(ry) && Math.abs(diffAt(rx)) < 1e-3 && !intersections.some((p) => Math.abs(p.x - rx) < step)) {
+                  intersections.push({ x: round6(rx), y: round6(ry) });
+                }
+              }
+            }
+          }
+          prevD = curD;
+        }
+        result.compare_expression = compareExpr;
+        result.intersections = intersections;
+      }
+
+      return result;
+    }
+
     getAgentContext() {
       return {
+        window_id: (this.window && this.window.id) || null,
         tab: this.currentTab,
         angle_mode: this.angleMode,
         expression: this.expression,
         last_result: this.lastResultText,
-        curves: (this.curves || []).map((c) => ({
-          id: c.id, label: c.label, expr: c.expr, color: c.color, visible: c.visible !== false
+        curves: (this.curves || []).map((c, idx) => ({
+          index: idx + 1, id: c.id, label: c.label, expr: c.expr, color: c.color, visible: c.visible !== false
         }))
       };
     }
@@ -1055,7 +1190,8 @@
             type: 'object',
             properties: {
               expression: { type: 'string', description: 'Mathematical expression to evaluate (e.g. "sin(pi/4)^2 + cos(pi/4)^2")' },
-              angle_mode: { type: 'string', description: 'Optional angle unit: DEG, RAD, or GRAD' }
+              angle_mode: { type: 'string', description: 'Optional angle unit: DEG, RAD, or GRAD' },
+              commentary: { type: 'string', description: 'Optional short pedagogical note displayed in the calculator window' }
             },
             required: ['expression']
           }
@@ -1080,9 +1216,26 @@
                   required: ['expr']
                 }
               },
-              replace: { type: 'boolean', description: 'If true, replaces existing curves (default true)' }
+              replace: { type: 'boolean', description: 'If true, replaces existing curves (default true)' },
+              commentary: { type: 'string', description: 'Optional short pedagogical note displayed in the calculator window' }
             },
             required: ['curves']
+          }
+        },
+        {
+          name: 'analyze_function',
+          description: 'Numerically finds roots (zeros), local/global extrema, y-intercept, and optional intersections with a second curve on [x_min, x_max].',
+          risk: 'read',
+          parameters: {
+            type: 'object',
+            properties: {
+              expr: { type: 'string', description: 'Function of x to analyze (defaults to first plotted curve if omitted)' },
+              compare_expr: { type: 'string', description: 'Optional second function g(x) to find intersections f(x) = g(x)' },
+              x_min: { type: 'number', description: 'Interval start (default -10)' },
+              x_max: { type: 'number', description: 'Interval end (default 10)' },
+              angle_mode: { type: 'string', description: 'Optional angle unit: DEG, RAD, or GRAD' },
+              commentary: { type: 'string', description: 'Optional short pedagogical note displayed in the calculator window' }
+            }
           }
         },
         {
@@ -1101,16 +1254,20 @@
     }
 
     executeAgentTool(name, args = {}) {
+      const showNote = () => {
+        if (args && args.commentary) this._showCompanionBanner(args.commentary);
+      };
+
       if (name === 'evaluate') {
         const expr = String(args.expression || '').trim();
-        if (!expr) return { success: false, error: 'Expression is required.' };
+        if (!expr) return { success: false, rejected: true, error: 'Expression is required.' };
         const mode = ['DEG', 'RAD', 'GRAD'].includes(String(args.angle_mode || '').toUpperCase())
           ? String(args.angle_mode).toUpperCase()
           : this.angleMode;
         try {
           const val = this.engine.evaluate(expr, { ans: this.lastResult }, mode);
           if (typeof val !== 'number' || Number.isNaN(val)) {
-            return { success: false, error: 'Expression evaluated to NaN.' };
+            return { success: false, rejected: true, error: 'Expression evaluated to NaN.' };
           }
           const formatted = this.engine.formatNumber(val);
           this.angleMode = mode;
@@ -1122,15 +1279,16 @@
           this.history = this.history.slice(0, 30);
           this.storage.set('history', this.history);
           if (this.window && this.currentTab === 'scientific') this.render();
+          showNote();
           return { success: true, expression: expr, angle_mode: mode, value: val, formatted };
         } catch (err) {
-          return { success: false, error: err && err.message ? err.message : 'Evaluation failed.' };
+          return { success: false, rejected: true, error: err && err.message ? err.message : 'Evaluation failed.' };
         }
       }
 
       if (name === 'plot_curves') {
         const rawList = Array.isArray(args.curves) ? args.curves : [];
-        if (rawList.length === 0) return { success: false, error: 'At least one curve expression is required.' };
+        if (rawList.length === 0) return { success: false, rejected: true, error: 'At least one curve expression is required.' };
         const replace = args.replace !== false;
         const base = replace ? [] : [...this.curves];
         for (const item of rawList) {
@@ -1145,7 +1303,7 @@
             visible: true
           });
         }
-        if (base.length === 0) return { success: false, error: 'No valid curve expressions provided.' };
+        if (base.length === 0) return { success: false, rejected: true, error: 'No valid curve expressions provided.' };
         this.curves = base.slice(0, 8);
         this.tableCurveId = this.curves[0].id;
         this.storage.set('curves', this.curves);
@@ -1154,6 +1312,7 @@
         } else {
           this.switchTab('graph');
         }
+        showNote();
         return {
           success: true,
           tab: 'graph',
@@ -1161,10 +1320,27 @@
         };
       }
 
+      if (name === 'analyze_function') {
+        const expr = String(args.expr || (this.curves && this.curves[0] && this.curves[0].expr) || '').trim();
+        if (!expr) return { success: false, rejected: true, error: 'Function expression `expr` is required (or plot a curve first).' };
+        const xMin = Number.isFinite(Number(args.x_min)) ? Number(args.x_min) : -10;
+        const xMax = Number.isFinite(Number(args.x_max)) ? Number(args.x_max) : 10;
+        if (xMax <= xMin || (xMax - xMin) > 1e6) {
+          return { success: false, rejected: true, error: 'Invalid interval: require x_max > x_min and span <= 1e6.' };
+        }
+        const mode = ['DEG', 'RAD', 'GRAD'].includes(String(args.angle_mode || '').toUpperCase())
+          ? String(args.angle_mode).toUpperCase()
+          : this.angleMode;
+        const cmp = String(args.compare_expr || '').trim();
+        const analysis = this._analyzeFunctionNumeric(expr, xMin, xMax, mode, cmp);
+        showNote();
+        return Object.assign({ success: true }, analysis);
+      }
+
       if (name === 'set_angle_mode') {
         const mode = String(args.mode || '').toUpperCase();
         if (!['DEG', 'RAD', 'GRAD'].includes(mode)) {
-          return { success: false, error: 'Mode must be DEG, RAD, or GRAD.' };
+          return { success: false, rejected: true, error: 'Mode must be DEG, RAD, or GRAD.' };
         }
         this.angleMode = mode;
         this.storage.set('angleMode', mode);

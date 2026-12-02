@@ -104,14 +104,15 @@ flowchart TB
 ### 📦 Phase I — Interactivité Native « Compagnon-First », Packages & Cycle de Vie en Production
 *Objectif : hisser l'ensemble des applications natives WebOS au niveau d'interactivité « Compagnon-First » de référence (`games/checkers`), industrialiser la maintenance en production (VPS bare-metal `git pull` et conteneurs Docker GHCR) et unifier la gestion du cycle de vie des paquets (noyau Atelier, applications externes, thèmes et vues) sans recourir systématiquement au SSH, tout en maintenant un niveau de sécurité maximal (SuperAdmin uniquement, zéro `docker.sock`).*
 
-- [ ] **Lot 0 — Mise à niveau « Compagnon-First » des applications natives (standard *Checkers*)** *(effort `M–L`)* :
-  - **Contrat cible** (calqué sur `games/checkers`) : `getAgentContext()` auto-suffisant (état structuré + vue synthétique + actions légales avec IDs courts), exécution 1-appel (`executeAgentTool()`), feedback visuel/bulle de commentaire directement dans la fenêtre de l'app, ciblage `window_id` multi-fenêtres et séparation stricte des risques (`read` / `mutate_app` fluide en `autonomous_app` / `mutate_fs` & `destructive` toujours HITL).
-  - **Sous-lot 0.A — Harmonisation des 6 apps déjà branchées** :
-    - `doc-viewer` (`get_content` borné, édition/insertion Markdown avec respect Soft-Lock, surbrillance commentée),
-    - `maps` (`list_markers`, `focus_marker`, `measure_route` et bulle d'info carte),
-    - `graphing-calc` (`analyze_function` racines/extremums/intersections + commentaire pédagogique in-app),
-    - `games/hanoi` & `games/8queens` (bulle de commentaire Compagnon in-app + mode coach fluide),
-    - `explorer` (feedback visuel discret sur fenêtre ciblée `window_id`).
+- [ ] **Lot 0 — Mise à niveau « Compagnon-First » des applications natives (standard *Checkers*)** *(effort `M–L` — Sous-lot 0.A livré & testé)* :
+  - **Contrat cible & *Lessons Learned* (`games/checkers`)** : `getAgentContext()` auto-suffisant (état structuré + vue synthétique + actions légales avec IDs courts), exécution 1-appel (`executeAgentTool()`), tolérance de formatage des IDs (`"m1:18-23"`), rejet explicite (`rejected: true` + options valides + bandeau d'alerte in-app), relance corrective automatique si le LLM répond en prose sans appeler l'outil, file d'attente anti-drop quand Compagnon est occupé, notification explicite de fin de partie (victoire/défaite/nul), ciblage `window_id` multi-fenêtres et règle système anti-prose (`AiCopilotService`).
+  - [x] **Sous-lot 0.A — Harmonisation des 6 apps déjà branchées + fiabilisation `checkers`** *(livré & testé)* :
+    - `games/checkers` (résolution `"m1:18-23"`, file d'attente anti-drop, relance corrective 1-fois si coup non exécuté, diagnostic clair des refus/prises obligatoires & notification auto de victoire/défaite/nul à Compagnon),
+    - `doc-viewer` (`get_content` borné, `edit_text` respectant le Soft-Lock, `save_document` HITL, outline Markdown, ciblage `window_id` & bandeau commentaire),
+    - `maps` (`list_markers` avec IDs `p1..pN`, `focus_marker`, `measure_route` Haversine, ciblage `window_id` & bandeau in-app),
+    - `graphing-calc` (`analyze_function` racines/extremums/intersections numériques & bandeau pédagogique in-app),
+    - `games/hanoi` & `games/8queens` (`legal_moves` / damier ASCII, refus explicites `rejected: true`, `victory_notice` & bandeau Compagnon in-app),
+    - `explorer` (ciblage `window_id` & bandeau de feedback discret auto-masqué).
   - **Sous-lot 0.B — Médias & Archives** :
     - `image-viewer` (`get_state` EXIF/zoom/album, `inspect_current` connecté à la Vision, `navigate`, `edit_image`, `set_caption` HITL),
     - `audio-player` (`get_state`, `control` play/pause/next/prev/seek/volume/shuffle, `load_tracks`),

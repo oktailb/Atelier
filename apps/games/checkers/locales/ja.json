@@ -40,5 +40,11 @@
   "games.checkers.reason_no_pieces": "相手の駒がなくなりました。",
   "games.checkers.reason_no_moves": "相手に合法手がありません。",
   "games.checkers.reason_forty_moves": "40手ルールによる引き分け。",
-  "games.checkers.reason_repetition": "千日手（同一局面3回）。"
+  "games.checkers.reason_repetition": "千日手（同一局面3回）。",
+  "games.checkers.companion_rejected_move": "⚠️ 不正な手を却下しました ({attempted}): {reason}",
+  "games.checkers.companion_did_not_play": "⚠️ コンパニオンが盤面上で手を実行せずに応答しました。「コンパニオンに指させる」で再試行してください。",
+  "games.checkers.companion_waiting_queue": "⏳ コンパニオンの前の応答完了を待っています…",
+  "games.checkers.companion_gameover_won": "🏆 対局終了：コンパニオンの勝利！",
+  "games.checkers.companion_gameover_lost": "🎉 おめでとうございます！コンパニオンに勝利しました！",
+  "games.checkers.companion_gameover_draw": "🤝 引き分けで対局終了！"
 }

@@ -598,18 +598,67 @@
     }
 
     // -------------------------------------------------------------------------
-    // UNIVERSAL AI AGENT CONTRACT — GAME COACH & PLAYER (Phase E — Lot 4)
+    // UNIVERSAL AI AGENT CONTRACT — GAME COACH & PLAYER (Phase E — Lot 4 + Phase I Lot 0.A)
     // -------------------------------------------------------------------------
+    _computeLegalMoves(inst) {
+      const pegNames = ['A', 'B', 'C'];
+      const moves = [];
+      let idx = 1;
+      for (let f = 0; f < 3; f++) {
+        const fromStack = inst.pegs[f];
+        if (!fromStack || fromStack.length === 0) continue;
+        const disk = fromStack[fromStack.length - 1];
+        for (let t = 0; t < 3; t++) {
+          if (f === t) continue;
+          const toStack = inst.pegs[t];
+          const topTarget = toStack && toStack.length > 0 ? toStack[toStack.length - 1] : Infinity;
+          if (disk < topTarget) {
+            moves.push({ id: `m${idx++}`, from: pegNames[f], to: pegNames[t], disk });
+          }
+        }
+      }
+      return moves;
+    }
+
+    _showCompanionBanner(inst, msg, kind = 'normal') {
+      const clean = String(msg || '').trim();
+      if (!clean || !inst || !inst.win || !inst.win.element) return;
+      const host = inst.win.element.querySelector('.window-content') || inst.win.element;
+      if (!host) return;
+      let bar = host.querySelector('.hanoi-companion-banner');
+      if (!bar) {
+        bar = document.createElement('div');
+        bar.className = 'hanoi-companion-banner';
+        host.insertBefore(bar, host.firstChild);
+      }
+      const border = kind === 'warning' ? 'rgba(245,158,11,0.55)' : (kind === 'victory' ? 'rgba(34,197,94,0.55)' : 'rgba(99,102,241,0.38)');
+      const bg = kind === 'warning' ? 'rgba(245,158,11,0.14)' : (kind === 'victory' ? 'rgba(34,197,94,0.14)' : 'rgba(99,102,241,0.14)');
+      bar.style.cssText = `display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 12px;font-size:0.78rem;background:${bg};border-bottom:1px solid ${border};color:var(--text-main,#f8fafc);`;
+      bar.innerHTML = '';
+      const span = document.createElement('span');
+      span.textContent = `✨ ${clean}`;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = '✕';
+      btn.style.cssText = 'background:transparent;border:none;color:inherit;cursor:pointer;font-size:0.78rem;opacity:0.75;';
+      btn.onclick = () => bar.remove();
+      bar.appendChild(span);
+      bar.appendChild(btn);
+    }
+
     getAgentContext() {
       const inst = this._getActiveInstance();
       if (!inst) return null;
       return {
+        window_id: inst.winId || (inst.win && inst.win.id) || null,
         game: 'Towers of Hanoi',
         disk_count: inst.diskCount,
         pegs: { A: [...inst.pegs[0]], B: [...inst.pegs[1]], C: [...inst.pegs[2]] },
         moves_count: inst.movesCount,
         min_moves: inst.getMinMoves(),
         is_won: Boolean(inst.isWon),
+        game_over: Boolean(inst.isWon),
+        legal_moves: inst.isWon ? [] : this._computeLegalMoves(inst),
         rules: 'Move all disks from peg A to peg C; move one top disk at a time; never place a larger disk onto a smaller disk.'
       };
     }
@@ -618,21 +667,22 @@
       return [
         {
           name: 'get_state',
-          description: 'Reads the current Towers of Hanoi board (pegs A, B, C from bottom to top), move count, and computes the exact optimal next move (Coach mode).',
+          description: 'Reads the current Towers of Hanoi board (pegs A, B, C from bottom to top), precomputed legal moves, move count, and computes the exact optimal next move (Coach mode).',
           risk: 'read',
           parameters: { type: 'object', properties: {} }
         },
         {
           name: 'move_disk',
-          description: 'Moves the top disk from source peg (A, B, or C) to destination peg (A, B, or C) following Hanoi rules.',
+          description: 'Moves the top disk from source peg (A, B, or C) to destination peg (A, B, or C) following Hanoi rules, with optional in-window commentary.',
           risk: 'mutate_app',
           parameters: {
             type: 'object',
             properties: {
+              move: { type: 'string', description: 'Optional precomputed legal move ID (e.g. "m1")' },
               from: { type: 'string', description: 'Source peg: A, B, or C (or 0, 1, 2)' },
-              to: { type: 'string', description: 'Destination peg: A, B, or C (or 0, 1, 2)' }
-            },
-            required: ['from', 'to']
+              to: { type: 'string', description: 'Destination peg: A, B, or C (or 0, 1, 2)' },
+              commentary: { type: 'string', description: 'Optional short coach remark shown inside the Hanoi window' }
+            }
           }
         },
         {
@@ -644,7 +694,8 @@
             properties: {
               disk_count: { type: 'number', description: 'Optional number of disks (3 to 8)' },
               reset: { type: 'boolean', description: 'If true, restarts the puzzle' },
-              show_hint: { type: 'boolean', description: 'If true, highlights the next hint on screen' }
+              show_hint: { type: 'boolean', description: 'If true, highlights the next hint on screen' },
+              commentary: { type: 'string', description: 'Optional short coach remark shown inside the Hanoi window' }
             }
           }
         }
@@ -672,35 +723,62 @@
           moves_count: inst.movesCount,
           min_moves: inst.getMinMoves(),
           is_won: Boolean(inst.isWon),
+          game_over: Boolean(inst.isWon),
+          legal_moves: inst.isWon ? [] : this._computeLegalMoves(inst),
           optimal_next_move: next ? { from: pegNames[next.from], to: pegNames[next.to], disk: next.disk } : null
         };
       }
 
       if (name === 'move_disk') {
-        if (inst.isWon) return { success: false, error: 'Puzzle is already solved.' };
-        const fromIdx = parsePeg(args.from);
-        const toIdx = parsePeg(args.to);
+        if (inst.isWon) return { success: false, rejected: true, game_over: true, error: 'Puzzle is already solved.' };
+        const legalMoves = this._computeLegalMoves(inst);
+        let fromVal = args.from;
+        let toVal = args.to;
+        if (args.move && (!fromVal || !toVal)) {
+          const m = legalMoves.find((lm) => lm.id.toLowerCase() === String(args.move).trim().toLowerCase());
+          if (m) {
+            fromVal = m.from;
+            toVal = m.to;
+          }
+        }
+        const fromIdx = parsePeg(fromVal);
+        const toIdx = parsePeg(toVal);
         if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) {
-          return { success: false, error: 'Specify distinct pegs from and to (A, B, or C).' };
+          this._showCompanionBanner(inst, 'Invalid peg selection — choose distinct A, B, or C.', 'warning');
+          return { success: false, rejected: true, error: 'Specify distinct pegs from and to (A, B, or C).', legal_moves: legalMoves };
         }
         const fromStack = inst.pegs[fromIdx];
         const toStack = inst.pegs[toIdx];
-        if (fromStack.length === 0) return { success: false, error: `Peg ${pegNames[fromIdx]} is empty.` };
+        if (fromStack.length === 0) {
+          this._showCompanionBanner(inst, `Peg ${pegNames[fromIdx]} is empty.`, 'warning');
+          return { success: false, rejected: true, error: `Peg ${pegNames[fromIdx]} is empty.`, legal_moves: legalMoves };
+        }
         const disk = fromStack[fromStack.length - 1];
         const topTarget = toStack.length > 0 ? toStack[toStack.length - 1] : Infinity;
         if (disk > topTarget) {
-          return { success: false, error: `Illegal move: cannot place disk ${disk} onto smaller disk ${topTarget}.` };
+          this._showCompanionBanner(inst, `Illegal move: disk ${disk} > disk ${topTarget}.`, 'warning');
+          return { success: false, rejected: true, error: `Illegal move: cannot place disk ${disk} onto smaller disk ${topTarget}.`, legal_moves: legalMoves };
         }
         inst.stopAutoSolve();
         inst.selectedPeg = fromIdx;
         inst.onPegClick(toIdx);
-        return {
+        if (args.commentary) {
+          this._showCompanionBanner(inst, args.commentary, inst.isWon ? 'victory' : 'normal');
+        } else if (inst.isWon) {
+          this._showCompanionBanner(inst, `🏆 Solved in ${inst.movesCount} moves!`, 'victory');
+        }
+        const out = {
           success: true,
           moved: { disk, from: pegNames[fromIdx], to: pegNames[toIdx] },
           moves_count: inst.movesCount,
           is_won: Boolean(inst.isWon),
+          game_over: Boolean(inst.isWon),
           pegs: { A: [...inst.pegs[0]], B: [...inst.pegs[1]], C: [...inst.pegs[2]] }
         };
+        if (inst.isWon) {
+          out.victory_notice = `PUZZLE SOLVED in ${inst.movesCount} moves (optimal minimum: ${inst.getMinMoves()})!`;
+        }
+        return out;
       }
 
       if (name === 'configure') {
@@ -711,6 +789,7 @@
           inst.resetPuzzle();
         }
         if (args.show_hint) inst.showHint();
+        if (args.commentary) this._showCompanionBanner(inst, args.commentary, 'normal');
         return {
           success: true,
           disk_count: inst.diskCount,

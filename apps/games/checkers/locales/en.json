@@ -40,5 +40,11 @@
   "games.checkers.reason_no_pieces": "No opponent pieces left.",
   "games.checkers.reason_no_moves": "Opponent has no legal moves.",
   "games.checkers.reason_forty_moves": "40-move rule without capture.",
-  "games.checkers.reason_repetition": "Threefold repetition."
+  "games.checkers.reason_repetition": "Threefold repetition.",
+  "games.checkers.companion_rejected_move": "⚠️ Illegal move rejected ({attempted}): {reason}",
+  "games.checkers.companion_did_not_play": "⚠️ Compagnon replied in text without executing a move on the board. Click \"Ask Compagnon to Play\" to retry.",
+  "games.checkers.companion_waiting_queue": "⏳ Waiting for Compagnon to finish its previous reply…",
+  "games.checkers.companion_gameover_won": "🏆 Game over: Compagnon won!",
+  "games.checkers.companion_gameover_lost": "🎉 Well played! You defeated Compagnon!",
+  "games.checkers.companion_gameover_draw": "🤝 Game ended in a draw!"
 }

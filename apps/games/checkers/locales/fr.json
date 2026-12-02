@@ -40,5 +40,11 @@
   "games.checkers.reason_no_pieces": "Plus aucune pièce adverse.",
   "games.checkers.reason_no_moves": "Adversaire bloqué sans coup légal.",
   "games.checkers.reason_forty_moves": "Règle des 40 coups sans prise.",
-  "games.checkers.reason_repetition": "Triple répétition de position."
+  "games.checkers.reason_repetition": "Triple répétition de position.",
+  "games.checkers.companion_rejected_move": "⚠️ Coup refusé ({attempted}) : {reason}",
+  "games.checkers.companion_did_not_play": "⚠️ Compagnon a répondu sans exécuter de coup sur le damier. Clique sur « Faire jouer Compagnon » pour réessayer.",
+  "games.checkers.companion_waiting_queue": "⏳ En attente de la fin de la réponse précédente de Compagnon…",
+  "games.checkers.companion_gameover_won": "🏆 Partie terminée : Compagnon a gagné !",
+  "games.checkers.companion_gameover_lost": "🎉 Bravo, tu as battu Compagnon !",
+  "games.checkers.companion_gameover_draw": "🤝 Partie terminée sur un match nul !"
 }

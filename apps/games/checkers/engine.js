@@ -364,14 +364,19 @@
       // String or number shorthand
       if (typeof spec === 'string' || typeof spec === 'number') {
         const raw = String(spec).trim();
-        // Match move ID: "m3", "M3"
-        const idMatch = /^m(\d+)$/i.exec(raw);
+        // Match move ID: "m3", "M3", "m3:18-23", "m3 (18-23)"
+        const idMatch = /^m(\d+)(?:$|[\s:(\-])/i.exec(raw);
         if (idMatch) {
           const found = legal.find(m => m.id.toLowerCase() === `m${idMatch[1]}`);
           if (found) return { move: found };
         }
-        // Match exact notation: "32-28", "28x19x10"
-        const norm = raw.toLowerCase().replace(/\s+/g, '').replace(/->|→|to/g, '-').replace(/×/g, 'x');
+        // Match exact notation: "32-28", "28x19x10", stripping optional "(K)" / "👑" promotion suffix
+        const norm = raw.toLowerCase()
+          .replace(/\(k\)|👑/gi, '')
+          .replace(/^m\d+\s*:\s*/i, '')
+          .replace(/\s+/g, '')
+          .replace(/->|→|to/g, '-')
+          .replace(/×/g, 'x');
         const exact = legal.find(m => m.notation.toLowerCase() === norm);
         if (exact) return { move: exact };
 
