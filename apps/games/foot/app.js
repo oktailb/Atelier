@@ -35,9 +35,12 @@
       // Scores & Timers
       this.playerScore = 0;
       this.cpuScore = 0;
-      this.targetScore = 5;
-      this.matchDuration = 120; // seconds
+      this.targetScore = Math.max(1, Math.min(20, parseInt(options.targetScore, 10) || 5));
+      this.matchDuration = Math.max(30, Math.min(600, parseInt(options.matchDuration, 10) || 120)); // seconds
+      this.playerName = options.playerName ? String(options.playerName).trim().slice(0, 24) : '';
+      this.cpuName = options.cpuName ? String(options.cpuName).trim().slice(0, 24) : '';
       this.matchElapsed = 0;
+      this.matchLog = [];
       this.timerInterval = null;
       this.isPaused = false;
       this.isGameOver = false;
@@ -110,13 +113,13 @@
           <div class="foot-header">
             <div class="foot-scoreboard">
               <div class="foot-team player">
-                <span>${this.t('games.foot.player')}</span>
+                <span id="playerNameLabel-${this.id}">${this.playerName || this.t('games.foot.player')}</span>
                 <span class="foot-score-badge" id="playerScore-${this.id}">0</span>
               </div>
               <span style="font-weight:900;color:rgba(255,255,255,0.4);">:</span>
               <div class="foot-team cpu">
                 <span class="foot-score-badge" id="cpuScore-${this.id}">0</span>
-                <span>${this.t('games.foot.cpu')}</span>
+                <span id="cpuNameLabel-${this.id}">${this.cpuName || this.t('games.foot.cpu')}</span>
               </div>
             </div>
 
@@ -130,6 +133,8 @@
               <button type="button" class="foot-btn primary" id="resetBtn-${this.id}">${this.t('games.foot.new_match')}</button>
             </div>
           </div>
+
+          <div class="foot-companion-banner" id="footCompanionBanner-${this.id}" style="display:none;padding:6px 14px;background:rgba(16,185,129,0.18);border-bottom:1px solid rgba(52,211,153,0.4);color:#ecfdf5;font-size:0.82rem;align-items:center;gap:8px;"></div>
 
           <!-- Arena Pitch Viewport -->
           <div class="foot-arena" id="footArena-${this.id}">
@@ -186,18 +191,43 @@
     }
 
     cacheDom() {
+      this.el.app = document.getElementById(`footApp-${this.id}`);
       this.canvas = document.getElementById(`footCanvas-${this.id}`);
       this.ctx = this.canvas ? this.canvas.getContext('2d') : null;
+      this.el.playerNameLabel = document.getElementById(`playerNameLabel-${this.id}`);
+      this.el.cpuNameLabel = document.getElementById(`cpuNameLabel-${this.id}`);
       this.el.playerScore = document.getElementById(`playerScore-${this.id}`);
       this.el.cpuScore = document.getElementById(`cpuScore-${this.id}`);
       this.el.timerBadge = document.getElementById(`timerBadge-${this.id}`);
       this.el.diffBadge = document.getElementById(`diffBadge-${this.id}`);
       this.el.goalBanner = document.getElementById(`goalBanner-${this.id}`);
+      this.el.companionBanner = document.getElementById(`footCompanionBanner-${this.id}`);
       this.el.modal = document.getElementById(`footModal-${this.id}`);
       this.el.modalTitle = document.getElementById(`modalTitle-${this.id}`);
       this.el.modalScore = document.getElementById(`modalScore-${this.id}`);
       this.el.modalMsg = document.getElementById(`modalMsg-${this.id}`);
       this.el.canvasWrapper = document.getElementById(`canvasWrapper-${this.id}`);
+    }
+
+    showCompanionBanner(message, tone = 'info') {
+      const el = this.el.companionBanner || document.getElementById(`footCompanionBanner-${this.id}`);
+      if (!el || !message) return;
+      const styles = {
+        hype: { bg: 'rgba(245,158,11,0.22)', border: 'rgba(251,191,36,0.5)', color: '#fef3c7', icon: '🎙️' },
+        tactical: { bg: 'rgba(56,189,248,0.18)', border: 'rgba(56,189,248,0.45)', color: '#e0f2fe', icon: '📋' },
+        warning: { bg: 'rgba(239,68,68,0.2)', border: 'rgba(248,113,113,0.45)', color: '#fecaca', icon: '⚠️' },
+        info: { bg: 'rgba(16,185,129,0.18)', border: 'rgba(52,211,153,0.4)', color: '#ecfdf5', icon: '✨' }
+      };
+      const st = styles[tone] || styles.info;
+      el.style.display = 'flex';
+      el.style.background = st.bg;
+      el.style.borderBottomColor = st.border;
+      el.style.color = st.color;
+      el.textContent = `${st.icon} ${String(message).trim()}`;
+      if (this._bannerTimer) clearTimeout(this._bannerTimer);
+      this._bannerTimer = setTimeout(() => {
+        if (el) el.style.display = 'none';
+      }, tone === 'warning' ? 9000 : 7500);
     }
 
     bindEvents() {
@@ -332,10 +362,17 @@
       this.playerScore = 0;
       this.cpuScore = 0;
       this.matchElapsed = 0;
+      this.matchLog = [];
       this.isGameOver = false;
       this.isPaused = false;
+      this.hideModal();
       this.setDifficulty(this.difficulty);
       this.updateScoreUI();
+      if (this.el.timerBadge) {
+        const m = Math.floor(this.matchDuration / 60).toString().padStart(2, '0');
+        const s = (this.matchDuration % 60).toString().padStart(2, '0');
+        this.el.timerBadge.textContent = `${m}:${s}`;
+      }
       this.resetBall(1); // 1 = toward player, -1 = toward CPU
       this.startTimer();
       this.sound.playWhistle();
@@ -380,6 +417,13 @@
       } else {
         this.cpuScore++;
       }
+      this.matchLog.push({
+        type: 'goal',
+        team: scoringTeam,
+        elapsed_seconds: this.matchElapsed,
+        score: `${this.playerScore}-${this.cpuScore}`
+      });
+      if (this.matchLog.length > 30) this.matchLog.shift();
       this.updateScoreUI();
 
       // Show goal banner
@@ -696,14 +740,14 @@
         window.WindowManager.setTitle(this.winId, `${appTitle} (1v1)`);
       }
 
-      const playerTeam = this.el.app ? this.el.app.querySelector('.foot-team.player span:first-child') : null;
-      const cpuTeam = this.el.app ? this.el.app.querySelector('.foot-team.cpu span:last-child') : null;
+      const playerTeam = this.el.playerNameLabel || (this.el.app ? this.el.app.querySelector('.foot-team.player span:first-child') : null);
+      const cpuTeam = this.el.cpuNameLabel || (this.el.app ? this.el.app.querySelector('.foot-team.cpu span:last-child') : null);
       const pauseBtn = document.getElementById(`pauseBtn-${this.id}`);
       const resetBtn = document.getElementById(`resetBtn-${this.id}`);
       const replayBtn = document.getElementById(`modalReplayBtn-${this.id}`);
 
-      if (playerTeam) playerTeam.textContent = this.t('games.foot.player');
-      if (cpuTeam) cpuTeam.textContent = this.t('games.foot.cpu');
+      if (playerTeam && !this.playerName) playerTeam.textContent = this.t('games.foot.player');
+      if (cpuTeam && !this.cpuName) cpuTeam.textContent = this.t('games.foot.cpu');
       if (this.el.diffBadge) this.el.diffBadge.textContent = this.getDiffLabel();
       if (pauseBtn) pauseBtn.textContent = this.isPaused ? this.t('games.foot.resume') : this.t('games.foot.pause');
       if (resetBtn) resetBtn.textContent = this.t('games.foot.new_match');
@@ -714,6 +758,35 @@
       }
 
       this.updateMenuBar();
+    }
+
+    getAgentSnapshot() {
+      const remaining = Math.max(0, this.matchDuration - this.matchElapsed);
+      let winner = null;
+      if (this.isGameOver) {
+        winner = this.playerScore > this.cpuScore ? 'player' : (this.cpuScore > this.playerScore ? 'cpu' : 'draw');
+      }
+      return {
+        app_id: 'foot',
+        window_id: this.winId,
+        role: 'coach_commentator',
+        realtime_note: '60 FPS real-time arcade match controlled by the player and local CPU AI. Act as Coach, Commentator, or Match Organizer (no real-time paddle steering).',
+        player_name: this.playerName || this.t('games.foot.player'),
+        cpu_name: this.cpuName || this.t('games.foot.cpu'),
+        score: {
+          player: this.playerScore,
+          cpu: this.cpuScore
+        },
+        target_score: this.targetScore,
+        difficulty: this.difficulty,
+        elapsed_seconds: this.matchElapsed,
+        remaining_seconds: remaining,
+        match_duration: this.matchDuration,
+        is_paused: !!this.isPaused,
+        is_game_over: !!this.isGameOver,
+        winner,
+        recent_events: this.matchLog.slice(-10)
+      };
     }
   }
 
@@ -740,6 +813,197 @@
 
     onLocaleChanged() {
       this.instances.forEach(inst => inst.updateLocale());
+    }
+
+    // =========================================================================
+    // UNIVERSAL AI AGENT CONTRACT (Phase I — Lot 0.C : Coach & Commentateur)
+    // =========================================================================
+
+    isWindowOpen() {
+      return this.instances.size > 0;
+    }
+
+    _resolveAgentInstance(windowId = null) {
+      if (windowId !== null && windowId !== undefined && windowId !== '') {
+        for (const inst of this.instances.values()) {
+          if (inst.winId === windowId || String(inst.id) === String(windowId)) return inst;
+        }
+      }
+      if (window.WindowManager && window.WindowManager.activeWindowId) {
+        for (const inst of this.instances.values()) {
+          if (inst.winId === window.WindowManager.activeWindowId) return inst;
+        }
+      }
+      let last = null;
+      for (const inst of this.instances.values()) last = inst;
+      return last;
+    }
+
+    getAgentContext() {
+      const winId = arguments.length > 0 ? arguments[0] : null;
+      const inst = this._resolveAgentInstance(winId);
+      if (!inst) return null;
+      return inst.getAgentSnapshot();
+    }
+
+    getAgentTools() {
+      return [
+        {
+          name: 'get_state',
+          description: 'Reads the live Foot Pong scoreboard, timer, difficulty, status, and recent goal timeline.',
+          risk: 'read',
+          parameters: {
+            type: 'object',
+            properties: {
+              window_id: { type: 'string', description: 'Optional target Foot window_id' }
+            }
+          }
+        },
+        {
+          name: 'configure_match',
+          description: 'Configures match rules (difficulty easy/normal/pro, target_score 1..20, match_duration 30..600s, custom team names) and optionally restarts the match.',
+          risk: 'mutate_app',
+          parameters: {
+            type: 'object',
+            properties: {
+              difficulty: { type: 'string', enum: ['easy', 'normal', 'pro'], description: 'CPU AI difficulty' },
+              target_score: { type: 'integer', description: 'Goals needed to win (1..20)' },
+              match_duration: { type: 'integer', description: 'Match duration in seconds (30..600)' },
+              player_name: { type: 'string', description: 'Custom display name for player team (max 24 chars)' },
+              cpu_name: { type: 'string', description: 'Custom display name for CPU team (max 24 chars)' },
+              restart: { type: 'boolean', description: 'Restart match immediately with the new settings (default false)' },
+              window_id: { type: 'string', description: 'Optional target Foot window_id' },
+              commentary: { type: 'string', description: 'Optional coach/commentator message shown in the window banner' }
+            }
+          }
+        },
+        {
+          name: 'control',
+          description: 'Controls match lifecycle (pause, resume, toggle_pause, new_match). Never micro-steers the real-time 60 FPS paddle.',
+          risk: 'mutate_app',
+          parameters: {
+            type: 'object',
+            required: ['action'],
+            properties: {
+              action: { type: 'string', enum: ['pause', 'resume', 'toggle_pause', 'new_match'], description: 'Match lifecycle action' },
+              window_id: { type: 'string', description: 'Optional target Foot window_id' },
+              commentary: { type: 'string', description: 'Optional live commentary shown in the window banner' }
+            }
+          }
+        },
+        {
+          name: 'post_commentary',
+          description: 'Displays a live sports commentator line or tactical coaching tip inside the Foot window banner without interrupting gameplay.',
+          risk: 'mutate_app',
+          parameters: {
+            type: 'object',
+            required: ['message'],
+            properties: {
+              message: { type: 'string', description: 'Short live commentary or tactical tip (max 160 chars)' },
+              tone: { type: 'string', enum: ['hype', 'tactical', 'warning', 'info'], description: 'Banner visual tone (default "hype")' },
+              window_id: { type: 'string', description: 'Optional target Foot window_id' }
+            }
+          }
+        }
+      ];
+    }
+
+    async executeAgentTool(toolName, args = {}) {
+      const inst = this._resolveAgentInstance(args.window_id || null);
+      if (!inst) {
+        return { success: false, rejected: true, error: 'No Foot Pong window is currently open.' };
+      }
+
+      if (toolName === 'get_state') {
+        return Object.assign({ success: true }, inst.getAgentSnapshot());
+      }
+
+      if (toolName === 'configure_match') {
+        if (args.difficulty !== undefined) {
+          const d = String(args.difficulty).toLowerCase().trim();
+          if (!['easy', 'normal', 'pro'].includes(d)) {
+            return { success: false, rejected: true, error: `Invalid difficulty '${args.difficulty}'.`, valid_values: ['easy', 'normal', 'pro'] };
+          }
+          inst.setDifficulty(d);
+        }
+        if (args.target_score !== undefined) {
+          const ts = parseInt(args.target_score, 10);
+          if (!Number.isInteger(ts) || ts < 1 || ts > 20) {
+            return { success: false, rejected: true, error: 'target_score must be an integer between 1 and 20.' };
+          }
+          inst.targetScore = ts;
+        }
+        if (args.match_duration !== undefined) {
+          const md = parseInt(args.match_duration, 10);
+          if (!Number.isInteger(md) || md < 30 || md > 600) {
+            return { success: false, rejected: true, error: 'match_duration must be an integer between 30 and 600 seconds.' };
+          }
+          inst.matchDuration = md;
+          if (inst.el.timerBadge && inst.matchElapsed === 0) {
+            const m = Math.floor(md / 60).toString().padStart(2, '0');
+            const s = (md % 60).toString().padStart(2, '0');
+            inst.el.timerBadge.textContent = `${m}:${s}`;
+          }
+        }
+        if (args.player_name !== undefined) {
+          inst.playerName = String(args.player_name || '').trim().slice(0, 24);
+          if (inst.el.playerNameLabel) inst.el.playerNameLabel.textContent = inst.playerName || inst.t('games.foot.player');
+        }
+        if (args.cpu_name !== undefined) {
+          inst.cpuName = String(args.cpu_name || '').trim().slice(0, 24);
+          if (inst.el.cpuNameLabel) inst.el.cpuNameLabel.textContent = inst.cpuName || inst.t('games.foot.cpu');
+        }
+        if (args.restart === true) {
+          inst.resetMatch();
+        } else {
+          inst.updateMenuBar();
+        }
+        if (args.commentary) {
+          inst.showCompanionBanner(args.commentary, 'tactical');
+        }
+        return Object.assign({ success: true }, inst.getAgentSnapshot());
+      }
+
+      if (toolName === 'control') {
+        const act = String(args.action || '').toLowerCase().trim();
+        if (act === 'pause') {
+          if (!inst.isPaused) inst.togglePause();
+        } else if (act === 'resume') {
+          if (inst.isPaused) inst.togglePause();
+        } else if (act === 'toggle_pause') {
+          inst.togglePause();
+        } else if (act === 'new_match') {
+          inst.resetMatch();
+        } else {
+          return {
+            success: false,
+            rejected: true,
+            error: `Invalid control action '${args.action}'.`,
+            valid_actions: ['pause', 'resume', 'toggle_pause', 'new_match']
+          };
+        }
+        if (args.commentary) {
+          inst.showCompanionBanner(args.commentary, 'info');
+        }
+        return Object.assign({ success: true, action: act }, inst.getAgentSnapshot());
+      }
+
+      if (toolName === 'post_commentary') {
+        const msg = String(args.message || '').trim().slice(0, 160);
+        if (!msg) {
+          return { success: false, rejected: true, error: 'message is required and must be non-empty.' };
+        }
+        const tone = ['hype', 'tactical', 'warning', 'info'].includes(args.tone) ? args.tone : 'hype';
+        inst.showCompanionBanner(msg, tone);
+        return {
+          success: true,
+          window_id: inst.winId,
+          message: msg,
+          tone
+        };
+      }
+
+      return { success: false, rejected: true, error: `Unknown foot tool: ${toolName}` };
     }
   }
 

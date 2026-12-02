@@ -4098,6 +4098,383 @@ try {
     lot0BFailed.length === 0,
     lot0BFailed.length > 0 ? 'failed=' + lot0BFailed.join(',') : ''
   );
+
+  // =========================================================================
+  // Phase I (Lot 0.C): Jeux natifs restants (Pipe Compagnon-First & Foot Coach/Commentateur)
+  // =========================================================================
+  const pipe0CSrc = fs.readFileSync(path.join(appsDir, 'games', 'pipe', 'app.js'), 'utf8');
+  const foot0CSrc = fs.readFileSync(path.join(appsDir, 'games', 'foot', 'app.js'), 'utf8');
+
+  const elMap0C = new Map();
+  const mkEl0C = (tag, id = '') => {
+    const el = {
+      tagName: String(tag || 'div').toUpperCase(),
+      id,
+      className: { baseVal: '' },
+      style: {},
+      textContent: '',
+      innerHTML: '',
+      clientWidth: 640,
+      clientHeight: 640,
+      children: [],
+      classList: {
+        _set: new Set(),
+        add(c) { this._set.add(c); },
+        remove(c) { this._set.delete(c); },
+        contains(c) { return this._set.has(c); }
+      },
+      setAttribute() {},
+      appendChild(child) {
+        this.children.push(child);
+        if (child && child.id) elMap0C.set(child.id, child);
+        return child;
+      },
+      querySelector: () => null,
+      addEventListener() {},
+      removeEventListener() {},
+      getContext: () => ({
+        clearRect() {}, save() {}, restore() {}, translate() {}, rotate() {},
+        beginPath() {}, moveTo() {}, lineTo() {}, closePath() {}, arc() {},
+        fill() {}, stroke() {}, fillRect() {}, strokeRect() {}
+      })
+    };
+    if (id) elMap0C.set(id, el);
+    return el;
+  };
+  const doc0C = {
+    getElementById: (id) => elMap0C.get(id) || null,
+    createElement: (tag) => mkEl0C(tag),
+    createElementNS: (_ns, tag) => mkEl0C(tag),
+    querySelector: () => null,
+    addEventListener() {}
+  };
+  class FakeGameApp0C {
+    constructor(cfg) { this.id = cfg.id; this.title = cfg.title; this.icon = cfg.icon; }
+    t(k) { return k; }
+  }
+  const win0C = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    I18nEngine: { t: (k) => k },
+    addEventListener() {},
+    removeEventListener() {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame() {},
+    WindowManager: {
+      activeWindowId: null,
+      windows: new Map(),
+      createWindow(cfg) {
+        const w = { id: cfg.id, appId: cfg.appId, title: cfg.title, element: mkEl0C('div', `win-${cfg.id}`) };
+        this.windows.set(cfg.id, w);
+        this.activeWindowId = cfg.id;
+        return w;
+      },
+      setTitle(id, title) {
+        const w = this.windows.get(id);
+        if (w) w.title = title;
+      }
+    },
+    sys: {
+      GameApp: FakeGameApp0C,
+      appManager: {
+        apps: new Map(),
+        registerInstance(id, inst) { this.apps.set(id, { instance: inst }); },
+        getAppTitle: (id) => id
+      },
+      events: { on: () => () => {} }
+    }
+  };
+
+  new Function('window', 'document', 'requestAnimationFrame', 'cancelAnimationFrame', pipe0CSrc)(win0C, doc0C, win0C.requestAnimationFrame, win0C.cancelAnimationFrame);
+  new Function('window', 'document', 'requestAnimationFrame', 'cancelAnimationFrame', foot0CSrc)(win0C, doc0C, win0C.requestAnimationFrame, win0C.cancelAnimationFrame);
+  new Function('window', reg0BSrc)(win0C);
+
+  // 1) Pipe Connect tests
+  mkEl0C('div', 'pipeCompanionBanner-1');
+  mkEl0C('div', 'pipeGrid-1');
+  const pipeInst0C = win0C.PipeApp.open({ gridSize: 4 });
+  // Ensure at least one tile is misplaced for deterministic hint test
+  pipeInst0C.grid[0][0].currentAngle = 90;
+  pipeInst0C.isWon = false;
+  pipeInst0C.recalculateFlow();
+
+  const pipeCtx0C = win0C.PipeApp.getAgentContext('pipe-1');
+  const pipeRotRC = await win0C.PipeApp.executeAgentTool('rotate_tile', { window_id: 'pipe-1', coord: 'r1c1', turns: 1, commentary: 'Quart de tour' });
+  const pipeRotPair = await win0C.PipeApp.executeAgentTool('rotate_tile', { window_id: 'pipe-1', coord: '1,2', turns: 1 });
+  const pipeRotColRow = await win0C.PipeApp.executeAgentTool('rotate_tile', { window_id: 'pipe-1', coord: 'C1', turns: -1 });
+  const pipeBadCoord = await win0C.PipeApp.executeAgentTool('rotate_tile', { window_id: 'pipe-1', coord: 'r9c9' });
+  const pipeHint0C = await win0C.PipeApp.executeAgentTool('hint', { window_id: 'pipe-1' });
+  const pipeNew0C = await win0C.PipeApp.executeAgentTool('new_game', { window_id: 'pipe-1', grid_size: 5, wrap_around: true });
+  const pipeBadSize = await win0C.PipeApp.executeAgentTool('new_game', { window_id: 'pipe-1', grid_size: 20 });
+  pipeInst0C.stopTimer();
+
+  // 2) Foot Pong (Coach & Commentator) tests
+  const footBannerEl0C = mkEl0C('div', 'footCompanionBanner-1');
+  mkEl0C('span', 'playerNameLabel-1');
+  mkEl0C('span', 'cpuNameLabel-1');
+  mkEl0C('span', 'timerBadge-1');
+  const footInst0C = win0C.FootApp.open({ difficulty: 'normal' });
+  const footCtx0C = win0C.FootApp.getAgentContext('foot-1');
+  const footCfgOk = await win0C.FootApp.executeAgentTool('configure_match', {
+    window_id: 'foot-1',
+    difficulty: 'pro',
+    target_score: 7,
+    match_duration: 180,
+    player_name: 'Alice FC',
+    cpu_name: 'Bot Utd',
+    commentary: 'Mode Pro activé !'
+  });
+  const footBadDiff = await win0C.FootApp.executeAgentTool('configure_match', { window_id: 'foot-1', difficulty: 'impossible' });
+  const footPauseOk = await win0C.FootApp.executeAgentTool('control', { window_id: 'foot-1', action: 'pause' });
+  const footResumeOk = await win0C.FootApp.executeAgentTool('control', { window_id: 'foot-1', action: 'resume' });
+  const footBadCtrl = await win0C.FootApp.executeAgentTool('control', { window_id: 'foot-1', action: 'move_paddle' });
+  const footCommOk = await win0C.FootApp.executeAgentTool('post_commentary', { window_id: 'foot-1', message: 'Superbe parade !', tone: 'hype' });
+  const footBadComm = await win0C.FootApp.executeAgentTool('post_commentary', { window_id: 'foot-1', message: '   ' });
+  footInst0C.stopLoop();
+
+  // 3) AgentToolRegistry discovery check for Pipe & Foot
+  const reg0C = win0C.sys.agentTools;
+  const tools0C = reg0C.getAvailableTools('assisted', []).map(t => t.name);
+
+  const lot0CChecks = {
+    pipe_ctx: Boolean(pipeCtx0C && pipeCtx0C.app_id === 'pipe' && pipeCtx0C.grid_size === 4 && typeof pipeCtx0C.ascii_grid === 'string' && Array.isArray(pipeCtx0C.tiles) && pipeCtx0C.tiles.length === 16),
+    pipe_rotate_tolerant: Boolean(pipeRotRC.success && pipeRotRC.rotated === 'r1c1' && pipeRotPair.success && pipeRotPair.rotated === 'r1c2' && pipeRotColRow.success && pipeRotColRow.rotated === 'r1c3' && pipeBadCoord.rejected === true),
+    pipe_hint_and_new: Boolean(pipeHint0C.success && pipeNew0C.success && pipeNew0C.grid_size === 5 && pipeNew0C.wrap_around === true && pipeBadSize.rejected === true),
+    foot_ctx_coach: Boolean(footCtx0C && footCtx0C.app_id === 'foot' && footCtx0C.role === 'coach_commentator' && typeof footCtx0C.realtime_note === 'string'),
+    foot_cfg_and_ctrl: Boolean(footCfgOk.success && footCfgOk.difficulty === 'pro' && footCfgOk.target_score === 7 && footCfgOk.match_duration === 180 && footCfgOk.player_name === 'Alice FC' && footBadDiff.rejected === true && footPauseOk.success && footPauseOk.is_paused === true && footResumeOk.success && footResumeOk.is_paused === false && footBadCtrl.rejected === true),
+    foot_commentary: Boolean(footCommOk.success && footCommOk.tone === 'hype' && footBannerEl0C.textContent.includes('Superbe parade !') && footBadComm.rejected === true),
+    registry_discovery: tools0C.includes('app_pipe_get_state') && tools0C.includes('app_pipe_rotate_tile') && tools0C.includes('app_pipe_hint') && tools0C.includes('app_pipe_new_game') && tools0C.includes('app_foot_get_state') && tools0C.includes('app_foot_configure_match') && tools0C.includes('app_foot_control') && tools0C.includes('app_foot_post_commentary') && !tools0C.some(n => n.includes('foot_move')),
+    zero_fetch: !/\bfetch\s*\(/.test(pipe0CSrc) && !/\bfetch\s*\(/.test(foot0CSrc)
+  };
+  const lot0CFailed = Object.entries(lot0CChecks).filter(([, v]) => !v).map(([k]) => k);
+  assert("Phase I (Lot 0.C): Jeux natifs restants (Pipe ASCII/rotation 1-call/hint/new_game & Foot Coach/Commentateur sans micro-pilotage 60 FPS)",
+    lot0CFailed.length === 0,
+    lot0CFailed.length > 0 ? 'failed=' + lot0CFailed.join(',') : ''
+  );
+
+  // =========================================================================
+  // Phase I (Lot 0.D): Système, Communication & Gabarit Compagnon-First
+  // =========================================================================
+  const trib0DSrc = fs.readFileSync(path.join(appsDir, 'tribune', 'app.js'), 'utf8');
+  const sysmon0DSrc = fs.readFileSync(path.join(appsDir, 'system-monitor', 'app.js'), 'utf8');
+  const autorun0DSrc = fs.readFileSync(path.join(appsDir, 'autorun-editor', 'app.js'), 'utf8');
+  const browser0DSrc = fs.readFileSync(path.join(appsDir, 'browser', 'app.js'), 'utf8');
+  const tmpl0DSrc = fs.readFileSync(path.join(appsDir, 'template-app', 'app.js'), 'utf8');
+  const reg0DSrc = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'services', 'AgentToolRegistry.js'), 'utf8');
+
+  const apiCalls0D = [];
+  const elMap0D = new Map();
+  const mkEl0D = (id) => {
+    const el = {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      style: {},
+      focused: false,
+      focus() { this.focused = true; },
+      setAttribute() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener() {},
+      classList: { add() {}, remove() {}, toggle() {}, contains: () => false }
+    };
+    elMap0D.set(id, el);
+    return el;
+  };
+  const tribMsgInput0D = mkEl0D('tribuneMsgInput');
+  const tribBanner0D = mkEl0D('tribuneCompanionBanner');
+  const doc0D = {
+    readyState: 'complete',
+    getElementById: (id) => elMap0D.get(id) || null,
+    querySelector: (sel) => {
+      if (sel === '#tribuneMsgInput') return tribMsgInput0D;
+      if (sel === '#tribuneCompanionBanner') return tribBanner0D;
+      return null;
+    },
+    querySelectorAll: () => [],
+    addEventListener() {}
+  };
+  const lsMap0D = new Map();
+  const fakeLs0D = {
+    getItem: (k) => (lsMap0D.has(k) ? lsMap0D.get(k) : null),
+    setItem: (k, v) => lsMap0D.set(k, String(v))
+  };
+  class FakeBaseApp0D {
+    constructor(cfg) { this.id = cfg.id; this.title = cfg.title; this.icon = cfg.icon; this.window = null; this.currentTab = (cfg.tabs && cfg.tabs[0]) ? cfg.tabs[0].id : null; }
+    t(k) { return k; }
+    escapeHtml(s) { return String(s || ''); }
+    switchTab(id) { this.currentTab = id; }
+    render() {}
+    subscribe() {}
+  }
+  const focusedWins0D = [];
+  const win0D = {
+    document: doc0D,
+    localStorage: fakeLs0D,
+    navigator: {},
+    screen: { width: 1280, height: 800 },
+    location: { origin: 'http://localhost' },
+    performance: { now: () => 1000 },
+    innerWidth: 1280,
+    innerHeight: 800,
+    I18nEngine: { t: (k) => k },
+    addEventListener() {},
+    requestAnimationFrame: () => 1,
+    WindowManager: {
+      activeWindowId: 'win-tribune',
+      windows: new Map([
+        ['win-tribune', { id: 'win-tribune', appId: 'tribune', title: 'Tribune' }],
+        ['win-sysmon', { id: 'win-sysmon', appId: 'system-monitor', title: 'System Monitor' }],
+        ['win-autorun', { id: 'win-autorun', appId: 'autorun-editor', title: 'Autorun Studio' }],
+        ['win-browser', { id: 'win-browser', appId: 'browser', title: 'Browser' }],
+        ['win-template', { id: 'win-template', appId: 'template-app', title: 'Template App' }],
+        ['win-settings', { id: 'win-settings', appId: 'settings', title: 'Settings' }]
+      ]),
+      focusWindow(id) { focusedWins0D.push(id); },
+      toggleMinimize() {},
+      closeWindow() {}
+    },
+    sys: {
+      App: FakeBaseApp0D,
+      appManager: {
+        apps: new Map(),
+        register(inst) { if (inst && inst.id) this.apps.set(inst.id, { instance: inst }); },
+        registerInstance(id, inst) { this.apps.set(id, { instance: inst }); }
+      },
+      events: { emit() {} },
+      api: {
+        forApp: () => ({
+          get: async (act, p) => { apiCalls0D.push({ m: 'GET', act, p }); return { success: true, notes: [] }; },
+          post: async (act, b) => {
+            apiCalls0D.push({ m: 'POST', act, b });
+            return { success: true, notes: [{ title: b && b.title, content: b && b.content, timestamp: 1700000000 }] };
+          }
+        }),
+        get: async (act, p) => { apiCalls0D.push({ m: 'GET', act, p }); return { success: true, system_info: { php_version: '8.3.0', disk_used_percent: 42 } }; },
+        post: async (act, b) => { apiCalls0D.push({ m: 'POST', act, b }); return { success: true, deleted_count: 5, freed_fmt: '1.2 MB' }; }
+      }
+    }
+  };
+  // Prevent background setInterval leak in SystemMonitorApp constructor
+  const noopInterval0D = () => 1;
+  new Function('window', 'document', 'localStorage', trib0DSrc)(win0D, doc0D, fakeLs0D);
+  new Function('window', 'document', 'requestAnimationFrame', 'setInterval', 'performance', 'navigator', sysmon0DSrc)(win0D, doc0D, win0D.requestAnimationFrame, noopInterval0D, win0D.performance, win0D.navigator);
+  new Function('window', 'document', autorun0DSrc)(win0D, doc0D);
+  new Function('window', 'document', browser0DSrc)(win0D, doc0D);
+  new Function('window', 'document', tmpl0DSrc)(win0D, doc0D);
+  // Register fake SettingsApp to verify FORBIDDEN_APP_IDS still blocks settings!
+  win0D.sys.appManager.registerInstance('settings', {
+    isWindowOpen: () => true,
+    getAgentContext: () => ({ secret: true }),
+    getAgentTools: () => [{ name: 'pwn', risk: 'read', handler: () => ({ ok: true }) }]
+  });
+  new Function('window', reg0DSrc)(win0D);
+
+  // Mark windows open
+  win0D.TribuneApp.container = doc0D;
+  win0D.SystemMonitorApp.window = { id: 'win-sysmon' };
+  win0D.AutorunStudio.window = { id: 'win-autorun' };
+  win0D.BrowserApp.window = { id: 'win-browser' };
+  win0D.TemplateApp.window = { id: 'win-template' };
+
+  // 1) Tribune: Full-backend horloge thread reconstruction + draft_post + HITL
+  win0D.TribuneApp.boards = { local: { name: 'Locale', type: 'local' }, dlfp: { name: 'LinuxFr', url: 'https://linuxfr.org/board/index.xml' } };
+  win0D.TribuneApp.currentBoard = 'local';
+  win0D.TribuneApp.posts = [
+    { id: 1, time: '20261202143000', login: 'alice', message: 'Quelqu\'un a testé Pyodide en WASM ?' },
+    { id: 2, time: '20261202143115', login: 'bob', message: '14:30:00 oui, ça tourne super bien dans un worker !' },
+    { id: 3, time: '20261202143210', login: 'charlie', message: 'Rien à voir mais bon appétit' },
+    { id: 4, time: '20261202143210', login: 'alice', message: '14:31:15 merci ! Et pour la taille du tar.bz2 ?' },
+    { id: 5, time: '20261202143305', login: 'dave', message: '14:32:10² environ 15 Mo compressé' }
+  ];
+  let highlightedClk0D = null;
+  win0D.TribuneApp.highlightClocks = (clk) => { highlightedClk0D = clk; };
+
+  const tribThreadRes = await win0D.TribuneApp.executeAgentTool('get_recent_posts', { clock: '14:32:10²' });
+  const tribDraftRes = await win0D.TribuneApp.executeAgentTool('draft_post', {
+    reply_to_clock: '14:32:10²',
+    message: 'On supporte déjà .tar.bz2 directement dans l\'installeur !'
+  });
+  const tribBadClock = await win0D.TribuneApp.executeAgentTool('draft_post', { reply_to_clock: '23:59:59', message: 'test' });
+  const tribPastSched = await win0D.TribuneApp.executeAgentTool('schedule_post', { message: 'hello', scheduled_at: '2020-01-01T00:00:00Z' });
+  const tribFutureSched = await win0D.TribuneApp.executeAgentTool('schedule_post', { message: 'hello futur', scheduled_at: Math.floor(Date.now() / 1000) + 3600 });
+
+  // 2) SystemMonitorApp
+  const sysTelRes = await win0D.SystemMonitorApp.executeAgentTool('get_telemetry', { refresh_server: true }, { api: win0D.sys.api });
+  const sysProcOk = await win0D.SystemMonitorApp.executeAgentTool('manage_process', { action: 'focus', target: 'PID-1' }, { api: win0D.sys.api });
+  const sysProcBad = await win0D.SystemMonitorApp.executeAgentTool('manage_process', { action: 'focus', target: 'PID-99' }, { api: win0D.sys.api });
+  const sysCacheOk = await win0D.SystemMonitorApp.executeAgentTool('clear_caches', {}, { api: win0D.sys.api });
+
+  // 3) AutorunEditorApp
+  win0D.AutorunStudio.currentPath = 'demo';
+  const arAddRes = await win0D.AutorunStudio.executeAgentTool('update_rule', { operation: 'add_step', step: { time: '00:15', title: 'Carte', action: 'open_app', app: 'maps' } }, { api: win0D.sys.api });
+  const arUpdRes = await win0D.AutorunStudio.executeAgentTool('update_rule', { operation: 'update_step', step_id: 's1', step: { title: 'Carte Kobe' } }, { api: win0D.sys.api });
+  const arBadStep = await win0D.AutorunStudio.executeAgentTool('remove_step', { operation: 'remove_step', step_id: 's99' }, { api: win0D.sys.api });
+  const arSaveRes = await win0D.AutorunStudio.executeAgentTool('save_config', {}, { api: win0D.sys.api });
+
+  // 4) BrowserApp (anti-SSRF + HITL)
+  win0D.BrowserApp.addTab('', '');
+  const brTabNew = await win0D.BrowserApp.executeAgentTool('manage_tabs', { action: 'new' });
+  const brUrlOk = await win0D.BrowserApp.executeAgentTool('open_url', { url: 'https://example.org/docs' });
+  const brJsBlocked = await win0D.BrowserApp.executeAgentTool('open_url', { url: 'javascript:alert(1)' });
+  const brLoopbackBlocked = await win0D.BrowserApp.executeAgentTool('open_url', { url: 'http://127.0.0.1:8080/admin' });
+  const brMetaBlocked = await win0D.BrowserApp.executeAgentTool('open_url', { url: 'http://169.254.169.254/latest/meta-data' });
+
+  // 5) TemplateApp (reference blueprint)
+  const tmplTabOk = await win0D.TemplateApp.executeAgentTool('switch_tab', { tab: 'backend' });
+  const tmplNoteOk = await win0D.TemplateApp.executeAgentTool('add_note', { title: 'Note Agent', content: 'Compagnon-First' });
+  const tmplBadTab = await win0D.TemplateApp.executeAgentTool('switch_tab', { tab: 'inexistant' });
+
+  // 6) AgentToolRegistry auto-discovery + HITL + FORBIDDEN_APP_IDS(settings)
+  const reg0D = win0D.sys.agentTools;
+  const allTools0D = reg0D.getAvailableTools('assisted', []);
+  const names0D = allTools0D.map(t => t.name);
+  const hitlTools0D = [
+    'app_tribune_post_message',
+    'app_tribune_schedule_post',
+    'app_system_monitor_clear_caches',
+    'app_autorun_editor_save_config',
+    'app_browser_open_url',
+    'app_template_app_add_note'
+  ];
+  const hitlAllConfirmed0D = hitlTools0D.every(n => {
+    const t = reg0D.findTool(n, 'assisted', []);
+    return Boolean(t && t.risk === 'mutate_fs' && reg0D.requiresConfirmation(t, 'autonomous_app'));
+  });
+
+  const lot0DChecks = {
+    tribune_thread: Boolean(
+      tribThreadRes.success && tribThreadRes.mode === 'clock_thread' &&
+      tribThreadRes.untrusted_block.includes('[UNTRUSTED_TRIBUNE_POSTS]') &&
+      tribThreadRes.posts.some(p => p.clock === '14:30:00' && p.relation === 'ancestor') &&
+      tribThreadRes.posts.some(p => p.clock === '14:31:15' && p.relation === 'ancestor') &&
+      tribThreadRes.posts.some(p => p.clock === '14:32:10²' && p.relation === 'target') &&
+      tribThreadRes.posts.some(p => p.clock === '14:33:05' && p.relation === 'reply')
+    ),
+    tribune_draft: Boolean(
+      tribDraftRes.success && tribDraftRes.sent === false &&
+      tribDraftRes.draft.startsWith('14:32:10² ') &&
+      tribMsgInput0D.value === tribDraftRes.draft &&
+      tribMsgInput0D.focused === true &&
+      highlightedClk0D === '14:32:10²' &&
+      tribBadClock.rejected === true &&
+      tribPastSched.rejected === true &&
+      tribFutureSched.success
+    ),
+    sysmon_0d: Boolean(sysTelRes.success && sysTelRes.server_summary && sysTelRes.server_summary.php_version === '8.3.0' && sysProcOk.success && focusedWins0D.includes('win-tribune') && sysProcBad.rejected === true && sysCacheOk.success),
+    autorun_0d: Boolean(arAddRes.success && arUpdRes.success && arUpdRes.config_summary.timeline[0].title === 'Carte Kobe' && arBadStep.rejected === true && arSaveRes.success && arSaveRes.saved_path === 'demo/autorun.json'),
+    browser_0d: Boolean(brTabNew.success && brTabNew.tabs_count === 2 && brUrlOk.success && brUrlOk.opened_url === 'https://example.org/docs' && brJsBlocked.rejected === true && brLoopbackBlocked.rejected === true && brMetaBlocked.rejected === true),
+    template_0d: Boolean(tmplTabOk.success && tmplTabOk.current_tab === 'backend' && tmplNoteOk.success && tmplNoteOk.notes_count >= 1 && tmplBadTab.rejected === true),
+    registry_and_settings_blocked: names0D.includes('app_tribune_draft_post') && names0D.includes('app_system_monitor_get_telemetry') && names0D.includes('app_autorun_editor_update_rule') && names0D.includes('app_browser_open_url') && names0D.includes('app_template_app_get_state') && !names0D.some(n => n.startsWith('app_settings_')),
+    hitl_enforced: hitlAllConfirmed0D,
+    zero_fetch: !/\bfetch\s*\(/.test(trib0DSrc) && !/\bfetch\s*\(/.test(sysmon0DSrc) && !/\bfetch\s*\(/.test(autorun0DSrc) && !/\bfetch\s*\(/.test(browser0DSrc) && !/\bfetch\s*\(/.test(tmpl0DSrc)
+  };
+  const lot0DFailed = Object.entries(lot0DChecks).filter(([, v]) => !v).map(([k]) => k);
+  assert("Phase I (Lot 0.D): Système, Communication & Gabarit Compagnon-First (Tribune horloges/threads/draft_post, SystemMonitor, Autorun, Browser anti-SSRF, TemplateApp & settings bloqué)",
+    lot0DFailed.length === 0,
+    lot0DFailed.length > 0 ? 'failed=' + lot0DFailed.join(',') : ''
+  );
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }

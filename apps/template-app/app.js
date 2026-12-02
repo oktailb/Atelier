@@ -1,5 +1,5 @@
 /**
- * Atelier WebOS - Development Reference Application (`TemplateApp` v2.1)
+ * Atelier WebOS - Development Reference Application (`TemplateApp` v2.2 — Compagnon-First)
  * Exemplary reference implementation adhering to all WebOS guidelines:
  * - WebOSApp lifecycle (renderTab, bindEvents, onOpen, onClose, onLocaleChanged)
  * - SyscallClient (System API + App Private Backend `forApp()`)
@@ -7,6 +7,7 @@
  * - MenuBarManager (`registerAppMenu` with i18n labels)
  * - EventBus IPC (`this.subscribe` with automatic cleanup on close)
  * - App-scoped i18n (`apps/template-app/locales/{fr,en,ja}.json`, zero hardcoded fallbacks)
+ * - Compagnon-First AI Agent contract (`isWindowOpen`, `getAgentContext`, `getAgentTools`, `executeAgentTool`)
  */
 (function (window) {
   'use strict';
@@ -510,6 +511,128 @@
           message: this.t('template.about_message')
         });
       }
+    }
+
+    // =========================================================================
+    // COMPAGNON-FIRST AI AGENT REFERENCE CONTRACT (Copy-Paste Blueprint)
+    // Rules:
+    //  1. `getAgentContext()` MUST take 0 formal params (use `arguments[0]` if multi-window)
+    //  2. Expose concise structured state + short IDs (n1..nN)
+    //  3. Return `{ success: false, rejected: true, error, valid_* }` on invalid inputs
+    //  4. Classify disk/persistent mutations as `risk: 'mutate_fs'` (HITL confirmed)
+    //  5. Never use raw browser HTTP calls; always route through `this.appApi` / `ctx.api`
+    // =========================================================================
+
+    isWindowOpen() {
+      return Boolean(this.window);
+    }
+
+    getAgentContext() {
+      return {
+        app_id: 'template-app',
+        window_id: this.window ? this.window.id : null,
+        current_tab: this.currentTab || 'overview',
+        selected_file: this.selectedFile ? { name: this.selectedFile.name, path: this.selectedFile.path } : null,
+        notes_count: (this.notes || []).length,
+        notes_preview: (this.notes || []).slice(0, 15).map((n, i) => ({
+          id: `n${i + 1}`,
+          title: n.title || '',
+          snippet: String(n.content || '').slice(0, 80)
+        })),
+        recent_events_count: (this.eventLogs || []).length
+      };
+    }
+
+    getAgentTools() {
+      return [
+        {
+          name: 'get_state',
+          description: 'Reads the current TemplateApp state (active tab, selected file, saved notes n1..nN, and event count).',
+          risk: 'read',
+          parameters: {
+            type: 'object',
+            properties: {}
+          }
+        },
+        {
+          name: 'switch_tab',
+          description: 'Switches the active tab of TemplateApp (overview, filepicker, backend, events).',
+          risk: 'mutate_app',
+          parameters: {
+            type: 'object',
+            required: ['tab'],
+            properties: {
+              tab: { type: 'string', enum: ['overview', 'filepicker', 'backend', 'events'], description: 'Target tab ID' }
+            }
+          }
+        },
+        {
+          name: 'add_note',
+          description: 'Creates and persists a note via the app-scoped backend `template_save_note` (HITL confirmed).',
+          risk: 'mutate_fs',
+          parameters: {
+            type: 'object',
+            required: ['title'],
+            properties: {
+              title: { type: 'string', description: 'Note title (non-empty)' },
+              content: { type: 'string', description: 'Optional note body' }
+            }
+          }
+        },
+        {
+          name: 'emit_demo_event',
+          description: 'Emits a sample `template:ping` EventBus IPC event.',
+          risk: 'mutate_app',
+          parameters: {
+            type: 'object',
+            properties: {}
+          }
+        }
+      ];
+    }
+
+    async executeAgentTool(toolName, args = {}) {
+      if (toolName === 'get_state') {
+        return Object.assign({ success: true }, this.getAgentContext());
+      }
+
+      if (toolName === 'switch_tab') {
+        const validTabs = ['overview', 'filepicker', 'backend', 'events'];
+        const tab = String(args.tab || '').toLowerCase().trim();
+        if (!validTabs.includes(tab)) {
+          return { success: false, rejected: true, error: `Unknown tab '${args.tab || ''}'.`, valid_tabs: validTabs };
+        }
+        if (typeof this.switchTab === 'function') this.switchTab(tab);
+        else this.currentTab = tab;
+        return Object.assign({ success: true, current_tab: tab }, this.getAgentContext());
+      }
+
+      if (toolName === 'add_note') {
+        const title = String(args.title || '').trim();
+        const content = String(args.content || '').trim();
+        if (!title) {
+          return { success: false, rejected: true, error: 'title is required and must be non-empty.' };
+        }
+        const res = await this.appApi.post('template_save_note', { title, content });
+        if (!res || !res.success) {
+          return { success: false, rejected: true, error: (res && res.error) || 'Failed to save note.' };
+        }
+        if (Array.isArray(res.notes)) this.notes = res.notes;
+        else this.notes.unshift({ title, content, timestamp: Math.floor(Date.now() / 1000) });
+        if (this.window && typeof this.render === 'function') this.render();
+        return {
+          success: true,
+          note: { title, content },
+          notes_count: this.notes.length
+        };
+      }
+
+      if (toolName === 'emit_demo_event') {
+        this.emitDemoEvent();
+        return { success: true, event: 'template:ping' };
+      }
+
+      return { success: false, rejected: true, error: `Unknown template-app tool: ${toolName}` };
     }
   }
 

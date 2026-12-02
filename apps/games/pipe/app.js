@@ -87,6 +87,8 @@
             </div>
           </div>
 
+          <div class="pipe-companion-banner" id="pipeCompanionBanner-${this.id}" style="display:none;padding:6px 14px;background:rgba(99,102,241,0.18);border-bottom:1px solid rgba(129,140,248,0.4);color:#e0e7ff;font-size:0.82rem;align-items:center;justify-content:space-between;gap:8px;"></div>
+
           <!-- Arena -->
           <div class="pipe-arena" id="pipeArena-${this.id}">
             <div class="pipe-grid-wrapper ${this.isWrapAround ? 'circular-wrap' : ''}" id="gridWrapper-${this.id}">
@@ -156,6 +158,21 @@
       this.el.wrapModePill = document.getElementById(`wrapModePill-${this.id}`);
       this.el.victoryModal = document.getElementById(`victoryModal-${this.id}`);
       this.el.winMsg = document.getElementById(`winMsg-${this.id}`);
+      this.el.companionBanner = document.getElementById(`pipeCompanionBanner-${this.id}`);
+    }
+
+    showCompanionBanner(message, isError = false) {
+      const el = this.el.companionBanner || document.getElementById(`pipeCompanionBanner-${this.id}`);
+      if (!el || !message) return;
+      el.style.display = 'flex';
+      el.style.background = isError ? 'rgba(239,68,68,0.2)' : 'rgba(99,102,241,0.18)';
+      el.style.borderBottomColor = isError ? 'rgba(248,113,113,0.45)' : 'rgba(129,140,248,0.4)';
+      el.style.color = isError ? '#fecaca' : '#e0e7ff';
+      el.textContent = `${isError ? '⚠️' : '✨'} ${String(message).trim()}`;
+      if (this._bannerTimer) clearTimeout(this._bannerTimer);
+      this._bannerTimer = setTimeout(() => {
+        if (el) el.style.display = 'none';
+      }, isError ? 9000 : 7000);
     }
 
     bindEvents() {
@@ -697,6 +714,152 @@
       this.recalculateFlow();
       this.updateMenuBar();
     }
+
+    // -------------------------------------------------------------
+    // AGENT HELPERS (ASCII Board, Leaks & Symmetric Hint)
+    // -------------------------------------------------------------
+    _maskToGlyph(mask) {
+      const bits = (mask[0] ? 1 : 0) | (mask[1] ? 2 : 0) | (mask[2] ? 4 : 0) | (mask[3] ? 8 : 0);
+      const glyphs = ['·', '╵', '╶', '└', '╷', '│', '┌', '├', '╴', '┘', '─', '┴', '┐', '┤', '┬', '┼'];
+      return glyphs[bits] || '·';
+    }
+
+    _maskToPorts(mask) {
+      const dirs = ['U', 'R', 'D', 'L'];
+      let out = '';
+      for (let i = 0; i < 4; i++) {
+        if (mask[i]) out += dirs[i];
+      }
+      return out || '-';
+    }
+
+    _getCellLeaks(r, c) {
+      const n = this.gridSize;
+      const cell = this.grid[r] && this.grid[r][c];
+      if (!cell) return [];
+      const mask = this.getRotatedMask(cell);
+      const DIRS = [
+        { dr: -1, dc: 0, outDir: 0, inDir: 2, label: 'U' },
+        { dr: 0, dc: 1, outDir: 1, inDir: 3, label: 'R' },
+        { dr: 1, dc: 0, outDir: 2, inDir: 0, label: 'D' },
+        { dr: 0, dc: -1, outDir: 3, inDir: 1, label: 'L' }
+      ];
+      const leaks = [];
+      for (const d of DIRS) {
+        if (mask[d.outDir] !== 1) continue;
+        let nr = r + d.dr;
+        let nc = c + d.dc;
+        if (this.isWrapAround) {
+          nr = (nr + n) % n;
+          nc = (nc + n) % n;
+        }
+        if (nr < 0 || nr >= n || nc < 0 || nc >= n) {
+          leaks.push(d.label);
+        } else {
+          const nMask = this.getRotatedMask(this.grid[nr][nc]);
+          if (nMask[d.inDir] !== 1) leaks.push(d.label);
+        }
+      }
+      return leaks;
+    }
+
+    buildAsciiGrid() {
+      const n = this.gridSize;
+      const header = '    ' + Array.from({ length: n }, (_, c) => `c${c + 1} `).join('');
+      const rows = [header];
+      for (let r = 0; r < n; r++) {
+        let line = `r${r + 1}  `;
+        for (let c = 0; c < n; c++) {
+          const cell = this.grid[r][c];
+          const g = this._maskToGlyph(this.getRotatedMask(cell));
+          const mark = cell.isSource ? 'S' : (cell.connected ? '*' : ' ');
+          line += `${g}${mark} `;
+        }
+        rows.push(line.trimEnd());
+      }
+      return rows.join('\n');
+    }
+
+    findNextHint() {
+      const n = this.gridSize;
+      for (let r = 0; r < n; r++) {
+        for (let c = 0; c < n; c++) {
+          const cell = this.grid[r][c];
+          const currMask = this.getRotatedMask(cell);
+          const sameAsSolution = currMask.every((v, i) => v === cell.baseMask[i]);
+          if (!sameAsSolution) {
+            // Compute minimum clockwise 90-degree turns (1..3) to match baseMask
+            let minTurns = 1;
+            const testMask = [...currMask];
+            for (let t = 1; t <= 3; t++) {
+              const last = testMask.pop();
+              testMask.unshift(last);
+              if (testMask.every((v, i) => v === cell.baseMask[i])) {
+                minTurns = t;
+                break;
+              }
+            }
+            return {
+              coord: `r${r + 1}c${c + 1}`,
+              row: r + 1,
+              col: c + 1,
+              current_ports: this._maskToPorts(currMask),
+              suggested_cw_turns: minTurns
+            };
+          }
+        }
+      }
+      return null;
+    }
+
+    getAgentSnapshot() {
+      const n = this.gridSize;
+      let connectedCount = 0;
+      const unconnected = [];
+      const leaking = [];
+      const tiles = [];
+
+      for (let r = 0; r < n; r++) {
+        for (let c = 0; c < n; c++) {
+          const cell = this.grid[r][c];
+          if (cell.connected) connectedCount++;
+          else unconnected.push(`r${r + 1}c${c + 1}`);
+          const leaks = this._getCellLeaks(r, c);
+          if (leaks.length > 0) leaking.push(`r${r + 1}c${c + 1}`);
+          tiles.push({
+            coord: `r${r + 1}c${c + 1}`,
+            row: r + 1,
+            col: c + 1,
+            ports: this._maskToPorts(this.getRotatedMask(cell)),
+            connected: !!cell.connected,
+            is_source: !!cell.isSource,
+            leaks
+          });
+        }
+      }
+
+      return {
+        app_id: 'pipe',
+        window_id: this.winId,
+        grid_size: n,
+        wrap_around: !!this.isWrapAround,
+        source: {
+          row: this.source.r + 1,
+          col: this.source.c + 1,
+          coord: `r${this.source.r + 1}c${this.source.c + 1}`
+        },
+        connected_count: connectedCount,
+        total_cells: n * n,
+        moves_count: this.movesCount,
+        elapsed_seconds: this.elapsedSeconds,
+        is_won: !!this.isWon,
+        legend: 'S=source, *=powered, ports use U/R/D/L, coordinates are 1-based r<row>c<col>',
+        ascii_grid: this.buildAsciiGrid(),
+        unconnected_coords: unconnected.slice(0, 25),
+        leaking_coords: leaking.slice(0, 25),
+        tiles
+      };
+    }
   }
 
   const WebOSGameApp = (window.sys && window.sys.GameApp) || window.WebOSGameApp || Object;
@@ -722,6 +885,264 @@
 
     onLocaleChanged() {
       this.instances.forEach(inst => inst.updateLocale());
+    }
+
+    // =========================================================================
+    // UNIVERSAL AI AGENT CONTRACT (Phase I — Lot 0.C : Compagnon-First)
+    // =========================================================================
+
+    isWindowOpen() {
+      return this.instances.size > 0;
+    }
+
+    _resolveAgentInstance(windowId = null) {
+      if (windowId !== null && windowId !== undefined && windowId !== '') {
+        for (const inst of this.instances.values()) {
+          if (inst.winId === windowId || String(inst.id) === String(windowId)) return inst;
+        }
+      }
+      if (window.WindowManager && window.WindowManager.activeWindowId) {
+        for (const inst of this.instances.values()) {
+          if (inst.winId === window.WindowManager.activeWindowId) return inst;
+        }
+      }
+      let last = null;
+      for (const inst of this.instances.values()) last = inst;
+      return last;
+    }
+
+    _parseCoord(args, gridSize) {
+      let r = null;
+      let c = null;
+
+      if (args.coord !== undefined && args.coord !== null && String(args.coord).trim() !== '') {
+        const s = String(args.coord).trim();
+        // Accept "r2c3", "R2C3", "r2c3:UL", "2,3", "2-3", or chess-like "B3" (col letter, 1-based row)
+        const rcMatch = s.match(/^r\s*(\d+)\s*[,:;\-\s]*c\s*(\d+)/i);
+        const pairMatch = s.match(/^(\d+)\s*[,;:\-\s]\s*(\d+)/);
+        const colRowMatch = s.match(/^([a-z])\s*(\d+)$/i);
+        if (rcMatch) {
+          r = parseInt(rcMatch[1], 10);
+          c = parseInt(rcMatch[2], 10);
+        } else if (pairMatch) {
+          r = parseInt(pairMatch[1], 10);
+          c = parseInt(pairMatch[2], 10);
+        } else if (colRowMatch) {
+          c = colRowMatch[1].toUpperCase().charCodeAt(0) - 64;
+          r = parseInt(colRowMatch[2], 10);
+        }
+      }
+
+      if (r === null && args.row !== undefined && args.col !== undefined) {
+        r = parseInt(args.row, 10);
+        c = parseInt(args.col, 10);
+      }
+
+      if (!Number.isInteger(r) || !Number.isInteger(c) || r < 1 || r > gridSize || c < 1 || c > gridSize) {
+        return null;
+      }
+      return { r: r - 1, c: c - 1, coord: `r${r}c${c}` };
+    }
+
+    getAgentContext() {
+      const winId = arguments.length > 0 ? arguments[0] : null;
+      const inst = this._resolveAgentInstance(winId);
+      if (!inst) return null;
+      return inst.getAgentSnapshot();
+    }
+
+    getAgentTools() {
+      return [
+        {
+          name: 'get_state',
+          description: 'Reads the full Pipe Connect puzzle state including ASCII grid, port orientations (U/R/D/L), powered cells, and open leaks.',
+          risk: 'read',
+          parameters: {
+            type: 'object',
+            properties: {
+              window_id: { type: 'string', description: 'Optional target Pipe window_id' }
+            }
+          }
+        },
+        {
+          name: 'rotate_tile',
+          description: 'Rotates a pipe tile by 1 to 3 quarter-turns (clockwise by default, or counter-clockwise) in a single call and returns the updated board.',
+          risk: 'mutate_app',
+          parameters: {
+            type: 'object',
+            properties: {
+              coord: { type: 'string', description: '1-based tile coordinate such as "r2c3", "2,3", or "C2"' },
+              row: { type: 'integer', description: '1-based row index (alternative to coord)' },
+              col: { type: 'integer', description: '1-based column index (alternative to coord)' },
+              turns: { type: 'integer', description: 'Number of 90-degree turns (1, 2, 3, or -1 for counter-clockwise; default 1)' },
+              direction: { type: 'string', enum: ['cw', 'ccw'], description: 'Rotation direction (default "cw")' },
+              window_id: { type: 'string', description: 'Optional target Pipe window_id' },
+              commentary: { type: 'string', description: 'Optional short note displayed in the Pipe window banner' }
+            }
+          }
+        },
+        {
+          name: 'hint',
+          description: 'Finds a misplaced pipe tile, highlights it in the window, and returns its coordinate and required clockwise turns.',
+          risk: 'read',
+          parameters: {
+            type: 'object',
+            properties: {
+              window_id: { type: 'string', description: 'Optional target Pipe window_id' },
+              commentary: { type: 'string', description: 'Optional short note displayed in the Pipe window banner' }
+            }
+          }
+        },
+        {
+          name: 'new_game',
+          description: 'Starts a new Pipe Connect puzzle with optional grid size (4..8) and wrap-around torus mode.',
+          risk: 'mutate_app',
+          parameters: {
+            type: 'object',
+            properties: {
+              grid_size: { type: 'integer', description: 'Grid size from 4 to 8 (default current size)' },
+              wrap_around: { type: 'boolean', description: 'Enable or disable circular torus wrap-around mode' },
+              window_id: { type: 'string', description: 'Optional target Pipe window_id' },
+              commentary: { type: 'string', description: 'Optional short note displayed in the Pipe window banner' }
+            }
+          }
+        }
+      ];
+    }
+
+    async executeAgentTool(toolName, args = {}) {
+      const inst = this._resolveAgentInstance(args.window_id || null);
+      if (!inst) {
+        return { success: false, rejected: true, error: 'No Pipe Connect window is currently open.' };
+      }
+
+      if (toolName === 'get_state') {
+        return Object.assign({ success: true }, inst.getAgentSnapshot());
+      }
+
+      if (toolName === 'rotate_tile') {
+        if (inst.isWon) {
+          inst.showCompanionBanner('Le circuit est déjà résolu ! Lance une nouvelle partie avec new_game.', true);
+          return {
+            success: false,
+            rejected: true,
+            error: 'Puzzle is already solved. Start a new_game to continue playing.',
+            is_won: true
+          };
+        }
+
+        const pos = this._parseCoord(args, inst.gridSize);
+        if (!pos) {
+          const validBounds = `r1c1..r${inst.gridSize}c${inst.gridSize}`;
+          inst.showCompanionBanner(`Coordonnée invalide (attendu ${validBounds})`, true);
+          return {
+            success: false,
+            rejected: true,
+            error: `Invalid tile coordinate. Expected 1-based coordinate within ${validBounds} (e.g. "r2c3").`,
+            valid_range: validBounds
+          };
+        }
+
+        let rawTurns = args.turns !== undefined ? parseInt(args.turns, 10) : 1;
+        if (!Number.isInteger(rawTurns) || rawTurns === 0 || Math.abs(rawTurns) > 3) {
+          return {
+            success: false,
+            rejected: true,
+            error: 'turns must be an integer in {-3, -2, -1, 1, 2, 3}.'
+          };
+        }
+        const dir = String(args.direction || 'cw').toLowerCase();
+        const stepAngle = (dir === 'ccw' || rawTurns < 0) ? -90 : 90;
+        const steps = Math.abs(rawTurns);
+
+        for (let i = 0; i < steps; i++) {
+          if (inst.isWon) break;
+          inst.rotateCell(pos.r, pos.c, stepAngle);
+        }
+
+        const snap = inst.getAgentSnapshot();
+        const cell = inst.grid[pos.r][pos.c];
+        const newPorts = inst._maskToPorts(inst.getRotatedMask(cell));
+
+        if (inst.isWon) {
+          inst.showCompanionBanner(args.commentary || `Circuit complet en ${inst.movesCount} rotations !`, false);
+        } else if (args.commentary) {
+          inst.showCompanionBanner(args.commentary, false);
+        }
+
+        return Object.assign({
+          success: true,
+          rotated: pos.coord,
+          steps,
+          direction: stepAngle > 0 ? 'cw' : 'ccw',
+          new_ports: newPorts,
+          victory_notice: inst.isWon ? `PUZZLE SOLVED in ${inst.movesCount} rotations! Congratulate the player.` : null
+        }, snap);
+      }
+
+      if (toolName === 'hint') {
+        if (inst.isWon) {
+          return { success: true, already_solved: true, hint: null };
+        }
+        const h = inst.findNextHint();
+        if (!h) {
+          return { success: true, already_solved: true, hint: null };
+        }
+        const cellEl = document.getElementById(`pipeCell-${inst.id}-${h.row - 1}-${h.col - 1}`);
+        if (cellEl) {
+          cellEl.classList.add('hint-active');
+          setTimeout(() => cellEl.classList.remove('hint-active'), 1800);
+        }
+        inst.showCompanionBanner(
+          args.commentary || `Indice : tuile ${h.coord} (${h.suggested_cw_turns} quart(s) de tour horaire)`,
+          false
+        );
+        return {
+          success: true,
+          window_id: inst.winId,
+          hint: h
+        };
+      }
+
+      if (toolName === 'new_game') {
+        if (args.grid_size !== undefined) {
+          const sz = parseInt(args.grid_size, 10);
+          if (!Number.isInteger(sz) || sz < 4 || sz > 8) {
+            return {
+              success: false,
+              rejected: true,
+              error: 'grid_size must be an integer between 4 and 8.',
+              valid_sizes: [4, 5, 6, 7, 8]
+            };
+          }
+          inst.gridSize = sz;
+        }
+        if (typeof args.wrap_around === 'boolean') {
+          inst.isWrapAround = args.wrap_around;
+        }
+        if (window.WindowManager) {
+          const appTitle = (window.sys && window.sys.appManager)
+            ? window.sys.appManager.getAppTitle('pipe')
+            : inst.t('games.pipe.title');
+          window.WindowManager.setTitle(inst.winId, `${appTitle} (${inst.gridSize}x${inst.gridSize}${inst.isWrapAround ? ' - ' + inst.t('games.pipe.wrap_on') : ''})`);
+        }
+        if (inst.el.wrapModePill) {
+          inst.el.wrapModePill.className = `pipe-stat-pill ${inst.isWrapAround ? 'wrap-mode' : ''}`;
+          inst.el.wrapModePill.textContent = inst.isWrapAround ? inst.t('games.pipe.wrap_on') : inst.t('games.pipe.wrap_off');
+        }
+        if (inst.el.gridWrapper) {
+          if (inst.isWrapAround) inst.el.gridWrapper.classList.add('circular-wrap');
+          else inst.el.gridWrapper.classList.remove('circular-wrap');
+        }
+        inst.updateMenuBar();
+        inst.generatePuzzle();
+        if (args.commentary) {
+          inst.showCompanionBanner(args.commentary, false);
+        }
+        return Object.assign({ success: true }, inst.getAgentSnapshot());
+      }
+
+      return { success: false, rejected: true, error: `Unknown pipe tool: ${toolName}` };
     }
   }
 

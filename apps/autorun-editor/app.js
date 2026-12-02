@@ -1182,6 +1182,230 @@
     openFolder(path, options = {}) {
       this.open({ path, ...options });
     }
+
+    // =========================================================================
+    // UNIVERSAL AI AGENT CONTRACT (Phase I — Lot 0.D : Compagnon-First)
+    // =========================================================================
+
+    isWindowOpen() {
+      return Boolean(this.window);
+    }
+
+    _ensureAgentConfig() {
+      if (!this.currentConfig) {
+        this.currentConfig = {
+          version: '2.0',
+          title: this.currentPath || 'Présentation WebOS',
+          description: '',
+          layout: 'split-horizontal',
+          master: { type: 'timer', file: '', duration: '120' },
+          timeline: []
+        };
+      }
+      if (!Array.isArray(this.currentConfig.timeline)) {
+        this.currentConfig.timeline = [];
+      }
+      return this.currentConfig;
+    }
+
+    _resolveStepIndex(rawRef, len) {
+      if (rawRef === undefined || rawRef === null) return -1;
+      const s = String(rawRef).trim();
+      const m = /^s?(\d+)$/i.exec(s);
+      if (!m) return -1;
+      const idx = parseInt(m[1], 10) - 1;
+      return (idx >= 0 && idx < len) ? idx : -1;
+    }
+
+    getAgentContext() {
+      const cfg = this.currentConfig;
+      const timeline = (cfg && Array.isArray(cfg.timeline)) ? cfg.timeline : [];
+      return {
+        app_id: 'autorun-editor',
+        window_id: this.window ? this.window.id : null,
+        current_path: this.currentPath || '',
+        active_tab: this.activeTab || 'visual',
+        available_files: (this.currentFiles || []).slice(0, 30).map(f => ({
+          name: f.name,
+          category: f.category || 'other'
+        })),
+        config_summary: cfg ? {
+          title: cfg.title || '',
+          description: cfg.description || '',
+          layout: cfg.layout || 'split-horizontal',
+          master: cfg.master || null,
+          steps_count: timeline.length,
+          timeline: timeline.slice(0, 30).map((st, i) => ({
+            id: `s${i + 1}`,
+            time: st.time || '00:00',
+            title: st.title || '',
+            action: st.action || 'open_app',
+            app: st.app || null,
+            file: st.file || null
+          }))
+        } : null
+      };
+    }
+
+    getAgentTools() {
+      return [
+        {
+          name: 'get_config',
+          description: 'Reads the full autorun.json configuration currently edited in Autorun Studio, along with folder path and available media files.',
+          risk: 'read',
+          parameters: {
+            type: 'object',
+            properties: {}
+          }
+        },
+        {
+          name: 'update_rule',
+          description: 'Edits the in-memory autorun configuration without writing to disk yet: update metadata/master (`set_meta`), append a timeline step (`add_step`), modify a step by ID s1..sN (`update_step`), or remove a step (`remove_step`).',
+          risk: 'mutate_app',
+          parameters: {
+            type: 'object',
+            required: ['operation'],
+            properties: {
+              operation: { type: 'string', enum: ['set_meta', 'add_step', 'update_step', 'remove_step'], description: 'Modification operation' },
+              title: { type: 'string', description: 'For set_meta: presentation title' },
+              description: { type: 'string', description: 'For set_meta: presentation description' },
+              layout: { type: 'string', enum: ['split-horizontal', 'split-vertical', 'grid', 'fullscreen'], description: 'For set_meta: window layout' },
+              master: { type: 'object', description: 'For set_meta: master clock object { type, file, duration }' },
+              step_id: { type: 'string', description: 'For update_step / remove_step: 1-based step ID (e.g. "s1")' },
+              step: { type: 'object', description: 'For add_step / update_step: step object { time, title, action, app, file, command, message, params }' }
+            }
+          }
+        },
+        {
+          name: 'save_config',
+          description: 'Persists the current autorun.json configuration into the target VFS folder via save_file_content (HITL confirmation ALWAYS required).',
+          risk: 'mutate_fs',
+          parameters: {
+            type: 'object',
+            properties: {
+              dir: { type: 'string', description: 'Optional VFS folder path override (defaults to currently loaded folder)' }
+            }
+          }
+        }
+      ];
+    }
+
+    async executeAgentTool(toolName, args = {}, ctx = {}) {
+      const api = (ctx && ctx.api) || (window.sys && window.sys.api) || null;
+
+      if (toolName === 'get_config') {
+        if (this.el && this.activeTab === 'visual' && this.currentConfig) {
+          try { this.syncVisualToConfig(); } catch (_e) {}
+        }
+        return {
+          success: true,
+          current_path: this.currentPath || '',
+          config: this._ensureAgentConfig(),
+          available_files: (this.currentFiles || []).slice(0, 40).map(f => ({ name: f.name, category: f.category || 'other' }))
+        };
+      }
+
+      if (toolName === 'update_rule') {
+        const op = String(args.operation || '').toLowerCase().trim();
+        const cfg = this._ensureAgentConfig();
+
+        if (op === 'set_meta') {
+          if (args.title !== undefined) cfg.title = String(args.title);
+          if (args.description !== undefined) cfg.description = String(args.description);
+          if (args.layout !== undefined) {
+            const validLayouts = ['split-horizontal', 'split-vertical', 'grid', 'fullscreen'];
+            if (!validLayouts.includes(args.layout)) {
+              return { success: false, rejected: true, error: `Invalid layout '${args.layout}'.`, valid_layouts: validLayouts };
+            }
+            cfg.layout = args.layout;
+          }
+          if (args.master && typeof args.master === 'object') {
+            cfg.master = Object.assign({}, cfg.master || {}, args.master);
+          }
+        } else if (op === 'add_step') {
+          if (!args.step || typeof args.step !== 'object') {
+            return { success: false, rejected: true, error: 'step object is required for add_step.' };
+          }
+          const newStep = Object.assign({ time: '00:00', title: '', action: 'open_app' }, args.step);
+          cfg.timeline.push(newStep);
+        } else if (op === 'update_step') {
+          const idx = this._resolveStepIndex(args.step_id, cfg.timeline.length);
+          if (idx < 0) {
+            return {
+              success: false,
+              rejected: true,
+              error: `Invalid step_id '${args.step_id || ''}'.`,
+              valid_steps: cfg.timeline.map((s, i) => `s${i + 1}:${s.time || '00:00'}`)
+            };
+          }
+          if (!args.step || typeof args.step !== 'object') {
+            return { success: false, rejected: true, error: 'step object is required for update_step.' };
+          }
+          cfg.timeline[idx] = Object.assign({}, cfg.timeline[idx], args.step);
+        } else if (op === 'remove_step') {
+          const idx = this._resolveStepIndex(args.step_id, cfg.timeline.length);
+          if (idx < 0) {
+            return {
+              success: false,
+              rejected: true,
+              error: `Invalid step_id '${args.step_id || ''}'.`,
+              valid_steps: cfg.timeline.map((s, i) => `s${i + 1}:${s.time || '00:00'}`)
+            };
+          }
+          cfg.timeline.splice(idx, 1);
+        } else {
+          return {
+            success: false,
+            rejected: true,
+            error: `Unknown operation '${args.operation}'.`,
+            valid_operations: ['set_meta', 'add_step', 'update_step', 'remove_step']
+          };
+        }
+
+        if (this.el) {
+          try {
+            this.populateMeta();
+            this.renderTimeline();
+            if (this.el.rawJson) this.el.rawJson.value = JSON.stringify(cfg, null, 2);
+          } catch (_e) {}
+        }
+
+        return Object.assign({ success: true, operation: op }, this.getAgentContext());
+      }
+
+      if (toolName === 'save_config') {
+        if (!api || typeof api.post !== 'function') {
+          return { success: false, error: 'System API unavailable.' };
+        }
+        const cfg = this._ensureAgentConfig();
+        const dir = args.dir !== undefined ? String(args.dir).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') : (this.currentPath || '');
+        if (dir.includes('..')) {
+          return { success: false, rejected: true, error: 'Invalid directory path.' };
+        }
+        const savePath = (dir ? `${dir}/` : '') + 'autorun.json';
+        const res = await api.post('save_file_content', {
+          path: savePath,
+          file: savePath,
+          content: JSON.stringify(cfg, null, 2),
+          csrf_token: window.CSRF_TOKEN || window.ATELIER_CSRF_TOKEN || ''
+        });
+        if (!res || !res.success) {
+          return { success: false, rejected: true, error: (res && res.error) || 'Failed to save autorun.json.' };
+        }
+        this.currentPath = dir;
+        if (this.el && this.el.rawJson) this.el.rawJson.value = JSON.stringify(cfg, null, 2);
+        if (window.EventBus) {
+          window.EventBus.emit('fs:changed', { action: 'save', dir });
+        }
+        return {
+          success: true,
+          saved_path: savePath,
+          steps_count: (cfg.timeline || []).length
+        };
+      }
+
+      return { success: false, rejected: true, error: `Unknown autorun-editor tool: ${toolName}` };
+    }
   }
 
   const autorunStudio = new AutorunEditorApp();

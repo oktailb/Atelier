@@ -15,7 +15,7 @@
 (function (window) {
   'use strict';
 
-  const FORBIDDEN_APP_IDS = new Set(['taskbar']);
+  const FORBIDDEN_APP_IDS = new Set(['taskbar', 'settings']);
 
   class AgentToolRegistry {
     constructor() {
@@ -773,7 +773,12 @@
         ['8queens', window.EightQueensApp],
         ['checkers', window.CheckersApp],
         ['pipe', window.PipeApp],
-        ['foot', window.FootApp]
+        ['foot', window.FootApp],
+        ['system-monitor', window.SystemMonitorApp],
+        ['tribune', window.TribuneApp],
+        ['autorun-editor', window.AutorunStudio],
+        ['browser', window.BrowserApp],
+        ['template-app', window.TemplateApp]
       ];
       globals.forEach(([id, inst]) => addIfEligible(id, inst));
       return found;

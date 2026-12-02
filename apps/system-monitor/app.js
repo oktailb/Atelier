@@ -699,8 +699,178 @@
         this.drawAllCharts();
       }
     }
+
+    // =========================================================================
+    // UNIVERSAL AI AGENT CONTRACT (Phase I — Lot 0.D : Compagnon-First)
+    // =========================================================================
+
+    isWindowOpen() {
+      return Boolean(this.window);
+    }
+
+    _collectProcesses() {
+      const wm = window.WindowManager;
+      const list = (wm && wm.windows)
+        ? ((wm.windows instanceof Map) ? Array.from(wm.windows.values()) : Array.from(wm.windows))
+        : [];
+      const activeId = wm ? wm.activeWindowId : null;
+      return list.map((w, idx) => ({
+        pid: `PID-${idx + 1}`,
+        window_id: w.id,
+        app_id: w.appId || null,
+        title: w.title || w.appName || w.id,
+        state: w.isMinimized ? 'minimized' : (w.id === activeId ? 'foreground' : 'background')
+      }));
+    }
+
+    getAgentContext() {
+      const procs = this._collectProcesses();
+      const s = this.serverData || {};
+      const usedHeapMb = (window.performance && window.performance.memory)
+        ? Math.round(window.performance.memory.usedJSHeapSize / (1024 * 1024))
+        : null;
+      return {
+        app_id: 'system-monitor',
+        window_id: this.window ? this.window.id : null,
+        current_tab: this.currentTab || 'processes',
+        client_metrics: {
+          fps: this.fps,
+          cpu_load_estimate_pct: this.cpuLoadEstimate,
+          event_loop_lag_ms: this.eventLoopLag,
+          cpu_pressure: this.cpuPressureState,
+          long_tasks: this.longTaskCount,
+          js_heap_mb: usedHeapMb
+        },
+        open_processes_count: procs.length,
+        processes: procs.slice(0, 20),
+        server_summary: this.serverData ? {
+          php_version: s.php_version || null,
+          disk_used_percent: s.disk_used_percent ?? null,
+          disk_free: s.disk_free_fmt || null,
+          memory_current: s.memory_current_fmt || null,
+          memory_limit: s.memory_limit || null,
+          cache_size: s.cache_size_fmt || null,
+          thumbs_size: s.thumbs_size_fmt || null
+        } : null
+      };
+    }
+
+    getAgentTools() {
+      return [
+        {
+          name: 'get_telemetry',
+          description: 'Reads live client performance metrics (FPS, CPU lag, JS heap), running WebOS window processes (PID-1..N), and PHP server/disk/cache diagnostics.',
+          risk: 'read',
+          parameters: {
+            type: 'object',
+            properties: {
+              refresh_server: { type: 'boolean', description: 'Fetch fresh server metrics from get_system_info before returning (default false)' },
+              tab: { type: 'string', enum: ['processes', 'server', 'storage', 'browser'], description: 'Optional tab to switch System Monitor UI to' }
+            }
+          }
+        },
+        {
+          name: 'manage_process',
+          description: 'Focuses, minimizes/restores, or closes an open WebOS window process by window_id or PID (e.g. "PID-2").',
+          risk: 'mutate_app',
+          parameters: {
+            type: 'object',
+            required: ['action', 'target'],
+            properties: {
+              action: { type: 'string', enum: ['focus', 'minimize', 'close'], description: 'Process window action' },
+              target: { type: 'string', description: 'Target window_id or PID (e.g. "PID-2")' }
+            }
+          }
+        },
+        {
+          name: 'clear_caches',
+          description: 'Purges server thumbnail and folder caches via clear_all_caches (Admin + HITL confirmation required).',
+          risk: 'mutate_fs',
+          parameters: {
+            type: 'object',
+            properties: {}
+          }
+        }
+      ];
+    }
+
+    async executeAgentTool(toolName, args = {}, ctx = {}) {
+      const api = (ctx && ctx.api) || (window.sys && window.sys.api) || null;
+
+      if (toolName === 'get_telemetry') {
+        if (args.tab && ['processes', 'server', 'storage', 'browser'].includes(args.tab) && typeof this.switchTab === 'function') {
+          this.switchTab(args.tab);
+        }
+        if (args.refresh_server === true) {
+          await this.fetchServerInfo(false);
+        }
+        return Object.assign({ success: true }, this.getAgentContext());
+      }
+
+      if (toolName === 'manage_process') {
+        const act = String(args.action || '').toLowerCase().trim();
+        if (!['focus', 'minimize', 'close'].includes(act)) {
+          return { success: false, rejected: true, error: `Invalid action '${args.action}'.`, valid_actions: ['focus', 'minimize', 'close'] };
+        }
+        const procs = this._collectProcesses();
+        const rawTarget = String(args.target || '').trim();
+        const found = procs.find(p => p.window_id === rawTarget || p.pid.toLowerCase() === rawTarget.toLowerCase());
+        if (!found) {
+          return {
+            success: false,
+            rejected: true,
+            error: `Process '${rawTarget}' not found among open windows.`,
+            open_processes: procs.map(p => `${p.pid}:${p.window_id}`)
+          };
+        }
+        if (!window.WindowManager) {
+          return { success: false, error: 'WindowManager is unavailable.' };
+        }
+        if (act === 'focus' && typeof window.WindowManager.focusWindow === 'function') {
+          window.WindowManager.focusWindow(found.window_id);
+        } else if (act === 'minimize' && typeof window.WindowManager.toggleMinimize === 'function') {
+          window.WindowManager.toggleMinimize(found.window_id);
+        } else if (act === 'close' && typeof window.WindowManager.closeWindow === 'function') {
+          window.WindowManager.closeWindow(found.window_id);
+        }
+        if (typeof this.render === 'function' && this.window) {
+          try { this.render(); } catch (_e) {}
+        }
+        return {
+          success: true,
+          action: act,
+          target: found,
+          remaining_processes: this._collectProcesses().length
+        };
+      }
+
+      if (toolName === 'clear_caches') {
+        if (!api || typeof api.post !== 'function') {
+          return { success: false, error: 'System API unavailable.' };
+        }
+        const json = await api.post('clear_all_caches', {});
+        if (!json || !json.success) {
+          return { success: false, rejected: true, error: (json && json.error) || 'Failed to clear caches.' };
+        }
+        await this.fetchServerInfo(false);
+        if (typeof this.render === 'function' && this.window) {
+          try { this.render(); } catch (_e) {}
+        }
+        return {
+          success: true,
+          deleted_count: json.deleted_count ?? 0,
+          freed_fmt: json.freed_fmt || '0 B'
+        };
+      }
+
+      return { success: false, rejected: true, error: `Unknown system-monitor tool: ${toolName}` };
+    }
   }
 
   // Instantiate & export
-  window.SystemMonitorApp = new SystemMonitorApp();
+  const sysmonInstance = new SystemMonitorApp();
+  window.SystemMonitorApp = sysmonInstance;
+  if (window.sys && window.sys.appManager && typeof window.sys.appManager.registerInstance === 'function') {
+    window.sys.appManager.registerInstance('system-monitor', sysmonInstance);
+  }
 })(window);

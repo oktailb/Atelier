@@ -606,6 +606,177 @@
         }
       }
     }
+
+    // =========================================================================
+    // UNIVERSAL AI AGENT CONTRACT (Phase I — Lot 0.D : Sober & Anti-SSRF)
+    // =========================================================================
+
+    isWindowOpen() {
+      return Boolean(this.window);
+    }
+
+    _validateSafeAgentUrl(rawUrl) {
+      const s = String(rawUrl || '').trim();
+      if (!s || s.length > 2048) {
+        return { ok: false, error: 'URL is required and must be <= 2048 characters.' };
+      }
+      if (/^(javascript|data|vbscript|file|blob):/i.test(s)) {
+        return { ok: false, error: `Disallowed URL scheme in '${s}'. Only http(s) or relative local paths are permitted.` };
+      }
+      if (s.startsWith('http://') || s.startsWith('https://')) {
+        try {
+          const parsed = new URL(s);
+          const host = (parsed.hostname || '').toLowerCase();
+          if (
+            host === 'localhost' ||
+            host === '127.0.0.1' ||
+            host === '0.0.0.0' ||
+            host === '::1' ||
+            host === '[::1]' ||
+            host === '169.254.169.254' ||
+            host.endsWith('.local') ||
+            /^10\.\d+\.\d+\.\d+$/.test(host) ||
+            /^192\.168\.\d+\.\d+$/.test(host) ||
+            /^172\.(1[6-9]|2\d|3[01])\.\d+\.\d+$/.test(host)
+          ) {
+            return { ok: false, error: `Navigation to private/internal host '${host}' is blocked (anti-SSRF).` };
+          }
+          return { ok: true, url: parsed.href };
+        } catch (_e) {
+          return { ok: false, error: 'Malformed URL.' };
+        }
+      }
+      // Allow safe relative local docs/files without path traversal
+      if (!s.includes('..') && !s.startsWith('//') && !s.includes(':')) {
+        return { ok: true, url: s };
+      }
+      return { ok: false, error: 'Only explicit https://, http://, or safe relative paths are allowed.' };
+    }
+
+    getAgentContext() {
+      const tabs = (this.tabs || []).map((t, idx) => ({
+        id: `tab${idx + 1}`,
+        index: idx + 1,
+        title: t.title || '',
+        url: t.url || '',
+        is_active: idx === this.activeTabIndex,
+        can_go_back: (t.historyIndex || 0) > 0,
+        can_go_forward: Array.isArray(t.history) && t.historyIndex < t.history.length - 1
+      }));
+      const active = tabs[this.activeTabIndex] || null;
+      return {
+        app_id: 'browser',
+        window_id: this.window ? this.window.id : null,
+        active_tab: active,
+        tabs_count: tabs.length,
+        tabs: tabs.slice(0, 20),
+        use_proxy: !!this.useProxy,
+        security_note: 'Browser agent is intentionally restricted to URL/tab metadata and HITL-confirmed navigation (no cross-origin scraping).'
+      };
+    }
+
+    getAgentTools() {
+      return [
+        {
+          name: 'get_state',
+          description: 'Reads the Browser tabs list (tab1..tabN), active tab title/URL, and navigation state.',
+          risk: 'read',
+          parameters: {
+            type: 'object',
+            properties: {}
+          }
+        },
+        {
+          name: 'open_url',
+          description: 'Opens a validated public http(s) URL or safe local document in the active or a new tab (HITL confirmation required; private/loopback/javascript URLs blocked).',
+          risk: 'mutate_fs',
+          parameters: {
+            type: 'object',
+            required: ['url'],
+            properties: {
+              url: { type: 'string', description: 'Public https:// URL or safe local relative path' },
+              new_tab: { type: 'boolean', description: 'Open in a new tab instead of reusing active tab (default false)' }
+            }
+          }
+        },
+        {
+          name: 'manage_tabs',
+          description: 'Manages browser tabs and navigation (new, switch, close, back, forward, reload, home).',
+          risk: 'mutate_app',
+          parameters: {
+            type: 'object',
+            required: ['action'],
+            properties: {
+              action: { type: 'string', enum: ['new', 'switch', 'close', 'back', 'forward', 'reload', 'home'], description: 'Tab/navigation action' },
+              tab: { type: 'string', description: 'For switch/close: 1-based tab ID such as "tab2" or "2"' }
+            }
+          }
+        }
+      ];
+    }
+
+    async executeAgentTool(toolName, args = {}) {
+      if (toolName === 'get_state') {
+        return Object.assign({ success: true }, this.getAgentContext());
+      }
+
+      if (toolName === 'open_url') {
+        const check = this._validateSafeAgentUrl(args.url);
+        if (!check.ok) {
+          return { success: false, rejected: true, error: check.error };
+        }
+        if (this.tabs.length === 0 || args.new_tab === true) {
+          this.addTab(check.url, '');
+        } else {
+          this.loadUrlInTab(this.activeTabIndex, check.url);
+        }
+        return Object.assign({ success: true, opened_url: check.url }, this.getAgentContext());
+      }
+
+      if (toolName === 'manage_tabs') {
+        const act = String(args.action || '').toLowerCase().trim();
+        const parseTabIdx = (ref) => {
+          const m = /^(?:tab)?(\d+)$/i.exec(String(ref || '').trim());
+          if (!m) return -1;
+          const idx = parseInt(m[1], 10) - 1;
+          return (idx >= 0 && idx < this.tabs.length) ? idx : -1;
+        };
+
+        if (act === 'new') {
+          this.addTab('', '');
+        } else if (act === 'switch') {
+          const idx = parseTabIdx(args.tab);
+          if (idx < 0) {
+            return { success: false, rejected: true, error: `Invalid tab '${args.tab || ''}'.`, valid_tabs: this.tabs.map((_, i) => `tab${i + 1}`) };
+          }
+          this.switchTab(idx);
+        } else if (act === 'close') {
+          const idx = args.tab !== undefined ? parseTabIdx(args.tab) : this.activeTabIndex;
+          if (idx < 0) {
+            return { success: false, rejected: true, error: `Invalid tab '${args.tab || ''}'.`, valid_tabs: this.tabs.map((_, i) => `tab${i + 1}`) };
+          }
+          this.closeTab(idx);
+        } else if (act === 'back') {
+          this.goBack();
+        } else if (act === 'forward') {
+          this.goForward();
+        } else if (act === 'reload') {
+          this.reload();
+        } else if (act === 'home') {
+          this.goHome();
+        } else {
+          return {
+            success: false,
+            rejected: true,
+            error: `Invalid manage_tabs action '${args.action}'.`,
+            valid_actions: ['new', 'switch', 'close', 'back', 'forward', 'reload', 'home']
+          };
+        }
+        return Object.assign({ success: true, action: act }, this.getAgentContext());
+      }
+
+      return { success: false, rejected: true, error: `Unknown browser tool: ${toolName}` };
+    }
   }
 
   // Instantiate and register
