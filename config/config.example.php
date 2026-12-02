@@ -18,7 +18,7 @@ $gallery_brand_subtitle = "by GallusTech";
 $storage_media_dir = 'storage/media';
 
 // Default Visual Theme ('polaroid-classic', 'dark-glass', 'light-minimal', 'cyberpunk')
-$theme_preset = 'polaroid-classic';
+$theme_preset = 'light-minimal';
 
 // Thumbnail Dimensions (pixels) & Compression Quality (1-100)
 $thumb_width = 360;

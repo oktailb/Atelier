@@ -1658,7 +1658,7 @@ HTACCESS;
             ($bob_desk_get['data']['scope'] ?? '') === 'global' &&
             count($bob_desk_get['data']['shortcuts'] ?? []) === 1 &&
             ($bob_desk_get['data']['shortcuts'][0]['id'] ?? '') === 'sc_global_tpl' &&
-            empty($bob_me['data']['preferences']['theme'] ?? '') &&
+            ($bob_me['data']['preferences']['theme'] ?? '') === 'light-minimal' &&
             empty($bob_me['data']['preferences']['wallpaper'] ?? '')
         );
 

@@ -239,7 +239,7 @@ class UserManager {
             'totp_last_step'           => null,
             'public_key'               => null,
             'key_salt'                 => null,
-            'preferences_json'         => '{}',
+            'preferences_json'         => json_encode(['theme' => 'light-minimal']),
             'permissions_json'         => '{}',
             'created_at'               => $now,
             'updated_at'               => $now,

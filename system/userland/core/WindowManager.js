@@ -564,7 +564,7 @@
       el.className = `webos-window app-${win.appId} ${win.state === 'maximized' ? 'is-maximized' : ''}`;
       el.style.zIndex = win.zIndex;
       
-      const curTheme = document.documentElement.getAttribute('data-theme') || (window.localStorage && window.localStorage.getItem('atelier_active_theme')) || 'dark-glass';
+      const curTheme = document.documentElement.getAttribute('data-theme') || (window.localStorage && window.localStorage.getItem('atelier_active_theme')) || 'light-minimal';
       el.setAttribute('data-theme', curTheme);
 
       const curWmStyle = this.currentWindowStyle || document.documentElement.getAttribute('data-wm-style') || 'macos';

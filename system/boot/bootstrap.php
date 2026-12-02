@@ -65,9 +65,9 @@ $media_types = \Atelier\Kernel\Media\FormatRegistry::getMediaTypes($project_root
 if (!empty($_COOKIE['atelier_theme']) && isset($theme_colors[$_COOKIE['atelier_theme']])) {
     $theme_preset = $_COOKIE['atelier_theme'];
 } else {
-    $theme_preset = $theme_preset ?? 'polaroid-classic';
+    $theme_preset = $theme_preset ?? 'light-minimal';
 }
-$active_theme = $theme_colors[$theme_preset] ?? $theme_colors['polaroid-classic'];
+$active_theme = $theme_colors[$theme_preset] ?? $theme_colors['light-minimal'];
 
 // 7. Storage Mounting & Path Resolution Subsystem
 $storage_base_dir = $project_root . '/storage';

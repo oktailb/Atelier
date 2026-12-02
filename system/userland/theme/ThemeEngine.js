@@ -129,7 +129,7 @@ class ThemeEngine {
   }
 
   getTheme(id) {
-    return this.themes.find(t => t.id === id) || this.themes[0];
+    return this.themes.find(t => t.id === id) || this.themes.find(t => t.id === 'light-minimal') || this.themes[0];
   }
 
   getWallpapers() {

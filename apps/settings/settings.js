@@ -62,8 +62,8 @@
             ? (window.sys.storage.getPref('wallpaper', 'nebula', 'atelier_desktop_wallpaper') || 'nebula')
             : (localStorage.getItem('atelier_desktop_wallpaper') || 'nebula'),
           activeTheme: (window.sys && window.sys.storage && typeof window.sys.storage.getPref === 'function')
-            ? (window.sys.storage.getPref('theme', 'dark-glass', 'atelier_active_theme') || 'dark-glass')
-            : (localStorage.getItem('atelier_active_theme') || 'dark-glass'),
+            ? (window.sys.storage.getPref('theme', 'light-minimal', 'atelier_active_theme') || 'light-minimal')
+            : (localStorage.getItem('atelier_active_theme') || 'light-minimal'),
           activeWmStyle: (window.sys && window.sys.storage && typeof window.sys.storage.getPref === 'function')
             ? (window.sys.storage.getPref('window_style', 'macos', 'atelier_window_style') || 'macos')
             : (localStorage.getItem('atelier_window_style') || 'macos')
@@ -1390,7 +1390,7 @@
     }
 
     applySavedTheme(silent = true) {
-      const saved = this._getUserPref('theme', 'dark-glass', 'atelier_active_theme') || 'dark-glass';
+      const saved = this._getUserPref('theme', 'light-minimal', 'atelier_active_theme') || 'light-minimal';
       this.setTheme(saved, silent, false);
     }
 
