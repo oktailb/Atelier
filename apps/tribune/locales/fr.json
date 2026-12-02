@@ -58,5 +58,7 @@
   "tribune.oauth_success": "Connexion OAuth2 réussie avec ",
   "tribune.oauth_error": "Erreur lors de la connexion OAuth2.",
   "tribune.toggle_panel": "Panneau latéral (Outils & Paramètres)",
-  "tribune.panel_title": "Outils & Paramètres"
+  "tribune.panel_title": "Outils & Paramètres",
+  "tribune.oauth_disconnect_btn": "Déconnecter ce compte",
+  "tribune.oauth_disconnected_toast": "Compte de tribune déconnecté."
 }

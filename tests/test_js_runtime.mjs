@@ -4559,6 +4559,88 @@ try {
     expFixFailed.length === 0,
     expFixFailed.length > 0 ? 'failed=' + expFixFailed.join(',') : ''
   );
+
+  // =========================================================================
+  // Tribune Fix: Isolation OAuth2 / LinuxFr à la déconnexion & multi-utilisateurs
+  // =========================================================================
+  const tribSrcIso = fs.readFileSync(path.join(appsDir, 'tribune', 'app.js'), 'utf8');
+  const tribFrIso = JSON.parse(fs.readFileSync(path.join(appsDir, 'tribune', 'locales', 'fr.json'), 'utf8'));
+  const tribEnIso = JSON.parse(fs.readFileSync(path.join(appsDir, 'tribune', 'locales', 'en.json'), 'utf8'));
+  const tribJaIso = JSON.parse(fs.readFileSync(path.join(appsDir, 'tribune', 'locales', 'ja.json'), 'utf8'));
+
+  const mockLsStore = new Map([
+    ['tribune_board_auth', JSON.stringify({ linuxfr: { cookie: 'LEGACY_SECRET_TOKEN' } })],
+    ['tribune_user_login', 'LegacyUser'],
+    ['tribune_guest_board_auth', JSON.stringify({ linuxfr: { cookie: 'STALE_GUEST_TOKEN' } })],
+    ['tribune_u_1_board_auth', JSON.stringify({ linuxfr: { cookie: 'ALICE_LINUXFR_TOKEN' } })],
+    ['tribune_u_1_user_login', 'AliceLFR']
+  ]);
+  const mockLs = {
+    getItem: (k) => (mockLsStore.has(k) ? mockLsStore.get(k) : null),
+    setItem: (k, v) => { mockLsStore.set(k, String(v)); },
+    removeItem: (k) => { mockLsStore.delete(k); }
+  };
+  const tribIsoWin = {
+    IS_ADMIN: false,
+    ATELIER_CURRENT_USER: null,
+    innerWidth: 1280,
+    localStorage: mockLs,
+    sys: {
+      api: { get: async () => ({}), post: async () => ({}), url: () => '' },
+      toast: { info() {}, success() {}, error() {} }
+    },
+    EventBus: { on() {} },
+    addEventListener() {},
+    document: { querySelector: () => null, getElementById: () => null, readyState: 'complete', addEventListener() {} },
+    I18nEngine: { t: (k) => tribFrIso[k] || k }
+  };
+  new Function('window', 'document', 'localStorage', tribSrcIso)(tribIsoWin, tribIsoWin.document, mockLs);
+  const tribInst = tribIsoWin.TribuneApp;
+
+  // 1. Logged out (guest): MUST NOT read legacy tribune_board_auth nor stale tribune_guest_board_auth
+  const guestAuthEmpty = !tribInst.boardAuth || !tribInst.boardAuth.linuxfr || !tribInst.boardAuth.linuxfr.cookie;
+  const guestLoginClean = tribInst.userLogin === 'Coincoin';
+  const guestKeyPurged = !mockLsStore.has('tribune_guest_board_auth');
+
+  // 2. Alice (u_1) logs in -> loads Alice's LinuxFr token; Bob (u_2) logs in -> empty; Logout -> empty again
+  tribIsoWin.ATELIER_CURRENT_USER = { id: 1, username: 'alice', display_name: 'Alice' };
+  tribInst.reloadUserScopedState();
+  const aliceHasOwn = tribInst.boardAuth && tribInst.boardAuth.linuxfr && tribInst.boardAuth.linuxfr.cookie === 'ALICE_LINUXFR_TOKEN' && tribInst.userLogin === 'AliceLFR';
+
+  tribIsoWin.ATELIER_CURRENT_USER = { id: 2, username: 'bob', display_name: 'Bob' };
+  tribInst.reloadUserScopedState();
+  const bobIsolated = !tribInst.boardAuth || !tribInst.boardAuth.linuxfr || !tribInst.boardAuth.linuxfr.cookie;
+
+  tribIsoWin.ATELIER_CURRENT_USER = null;
+  tribIsoWin.IS_ADMIN = false;
+  tribInst.reloadUserScopedState();
+  const logoutCleared = (!tribInst.boardAuth || !tribInst.boardAuth.linuxfr || !tribInst.boardAuth.linuxfr.cookie) && tribInst.userLogin === 'Coincoin';
+
+  // 3. Legacy admin migrates tribune_board_auth -> tribune_admin_board_auth and removes unscoped key
+  tribIsoWin.IS_ADMIN = true;
+  tribInst.reloadUserScopedState();
+  const adminMigrated = tribInst.boardAuth && tribInst.boardAuth.linuxfr && tribInst.boardAuth.linuxfr.cookie === 'LEGACY_SECRET_TOKEN' && !mockLsStore.has('tribune_board_auth') && mockLsStore.has('tribune_admin_board_auth');
+  tribInst.disconnectBoardAuth('linuxfr');
+  const disconnectCleared = !tribInst.boardAuth.linuxfr || !tribInst.boardAuth.linuxfr.cookie;
+
+  const tribIsoChecks = {
+    guest_auth_empty: guestAuthEmpty,
+    guest_login_clean: guestLoginClean,
+    guest_key_purged: guestKeyPurged,
+    alice_has_own: aliceHasOwn,
+    bob_isolated: bobIsolated,
+    logout_cleared: logoutCleared,
+    admin_migrated: adminMigrated,
+    disconnect_cleared: disconnectCleared,
+    locales_parity: JSON.stringify(Object.keys(tribFrIso).sort()) === JSON.stringify(Object.keys(tribEnIso).sort()) &&
+      JSON.stringify(Object.keys(tribFrIso).sort()) === JSON.stringify(Object.keys(tribJaIso).sort()) &&
+      Boolean(tribFrIso['tribune.oauth_disconnect_btn'] && tribEnIso['tribune.oauth_disconnect_btn'] && tribJaIso['tribune.oauth_disconnect_btn'])
+  };
+  const tribIsoFailed = Object.entries(tribIsoChecks).filter(([, v]) => !v).map(([k]) => k);
+  assert("Tribune (Fix): Isolation OAuth2/LinuxFr (zéro fuite invité/déconnexion, migration legacy admin, bouton déconnexion & parité FR/EN/JA)",
+    tribIsoFailed.length === 0,
+    tribIsoFailed.length > 0 ? 'failed=' + tribIsoFailed.join(',') : ''
+  );
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }

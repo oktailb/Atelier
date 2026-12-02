@@ -58,5 +58,7 @@
   "tribune.oauth_success": "OAuth2 connection successful with ",
   "tribune.oauth_error": "OAuth2 authentication error.",
   "tribune.toggle_panel": "Side Panel (Tools & Settings)",
-  "tribune.panel_title": "Tools & Settings"
+  "tribune.panel_title": "Tools & Settings",
+  "tribune.oauth_disconnect_btn": "Disconnect account",
+  "tribune.oauth_disconnected_toast": "Board account disconnected."
 }

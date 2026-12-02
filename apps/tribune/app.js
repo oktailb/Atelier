@@ -96,20 +96,15 @@
             }
             if (data.login) {
               this.userLogin = data.login;
-              this.lsSet('user_login', data.login);
+              if (this.getStorageScope() !== 'guest') {
+                this.lsSet('user_login', data.login);
+              }
             }
             this.saveBoardAuth();
 
             if (this.currentBoard === targetBoard && this.container) {
-              const cookieInput = this.container.querySelector('#identityCookieInput');
-              const pseudoInput = this.container.querySelector('#identityPseudoInput');
-              if (cookieInput && data.access_token) cookieInput.value = data.access_token;
-              if (pseudoInput && data.login) pseudoInput.value = data.login;
-              const oauthStatus = this.container.querySelector('#identityOAuthStatus');
-              if (oauthStatus) {
-                oauthStatus.innerHTML = '✓ ' + this.t('tribune.oauth_connected');
-                oauthStatus.style.color = '#34d399';
-              }
+              this.renderUI();
+              this.bindEvents();
             }
 
             const pending = this._pendingOAuthRequests && this._pendingOAuthRequests.get(targetBoard);
@@ -153,8 +148,16 @@
       try {
         const scope = this.getStorageScope();
         let val = localStorage.getItem(`tribune_${scope}_${key}`);
-        if (val === null && !scope.startsWith('u_')) {
-          val = localStorage.getItem(`tribune_${key}`);
+        // Only legacy single-admin sessions may inherit pre-multi-user unscoped keys (NEVER guest or u_<id>)
+        if (val === null && scope === 'admin') {
+          const legacyVal = localStorage.getItem(`tribune_${key}`);
+          if (legacyVal !== null) {
+            val = legacyVal;
+            if (key === 'board_auth' || key === 'user_login') {
+              localStorage.setItem(`tribune_admin_${key}`, legacyVal);
+              localStorage.removeItem(`tribune_${key}`);
+            }
+          }
         }
         return val;
       } catch (e) {
@@ -169,7 +172,27 @@
       } catch (e) {}
     }
 
+    lsRemove(key) {
+      try {
+        const scope = this.getStorageScope();
+        localStorage.removeItem(`tribune_${scope}_${key}`);
+      } catch (e) {}
+    }
+
     reloadUserScopedState() {
+      if (this._pendingOAuthRequests && this._pendingOAuthRequests.size > 0) {
+        this._pendingOAuthRequests.forEach((pending) => {
+          try { clearTimeout(pending.timer); } catch (e) {}
+          try { pending.resolve(false); } catch (e) {}
+        });
+        this._pendingOAuthRequests.clear();
+      }
+      if (this.getStorageScope() === 'guest') {
+        try {
+          localStorage.removeItem('tribune_guest_board_auth');
+          localStorage.removeItem('tribune_guest_user_login');
+        } catch (e) {}
+      }
       this.boards = this.loadBoards();
       this.currentBoard = this.lsGet('current_board') || 'local';
       if (!this.boards[this.currentBoard]) {
@@ -648,6 +671,12 @@
 
     loadBoardAuth() {
       try {
+        const scope = this.getStorageScope();
+        // Logged-out (guest) sessions must NEVER load persisted board OAuth/cookie credentials from localStorage
+        if (scope === 'guest') {
+          try { localStorage.removeItem('tribune_guest_board_auth'); } catch (e) {}
+          return {};
+        }
         return JSON.parse(this.lsGet('board_auth')) || {};
       } catch (e) {
         return {};
@@ -655,7 +684,30 @@
     }
 
     saveBoardAuth() {
+      const scope = this.getStorageScope();
+      // Never persist board credentials into shared guest localStorage when logged out
+      if (scope === 'guest') {
+        try { localStorage.removeItem('tribune_guest_board_auth'); } catch (e) {}
+        return;
+      }
       this.lsSet('board_auth', JSON.stringify(this.boardAuth));
+    }
+
+    disconnectBoardAuth(boardKey = null) {
+      const target = boardKey || this.currentBoard;
+      if (!target) return;
+      if (this.boardAuth && this.boardAuth[target]) {
+        const preservedUa = this.boardAuth[target].user_agent || '';
+        this.boardAuth[target] = preservedUa ? { user_agent: preservedUa } : {};
+      }
+      this.saveBoardAuth();
+      if (this.container) {
+        this.renderUI();
+        this.bindEvents();
+      }
+      if (this.toast && typeof this.toast.info === 'function') {
+        this.toast.info(this.t('tribune.oauth_disconnected_toast'));
+      }
     }
 
     renderUI() {
@@ -755,6 +807,11 @@
                       <div id="identityOAuthStatus" style="font-size:0.75rem; margin-top:4px; text-align:center; color:${currentCookie ? '#34d399' : '#94a3b8'}; font-weight:600;">
                         ${currentCookie ? '✓ ' + this.t('tribune.oauth_connected') : '❌ ' + this.t('tribune.oauth_disconnected')}
                       </div>
+                      ${currentCookie ? `
+                        <button type="button" class="identity-auto-cookie-btn" id="identityOAuthDisconnectBtn" style="width:100%; margin-top:6px; color:#f87171;">
+                          🚪 <span>${this.t('tribune.oauth_disconnect_btn')}</span>
+                        </button>
+                      ` : ''}
                       <div class="identity-field-group" style="margin-top:8px;">
                         <span class="identity-field-label">Jeton d'accès API (Bearer token) :</span>
                         <input type="text" class="identity-input-field" id="identityCookieInput" value="${this.escapeHtml(currentCookie)}" placeholder="Coller un token API ou Bearer..." />
@@ -956,6 +1013,11 @@
           const authUrl = this.api.url('tribune_oauth_authorize', { board_id: this.currentBoard });
           window.open(authUrl, `oauth_${this.currentBoard}`, `width=${popupW},height=${popupH},top=${top},left=${left},scrollbars=yes,status=yes`);
         });
+      }
+
+      const oauthDisconnectBtn = this.container.querySelector('#identityOAuthDisconnectBtn');
+      if (oauthDisconnectBtn) {
+        oauthDisconnectBtn.addEventListener('click', () => this.disconnectBoardAuth(this.currentBoard));
       }
 
       // 1. NSFW Toggle re-renders posts immediately

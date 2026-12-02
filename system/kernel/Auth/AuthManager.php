@@ -123,6 +123,11 @@ class AuthManager {
             $_SESSION['unlocked_dirs'],
             $_SESSION['atelier_unlocked_shares']
         );
+        foreach (array_keys($_SESSION) as $sessKey) {
+            if (is_string($sessKey) && (strpos($sessKey, 'tribune_csrf_') === 0 || strpos($sessKey, 'tribune_oauth_state_') === 0)) {
+                unset($_SESSION[$sessKey]);
+            }
+        }
         if (PHP_SAPI !== 'cli') {
             \Atelier\Kernel\Security\CsrfManager::regenerateToken();
             if (session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {

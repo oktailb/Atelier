@@ -4738,6 +4738,15 @@ HTACCESS;
             $allDefaultsCreated && $markerExists && $deletedStaysDeleted && $wiped && $healedOk && $missingCodeOk && $privateCodeOk
         );
 
+        // Logout MUST also purge Tribune OAuth2 state and remote CSRF tokens from $_SESSION
+        $_SESSION['tribune_csrf_linuxfr'] = 'tok_csrf_abc';
+        $_SESSION['tribune_oauth_state_linuxfr'] = 'state_xyz';
+        \Atelier\Kernel\Auth\AuthManager::logoutSession($homeRoot);
+        $this->assert(
+            "Tribune Logout Isolation: logoutSession purge tribune_csrf_* et tribune_oauth_state_* de la session PHP",
+            !isset($_SESSION['tribune_csrf_linuxfr']) && !isset($_SESSION['tribune_oauth_state_linuxfr'])
+        );
+
         $_SESSION = $saved_sess;
         \Atelier\Kernel\Data\AtelierStore::resetCache();
     }
