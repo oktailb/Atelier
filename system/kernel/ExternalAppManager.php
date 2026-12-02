@@ -16,6 +16,7 @@ namespace Atelier\Kernel;
 use Atelier\Kernel\Auth\AuditLogger;
 use Atelier\Kernel\Auth\AuthManager;
 use Atelier\Kernel\Config\ConfigStore;
+use Atelier\Kernel\Media\BinaryLocator;
 use Atelier\Kernel\Media\FormatRegistry;
 use Atelier\Kernel\Security\UrlValidator;
 
@@ -306,29 +307,189 @@ class ExternalAppManager {
             return strcasecmp($a['name'], $b['name']);
         });
 
+        $archiveCaps = self::getSupportedArchiveFormats();
         return [
-            'success'      => true,
-            'status'       => 200,
-            'zip_enabled'  => class_exists('\ZipArchive'),
-            'curl_enabled' => function_exists('curl_init'),
-            'policy'       => self::getPolicy($root),
-            'apps'         => $list
+            'success'         => true,
+            'status'          => 200,
+            'zip_enabled'     => !empty($archiveCaps['formats']['zip']['supported']),
+            'archive_formats' => $archiveCaps,
+            'curl_enabled'    => function_exists('curl_init'),
+            'policy'          => self::getPolicy($root),
+            'apps'            => $list
         ];
     }
 
     /**
-     * Installs or upgrades a standalone web app from a local `.zip` file (admin-only).
+     * Detects which archive formats are actually extractable on this server
+     * (native PHP ZipArchive/PharData + system binaries tar/gzip/bzip2/7z via BinaryLocator).
+     */
+    public static function getSupportedArchiveFormats(): array {
+        static $cached = null;
+        if (is_array($cached)) {
+            return $cached;
+        }
+
+        $hasZip = class_exists('\ZipArchive');
+        $hasPhar = class_exists('\PharData');
+        $hasZlib = extension_loaded('zlib');
+        $hasBz2 = extension_loaded('bz2');
+
+        $bins = BinaryLocator::findArchiveBinaries();
+        $tarBin = !empty($bins['tar']) ? (string)$bins['tar'] : null;
+        $sevenZBin = !empty($bins['7z']) ? (string)$bins['7z'] : null;
+
+        $tarVersionStr = '';
+        if ($tarBin !== null) {
+            $tarVersionStr = (string)@shell_exec(escapeshellarg($tarBin) . ' --version 2>&1');
+        }
+        $tarHasGzip = $tarBin !== null && (
+            stripos($tarVersionStr, 'zlib') !== false ||
+            BinaryLocator::find('gzip') !== null ||
+            BinaryLocator::find('gunzip') !== null
+        );
+        $tarHasBzip2 = $tarBin !== null && (
+            stripos($tarVersionStr, 'libbz2') !== false ||
+            stripos($tarVersionStr, 'bz2') !== false ||
+            BinaryLocator::find('bzip2') !== null ||
+            BinaryLocator::find('bunzip2') !== null
+        );
+
+        $formats = [
+            'zip' => [
+                'supported'  => $hasZip || $sevenZBin !== null,
+                'engine'     => $hasZip ? 'php_zip' : ($sevenZBin !== null ? 'bin_7z' : null),
+                'extensions' => ['.zip'],
+                'label'      => 'ZIP'
+            ],
+            'tar' => [
+                'supported'  => $hasPhar || $tarBin !== null || $sevenZBin !== null,
+                'engine'     => $hasPhar ? 'php_phar' : ($tarBin !== null ? 'bin_tar' : ($sevenZBin !== null ? 'bin_7z' : null)),
+                'extensions' => ['.tar'],
+                'label'      => 'TAR'
+            ],
+            'tar.gz' => [
+                'supported'  => ($hasPhar && $hasZlib) || $tarHasGzip || $sevenZBin !== null,
+                'engine'     => ($hasPhar && $hasZlib) ? 'php_phar' : ($tarHasGzip ? 'bin_tar' : ($sevenZBin !== null ? 'bin_7z' : null)),
+                'extensions' => ['.tar.gz', '.tgz'],
+                'label'      => 'TAR.GZ'
+            ],
+            'tar.bz2' => [
+                'supported'  => ($hasPhar && $hasBz2) || $tarHasBzip2 || $sevenZBin !== null,
+                'engine'     => ($hasPhar && $hasBz2) ? 'php_phar' : ($tarHasBzip2 ? 'bin_tar' : ($sevenZBin !== null ? 'bin_7z' : null)),
+                'extensions' => ['.tar.bz2', '.tbz2'],
+                'label'      => 'TAR.BZ2'
+            ],
+            '7z' => [
+                'supported'  => $sevenZBin !== null,
+                'engine'     => $sevenZBin !== null ? 'bin_7z' : null,
+                'extensions' => ['.7z'],
+                'label'      => '7Z'
+            ]
+        ];
+
+        $exts = [];
+        $labels = [];
+        foreach ($formats as $fmt) {
+            if (!empty($fmt['supported'])) {
+                $labels[] = $fmt['label'];
+                foreach ($fmt['extensions'] as $e) {
+                    $exts[] = $e;
+                }
+            }
+        }
+
+        $cached = [
+            'formats'    => $formats,
+            'extensions' => $exts,
+            'labels'     => $labels,
+            'binaries'   => [
+                'tar' => $tarBin !== null,
+                '7z'  => $sevenZBin !== null
+            ]
+        ];
+        return $cached;
+    }
+
+    /**
+     * Detects normalized archive format (`zip`, `tar`, `tar.gz`, `tar.bz2`, `7z`) via magic bytes + filename extension.
+     */
+    public static function detectArchiveFormat(string $filePath, string $archiveName = ''): ?string {
+        if (is_file($filePath) && is_readable($filePath)) {
+            $fp = @fopen($filePath, 'rb');
+            if ($fp) {
+                $head = (string)@fread($fp, 265);
+                fclose($fp);
+                if (strlen($head) >= 4 && (substr($head, 0, 4) === "PK\x03\x04" || substr($head, 0, 4) === "PK\x05\x06")) {
+                    return 'zip';
+                }
+                if (strlen($head) >= 6 && substr($head, 0, 6) === "7z\xBC\xAF\x27\x1C") {
+                    return '7z';
+                }
+                if (strlen($head) >= 2 && substr($head, 0, 2) === "\x1F\x8B") {
+                    return 'tar.gz';
+                }
+                if (strlen($head) >= 3 && substr($head, 0, 3) === 'BZh') {
+                    return 'tar.bz2';
+                }
+                if (strlen($head) >= 262 && substr($head, 257, 5) === 'ustar') {
+                    return 'tar';
+                }
+            }
+        }
+
+        $lower = strtolower(trim($archiveName !== '' ? $archiveName : basename($filePath)));
+        if (preg_match('/(\.tar\.gz|\.tgz)$/', $lower)) return 'tar.gz';
+        if (preg_match('/(\.tar\.bz2|\.tbz2|\.tbz)$/', $lower)) return 'tar.bz2';
+        if (preg_match('/\.tar$/', $lower)) return 'tar';
+        if (preg_match('/\.7z$/', $lower)) return '7z';
+        if (preg_match('/\.zip$/', $lower)) return 'zip';
+        return null;
+    }
+
+    public static function stripArchiveExtension(string $filename): string {
+        $base = basename($filename);
+        $stripped = preg_replace('/\.(tar\.gz|tar\.bz2|tgz|tbz2|tbz|tar|zip|7z)$/i', '', $base);
+        return ($stripped !== null && $stripped !== '') ? $stripped : $base;
+    }
+
+    /**
+     * Backward-compatible wrapper delegating to `installFromArchiveFile()`.
      */
     public static function installFromZipFile(string $projectRoot, string $zipFilePath, string $archiveName = 'app.zip', array $meta = []): array {
+        return self::installFromArchiveFile($projectRoot, $zipFilePath, $archiveName, $meta);
+    }
+
+    /**
+     * Installs or upgrades a standalone web app from a local archive (`.zip`, `.tar`, `.tar.gz`/`.tgz`,
+     * `.tar.bz2`/`.tbz2`, `.7z`) with identical security audit & anti-Zip-Bomb enforcement (admin-only).
+     */
+    public static function installFromArchiveFile(string $projectRoot, string $zipFilePath, string $archiveName = 'app.zip', array $meta = []): array {
         if (!AuthManager::isAdminLoggedIn()) {
             return ['success' => false, 'status' => 403, 'error' => __t('api.err_admin_required')];
-        }
-        if (!class_exists('\ZipArchive')) {
-            return ['success' => false, 'status' => 500, 'error' => 'PHP ZipArchive extension is required to extract app archives.'];
         }
         if (!is_file($zipFilePath) || !is_readable($zipFilePath)) {
             return ['success' => false, 'status' => 400, 'error' => 'Archive file not found or unreadable.'];
         }
+
+        $format = self::detectArchiveFormat($zipFilePath, $archiveName);
+        if ($format === null) {
+            return ['success' => false, 'status' => 400, 'error' => 'Unsupported or unrecognized archive format (expected .zip, .tar, .tar.gz, .tar.bz2, or .7z).'];
+        }
+        $caps = self::getSupportedArchiveFormats();
+        $fmtInfo = $caps['formats'][$format] ?? null;
+        if (!$fmtInfo || empty($fmtInfo['supported']) || empty($fmtInfo['engine'])) {
+            $hintMap = [
+                'zip'     => 'PHP ZipArchive extension or 7z binary',
+                'tar'     => 'PHP PharData, tar, or 7z binary',
+                'tar.gz'  => 'PHP PharData+zlib, tar+gzip, or 7z binary',
+                'tar.bz2' => 'PHP bz2 extension, tar+bzip2, or 7z binary',
+                '7z'      => '7z / 7za system binary'
+            ];
+            $hint = $hintMap[$format] ?? 'matching server archive tool';
+            return ['success' => false, 'status' => 400, 'error' => "Archive format .{$format} is not supported on this server (requires {$hint})."];
+        }
+        $engine = (string)$fmtInfo['engine'];
+
         $root = rtrim(str_replace('\\', '/', $projectRoot), '/');
         $policy = self::getPolicy($root);
         $maxZipBytes = (int)$policy['max_zip_mb'] * 1048576;
@@ -341,7 +502,7 @@ class ExternalAppManager {
 
         $zipSize = (int)@filesize($zipFilePath);
         if ($zipSize <= 0 || $zipSize > $maxZipBytes) {
-            return ['success' => false, 'status' => 400, 'error' => "Invalid ZIP archive size (max {$policy['max_zip_mb']} MB)."];
+            return ['success' => false, 'status' => 400, 'error' => "Invalid archive size (max {$policy['max_zip_mb']} MB)."];
         }
 
         $externalDir = $root . '/apps/external';
@@ -349,91 +510,17 @@ class ExternalAppManager {
             return ['success' => false, 'status' => 500, 'error' => 'Unable to create apps/external directory.'];
         }
 
-        $zip = new \ZipArchive();
-        if ($zip->open($zipFilePath) !== true) {
-            return ['success' => false, 'status' => 400, 'error' => 'Invalid or corrupted ZIP archive.'];
+        // Security audit of all archive entries before extracting a single byte
+        $audit = self::auditArchiveBeforeExtract($root, $zipFilePath, $format, $engine, $policy);
+        if (empty($audit['success'])) {
+            return $audit;
         }
 
-        $numFiles = $zip->numFiles;
-        if ($numFiles <= 0 || $numFiles > $maxZipEntries) {
-            $zip->close();
-            return ['success' => false, 'status' => 400, 'error' => "Archive entry count out of allowed bounds (max {$maxZipEntries})."];
-        }
-
-        // Security audit of all ZIP entries before extracting a single byte
-        $topSegments = [];
-        $declaredUncompressed = 0;
-        $largestEntryBytes = 0;
-        $largestEntryName = '';
-        for ($i = 0; $i < $numFiles; $i++) {
-            $stat = $zip->statIndex($i);
-            if (!is_array($stat)) continue;
-            $entrySize = max(0, (int)($stat['size'] ?? 0));
-            $name = str_replace('\\', '/', (string)($stat['name'] ?? ''));
-            if ($entrySize > $largestEntryBytes) {
-                $largestEntryBytes = $entrySize;
-                $largestEntryName = $name;
-            }
-            if ($entrySize > $hardSingleBytes) {
-                $zip->close();
-                return ['success' => false, 'status' => 400, 'error' => "Archive entry exceeds configured hard uncompressed limit ({$policy['hard_single_entry_mb']} MB Zip-Bomb blocked)."];
-            }
-            $declaredUncompressed += $entrySize;
-            if ($declaredUncompressed > $hardTotalBytes) {
-                $zip->close();
-                return ['success' => false, 'status' => 400, 'error' => "Archive total uncompressed size exceeds configured hard ceiling ({$policy['hard_uncompressed_mb']} MB Zip-Bomb blocked)."];
-            }
-            if ($name === '' || strpos($name, "\0") !== false) {
-                $zip->close();
-                return ['success' => false, 'status' => 400, 'error' => 'Unsafe archive entry detected.'];
-            }
-            if ($name[0] === '/' || preg_match('#^[a-zA-Z]:/#', $name)) {
-                $zip->close();
-                return ['success' => false, 'status' => 400, 'error' => 'Archive contains absolute paths (blocked).'];
-            }
-            $parts = explode('/', trim($name, '/'));
-            foreach ($parts as $seg) {
-                if ($seg === '..') {
-                    $zip->close();
-                    return ['success' => false, 'status' => 400, 'error' => 'Archive contains path traversal (Zip-Slip blocked).'];
-                }
-            }
-            // Reject symlinks (Unix mode 0120000 in upper 16 bits of external_attributes)
-            $extAttr = (int)($stat['external_attributes'] ?? 0);
-            $unixMode = ($extAttr >> 16) & 0170000;
-            if ($unixMode === 0120000) {
-                $zip->close();
-                return ['success' => false, 'status' => 400, 'error' => 'Archive contains symlinks (blocked for security).'];
-            }
-
-            if (substr($name, -1) !== '/') {
-                $bn = strtolower(basename($name));
-                if (in_array($bn, ['.user.ini', '.htpasswd'], true)) {
-                    $zip->close();
-                    return ['success' => false, 'status' => 400, 'error' => "Forbidden web server configuration file ({$bn}) inside archive."];
-                }
-                if ($bn === '.htaccess') {
-                    $htContent = (string)$zip->getFromIndex($i, 65536);
-                    if (self::isDangerousHtaccessContent($htContent)) {
-                        $zip->close();
-                        return ['success' => false, 'status' => 400, 'error' => 'Forbidden web server configuration file (.htaccess) inside archive.'];
-                    }
-                    // Benign standalone web bundle .htaccess (e.g. WASM MIME / SPA headers): allowed in archive,
-                    // but ALWAYS stripped during extraction so external apps never alter Atelier's Apache rules.
-                    continue;
-                }
-                $ext = strtolower(pathinfo($bn, PATHINFO_EXTENSION));
-                if (in_array($ext, self::FORBIDDEN_BUNDLE_EXTS, true) || \Atelier\Kernel\Media\FormatRegistry::hasForbiddenDoubleExtension($bn)) {
-                    $zip->close();
-                    return ['success' => false, 'status' => 400, 'error' => "Forbidden server-executable file (.{$ext}) inside archive: {$bn}"];
-                }
-            }
-
-            $first = $parts[0] ?? '';
-            if ($first !== '' && $first !== '__MACOSX') {
-                $topSegments[$first] = true;
-            }
-        }
+        $numFiles = (int)$audit['entry_count'];
+        $topSegments = (array)$audit['top_segments'];
+        $declaredUncompressed = (int)$audit['declared_uncompressed'];
+        $largestEntryBytes = (int)$audit['largest_entry_bytes'];
+        $largestEntryName = (string)$audit['largest_entry_name'];
 
         // Anti-Zip-Bomb ratio & two-tier confirmation gate (prevents automated bypasses while allowing large legitimate WASM apps)
         $compressionRatio = $zipSize > 0 ? round($declaredUncompressed / $zipSize, 2) : 0.0;
@@ -441,14 +528,12 @@ class ExternalAppManager {
         $exceedsSoftTotal = ($declaredUncompressed > $softTotalBytes);
 
         if (($exceedsSoftSingle || $exceedsSoftTotal) && $compressionRatio > $hardMaxRatio) {
-            $zip->close();
             return ['success' => false, 'status' => 400, 'error' => "Suspicious compression ratio ({$compressionRatio}x > {$policy['max_compression_ratio']}x) detected on large archive (Zip-Bomb blocked)."];
         }
 
         // Check available disk space before accepting large extractions (leave >= 20% headroom)
         $freeSpace = @disk_free_space($externalDir);
         if ($freeSpace !== false && $declaredUncompressed > 0 && ($declaredUncompressed > ($freeSpace * 0.8))) {
-            $zip->close();
             return ['success' => false, 'status' => 507, 'error' => 'Insufficient free disk space to safely extract this archive.'];
         }
 
@@ -463,7 +548,6 @@ class ExternalAppManager {
 
             if ($approved === null) {
                 $token = self::issueSizeConfirmationToken($archiveSha256, $largestEntryBytes, $declaredUncompressed);
-                $zip->close();
                 return [
                     'success'                    => false,
                     'status'                     => 409,
@@ -471,6 +555,7 @@ class ExternalAppManager {
                     'confirm_token'              => $token,
                     'size_warning'               => [
                         'archive_name'            => basename($archiveName),
+                        'archive_format'          => $format,
                         'zip_bytes'               => $zipSize,
                         'total_uncompressed_bytes'=> $declaredUncompressed,
                         'largest_entry_name'      => basename($largestEntryName) ?: $largestEntryName,
@@ -494,6 +579,7 @@ class ExternalAppManager {
             $effectiveSingleLimit = min($hardSingleBytes, max($softSingleBytes, (int)$approved['max_entry_bytes']));
             $effectiveTotalLimit = min($hardTotalBytes, max($softTotalBytes, (int)$approved['total_bytes']));
             AuditLogger::log($root, 'external_app_large_archive_confirmed', basename($archiveName), 'ok', [
+                'format'       => $format,
                 'sha256'       => substr($archiveSha256, 0, 16),
                 'largest_file' => basename($largestEntryName),
                 'largest_mb'   => round($largestEntryBytes / 1048576, 1),
@@ -504,61 +590,28 @@ class ExternalAppManager {
 
         $stagingDir = ConfigStore::getStorageDir($root) . '/.app_staging_' . bin2hex(random_bytes(6));
         if (!@mkdir($stagingDir, 0755, true)) {
-            $zip->close();
             return ['success' => false, 'status' => 500, 'error' => 'Failed to create temporary staging directory.'];
         }
 
-        // Extract safely entry by entry with real-time decompressed byte accounting (never trust ZIP header sizes alone)
-        $totalExtractedBytes = 0;
-        $strippedFiles = [];
-        for ($i = 0; $i < $numFiles; $i++) {
-            $name = str_replace('\\', '/', (string)$zip->getNameIndex($i));
-            if ($name === '' || strpos($name, '__MACOSX/') === 0) continue;
-            if (substr($name, -1) !== '/' && strtolower(basename($name)) === '.htaccess') {
-                $strippedFiles[] = $name;
-                continue;
-            }
-            $destPath = $stagingDir . '/' . ltrim($name, '/');
-            if (substr($name, -1) === '/') {
-                @mkdir($destPath, 0755, true);
-                continue;
-            }
-            $parent = dirname($destPath);
-            if (!is_dir($parent)) @mkdir($parent, 0755, true);
-            $stream = $zip->getStream($zip->getNameIndex($i));
-            if ($stream === false) continue;
-            $outFp = @fopen($destPath, 'wb');
-            if (!$outFp) {
-                fclose($stream);
-                continue;
-            }
-            $entryBytes = 0;
-            $bombDetected = false;
-            while (!feof($stream)) {
-                $chunk = fread($stream, 65536);
-                if ($chunk === false || $chunk === '') break;
-                $len = strlen($chunk);
-                $entryBytes += $len;
-                $totalExtractedBytes += $len;
-                if ($entryBytes > $effectiveSingleLimit || $totalExtractedBytes > $effectiveTotalLimit) {
-                    $bombDetected = true;
-                    break;
-                }
-                fwrite($outFp, $chunk);
-            }
-            fclose($outFp);
-            fclose($stream);
-            if ($bombDetected) {
-                $zip->close();
-                self::rrmdir($stagingDir);
-                return ['success' => false, 'status' => 400, 'error' => 'Archive exceeded maximum allowed uncompressed size during extraction (Zip-Bomb blocked).'];
-            }
+        $extractRes = self::extractArchiveToStaging(
+            $root,
+            $zipFilePath,
+            $format,
+            $engine,
+            $stagingDir,
+            $effectiveSingleLimit,
+            $effectiveTotalLimit,
+            $maxZipEntries
+        );
+        if (empty($extractRes['success'])) {
+            self::rrmdir($stagingDir);
+            return $extractRes;
         }
-        $zip->close();
+        $strippedFiles = (array)($extractRes['stripped_files'] ?? []);
 
         // Unwrap single top-level directory (e.g. `gridcraft-web-0.20.0/index.html`)
         $sourceDir = $stagingDir;
-        $suggestedFolder = preg_replace('/\.zip$/i', '', basename($archiveName));
+        $suggestedFolder = self::stripArchiveExtension($archiveName);
         if (count($topSegments) === 1) {
             $onlyTop = array_key_first($topSegments);
             if (is_dir($stagingDir . '/' . $onlyTop)) {
@@ -642,12 +695,14 @@ class ExternalAppManager {
         AuditLogger::log($root, 'external_app_install', 'apps/external/' . $safeFolder, 'ok', [
             'app_id'  => $appId,
             'version' => $newVersion,
-            'source'  => !empty($meta['source_url']) ? 'url' : 'zip_upload'
+            'format'  => $format,
+            'source'  => !empty($meta['source_url']) ? 'url' : 'archive_upload'
         ]);
 
         return [
             'success'        => true,
             'status'         => 200,
+            'archive_format' => $format,
             'stripped_files' => $strippedFiles,
             'app'            => [
                 'id'      => $appId,
@@ -660,7 +715,8 @@ class ExternalAppManager {
     }
 
     /**
-     * Downloads a `.zip` bundle from a validated public HTTPS/HTTP URL (anti-SSRF) and installs it (admin-only).
+     * Downloads a supported archive bundle (`.zip`, `.tar`, `.tar.gz`, `.tar.bz2`, `.7z`)
+     * from a validated public HTTPS/HTTP URL (anti-SSRF) and installs it (admin-only).
      */
     public static function installFromUrl(string $projectRoot, string $url, array $meta = []): array {
         if (!AuthManager::isAdminLoggedIn()) {
@@ -668,7 +724,7 @@ class ExternalAppManager {
         }
         $cleanUrl = trim($url);
         if ($cleanUrl === '' || !preg_match('#^https?://#i', $cleanUrl)) {
-            return ['success' => false, 'status' => 400, 'error' => 'A valid http:// or https:// ZIP URL is required.'];
+            return ['success' => false, 'status' => 400, 'error' => 'A valid http:// or https:// archive URL is required.'];
         }
         if (UrlValidator::resolveAndValidateUrl($cleanUrl) === null) {
             return ['success' => false, 'status' => 403, 'error' => 'Download URL blocked by SSRF security policy.'];
@@ -680,7 +736,7 @@ class ExternalAppManager {
         $root = rtrim(str_replace('\\', '/', $projectRoot), '/');
         $policy = self::getPolicy($root);
         $maxZipBytes = (int)$policy['max_zip_mb'] * 1048576;
-        $tmpZip = ConfigStore::getStorageDir($root) . '/.app_dl_' . bin2hex(random_bytes(6)) . '.zip';
+        $tmpZip = ConfigStore::getStorageDir($root) . '/.app_dl_' . bin2hex(random_bytes(6)) . '.tmp';
 
         $currentUrl = $cleanUrl;
         $downloaded = false;
@@ -766,16 +822,13 @@ class ExternalAppManager {
 
         $urlPath = (string)(parse_url($currentUrl, PHP_URL_PATH) ?: '');
         $archiveName = basename($urlPath) ?: 'external-app.zip';
-        if (stripos($archiveName, '.zip') === false) {
-            $archiveName .= '.zip';
-        }
 
         $meta['source_url'] = $cleanUrl;
         if (empty($meta['github_repo']) && preg_match('#^https?://github\.com/([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)/#i', $cleanUrl, $gm)) {
             $meta['github_repo'] = $gm[1];
         }
 
-        $res = self::installFromZipFile($root, $tmpZip, $archiveName, $meta);
+        $res = self::installFromArchiveFile($root, $tmpZip, $archiveName, $meta);
         @unlink($tmpZip);
         return $res;
     }
@@ -1019,37 +1072,733 @@ class ExternalAppManager {
         return ['success' => true, 'status' => 200, 'app_id' => $cleanId];
     }
 
-    public static function selectWebZipAsset(array $assets, string $appId, string $customPattern = ''): ?array {
-        $zips = [];
+    public static function selectWebZipAsset(array $assets, string $appId, string $customPattern = '', ?array $allowedExtensions = null): ?array {
+        $supportedExts = is_array($allowedExtensions)
+            ? $allowedExtensions
+            : (self::getSupportedArchiveFormats()['extensions'] ?? ['.zip']);
+        if (empty($supportedExts)) {
+            $supportedExts = ['.zip'];
+        }
+        $matchesSupportedExt = function (string $name) use ($supportedExts): bool {
+            $ln = strtolower($name);
+            foreach ($supportedExts as $ext) {
+                $e = strtolower((string)$ext);
+                if ($e !== '' && substr($ln, -strlen($e)) === $e) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        $candidates = [];
         foreach ($assets as $a) {
             if (!is_array($a) || empty($a['name']) || empty($a['browser_download_url'])) continue;
             $name = (string)$a['name'];
-            if (substr(strtolower($name), -4) !== '.zip') continue;
-            $zips[] = $a;
+            if (!$matchesSupportedExt($name)) continue;
+            $candidates[] = $a;
         }
-        if (empty($zips)) return null;
+        if (empty($candidates)) return null;
+
+        // Sort gently so .zip wins ties over .tar.gz/.tar.bz2/.7z while keeping original order otherwise
+        usort($candidates, function ($a, $b) {
+            $aZip = substr(strtolower((string)$a['name']), -4) === '.zip' ? 0 : 1;
+            $bZip = substr(strtolower((string)$b['name']), -4) === '.zip' ? 0 : 1;
+            return $aZip <=> $bZip;
+        });
 
         if ($customPattern !== '') {
-            foreach ($zips as $a) {
+            foreach ($candidates as $a) {
                 if (fnmatch(strtolower($customPattern), strtolower((string)$a['name']))) {
                     return $a;
                 }
             }
         }
-        // Prefer `*-web-*.zip` / `*web*.zip` / `*wasm*.zip` over desktop OS bundles
-        foreach ($zips as $a) {
+        // Prefer `*-web-*` / `*web*` / `*wasm*` over desktop OS bundles
+        foreach ($candidates as $a) {
             $ln = strtolower((string)$a['name']);
             if (strpos($ln, 'web') !== false || strpos($ln, 'wasm') !== false) {
                 return $a;
             }
         }
-        foreach ($zips as $a) {
+        foreach ($candidates as $a) {
             $ln = strtolower((string)$a['name']);
             if (!preg_match('/(windows|win64|macos|darwin|linux|arm64|x86_64|amd64|deb|rpm|msi)/i', $ln)) {
                 return $a;
             }
         }
-        return $zips[0];
+        return $candidates[0];
+    }
+
+    // -------------------------------------------------------------------------
+    // MULTI-FORMAT ARCHIVE PRE-AUDIT & SAFE STAGING EXTRACTION HELPERS
+    // -------------------------------------------------------------------------
+
+    private static function normalizeArchiveEntryPath(string $rawName, bool &$isDir): string {
+        $name = str_replace('\\', '/', $rawName);
+        if ($name !== '' && substr($name, -1) === '/') {
+            $isDir = true;
+        }
+        // Preserve leading `/` and Windows drive prefixes so absolute-path checks catch them!
+        if ($name === '' || $name[0] === '/' || preg_match('#^[a-zA-Z]:/#', $name)) {
+            return $name;
+        }
+        $name = (string)preg_replace('#^(?:\./)+#', '', $name);
+        return $name;
+    }
+
+    /**
+     * Validates a single archive entry against Zip-Slip, absolute paths, symlinks, server config,
+     * forbidden executables, and configured hard size limits.
+     *
+     * @param callable|null $readHtaccessCallback Optional callback returning `.htaccess` contents (max 64KB)
+     */
+    private static function validateArchiveEntry(
+        string $rawName,
+        int $entrySize,
+        bool $isDir,
+        bool $isSymlink,
+        array $policy,
+        array &$state,
+        ?callable $readHtaccessCallback = null
+    ): ?array {
+        $hardSingleBytes = (int)$policy['hard_single_entry_mb'] * 1048576;
+        $hardTotalBytes = (int)$policy['hard_uncompressed_mb'] * 1048576;
+        $maxEntries = (int)$policy['max_zip_entries'];
+
+        $name = self::normalizeArchiveEntryPath($rawName, $isDir);
+        if ($name === '' || $name === '.' || $name === './') {
+            return null;
+        }
+        $state['entry_count']++;
+        if ($state['entry_count'] > $maxEntries) {
+            return ['success' => false, 'status' => 400, 'error' => "Archive entry count out of allowed bounds (max {$maxEntries})."];
+        }
+        if (strpos($name, "\0") !== false) {
+            return ['success' => false, 'status' => 400, 'error' => 'Unsafe archive entry detected.'];
+        }
+        if ($name[0] === '/' || preg_match('#^[a-zA-Z]:/#', $name)) {
+            return ['success' => false, 'status' => 400, 'error' => 'Archive contains absolute paths (blocked).'];
+        }
+        $parts = explode('/', trim($name, '/'));
+        foreach ($parts as $seg) {
+            if ($seg === '..') {
+                return ['success' => false, 'status' => 400, 'error' => 'Archive contains path traversal (Zip-Slip blocked).'];
+            }
+        }
+        if ($isSymlink) {
+            return ['success' => false, 'status' => 400, 'error' => 'Archive contains symlinks (blocked for security).'];
+        }
+
+        $safeSize = max(0, $entrySize);
+        if ($safeSize > $state['largest_entry_bytes']) {
+            $state['largest_entry_bytes'] = $safeSize;
+            $state['largest_entry_name'] = $name;
+        }
+        if ($safeSize > $hardSingleBytes) {
+            return ['success' => false, 'status' => 400, 'error' => "Archive entry exceeds configured hard uncompressed limit ({$policy['hard_single_entry_mb']} MB Zip-Bomb blocked)."];
+        }
+        $state['declared_uncompressed'] += $safeSize;
+        if ($state['declared_uncompressed'] > $hardTotalBytes) {
+            return ['success' => false, 'status' => 400, 'error' => "Archive total uncompressed size exceeds configured hard ceiling ({$policy['hard_uncompressed_mb']} MB Zip-Bomb blocked)."];
+        }
+
+        if (!$isDir) {
+            $bn = strtolower(basename($name));
+            if (in_array($bn, ['.user.ini', '.htpasswd'], true)) {
+                return ['success' => false, 'status' => 400, 'error' => "Forbidden web server configuration file ({$bn}) inside archive."];
+            }
+            if ($bn === '.htaccess') {
+                $htContent = $readHtaccessCallback !== null ? (string)$readHtaccessCallback() : '';
+                if ($htContent !== '' && self::isDangerousHtaccessContent($htContent)) {
+                    return ['success' => false, 'status' => 400, 'error' => 'Forbidden web server configuration file (.htaccess) inside archive.'];
+                }
+                // Benign standalone web bundle .htaccess: allowed during audit, ALWAYS stripped on extraction.
+                return null;
+            }
+            $ext = strtolower(pathinfo($bn, PATHINFO_EXTENSION));
+            if (in_array($ext, self::FORBIDDEN_BUNDLE_EXTS, true) || FormatRegistry::hasForbiddenDoubleExtension($bn)) {
+                return ['success' => false, 'status' => 400, 'error' => "Forbidden server-executable file (.{$ext}) inside archive: {$bn}"];
+            }
+        }
+
+        $first = $parts[0] ?? '';
+        if ($first !== '' && $first !== '__MACOSX') {
+            $state['top_segments'][$first] = true;
+        }
+        return null;
+    }
+
+    private static function runCommandCapture(string $binary, array $args, int $maxStdoutBytes = 8388608): array {
+        $cmdParts = [escapeshellarg($binary)];
+        foreach ($args as $a) {
+            $cmdParts[] = escapeshellarg((string)$a);
+        }
+        $cmd = implode(' ', $cmdParts);
+        $descriptors = [
+            0 => ['pipe', 'r'],
+            1 => ['pipe', 'w'],
+            2 => ['pipe', 'w']
+        ];
+        $proc = @proc_open($cmd, $descriptors, $pipes);
+        if (!is_resource($proc)) {
+            return ['code' => -1, 'stdout' => '', 'stderr' => 'Unable to execute archive binary.'];
+        }
+        @fclose($pipes[0]);
+        $stdout = '';
+        while (!feof($pipes[1])) {
+            $chunk = fread($pipes[1], 65536);
+            if ($chunk === false || $chunk === '') break;
+            if (strlen($stdout) < $maxStdoutBytes) {
+                $stdout .= substr($chunk, 0, $maxStdoutBytes - strlen($stdout));
+            }
+        }
+        $stderr = (string)@stream_get_contents($pipes[2]);
+        @fclose($pipes[1]);
+        @fclose($pipes[2]);
+        $code = proc_close($proc);
+        return ['code' => (int)$code, 'stdout' => $stdout, 'stderr' => trim($stderr)];
+    }
+
+    /**
+     * Copies an archive file to a temp path bearing the exact extension required by `PharData`.
+     */
+    private static function copyToTypedTempArchive(string $projectRoot, string $archiveFilePath, string $format): ?string {
+        $extMap = [
+            'tar'     => '.tar',
+            'tar.gz'  => '.tar.gz',
+            'tar.bz2' => '.tar.bz2'
+        ];
+        $ext = $extMap[$format] ?? '.tar';
+        $tmp = ConfigStore::getStorageDir($projectRoot) . '/.app_phar_' . bin2hex(random_bytes(6)) . $ext;
+        if (!@copy($archiveFilePath, $tmp)) {
+            return null;
+        }
+        return $tmp;
+    }
+
+    /**
+     * Audits 100% of archive entries before extracting a single byte to disk.
+     */
+    private static function auditArchiveBeforeExtract(
+        string $projectRoot,
+        string $archiveFilePath,
+        string $format,
+        string $engine,
+        array $policy
+    ): array {
+        $state = [
+            'entry_count'           => 0,
+            'declared_uncompressed' => 0,
+            'largest_entry_bytes'   => 0,
+            'largest_entry_name'    => '',
+            'top_segments'          => []
+        ];
+
+        if ($engine === 'php_zip') {
+            $zip = new \ZipArchive();
+            if ($zip->open($archiveFilePath) !== true) {
+                return ['success' => false, 'status' => 400, 'error' => 'Invalid or corrupted ZIP archive.'];
+            }
+            $numFiles = $zip->numFiles;
+            if ($numFiles <= 0 || $numFiles > (int)$policy['max_zip_entries']) {
+                $zip->close();
+                return ['success' => false, 'status' => 400, 'error' => "Archive entry count out of allowed bounds (max {$policy['max_zip_entries']})."];
+            }
+            for ($i = 0; $i < $numFiles; $i++) {
+                $stat = $zip->statIndex($i);
+                if (!is_array($stat)) continue;
+                $rawName = (string)($stat['name'] ?? '');
+                $entrySize = max(0, (int)($stat['size'] ?? 0));
+                $isDir = (substr(str_replace('\\', '/', $rawName), -1) === '/');
+                $extAttr = (int)($stat['external_attributes'] ?? 0);
+                $unixMode = ($extAttr >> 16) & 0170000;
+                $isSymlink = ($unixMode === 0120000);
+                $err = self::validateArchiveEntry(
+                    $rawName,
+                    $entrySize,
+                    $isDir,
+                    $isSymlink,
+                    $policy,
+                    $state,
+                    function () use ($zip, $i): string {
+                        return (string)$zip->getFromIndex($i, 65536);
+                    }
+                );
+                if ($err !== null) {
+                    $zip->close();
+                    return $err;
+                }
+            }
+            $zip->close();
+        } elseif ($engine === 'php_phar') {
+            $typedTmp = self::copyToTypedTempArchive($projectRoot, $archiveFilePath, $format);
+            if ($typedTmp === null) {
+                return ['success' => false, 'status' => 500, 'error' => 'Unable to prepare temporary archive for inspection.'];
+            }
+            try {
+                $phar = new \PharData($typedTmp);
+                $it = new \RecursiveIteratorIterator($phar, \RecursiveIteratorIterator::SELF_FIRST);
+                foreach ($it as $fi) {
+                    $sub = str_replace('\\', '/', (string)$it->getSubPathName());
+                    $isDir = $fi->isDir();
+                    $isLink = $fi->isLink();
+                    $size = $isDir ? 0 : max(0, (int)$fi->getSize());
+                    $err = self::validateArchiveEntry(
+                        $sub,
+                        $size,
+                        $isDir,
+                        $isLink,
+                        $policy,
+                        $state,
+                        function () use ($fi): string {
+                            $fp = @fopen($fi->getPathname(), 'rb');
+                            if (!$fp) return '';
+                            $buf = (string)@fread($fp, 65536);
+                            fclose($fp);
+                            return $buf;
+                        }
+                    );
+                    if ($err !== null) {
+                        unset($fi, $it, $phar);
+                        gc_collect_cycles();
+                        @unlink($typedTmp);
+                        return $err;
+                    }
+                }
+                unset($fi, $it, $phar);
+                gc_collect_cycles();
+                @unlink($typedTmp);
+            } catch (\Throwable $e) {
+                unset($fi, $it, $phar);
+                gc_collect_cycles();
+                @unlink($typedTmp);
+                return ['success' => false, 'status' => 400, 'error' => 'Invalid or corrupted TAR archive: ' . $e->getMessage()];
+            }
+        } elseif ($engine === 'bin_tar') {
+            $tarBin = BinaryLocator::find('tar');
+            if ($tarBin === null) {
+                return ['success' => false, 'status' => 500, 'error' => 'tar binary unavailable on server.'];
+            }
+            $flag = ($format === 'tar.gz') ? '-tzvf' : (($format === 'tar.bz2') ? '-tjvf' : '-tvf');
+            $res = self::runCommandCapture($tarBin, [$flag, $archiveFilePath]);
+            if ($res['code'] !== 0) {
+                return ['success' => false, 'status' => 400, 'error' => 'Invalid or unreadable TAR archive.'];
+            }
+            $entries = self::parseTarVerboseListing($res['stdout']);
+            if (empty($entries)) {
+                return ['success' => false, 'status' => 400, 'error' => 'Archive is empty or could not be parsed.'];
+            }
+            foreach ($entries as $ent) {
+                $rawPath = (string)$ent['name'];
+                $extractFlag = ($format === 'tar.gz') ? '-xzOf' : (($format === 'tar.bz2') ? '-xjOf' : '-xOf');
+                $err = self::validateArchiveEntry(
+                    $rawPath,
+                    (int)$ent['size'],
+                    !empty($ent['is_dir']),
+                    !empty($ent['is_link']),
+                    $policy,
+                    $state,
+                    function () use ($tarBin, $extractFlag, $archiveFilePath, $rawPath): string {
+                        $ht = self::runCommandCapture($tarBin, [$extractFlag, $archiveFilePath, $rawPath], 65536);
+                        return $ht['code'] === 0 ? $ht['stdout'] : '';
+                    }
+                );
+                if ($err !== null) {
+                    return $err;
+                }
+            }
+        } elseif ($engine === 'bin_7z') {
+            $sevenZ = BinaryLocator::find('7z') ?: BinaryLocator::find('7za');
+            if ($sevenZ === null) {
+                return ['success' => false, 'status' => 500, 'error' => '7z binary unavailable on server.'];
+            }
+            // For `.tar.gz` / `.tar.bz2` handled via 7z, decompress outer stream into a temp .tar first so inner entries are audited!
+            $targetForList = $archiveFilePath;
+            $tempTarDir = null;
+            if ($format === 'tar.gz' || $format === 'tar.bz2') {
+                $tempTarDir = ConfigStore::getStorageDir($projectRoot) . '/.app_7ztar_' . bin2hex(random_bytes(5));
+                @mkdir($tempTarDir, 0755, true);
+                $decRes = self::runCommandCapture($sevenZ, ['x', '-y', '-bd', '-o' . $tempTarDir, '--', $archiveFilePath]);
+                if ($decRes['code'] !== 0) {
+                    self::rrmdir($tempTarDir);
+                    return ['success' => false, 'status' => 400, 'error' => 'Failed to inspect compressed TAR archive with 7z.'];
+                }
+                $innerFiles = glob($tempTarDir . '/*') ?: [];
+                if (empty($innerFiles) || !is_file($innerFiles[0])) {
+                    self::rrmdir($tempTarDir);
+                    return ['success' => false, 'status' => 400, 'error' => 'Compressed archive did not yield a valid TAR stream.'];
+                }
+                $hardTotalBytes = (int)$policy['hard_uncompressed_mb'] * 1048576;
+                if ((int)@filesize($innerFiles[0]) > $hardTotalBytes) {
+                    self::rrmdir($tempTarDir);
+                    return ['success' => false, 'status' => 400, 'error' => "Archive total uncompressed size exceeds configured hard ceiling ({$policy['hard_uncompressed_mb']} MB Zip-Bomb blocked)."];
+                }
+                $targetForList = $innerFiles[0];
+            }
+
+            $listRes = self::runCommandCapture($sevenZ, ['l', '-slt', '--', $targetForList]);
+            if ($listRes['code'] !== 0) {
+                if ($tempTarDir !== null) self::rrmdir($tempTarDir);
+                return ['success' => false, 'status' => 400, 'error' => 'Invalid or corrupted archive (7z inspection failed).'];
+            }
+            $entries = self::parseSevenZSltListing($listRes['stdout']);
+            if (empty($entries)) {
+                if ($tempTarDir !== null) self::rrmdir($tempTarDir);
+                return ['success' => false, 'status' => 400, 'error' => 'Archive is empty or could not be parsed.'];
+            }
+            foreach ($entries as $ent) {
+                if (!empty($ent['encrypted'])) {
+                    if ($tempTarDir !== null) self::rrmdir($tempTarDir);
+                    return ['success' => false, 'status' => 400, 'error' => 'Password-protected encrypted archives are not supported.'];
+                }
+                $rawPath = (string)$ent['name'];
+                $err = self::validateArchiveEntry(
+                    $rawPath,
+                    (int)$ent['size'],
+                    !empty($ent['is_dir']),
+                    !empty($ent['is_link']),
+                    $policy,
+                    $state,
+                    function () use ($sevenZ, $targetForList, $rawPath): string {
+                        $ht = self::runCommandCapture($sevenZ, ['x', '-so', '-bd', '--', $targetForList, $rawPath], 65536);
+                        return $ht['code'] === 0 ? $ht['stdout'] : '';
+                    }
+                );
+                if ($err !== null) {
+                    if ($tempTarDir !== null) self::rrmdir($tempTarDir);
+                    return $err;
+                }
+            }
+            if ($tempTarDir !== null) {
+                self::rrmdir($tempTarDir);
+            }
+        }
+
+        if ($state['entry_count'] <= 0) {
+            return ['success' => false, 'status' => 400, 'error' => 'Archive contains no extractable entries.'];
+        }
+
+        return array_merge(['success' => true], $state);
+    }
+
+    /**
+     * Parses `tar -tvf` / `bsdtar -tvf` listing lines into `[{ name, size, is_dir, is_link }]`.
+     */
+    public static function parseTarVerboseListing(string $stdout): array {
+        $entries = [];
+        $lines = preg_split('/\r\n|\r|\n/', $stdout) ?: [];
+        foreach ($lines as $rawLine) {
+            $line = rtrim($rawLine);
+            if ($line === '') continue;
+            $typeChar = $line[0];
+            if (!in_array($typeChar, ['-', 'd', 'l', 'h', 'b', 'c', 'p'], true)) {
+                continue;
+            }
+            // Match both GNU tar (`-rw-r--r-- owner/group 1234 2026-01-01 12:00 path`)
+            // and BSD tar (`-rw-r--r--  0 owner group 1234 Jan  1 12:00 path` or `Jan  1  2026 path`)
+            $size = 0;
+            $name = '';
+            if (preg_match('/^[a-zA-Z-]{10}\s+\S+\s+(\d+)\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+(.+)$/', $line, $m)) {
+                $size = (int)$m[1];
+                $name = $m[2];
+            } elseif (preg_match('/^[a-zA-Z-]{10}\s+\d+\s+\S+\s+\S+\s+(\d+)\s+[A-Za-z]{3}\s+\d{1,2}\s+(?:\d{2}:\d{2}|\d{4})\s+(.+)$/', $line, $m)) {
+                $size = (int)$m[1];
+                $name = $m[2];
+            } else {
+                continue;
+            }
+            $isLink = in_array($typeChar, ['l', 'h', 'b', 'c', 'p'], true);
+            if ($isLink && strpos($name, ' -> ') !== false) {
+                $name = explode(' -> ', $name, 2)[0];
+            } elseif ($typeChar === 'h' && strpos($name, ' link to ') !== false) {
+                $name = explode(' link to ', $name, 2)[0];
+            }
+            $entries[] = [
+                'name'    => $name,
+                'size'    => $size,
+                'is_dir'  => ($typeChar === 'd') || (substr($name, -1) === '/'),
+                'is_link' => $isLink
+            ];
+        }
+        return $entries;
+    }
+
+    /**
+     * Parses `7z l -slt` structured output into `[{ name, size, is_dir, is_link, encrypted }]`.
+     */
+    public static function parseSevenZSltListing(string $stdout): array {
+        $entries = [];
+        $parts = preg_split('/\r?\n-{10,}\r?\n/', $stdout, 2);
+        $body = $parts[1] ?? $stdout;
+        $blocks = preg_split('/\r?\n\r?\n/', trim($body)) ?: [];
+        foreach ($blocks as $block) {
+            $kv = [];
+            foreach (preg_split('/\r?\n/', $block) ?: [] as $line) {
+                $pos = strpos($line, ' = ');
+                if ($pos === false) continue;
+                $k = trim(substr($line, 0, $pos));
+                $v = trim(substr($line, $pos + 3));
+                $kv[$k] = $v;
+            }
+            if (empty($kv['Path'])) continue;
+            $attrs = (string)($kv['Attributes'] ?? '');
+            $mode = (string)($kv['Mode'] ?? '');
+            $isDir = (($kv['Folder'] ?? '') === '+') || (stripos($attrs, 'D') !== false) || (isset($mode[0]) && $mode[0] === 'd');
+            $isLink = !empty($kv['Symbolic Link'])
+                || !empty($kv['Hard Link'])
+                || (isset($mode[0]) && in_array($mode[0], ['l', 'b', 'c', 'p'], true))
+                || (stripos($attrs, 'L') !== false);
+            $entries[] = [
+                'name'      => (string)$kv['Path'],
+                'size'      => max(0, (int)($kv['Size'] ?? 0)),
+                'is_dir'    => $isDir,
+                'is_link'   => $isLink,
+                'encrypted' => (($kv['Encrypted'] ?? '') === '+')
+            ];
+        }
+        return $entries;
+    }
+
+    /**
+     * Extracts a pre-audited archive into `$stagingDir` while enforcing real-time or post-extract byte/symlink/htaccess invariants.
+     */
+    private static function extractArchiveToStaging(
+        string $projectRoot,
+        string $archiveFilePath,
+        string $format,
+        string $engine,
+        string $stagingDir,
+        int $effectiveSingleLimit,
+        int $effectiveTotalLimit,
+        int $maxEntries
+    ): array {
+        $strippedFiles = [];
+
+        if ($engine === 'php_zip') {
+            $zip = new \ZipArchive();
+            if ($zip->open($archiveFilePath) !== true) {
+                return ['success' => false, 'status' => 400, 'error' => 'Invalid or corrupted ZIP archive.'];
+            }
+            $totalExtractedBytes = 0;
+            $numFiles = $zip->numFiles;
+            for ($i = 0; $i < $numFiles; $i++) {
+                $isDir = false;
+                $name = self::normalizeArchiveEntryPath((string)$zip->getNameIndex($i), $isDir);
+                if ($name === '' || $name === '.' || strpos($name, '__MACOSX/') === 0 || $name === '__MACOSX') continue;
+                if (!$isDir && strtolower(basename($name)) === '.htaccess') {
+                    $strippedFiles[] = $name;
+                    continue;
+                }
+                $destPath = $stagingDir . '/' . ltrim($name, '/');
+                if ($isDir) {
+                    @mkdir($destPath, 0755, true);
+                    continue;
+                }
+                $parent = dirname($destPath);
+                if (!is_dir($parent)) @mkdir($parent, 0755, true);
+                $stream = $zip->getStream($zip->getNameIndex($i));
+                if ($stream === false) continue;
+                $outFp = @fopen($destPath, 'wb');
+                if (!$outFp) {
+                    fclose($stream);
+                    continue;
+                }
+                $entryBytes = 0;
+                $bombDetected = false;
+                while (!feof($stream)) {
+                    $chunk = fread($stream, 65536);
+                    if ($chunk === false || $chunk === '') break;
+                    $len = strlen($chunk);
+                    $entryBytes += $len;
+                    $totalExtractedBytes += $len;
+                    if ($entryBytes > $effectiveSingleLimit || $totalExtractedBytes > $effectiveTotalLimit) {
+                        $bombDetected = true;
+                        break;
+                    }
+                    fwrite($outFp, $chunk);
+                }
+                fclose($outFp);
+                fclose($stream);
+                if ($bombDetected) {
+                    $zip->close();
+                    return ['success' => false, 'status' => 400, 'error' => 'Archive exceeded maximum allowed uncompressed size during extraction (Zip-Bomb blocked).'];
+                }
+            }
+            $zip->close();
+            return ['success' => true, 'stripped_files' => $strippedFiles];
+        }
+
+        if ($engine === 'php_phar') {
+            $typedTmp = self::copyToTypedTempArchive($projectRoot, $archiveFilePath, $format);
+            if ($typedTmp === null) {
+                return ['success' => false, 'status' => 500, 'error' => 'Unable to prepare temporary archive for extraction.'];
+            }
+            $totalExtractedBytes = 0;
+            try {
+                $phar = new \PharData($typedTmp);
+                $it = new \RecursiveIteratorIterator($phar, \RecursiveIteratorIterator::SELF_FIRST);
+                foreach ($it as $fi) {
+                    $isDir = $fi->isDir();
+                    $name = self::normalizeArchiveEntryPath((string)$it->getSubPathName(), $isDir);
+                    if ($name === '' || $name === '.' || strpos($name, '__MACOSX/') === 0 || $name === '__MACOSX') continue;
+                    if (!$isDir && strtolower(basename($name)) === '.htaccess') {
+                        $strippedFiles[] = $name;
+                        continue;
+                    }
+                    $destPath = $stagingDir . '/' . ltrim($name, '/');
+                    if ($isDir) {
+                        @mkdir($destPath, 0755, true);
+                        continue;
+                    }
+                    $parent = dirname($destPath);
+                    if (!is_dir($parent)) @mkdir($parent, 0755, true);
+                    $stream = @fopen($fi->getPathname(), 'rb');
+                    if ($stream === false) continue;
+                    $outFp = @fopen($destPath, 'wb');
+                    if (!$outFp) {
+                        fclose($stream);
+                        continue;
+                    }
+                    $entryBytes = 0;
+                    $bombDetected = false;
+                    while (!feof($stream)) {
+                        $chunk = fread($stream, 65536);
+                        if ($chunk === false || $chunk === '') break;
+                        $len = strlen($chunk);
+                        $entryBytes += $len;
+                        $totalExtractedBytes += $len;
+                        if ($entryBytes > $effectiveSingleLimit || $totalExtractedBytes > $effectiveTotalLimit) {
+                            $bombDetected = true;
+                            break;
+                        }
+                        fwrite($outFp, $chunk);
+                    }
+                    fclose($outFp);
+                    fclose($stream);
+                    if ($bombDetected) {
+                        unset($fi, $it, $phar);
+                        gc_collect_cycles();
+                        @unlink($typedTmp);
+                        return ['success' => false, 'status' => 400, 'error' => 'Archive exceeded maximum allowed uncompressed size during extraction (Zip-Bomb blocked).'];
+                    }
+                }
+                unset($fi, $it, $phar);
+                gc_collect_cycles();
+                @unlink($typedTmp);
+                return ['success' => true, 'stripped_files' => $strippedFiles];
+            } catch (\Throwable $e) {
+                unset($fi, $it, $phar);
+                gc_collect_cycles();
+                @unlink($typedTmp);
+                return ['success' => false, 'status' => 400, 'error' => 'Failed to extract TAR archive: ' . $e->getMessage()];
+            }
+        }
+
+        if ($engine === 'bin_tar') {
+            $tarBin = BinaryLocator::find('tar');
+            if ($tarBin === null) {
+                return ['success' => false, 'status' => 500, 'error' => 'tar binary unavailable on server.'];
+            }
+            $flag = ($format === 'tar.gz') ? '-xzf' : (($format === 'tar.bz2') ? '-xjf' : '-xf');
+            $res = self::runCommandCapture($tarBin, [$flag, $archiveFilePath, '-C', $stagingDir]);
+            if ($res['code'] !== 0) {
+                return ['success' => false, 'status' => 400, 'error' => 'Archive extraction failed (tar error).'];
+            }
+            return self::postVerifyStagingDirectory($stagingDir, $effectiveSingleLimit, $effectiveTotalLimit, $maxEntries);
+        }
+
+        if ($engine === 'bin_7z') {
+            $sevenZ = BinaryLocator::find('7z') ?: BinaryLocator::find('7za');
+            if ($sevenZ === null) {
+                return ['success' => false, 'status' => 500, 'error' => '7z binary unavailable on server.'];
+            }
+            if ($format === 'tar.gz' || $format === 'tar.bz2') {
+                $tempTarDir = ConfigStore::getStorageDir($projectRoot) . '/.app_7zext_' . bin2hex(random_bytes(5));
+                @mkdir($tempTarDir, 0755, true);
+                $decRes = self::runCommandCapture($sevenZ, ['x', '-y', '-bd', '-o' . $tempTarDir, '--', $archiveFilePath]);
+                $innerFiles = glob($tempTarDir . '/*') ?: [];
+                if ($decRes['code'] !== 0 || empty($innerFiles) || !is_file($innerFiles[0])) {
+                    self::rrmdir($tempTarDir);
+                    return ['success' => false, 'status' => 400, 'error' => 'Failed to decompress TAR archive via 7z.'];
+                }
+                $res = self::runCommandCapture($sevenZ, ['x', '-y', '-bd', '-o' . $stagingDir, '--', $innerFiles[0]]);
+                self::rrmdir($tempTarDir);
+                if ($res['code'] !== 0) {
+                    return ['success' => false, 'status' => 400, 'error' => 'Failed to extract inner TAR archive via 7z.'];
+                }
+            } else {
+                $res = self::runCommandCapture($sevenZ, ['x', '-y', '-bd', '-o' . $stagingDir, '--', $archiveFilePath]);
+                if ($res['code'] !== 0) {
+                    return ['success' => false, 'status' => 400, 'error' => 'Archive extraction failed (7z error).'];
+                }
+            }
+            return self::postVerifyStagingDirectory($stagingDir, $effectiveSingleLimit, $effectiveTotalLimit, $maxEntries);
+        }
+
+        return ['success' => false, 'status' => 500, 'error' => 'No compatible extraction engine available.'];
+    }
+
+    /**
+     * Defense-in-depth post-extraction verification for external binary extractors (`tar`, `7z`):
+     * removes `__MACOSX` and `.htaccess`, rejects any symlink, forbidden file, or real size overflow.
+     */
+    private static function postVerifyStagingDirectory(
+        string $stagingDir,
+        int $effectiveSingleLimit,
+        int $effectiveTotalLimit,
+        int $maxEntries
+    ): array {
+        if (is_dir($stagingDir . '/__MACOSX')) {
+            self::rrmdir($stagingDir . '/__MACOSX');
+        }
+        $strippedFiles = [];
+        $totalBytes = 0;
+        $count = 0;
+        $realStaging = rtrim(str_replace('\\', '/', realpath($stagingDir) ?: $stagingDir), '/');
+
+        $it = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($stagingDir, \FilesystemIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::SELF_FIRST
+        );
+        foreach ($it as $fi) {
+            $count++;
+            if ($count > $maxEntries) {
+                return ['success' => false, 'status' => 400, 'error' => "Extracted entry count exceeded limit ({$maxEntries})."];
+            }
+            $path = $fi->getPathname();
+            if ($fi->isLink()) {
+                return ['success' => false, 'status' => 400, 'error' => 'Archive extracted a symlink (blocked for security).'];
+            }
+            $realPath = str_replace('\\', '/', realpath($path) ?: $path);
+            if (strpos($realPath, $realStaging . '/') !== 0) {
+                return ['success' => false, 'status' => 400, 'error' => 'Extracted path escaped staging sandbox (blocked).'];
+            }
+            if ($fi->isDir()) continue;
+            $bn = strtolower($fi->getFilename());
+            $rel = ltrim(substr($realPath, strlen($realStaging)), '/');
+            if ($bn === '.htaccess') {
+                $htContent = (string)@file_get_contents($path, false, null, 0, 65536);
+                @unlink($path);
+                if (self::isDangerousHtaccessContent($htContent)) {
+                    return ['success' => false, 'status' => 400, 'error' => 'Forbidden web server configuration file (.htaccess) inside archive.'];
+                }
+                $strippedFiles[] = $rel;
+                continue;
+            }
+            if (in_array($bn, ['.user.ini', '.htpasswd'], true)) {
+                return ['success' => false, 'status' => 400, 'error' => "Forbidden web server configuration file ({$bn}) inside archive."];
+            }
+            $ext = strtolower(pathinfo($bn, PATHINFO_EXTENSION));
+            if (in_array($ext, self::FORBIDDEN_BUNDLE_EXTS, true) || FormatRegistry::hasForbiddenDoubleExtension($bn)) {
+                return ['success' => false, 'status' => 400, 'error' => "Forbidden server-executable file (.{$ext}) inside archive: {$bn}"];
+            }
+            $sz = max(0, (int)$fi->getSize());
+            $totalBytes += $sz;
+            if ($sz > $effectiveSingleLimit || $totalBytes > $effectiveTotalLimit) {
+                return ['success' => false, 'status' => 400, 'error' => 'Archive exceeded maximum allowed uncompressed size during extraction (Zip-Bomb blocked).'];
+            }
+        }
+        return ['success' => true, 'stripped_files' => $strippedFiles];
     }
 
     private static function formatBytesSimple(int $bytes): string {

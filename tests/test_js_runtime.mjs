@@ -3646,6 +3646,18 @@ try {
     h5FailedKeys.length === 0,
     h5FailedKeys.length > 0 ? 'failed=' + h5FailedKeys.join(',') : ''
   );
+
+  // External Apps Multi-Format Archives UI & Locales check
+  const extUsersPanelSrc = fs.readFileSync(path.join(appsDir, 'settings', 'users-panel.js'), 'utf8');
+  assert("ExternalAppManager UI: Formats multi-archives dynamiques (archive_formats, accept dynamique, badges), zéro fetch/fallback & parité FR/EN/JA",
+    extUsersPanelSrc.includes('listRes.archive_formats') &&
+    extUsersPanelSrc.includes('accept="${esc(acceptArchiveAttr)}"') &&
+    extUsersPanelSrc.includes('ext_apps.supported_formats_label') &&
+    !/\bfetch\s*\(/.test(extUsersPanelSrc) &&
+    Boolean(h5SetFr['ext_apps.supported_formats_label'] && h5SetEn['ext_apps.supported_formats_label'] && h5SetJa['ext_apps.supported_formats_label']) &&
+    JSON.stringify(Object.keys(h5SetFr).sort()) === JSON.stringify(Object.keys(h5SetEn).sort()) &&
+    JSON.stringify(Object.keys(h5SetFr).sort()) === JSON.stringify(Object.keys(h5SetJa).sort())
+  );
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }

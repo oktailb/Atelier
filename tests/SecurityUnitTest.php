@@ -119,6 +119,7 @@ class SecurityUnitTestSuite {
         $this->testPhaseHLot3TimeMachine();
         $this->testPhaseHLot4ProductivityAndPresence();
         $this->testPhaseHLot5CompagnonV2();
+        $this->testExternalAppMultiFormatArchives();
 
         $_SESSION = $saved_session;
 
@@ -4290,6 +4291,139 @@ HTACCESS;
 
         $_SESSION = $saved_sess;
         \Atelier\Kernel\Data\AtelierStore::resetCache();
+    }
+
+    /**
+     * 20. EXTERNAL APP MULTI-FORMAT ARCHIVES (.zip, .tar, .tar.gz, .tar.bz2, .7z)
+     */
+    private function testExternalAppMultiFormatArchives(): void {
+        echo "\n[20] ExternalAppManager: Support multi-archives (.zip, .tar, .tar.gz, .tar.bz2, .7z)\n";
+
+        $saved_sess = $_SESSION ?? [];
+        $_SESSION = ['is_admin' => true, 'atelier_admin_logged' => true];
+
+        $ext_root = $this->temp_test_dir . '/ext_multi_archive_root';
+        @mkdir($ext_root . '/apps/external', 0755, true);
+        @mkdir($ext_root . '/storage', 0755, true);
+        @mkdir($ext_root . '/config', 0755, true);
+
+        // 1. Capabilities detection & magic bytes detection
+        $caps = \Atelier\Kernel\ExternalAppManager::getSupportedArchiveFormats();
+        $magicDir = $ext_root . '/storage/magic_samples';
+        @mkdir($magicDir, 0755, true);
+        file_put_contents($magicDir . '/a.bin', "PK\x03\x04dummy");
+        file_put_contents($magicDir . '/b.bin', "\x1F\x8Bdummy");
+        file_put_contents($magicDir . '/c.bin', "BZh9dummy");
+        file_put_contents($magicDir . '/d.bin', "7z\xBC\xAF\x27\x1Cdummy");
+        file_put_contents($magicDir . '/e.bin', str_repeat("\0", 257) . "ustar\0");
+
+        $magicOk = (
+            \Atelier\Kernel\ExternalAppManager::detectArchiveFormat($magicDir . '/a.bin', 'upload.tmp') === 'zip' &&
+            \Atelier\Kernel\ExternalAppManager::detectArchiveFormat($magicDir . '/b.bin', 'upload.tmp') === 'tar.gz' &&
+            \Atelier\Kernel\ExternalAppManager::detectArchiveFormat($magicDir . '/c.bin', 'upload.tmp') === 'tar.bz2' &&
+            \Atelier\Kernel\ExternalAppManager::detectArchiveFormat($magicDir . '/d.bin', 'upload.tmp') === '7z' &&
+            \Atelier\Kernel\ExternalAppManager::detectArchiveFormat($magicDir . '/e.bin', 'upload.tmp') === 'tar' &&
+            \Atelier\Kernel\ExternalAppManager::stripArchiveExtension('pyodide-0.27.0.tar.bz2') === 'pyodide-0.27.0' &&
+            \Atelier\Kernel\ExternalAppManager::stripArchiveExtension('demo-app.tgz') === 'demo-app'
+        );
+
+        // 2. Parsers for GNU/BSD tar & 7z -slt + GitHub asset selection (.tar.bz2 / .tar.gz / .7z)
+        $tarSample = "-rw-r--r-- root/root 1234 2026-01-01 12:00 app/index.html\n"
+            . "lrwxrwxrwx root/root 0 2026-01-01 12:00 app/evil -> /etc/passwd\n"
+            . "-rw-r--r--  0 user group 512 Jan  2 10:30 app/main.js\n";
+        $tarParsed = \Atelier\Kernel\ExternalAppManager::parseTarVerboseListing($tarSample);
+        $sevenZSample = "----------\n"
+            . "Path = app\nFolder = +\nSize = 0\nAttributes = D\n\n"
+            . "Path = app/index.html\nFolder = -\nSize = 420\nEncrypted = -\n\n"
+            . "Path = app/link\nFolder = -\nSize = 0\nSymbolic Link = /etc/passwd\n\n"
+            . "Path = app/secret.bin\nFolder = -\nSize = 100\nEncrypted = +\n";
+        $szParsed = \Atelier\Kernel\ExternalAppManager::parseSevenZSltListing($sevenZSample);
+
+        $ghAssets = [
+            ['name' => 'pyodide-0.27.0.tar.bz2', 'browser_download_url' => 'https://example.com/pyodide-0.27.0.tar.bz2'],
+            ['name' => 'app-linux-x86_64.tar.gz', 'browser_download_url' => 'https://example.com/app-linux.tar.gz']
+        ];
+        $pickedBz2 = \Atelier\Kernel\ExternalAppManager::selectWebZipAsset($ghAssets, 'pyodide', '', ['.zip', '.tar.gz', '.tar.bz2']);
+
+        $parsersOk = (
+            count($tarParsed) === 3 &&
+            $tarParsed[0]['name'] === 'app/index.html' && $tarParsed[0]['size'] === 1234 && empty($tarParsed[0]['is_link']) &&
+            $tarParsed[1]['is_link'] === true && $tarParsed[1]['name'] === 'app/evil' &&
+            $tarParsed[2]['name'] === 'app/main.js' && $tarParsed[2]['size'] === 512 &&
+            count($szParsed) === 4 &&
+            $szParsed[0]['is_dir'] === true &&
+            $szParsed[1]['size'] === 420 && empty($szParsed[1]['is_link']) &&
+            $szParsed[2]['is_link'] === true &&
+            $szParsed[3]['encrypted'] === true &&
+            ($pickedBz2['name'] ?? '') === 'pyodide-0.27.0.tar.bz2'
+        );
+
+        // 3. Real end-to-end .tar.gz install + benign .htaccess stripping + malicious .php & dangerous .htaccess rejection
+        $e2eOk = true;
+        if (class_exists('\PharData') && extension_loaded('zlib')) {
+            $buildOk = $ext_root . '/storage/src_ok';
+            @mkdir($buildOk . '/tarapp-web-1.2.0', 0755, true);
+            file_put_contents($buildOk . '/tarapp-web-1.2.0/index.html', '<!doctype html><html><head><title>TarApp</title></head><body>OK</body></html>');
+            file_put_contents($buildOk . '/tarapp-web-1.2.0/.htaccess', "AddType application/wasm .wasm\n");
+
+            $tarOk = $ext_root . '/storage/tarapp-web-1.2.0.tar';
+            $pOk = new \PharData($tarOk);
+            $pOk->buildFromDirectory($buildOk);
+            $pOk->compress(\Phar::GZ);
+            unset($pOk);
+            gc_collect_cycles();
+            $tgzOk = $tarOk . '.gz';
+
+            $resOk = \Atelier\Kernel\ExternalAppManager::installFromArchiveFile($ext_root, $tgzOk, 'tarapp-web-1.2.0.tar.gz');
+
+            // Malicious .tar.gz containing .php
+            $buildPhp = $ext_root . '/storage/src_php';
+            @mkdir($buildPhp . '/badapp', 0755, true);
+            file_put_contents($buildPhp . '/badapp/index.html', '<html>ok</html>');
+            file_put_contents($buildPhp . '/badapp/shell.php', '<?php echo 1;');
+            $tarPhp = $ext_root . '/storage/bad_php.tar';
+            $pPhp = new \PharData($tarPhp);
+            $pPhp->buildFromDirectory($buildPhp);
+            $pPhp->compress(\Phar::GZ);
+            unset($pPhp);
+            gc_collect_cycles();
+            $resPhp = \Atelier\Kernel\ExternalAppManager::installFromArchiveFile($ext_root, $tarPhp . '.gz', 'bad_php.tar.gz');
+
+            // Malicious .tar.gz containing dangerous .htaccess
+            $buildHt = $ext_root . '/storage/src_ht';
+            @mkdir($buildHt . '/badht', 0755, true);
+            file_put_contents($buildHt . '/badht/index.html', '<html>ok</html>');
+            file_put_contents($buildHt . '/badht/.htaccess', "AddHandler application/x-httpd-php .html\n");
+            $tarHt = $ext_root . '/storage/bad_ht.tar';
+            $pHt = new \PharData($tarHt);
+            $pHt->buildFromDirectory($buildHt);
+            $pHt->compress(\Phar::GZ);
+            unset($pHt);
+            gc_collect_cycles();
+            $resHt = \Atelier\Kernel\ExternalAppManager::installFromArchiveFile($ext_root, $tarHt . '.gz', 'bad_ht.tar.gz');
+
+            $installedHtml = $ext_root . '/apps/external/tarapp-web-1.2.0/index.html';
+            $installedHt = $ext_root . '/apps/external/tarapp-web-1.2.0/.htaccess';
+            $e2eOk = (
+                !empty($resOk['success']) &&
+                ($resOk['archive_format'] ?? '') === 'tar.gz' &&
+                is_file($installedHtml) &&
+                !is_file($installedHt) &&
+                !empty($resOk['stripped_files']) &&
+                empty($resPhp['success']) && ($resPhp['status'] ?? 0) === 400 &&
+                empty($resHt['success']) && ($resHt['status'] ?? 0) === 400
+            );
+        }
+
+        $this->assert("ExternalAppManager: Détection multi-archives (.zip/.tar/.tar.gz/.tar.bz2/.7z), parseurs tar/7z, sélection asset GitHub & sécurité extraction .tar.gz",
+            !empty($caps['formats']['zip']['supported']) &&
+            isset($caps['formats']['tar.gz'], $caps['formats']['tar.bz2'], $caps['formats']['7z']) &&
+            $magicOk &&
+            $parsersOk &&
+            $e2eOk
+        );
+
+        $_SESSION = $saved_sess;
     }
 }
 

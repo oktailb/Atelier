@@ -352,15 +352,15 @@ class SystemActions {
             }
             $file = $_FILES['archive'] ?? $_FILES['file'] ?? null;
             if (!$file || !is_array($file) || empty($file['tmp_name']) || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
-                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Archive ZIP manquante ou invalide.']];
+                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Archive manquante ou invalide.']];
             }
             $meta = [
                 'github_repo'        => trim((string)($raw_body['github_repo'] ?? $_POST['github_repo'] ?? '')),
                 'asset_pattern'      => trim((string)($raw_body['asset_pattern'] ?? $_POST['asset_pattern'] ?? '')),
                 'size_confirm_token' => trim((string)($raw_body['size_confirm_token'] ?? $_POST['size_confirm_token'] ?? '')),
-                'source_type'        => 'zip'
+                'source_type'        => 'archive'
             ];
-            $res = \Atelier\Kernel\ExternalAppManager::installFromZipFile(
+            $res = \Atelier\Kernel\ExternalAppManager::installFromArchiveFile(
                 $project_root,
                 (string)$file['tmp_name'],
                 (string)($file['name'] ?? 'app.zip'),

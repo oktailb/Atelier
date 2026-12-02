@@ -2074,6 +2074,21 @@
       if (listRes && listRes.success && listRes.policy && typeof listRes.policy === 'object') {
         extPolicy = Object.assign({}, extPolicy, listRes.policy);
       }
+      const archiveCaps = (listRes && listRes.success && listRes.archive_formats && typeof listRes.archive_formats === 'object')
+        ? listRes.archive_formats
+        : { extensions: ['.zip'], labels: ['ZIP'], formats: { zip: { supported: true, label: 'ZIP', extensions: ['.zip'] } } };
+      const supportedArchiveExts = (Array.isArray(archiveCaps.extensions) && archiveCaps.extensions.length > 0)
+        ? archiveCaps.extensions
+        : ['.zip'];
+      const acceptArchiveAttr = supportedArchiveExts.join(',');
+      const archiveFormatBadgesHtml = Object.values(archiveCaps.formats || {}).map((fmt) => {
+        const ok = Boolean(fmt && fmt.supported);
+        const bg = ok ? 'rgba(34,197,94,0.14)' : 'rgba(148,163,184,0.12)';
+        const fg = ok ? '#22c55e' : 'var(--text-muted)';
+        const border = ok ? 'rgba(34,197,94,0.35)' : 'var(--border-color)';
+        const title = ok && fmt.engine ? `${fmt.label} (${fmt.engine})` : `${fmt.label}`;
+        return `<span title="${esc(title)}" style="padding:1px 6px;border-radius:99px;font-size:0.68rem;font-weight:600;border:1px solid ${border};background:${bg};color:${fg};${ok ? '' : 'opacity:0.55;text-decoration:line-through;'}">${ok ? '✓ ' : ''}${esc(fmt.label || '')}</span>`;
+      }).join('');
 
       const categoryOptions = ['productivity', 'media', 'games', 'communication', 'utilities', 'development', 'education'];
       const reloadBanner = needsReload ? `
@@ -2213,9 +2228,10 @@
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:12px;">
             <form id="extAppsZipForm" style="display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:8px;border:1px solid var(--border-color);background:var(--bg-main);">
               <strong style="font-size:0.82rem;">🗜️ ${esc(t('ext_apps.deploy_zip_title'))}</strong>
+              ${archiveFormatBadgesHtml ? `<div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;font-size:0.71rem;color:var(--text-muted);"><span>${esc(t('ext_apps.supported_formats_label'))}</span>${archiveFormatBadgesHtml}</div>` : ''}
               <label style="${labelStyle}">
                 <span>${esc(t('ext_apps.zip_file_label'))}</span>
-                <input type="file" id="extAppsZipInput" name="archive" accept=".zip,application/zip" style="${inputStyle}" />
+                <input type="file" id="extAppsZipInput" name="archive" accept="${esc(acceptArchiveAttr)}" style="${inputStyle}" />
               </label>
               <label style="${labelStyle}">
                 <span>${esc(t('ext_apps.github_repo_label'))}</span>
