@@ -56,6 +56,7 @@
       this._dirCache = new Map();
       this._dirCacheTtlMs = 60000;
       this._renderGeneration = 0;
+      this._loadRequestSeq = 0;
       this._chunkObserver = null;
 
       this.initContainer();
@@ -412,6 +413,18 @@
       }
     }
 
+    _clearMediaView() {
+      this._disconnectChunkObserver();
+      this._renderGeneration++;
+      if (this.el.mediaGrid) {
+        this.el.mediaGrid.innerHTML = '';
+        this.el.mediaGrid.style.display = 'none';
+      }
+      if (this.el.mediaSection) {
+        this.el.mediaSection.style.display = 'none';
+      }
+    }
+
     navigateTo(dirPath, options = {}) {
       const cleanPath = (dirPath === '.' || !dirPath) ? '' : String(dirPath).trim();
       this.loadDirectory(cleanPath, options);
@@ -420,9 +433,9 @@
     async loadDirectory(dirPath, options = {}) {
       const cleanPath = (dirPath === '.' || !dirPath) ? '' : String(dirPath).trim();
       const forceRefresh = Boolean(options && options.forceRefresh);
+      const reqSeq = ++this._loadRequestSeq;
       this.state.isTrashView = false;
       if (this.el.trashView) this.el.trashView.style.display = 'none';
-      if (this.el.mediaSection) this.el.mediaSection.style.display = '';
       this.state.currentPath = cleanPath;
 
       let json = null;
@@ -439,7 +452,8 @@
       try {
         if (!json) {
           json = await window.sys.api.get('get_gallery', { dir: cleanPath, _t: Date.now() });
-          if (json && json.success && this._dirCache) {
+          if (reqSeq !== this._loadRequestSeq) return;
+          if (json && json.success && !json.is_locked && this._dirCache) {
             if (this._dirCache.size >= 30) {
               const oldestKey = this._dirCache.keys().next().value;
               if (oldestKey !== undefined) this._dirCache.delete(oldestKey);
@@ -448,18 +462,32 @@
           }
         }
 
-        if (!json || !json.success) {
+        if (reqSeq !== this._loadRequestSeq) return;
+
+        if (!json || !json.success || json.is_locked) {
           this.state.directories = [];
           this.state.files = [];
           this.state.filteredFiles = [];
+          this.state.isSearchActive = false;
+          if (this.el.searchResultsBanner) this.el.searchResultsBanner.style.display = 'none';
+          this.applyFolderOverrides({});
           this.renderFolders([]);
+          this._clearMediaView();
           this.updateStats();
+          if (this.navigationManager) {
+            this.navigationManager.updateStatusBar();
+          }
 
-          if (json && json.is_protected) {
-            this.openFolderUnlockModal(cleanPath);
-            this.renderProtectedState(cleanPath);
+          if (json && (json.is_protected || json.is_locked)) {
+            const lockTarget = json.current_path || cleanPath;
+            this.openFolderUnlockModal(lockTarget);
+            this.renderProtectedState(lockTarget);
+          } else if (json && json.code === 'private_access') {
+            this.renderPrivateState(json.error);
+          } else if (json && json.code === 'folder_not_found') {
+            this.renderNotFoundState(json.error, cleanPath);
           } else {
-            this.renderPrivateState((json && json.error) || this.t('explorer.err_access_denied'));
+            this.renderErrorState(json && json.error);
           }
           return;
         }
@@ -539,9 +567,19 @@
           this.navigationManager.updateStatusBar();
         }
       } catch (err) {
+        if (reqSeq !== this._loadRequestSeq) return;
         console.error('[Explorer] Error fetching directory:', err);
+        this.state.directories = [];
+        this.state.files = [];
+        this.state.filteredFiles = [];
+        this.renderFolders([]);
+        this._clearMediaView();
+        this.updateStats();
+        this.renderErrorState(this.t('explorer.err_network', { message: (err && err.message) ? err.message : '' }));
       } finally {
-        this.showLoading(false);
+        if (reqSeq === this._loadRequestSeq) {
+          this.showLoading(false);
+        }
       }
     }
 
@@ -869,9 +907,9 @@
         : [];
 
       if (list.length === 0 && (!isUnifiedList || sortedDirs.length === 0)) {
+        this._clearMediaView();
         if (this.state.showFavoritesOnly) {
           this.el.emptyState.style.display = 'block';
-          this.el.mediaGrid.style.display = 'none';
           this.el.emptyState.innerHTML = `
             <div class="empty-state-icon">🤍</div>
             <h3>${this.escapeHtml(this.t('stats.no_favorites_title'))}</h3>
@@ -881,7 +919,6 @@
         }
         if (this.state.filterCategory !== 'all' && this.state.files.length > 0) {
           this.el.emptyState.style.display = 'block';
-          this.el.mediaGrid.style.display = 'none';
           this.el.emptyState.innerHTML = `
             <div class="empty-state-icon">🔍</div>
             <h3>${this.escapeHtml(this.t('view.no_filter_results'))}</h3>
@@ -896,7 +933,6 @@
         }
         if (this.state.directories.length === 0) {
           this.el.emptyState.style.display = 'block';
-          this.el.mediaGrid.style.display = 'none';
           this.el.emptyState.innerHTML = `
             <div class="empty-state-icon">📂</div>
             <h3>${this.escapeHtml(this.t('stats.empty'))}</h3>
@@ -905,12 +941,11 @@
           return;
         }
         this.el.emptyState.style.display = 'none';
-        this.el.mediaGrid.style.display = 'none';
-        this.el.mediaGrid.innerHTML = '';
         return;
       }
 
       this.el.emptyState.style.display = 'none';
+      if (this.el.mediaSection) this.el.mediaSection.style.display = '';
       this.el.mediaGrid.style.display = '';
 
       const smartLocationsMap = new Map();
@@ -1617,8 +1652,9 @@
     }
 
     renderProtectedState(dirPath) {
+      this._clearMediaView();
+      if (this.el.folderSection) this.el.folderSection.style.display = 'none';
       if (!this.el.emptyState) return;
-      if (this.el.mediaGrid) this.el.mediaGrid.style.display = 'none';
       this.el.emptyState.style.display = 'block';
       this.el.emptyState.innerHTML = `
         <div class="empty-state-icon">🔒</div>
@@ -1633,14 +1669,52 @@
     }
 
     renderPrivateState(msg) {
+      this._clearMediaView();
+      if (this.el.folderSection) this.el.folderSection.style.display = 'none';
       if (!this.el.emptyState) return;
-      if (this.el.mediaGrid) this.el.mediaGrid.style.display = 'none';
       this.el.emptyState.style.display = 'block';
       this.el.emptyState.innerHTML = `
         <div class="empty-state-icon">👁️‍🗨️</div>
         <h3>${this.escapeHtml(this.t('stats.folder_private'))}</h3>
         <p>${this.escapeHtml(msg || this.t('stats.folder_private_desc'))}</p>
       `;
+    }
+
+    renderNotFoundState(msg, dirPath = '') {
+      this._clearMediaView();
+      if (this.el.folderSection) this.el.folderSection.style.display = 'none';
+      if (!this.el.emptyState) return;
+      this.el.emptyState.style.display = 'block';
+      const detail = msg || this.t('explorer.err_folder_not_found_desc');
+      const pathHtml = dirPath ? `<div style="margin-top: 0.45rem; font-size: 0.82rem; color: var(--text-muted); font-family: ui-monospace, monospace;">${this.escapeHtml(dirPath)}</div>` : '';
+      this.el.emptyState.innerHTML = `
+        <div class="empty-state-icon">📁</div>
+        <h3>${this.escapeHtml(this.t('explorer.err_folder_not_found_title'))}</h3>
+        <p>${this.escapeHtml(detail)}</p>
+        ${pathHtml}
+        <button type="button" class="pill-btn active" style="margin-top: 1rem;">
+          ${this.escapeHtml(this.t('explorer.err_back_to_root'))}
+        </button>
+      `;
+      const btn = this.el.emptyState.querySelector('button');
+      if (btn) btn.onclick = () => this.navigateTo('');
+    }
+
+    renderErrorState(msg) {
+      this._clearMediaView();
+      if (this.el.folderSection) this.el.folderSection.style.display = 'none';
+      if (!this.el.emptyState) return;
+      this.el.emptyState.style.display = 'block';
+      this.el.emptyState.innerHTML = `
+        <div class="empty-state-icon">⚠️</div>
+        <h3>${this.escapeHtml(this.t('explorer.err_folder_load_title'))}</h3>
+        <p>${this.escapeHtml(msg || this.t('explorer.err_unknown'))}</p>
+        <button type="button" class="pill-btn active" style="margin-top: 1rem;">
+          ${this.escapeHtml(this.t('explorer.err_back_to_root'))}
+        </button>
+      `;
+      const btn = this.el.emptyState.querySelector('button');
+      if (btn) btn.onclick = () => this.navigateTo('');
     }
 
     // -------------------------------------------------------------

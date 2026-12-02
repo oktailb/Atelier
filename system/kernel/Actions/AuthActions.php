@@ -67,6 +67,7 @@ class AuthActions {
                             RateLimiter::reset($ip_key);
                             unset($_SESSION['atelier_2fa_pending']);
                             $freshUser = UserManager::sanitizeUserForOutput(UserManager::findById($project_root, (int)$rawUser['id']));
+                            UserManager::ensureUserHomeDir($base_dir, (string)$freshUser['username'], (string)($freshUser['display_name'] ?? ''));
                             AuthManager::loginUserSession($freshUser, $project_root);
                             AuditLogger::log($project_root, 'user_login', $freshUser['home_dir'], 'ok', ['username' => $freshUser['username'], '2fa' => true]);
                             return ['status' => 200, 'data' => [
@@ -119,6 +120,7 @@ class AuthActions {
                     $store->update('users', ['last_login_at' => $now], ['id' => (int)$rawUser['id']]);
                     $authUser['last_login_at'] = $now;
                     unset($_SESSION['atelier_2fa_pending']);
+                    UserManager::ensureUserHomeDir($base_dir, (string)$authUser['username'], (string)($authUser['display_name'] ?? ''));
                     AuthManager::loginUserSession($authUser, $project_root);
                     AuditLogger::log($project_root, 'user_login', $authUser['home_dir'], 'ok', ['username' => $authUser['username']]);
                     return ['status' => 200, 'data' => [
@@ -242,6 +244,7 @@ class AuthActions {
                 $store = AtelierStore::forRoot($project_root);
                 $store->update('users', ['last_login_at' => time()], ['id' => $userId]);
                 $freshUser = UserManager::sanitizeUserForOutput(UserManager::findById($project_root, $userId));
+                UserManager::ensureUserHomeDir($base_dir, (string)$freshUser['username'], (string)($freshUser['display_name'] ?? ''));
                 AuthManager::loginUserSession($freshUser, $project_root);
                 AuditLogger::log($project_root, 'user_login', $freshUser['home_dir'], 'ok', ['username' => $freshUser['username'], '2fa_enrolled' => true]);
                 return ['status' => 200, 'data' => [
@@ -265,6 +268,7 @@ class AuthActions {
             RateLimiter::reset($ip_key);
             unset($_SESSION['atelier_2fa_pending']);
             $freshUser = UserManager::sanitizeUserForOutput(UserManager::findById($project_root, $userId));
+            UserManager::ensureUserHomeDir($base_dir, (string)$freshUser['username'], (string)($freshUser['display_name'] ?? ''));
             AuthManager::loginUserSession($freshUser, $project_root);
             AuditLogger::log($project_root, 'user_login', $freshUser['home_dir'], 'ok', ['username' => $freshUser['username'], '2fa' => true]);
             return ['status' => 200, 'data' => [

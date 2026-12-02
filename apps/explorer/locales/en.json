@@ -208,5 +208,9 @@
   "explorer.tpl_filename_label": "New filename:",
   "explorer.tpl_create_btn": "Create Document",
   "explorer.tpl_created_ok": "Created \"{name}\" from template.",
-  "explorer.tpl_empty": "No templates available."
+  "explorer.tpl_empty": "No templates available.",
+  "explorer.err_folder_not_found_title": "Folder not found",
+  "explorer.err_folder_not_found_desc": "This folder does not exist or has been moved.",
+  "explorer.err_folder_load_title": "Unable to open folder",
+  "explorer.err_back_to_root": "Back to public gallery"
 }

@@ -168,6 +168,13 @@ class UserActions {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => 'Only a superadmin may modify or assign the superadmin role.']];
             }
             $res = UserManager::updateUser($project_root, $uid, $in);
+            if (!empty($res['success']) && !empty($res['user']['is_active']) && !empty($res['user']['username'])) {
+                UserManager::ensureUserHomeDir(
+                    $base_dir,
+                    (string)$res['user']['username'],
+                    (string)($res['user']['display_name'] ?? '')
+                );
+            }
             return ['status' => $res['status'], 'data' => $res];
         }
 

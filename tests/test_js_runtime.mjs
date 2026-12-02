@@ -4533,6 +4533,32 @@ try {
     lot2Failed.length === 0,
     lot2Failed.length > 0 ? 'failed=' + lot2Failed.join(',') : ''
   );
+
+  // =========================================================================
+  // Explorer Fix: Rendu état vide / erreur 404 vs 403 & CSS Liste sans !important
+  // =========================================================================
+  const expJsSrc = fs.readFileSync(path.join(appsDir, 'explorer', 'explorer.js'), 'utf8');
+  const expListCssSrc = fs.readFileSync(path.join(appsDir, 'explorer', 'views', 'list', 'view.css'), 'utf8');
+  const expFrLoc = JSON.parse(fs.readFileSync(path.join(appsDir, 'explorer', 'locales', 'fr.json'), 'utf8'));
+  const expEnLoc = JSON.parse(fs.readFileSync(path.join(appsDir, 'explorer', 'locales', 'en.json'), 'utf8'));
+  const expJaLoc = JSON.parse(fs.readFileSync(path.join(appsDir, 'explorer', 'locales', 'ja.json'), 'utf8'));
+  const expFixChecks = {
+    no_important_list_display: !/\.tabular-list-container[\s\S]{0,120}display\s*:\s*block\s*!important/i.test(expListCssSrc),
+    clear_media_view_helper: expJsSrc.includes('_clearMediaView()') && expJsSrc.includes('this.el.mediaGrid.innerHTML = \'\'') && expJsSrc.includes('this.el.mediaSection.style.display = \'none\''),
+    req_seq_guard: expJsSrc.includes('_loadRequestSeq') && expJsSrc.includes('if (reqSeq !== this._loadRequestSeq) return;'),
+    distinguishes_404_vs_403: expJsSrc.includes("json.code === 'private_access'") && expJsSrc.includes("json.code === 'folder_not_found'") && expJsSrc.includes('renderNotFoundState(') && expJsSrc.includes('renderErrorState('),
+    handles_is_locked: expJsSrc.includes('json.is_locked'),
+    zero_i18n_fallback: !/this\.t\([^)]*\)\s*\|\|\s*['"`]/.test(expJsSrc),
+    locales_parity: JSON.stringify(Object.keys(expFrLoc).sort()) === JSON.stringify(Object.keys(expEnLoc).sort()) &&
+      JSON.stringify(Object.keys(expFrLoc).sort()) === JSON.stringify(Object.keys(expJaLoc).sort()) &&
+      Boolean(expFrLoc['explorer.err_folder_not_found_title'] && expEnLoc['explorer.err_folder_not_found_title'] && expJaLoc['explorer.err_folder_not_found_title']) &&
+      Boolean(expFrLoc['explorer.err_back_to_root'] && expEnLoc['explorer.err_back_to_root'] && expJaLoc['explorer.err_back_to_root'])
+  };
+  const expFixFailed = Object.entries(expFixChecks).filter(([, v]) => !v).map(([k]) => k);
+  assert("Explorer (Fix): CSS Liste sans !important, vidage mediaGrid/mediaSection sur dossier vide/erreur, distinction 404/403 & parité i18n FR/EN/JA",
+    expFixFailed.length === 0,
+    expFixFailed.length > 0 ? 'failed=' + expFixFailed.join(',') : ''
+  );
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }

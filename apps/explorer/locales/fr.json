@@ -208,5 +208,9 @@
   "explorer.tpl_filename_label": "Nom du nouveau fichier :",
   "explorer.tpl_create_btn": "Créer le document",
   "explorer.tpl_created_ok": "Document « {name} » créé depuis le modèle.",
-  "explorer.tpl_empty": "Aucun modèle disponible."
+  "explorer.tpl_empty": "Aucun modèle disponible.",
+  "explorer.err_folder_not_found_title": "Dossier introuvable",
+  "explorer.err_folder_not_found_desc": "Ce dossier n'existe pas ou a été déplacé.",
+  "explorer.err_folder_load_title": "Impossible d'ouvrir ce dossier",
+  "explorer.err_back_to_root": "Retour à la galerie publique"
 }

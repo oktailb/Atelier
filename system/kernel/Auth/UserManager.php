@@ -15,6 +15,7 @@ use Atelier\Kernel\Security\PathValidator;
 class UserManager {
 
     public const VALID_ROLES = ['superadmin', 'admin', 'user', 'guest'];
+    public const DEFAULT_HOME_SUBDIRS = ['Documents', 'Music', 'Pictures', 'Videos'];
 
     public static function hashPassword(string $password): string {
         $algo = defined('PASSWORD_ARGON2ID') ? PASSWORD_ARGON2ID : PASSWORD_DEFAULT;
@@ -54,12 +55,17 @@ class UserManager {
 
     /**
      * Ensures dedicated `storage/users/` root and `storage/users/<username>/` home directory
-     * exist (cleanly separated from public `storage/media/`) and are private by default.
+     * exist (cleanly separated from public `storage/media/`), are private by default, and
+     * contain starter organization folders (Documents, Music, Pictures, Videos) on first init.
      */
     public static function ensureUserHomeDir(string $mediaDir, string $username, string $displayName = ''): string {
-        $relHome = 'users/' . $username;
+        $cleanUsername = self::sanitizeUsername($username);
+        if ($cleanUsername === '') {
+            $cleanUsername = preg_replace('/[^a-z0-9._-]/', '', strtolower(trim($username)));
+        }
+        $relHome = 'users/' . $cleanUsername;
         $realBase = rtrim(str_replace('\\', '/', $mediaDir), '/');
-        if ($realBase === '') {
+        if ($realBase === '' || $cleanUsername === '') {
             return $relHome;
         }
 
@@ -77,16 +83,40 @@ class UserManager {
             @file_put_contents($usersRoot . '/.title', "Users\n", LOCK_EX);
         }
 
-        $homeAbs = $usersRoot . '/' . $username;
-        if (!is_dir($homeAbs)) {
+        $homeAbs = $usersRoot . '/' . $cleanUsername;
+        $isNewHome = !is_dir($homeAbs);
+        if ($isNewHome) {
             @mkdir($homeAbs, 0755, true);
         }
         if (!file_exists($homeAbs . '/.private')) {
             @file_put_contents($homeAbs . '/.private', "1\n", LOCK_EX);
         }
         if (!file_exists($homeAbs . '/.title')) {
-            $title = $displayName !== '' ? $displayName : ucfirst($username);
+            $title = $displayName !== '' ? $displayName : ucfirst($cleanUsername);
             @file_put_contents($homeAbs . '/.title', $title . "\n", LOCK_EX);
+        }
+
+        // Seed starter folders once on brand-new or uninitialized empty homes (never recreate folders the user deleted)
+        $initMarker = $homeAbs . '/.home_initialized';
+        if (is_dir($homeAbs) && ($isNewHome || !file_exists($initMarker))) {
+            $hasVisibleEntries = false;
+            if (!$isNewHome) {
+                $existingEntries = @scandir($homeAbs) ?: [];
+                foreach ($existingEntries as $entry) {
+                    if ($entry === '.' || $entry === '..' || $entry[0] === '.') continue;
+                    $hasVisibleEntries = true;
+                    break;
+                }
+            }
+            if ($isNewHome || !$hasVisibleEntries) {
+                foreach (self::DEFAULT_HOME_SUBDIRS as $sub) {
+                    $subPath = $homeAbs . '/' . $sub;
+                    if (!is_dir($subPath)) {
+                        @mkdir($subPath, 0755, true);
+                    }
+                }
+            }
+            @file_put_contents($initMarker, "1\n", LOCK_EX);
         }
 
         // Invalidate Explorer directory cache for users/ and the new home so it appears immediately

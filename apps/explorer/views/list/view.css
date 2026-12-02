@@ -2,10 +2,11 @@
  * Atelier by GallusTech - Explorer Unified Pro List View Stylesheet (apps/explorer/views/list/view.css)
  */
 .list-table-view,
-.tabular-list-container {
+.tabular-list-container,
+.media-grid.tabular-list-container {
   width: 100%;
   min-width: 0;
-  display: block !important;
+  display: block;
   container-type: inline-size;
 }
 

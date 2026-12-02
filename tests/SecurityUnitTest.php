@@ -120,6 +120,7 @@ class SecurityUnitTestSuite {
         $this->testPhaseHLot4ProductivityAndPresence();
         $this->testPhaseHLot5CompagnonV2();
         $this->testExternalAppMultiFormatArchives();
+        $this->testUserHomeProvisioningAndGalleryCodes();
 
         $_SESSION = $saved_session;
 
@@ -4646,6 +4647,99 @@ HTACCESS;
         );
 
         $_SESSION = $saved_sess;
+    }
+
+    /**
+     * 21. USER HOME DEFAULT SUBFOLDERS, SELF-HEALING & EXPLICIT GALLERY ERROR CODES
+     */
+    private function testUserHomeProvisioningAndGalleryCodes(): void {
+        echo "\n[21] Provisioning dossiers personnels par défaut (Documents/Music/Pictures/Videos), auto-réparation & codes d'erreur get_gallery\n";
+
+        $saved_sess = $_SESSION ?? [];
+        $_SESSION = [];
+
+        $homeRoot = $this->temp_test_dir . '/home_prov_root';
+        @mkdir($homeRoot . '/config', 0755, true);
+        @mkdir($homeRoot . '/storage', 0755, true);
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+
+        $created = \Atelier\Kernel\Auth\UserManager::createUser($homeRoot, $homeRoot, [
+            'username'     => 'newcomer',
+            'display_name' => 'Newcomer',
+            'password'     => 'NewcomerPass123!',
+            'role'         => 'user'
+        ]);
+        $user = $created['user'] ?? null;
+        $homeAbs = $homeRoot . '/storage/users/newcomer';
+
+        $allDefaultsCreated = true;
+        foreach (\Atelier\Kernel\Auth\UserManager::DEFAULT_HOME_SUBDIRS as $sub) {
+            if (!is_dir($homeAbs . '/' . $sub)) {
+                $allDefaultsCreated = false;
+            }
+        }
+        $markerExists = is_file($homeAbs . '/.home_initialized');
+
+        // User intentionally deletes Music -> re-running ensureUserHomeDir must NOT recreate it
+        @rmdir($homeAbs . '/Music');
+        \Atelier\Kernel\Auth\UserManager::ensureUserHomeDir($homeRoot, 'newcomer', 'Newcomer');
+        $deletedStaysDeleted = !is_dir($homeAbs . '/Music') && is_dir($homeAbs . '/Documents');
+
+        // Wipe the whole home directory on disk -> owner opening their own home auto-heals (200 + defaults)
+        $this->recursive_rmdir($homeAbs);
+        $wiped = !is_dir($homeAbs);
+
+        $mtypes = ['image' => ['jpg', 'jpeg', 'png'], 'video' => ['mp4'], 'audio' => ['mp3'], 'document' => ['txt', 'md']];
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($user, $homeRoot);
+        $galSelfHeal = \Atelier\Kernel\Actions\GalleryActions::getGallery(
+            ['dir' => 'users/newcomer'],
+            $homeRoot,
+            $mtypes,
+            [],
+            'Atelier',
+            '.thumbnails'
+        );
+        $dirNames = array_map(function ($d) { return (string)($d['name'] ?? ''); }, $galSelfHeal['data']['directories'] ?? []);
+        $healedOk = ($galSelfHeal['status'] ?? 0) === 200
+            && !empty($galSelfHeal['data']['success'])
+            && is_dir($homeAbs . '/Documents')
+            && in_array('Documents', $dirNames, true)
+            && in_array('Pictures', $dirNames, true)
+            && in_array('Music', $dirNames, true)
+            && in_array('Videos', $dirNames, true);
+
+        // Nonexistent subfolder inside own home MUST still return 404 with code=folder_not_found
+        $galMissing = \Atelier\Kernel\Actions\GalleryActions::getGallery(
+            ['dir' => 'users/newcomer/does_not_exist'],
+            $homeRoot,
+            $mtypes,
+            [],
+            'Atelier',
+            '.thumbnails'
+        );
+        $missingCodeOk = ($galMissing['status'] ?? 0) === 404
+            && ($galMissing['data']['code'] ?? '') === 'folder_not_found';
+
+        // Anonymous guest requesting users/newcomer MUST receive 403 with code=private_access
+        $_SESSION = [];
+        $galPrivate = \Atelier\Kernel\Actions\GalleryActions::getGallery(
+            ['dir' => 'users/newcomer'],
+            $homeRoot,
+            $mtypes,
+            [],
+            'Atelier',
+            '.thumbnails'
+        );
+        $privateCodeOk = ($galPrivate['status'] ?? 0) === 403
+            && ($galPrivate['data']['code'] ?? '') === 'private_access';
+
+        $this->assert(
+            "User Home Provisioning: dossiers par défaut (Documents/Music/Pictures/Videos), respect des suppressions, auto-réparation owner & codes 404/403 explicites",
+            $allDefaultsCreated && $markerExists && $deletedStaysDeleted && $wiped && $healedOk && $missingCodeOk && $privateCodeOk
+        );
+
+        $_SESSION = $saved_sess;
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
     }
 }
 

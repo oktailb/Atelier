@@ -55,9 +55,30 @@ class GalleryActions {
         $target_dir = PathValidator::sanitizePath($requested_dir, $base_dir);
 
         if (!$target_dir || !is_dir($target_dir)) {
+            // Self-heal missing personal home directory when requested by its authenticated owner
+            $curUser = AuthManager::getCurrentUser();
+            if ($curUser && !empty($curUser['username'])) {
+                $ownHome = trim(str_replace('\\', '/', (string)($curUser['home_dir'] ?? ('users/' . $curUser['username']))), '/');
+                $reqNorm = trim(str_replace('\\', '/', (string)$requested_dir), '/');
+                if ($ownHome !== '' && strcasecmp($reqNorm, $ownHome) === 0) {
+                    \Atelier\Kernel\Auth\UserManager::ensureUserHomeDir(
+                        $base_dir,
+                        (string)$curUser['username'],
+                        (string)($curUser['display_name'] ?? '')
+                    );
+                    $target_dir = PathValidator::sanitizePath($requested_dir, $base_dir);
+                }
+            }
+        }
+
+        if (!$target_dir || !is_dir($target_dir)) {
             return [
                 'status' => 404,
-                'data'   => ['success' => false, 'error' => __t('api.err_folder_not_found', [], null, $base_dir)]
+                'data'   => [
+                    'success' => false,
+                    'code'    => 'folder_not_found',
+                    'error'   => __t('api.err_folder_not_found', [], null, $base_dir)
+                ]
             ];
         }
 
@@ -65,7 +86,11 @@ class GalleryActions {
         if ($access_info['is_private'] && empty($access_info['is_accessible']) && !AuthManager::isAdminLoggedIn()) {
             return [
                 'status' => 403,
-                'data'   => ['success' => false, 'error' => __t('api.err_private_access', [], null, $base_dir)]
+                'data'   => [
+                    'success' => false,
+                    'code'    => 'private_access',
+                    'error'   => __t('api.err_private_access', [], null, $base_dir)
+                ]
             ];
         }
 
