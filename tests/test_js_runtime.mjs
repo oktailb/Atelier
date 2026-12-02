@@ -4475,6 +4475,64 @@ try {
     lot0DFailed.length === 0,
     lot0DFailed.length > 0 ? 'failed=' + lot0DFailed.join(',') : ''
   );
+
+  // =========================================================================
+  // Phase I (Lot 2): Gestionnaire de Packages Unifié UI & Purge Opt-in Pyodide
+  // =========================================================================
+  const pkgPanelPath = path.join(appsDir, 'settings', 'packages-panel.js');
+  const pkgPanelSrc = fs.readFileSync(pkgPanelPath, 'utf8');
+  const usersPanelI2Src = fs.readFileSync(path.join(appsDir, 'settings', 'users-panel.js'), 'utf8');
+  const setManI2 = JSON.parse(fs.readFileSync(path.join(appsDir, 'settings', 'manifest.json'), 'utf8'));
+  const setJsI2 = fs.readFileSync(path.join(appsDir, 'settings', 'settings.js'), 'utf8');
+  const setFrI2 = JSON.parse(fs.readFileSync(path.join(appsDir, 'settings', 'locales', 'fr.json'), 'utf8'));
+  const setEnI2 = JSON.parse(fs.readFileSync(path.join(appsDir, 'settings', 'locales', 'en.json'), 'utf8'));
+  const setJaI2 = JSON.parse(fs.readFileSync(path.join(appsDir, 'settings', 'locales', 'ja.json'), 'utf8'));
+
+  const pkgWinGuest = { IS_ADMIN: false, ATELIER_CURRENT_USER: { username: 'bob', role: 'user' }, I18nEngine: { t: (k) => setFrI2[k] || k } };
+  new Function('window', pkgPanelSrc)(pkgWinGuest);
+  const pkgGuestDom = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+  await pkgWinGuest.AtelierPackagesPanel.render(pkgGuestDom, {});
+
+  const pkgWinAdmin = {
+    IS_ADMIN: true,
+    ATELIER_CURRENT_USER: { username: 'admin', role: 'superadmin' },
+    I18nEngine: { t: (k) => setFrI2[k] || k }
+  };
+  new Function('window', pkgPanelSrc)(pkgWinAdmin);
+  const pkgAdminDom = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+  await pkgWinAdmin.AtelierPackagesPanel.render(pkgAdminDom, {
+    api: {
+      get: async () => ({
+        success: true,
+        policy: { release_channel: 'beta', require_sha256: true, require_signature: false, catalog_sources: [] },
+        environment: { php_version: '8.3.0', atelier_version: '2.0.0', sodium_available: true, archive_formats: { formats: { zip: { supported: true }, 'tar.bz2': { supported: true } } } },
+        core: { version: '2.0.0', update_available: false },
+        themes: [{ id: 'dark-pro', name: 'Dark Pro', version: '1.0.0', author: 'Atelier Core', builtin: true }],
+        update_queue: [{ id: 'pyodide', name: 'Pyodide', current_version: '0.26.0', new_version: '0.27.0', notes_url: 'https://github.com/pyodide/pyodide/releases' }]
+      }),
+      post: async () => ({ success: true })
+    },
+    toast: { success() {}, info() {}, error() {} }
+  });
+
+  const lot2Checks = {
+    manifest_script: Array.isArray(setManI2.scripts) && setManI2.scripts.includes('packages-panel.js'),
+    settings_tab: setJsI2.includes("id: 'packages'") && setJsI2.includes('AtelierPackagesPanel'),
+    guest_blocked: pkgGuestDom.innerHTML.includes('réservé aux administrateurs'),
+    admin_rendered: pkgAdminDom.innerHTML.includes('Gestionnaire de Packages Unifié') && pkgAdminDom.innerHTML.includes('Pyodide') && pkgAdminDom.innerHTML.includes('Dark Pro'),
+    strip_confirm_ui: usersPanelI2Src.includes('askStripForbiddenConfirmation') && usersPanelI2Src.includes('strip_confirm_token'),
+    zero_fetch: !/\bfetch\s*\(/.test(pkgPanelSrc) && !/\bfetch\s*\(/.test(usersPanelI2Src),
+    zero_i18n_fallback: !/\bt\s*\([^)]*\)\s*\|\|\s*['"`]/.test(pkgPanelSrc),
+    locales_parity: JSON.stringify(Object.keys(setFrI2).sort()) === JSON.stringify(Object.keys(setEnI2).sort()) &&
+      JSON.stringify(Object.keys(setFrI2).sort()) === JSON.stringify(Object.keys(setJaI2).sort()) &&
+      Boolean(setFrI2['settings.tab_packages'] && setEnI2['settings.tab_packages'] && setJaI2['settings.tab_packages']) &&
+      Boolean(setFrI2['ext_apps.strip_forbidden_confirm_btn'] && setEnI2['ext_apps.strip_forbidden_confirm_btn'] && setJaI2['ext_apps.strip_forbidden_confirm_btn'])
+  };
+  const lot2Failed = Object.entries(lot2Checks).filter(([, v]) => !v).map(([k]) => k);
+  assert("Phase I (Lot 2): UI Gestionnaire de Packages Unifié (canaux, catalogues signés, thèmes, file MAJ, purge opt-in Pyodide), zéro fetch/fallback & parité FR/EN/JA",
+    lot2Failed.length === 0,
+    lot2Failed.length > 0 ? 'failed=' + lot2Failed.join(',') : ''
+  );
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }

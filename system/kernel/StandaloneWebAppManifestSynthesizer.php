@@ -119,16 +119,37 @@ class StandaloneWebAppManifestSynthesizer {
 
     /**
      * Returns the relative HTML entrypoint file name if $app_path is a standalone web app directory.
+     * Priority:
+     *   1. `index.html` / `index.htm`
+     *   2. Well-known standalone HTML entrypoints (`console.html`, `app.html`, `main.html`, `demo.html`, `playground.html`, `repl.html`)
+     *   3. Unique `.html` / `.htm` file at the root of `$app_path`
      */
     public static function detectHtmlEntryFile(string $app_path): ?string {
         if (!is_dir($app_path)) {
             return null;
         }
-        if (file_exists($app_path . '/index.html')) {
-            return 'index.html';
+        $preferred = [
+            'index.html', 'index.htm',
+            'console.html', 'app.html', 'main.html', 'demo.html', 'playground.html', 'repl.html'
+        ];
+        foreach ($preferred as $cand) {
+            if (is_file($app_path . '/' . $cand)) {
+                return $cand;
+            }
         }
-        if (file_exists($app_path . '/index.htm')) {
-            return 'index.htm';
+        $entries = @scandir($app_path) ?: [];
+        $rootHtml = [];
+        foreach ($entries as $entry) {
+            if ($entry === '.' || $entry === '..' || $entry[0] === '.') continue;
+            $full = $app_path . '/' . $entry;
+            if (!is_file($full)) continue;
+            $ext = strtolower(pathinfo($entry, PATHINFO_EXTENSION));
+            if ($ext === 'html' || $ext === 'htm') {
+                $rootHtml[] = $entry;
+            }
+        }
+        if (count($rootHtml) === 1) {
+            return $rootHtml[0];
         }
         return null;
     }

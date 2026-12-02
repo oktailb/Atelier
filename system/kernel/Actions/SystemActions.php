@@ -355,10 +355,12 @@ class SystemActions {
                 return ['status' => 400, 'data' => ['success' => false, 'error' => 'Archive manquante ou invalide.']];
             }
             $meta = [
-                'github_repo'        => trim((string)($raw_body['github_repo'] ?? $_POST['github_repo'] ?? '')),
-                'asset_pattern'      => trim((string)($raw_body['asset_pattern'] ?? $_POST['asset_pattern'] ?? '')),
-                'size_confirm_token' => trim((string)($raw_body['size_confirm_token'] ?? $_POST['size_confirm_token'] ?? '')),
-                'source_type'        => 'archive'
+                'github_repo'         => trim((string)($raw_body['github_repo'] ?? $_POST['github_repo'] ?? '')),
+                'asset_pattern'       => trim((string)($raw_body['asset_pattern'] ?? $_POST['asset_pattern'] ?? '')),
+                'size_confirm_token'  => trim((string)($raw_body['size_confirm_token'] ?? $_POST['size_confirm_token'] ?? '')),
+                'strip_confirm_token' => trim((string)($raw_body['strip_confirm_token'] ?? $_POST['strip_confirm_token'] ?? '')),
+                'strip_forbidden'     => !empty($raw_body['strip_forbidden']) || !empty($_POST['strip_forbidden']),
+                'source_type'         => 'archive'
             ];
             $res = \Atelier\Kernel\ExternalAppManager::installFromArchiveFile(
                 $project_root,
@@ -375,10 +377,12 @@ class SystemActions {
             }
             $url = trim((string)($raw_body['url'] ?? $_POST['url'] ?? ''));
             $meta = [
-                'github_repo'        => trim((string)($raw_body['github_repo'] ?? $_POST['github_repo'] ?? '')),
-                'asset_pattern'      => trim((string)($raw_body['asset_pattern'] ?? $_POST['asset_pattern'] ?? '')),
-                'size_confirm_token' => trim((string)($raw_body['size_confirm_token'] ?? $_POST['size_confirm_token'] ?? '')),
-                'source_type'        => 'url'
+                'github_repo'         => trim((string)($raw_body['github_repo'] ?? $_POST['github_repo'] ?? '')),
+                'asset_pattern'       => trim((string)($raw_body['asset_pattern'] ?? $_POST['asset_pattern'] ?? '')),
+                'size_confirm_token'  => trim((string)($raw_body['size_confirm_token'] ?? $_POST['size_confirm_token'] ?? '')),
+                'strip_confirm_token' => trim((string)($raw_body['strip_confirm_token'] ?? $_POST['strip_confirm_token'] ?? '')),
+                'strip_forbidden'     => !empty($raw_body['strip_forbidden']) || !empty($_POST['strip_forbidden']),
+                'source_type'         => 'url'
             ];
             $res = \Atelier\Kernel\ExternalAppManager::installFromUrl($project_root, $url, $meta);
             return ['status' => (int)($res['status'] ?? (!empty($res['success']) ? 200 : 400)), 'data' => $res];
@@ -399,8 +403,11 @@ class SystemActions {
             }
             $appId = trim((string)($raw_body['app_id'] ?? $_POST['app_id'] ?? ''));
             $confirmToken = trim((string)($raw_body['size_confirm_token'] ?? $_POST['size_confirm_token'] ?? ''));
+            $stripToken = trim((string)($raw_body['strip_confirm_token'] ?? $_POST['strip_confirm_token'] ?? ''));
             $res = \Atelier\Kernel\ExternalAppManager::approveUpdate($project_root, $appId, [
-                'size_confirm_token' => $confirmToken
+                'size_confirm_token'  => $confirmToken,
+                'strip_confirm_token' => $stripToken,
+                'strip_forbidden'     => !empty($raw_body['strip_forbidden']) || !empty($_POST['strip_forbidden'])
             ]);
             return ['status' => (int)($res['status'] ?? (!empty($res['success']) ? 200 : 400)), 'data' => $res];
         }
@@ -495,6 +502,81 @@ class SystemActions {
             \Atelier\Kernel\Security\RateLimiter::increment('system_update_rollback');
             $res = \Atelier\Kernel\SystemUpdateService::rollbackUpdate($project_root);
             return ['status' => (int)($res['status'] ?? (!empty($res['success']) ? 200 : 400)), 'data' => $res];
+        }
+
+        // Phase I (Lot 2): Unified Package Manager (Admin Only)
+        if ($action === 'pkg_get_overview') {
+            if (!AuthManager::isAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $res = \Atelier\Kernel\PackageManagerService::getOverview($project_root);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'pkg_list_catalog') {
+            if (!AuthManager::isAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $res = \Atelier\Kernel\PackageManagerService::fetchCatalogPackages($project_root);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'pkg_save_policy') {
+            if (!AuthManager::isAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $input = is_array($raw_body['policy'] ?? null) ? $raw_body['policy'] : $raw_body;
+            $res = \Atelier\Kernel\PackageManagerService::savePolicy($project_root, $input);
+            return ['status' => (int)($res['status'] ?? (!empty($res['success']) ? 200 : 400)), 'data' => $res];
+        }
+
+        if ($action === 'pkg_install_from_catalog') {
+            if (!AuthManager::isAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $pkg = is_array($raw_body['package'] ?? null) ? $raw_body['package'] : $raw_body;
+            $res = \Atelier\Kernel\PackageManagerService::installPackageFromCatalogSpec($project_root, $pkg, [
+                'size_confirm_token'  => trim((string)($raw_body['size_confirm_token'] ?? '')),
+                'strip_confirm_token' => trim((string)($raw_body['strip_confirm_token'] ?? '')),
+                'strip_forbidden'     => !empty($raw_body['strip_forbidden'])
+            ]);
+            return ['status' => (int)($res['status'] ?? (!empty($res['success']) ? 200 : 400)), 'data' => $res];
+        }
+
+        if ($action === 'pkg_install_theme_archive') {
+            if (!AuthManager::isAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $file = $_FILES['archive'] ?? $_FILES['file'] ?? null;
+            if (!$file || !is_array($file) || empty($file['tmp_name']) || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Archive de thème manquante ou invalide.']];
+            }
+            $res = \Atelier\Kernel\PackageManagerService::installThemeFromArchive(
+                $project_root,
+                (string)$file['tmp_name'],
+                (string)($file['name'] ?? 'theme.zip')
+            );
+            return ['status' => (int)($res['status'] ?? (!empty($res['success']) ? 200 : 400)), 'data' => $res];
+        }
+
+        if ($action === 'pkg_uninstall_theme') {
+            if (!AuthManager::isAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $slug = trim((string)($raw_body['theme_id'] ?? $_POST['theme_id'] ?? ''));
+            $res = \Atelier\Kernel\PackageManagerService::uninstallTheme($project_root, $slug);
+            return ['status' => (int)($res['status'] ?? (!empty($res['success']) ? 200 : 400)), 'data' => $res];
+        }
+
+        if ($action === 'pkg_batch_update') {
+            if (!AuthManager::isAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $ids = is_array($raw_body['app_ids'] ?? null) ? $raw_body['app_ids'] : [];
+            $res = \Atelier\Kernel\PackageManagerService::applyBatchUpdates($project_root, $ids, [
+                'strip_forbidden' => !empty($raw_body['strip_forbidden'])
+            ]);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
         }
 
         return null;

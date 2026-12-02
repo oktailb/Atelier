@@ -135,10 +135,11 @@ flowchart TB
   - **Alerte discrète & Carte Settings (SuperAdmin uniquement)** : toast/pastille au login SuperAdmin lorsqu'une mise à jour est disponible (avec « Ignorer cette version ») + section dédiée dans Control Panel affichant diagnostic d'environnement (`working tree` propre, permissions d'écriture PHP, `safe.directory`).
   - **Exécution sécurisée Mode Git (`git pull --ff-only`)** : opt-in explicite (`ATELIER_ALLOW_SELF_UPDATE`), réservé `superadmin` + CSRF + verrou `flock` + audit, **snapshot pré-vol automatique** (`InstanceBackupService::createBackup`), `git pull --ff-only origin <branch>`, `opcache_reset()` + purge des caches, bouton **Rollback** vers le SHA précédent et rechargement automatique du navigateur.
   - **Exécution sécurisée Mode Docker (sans `docker.sock`)** : commande `docker compose pull && docker compose up -d` prête à copier + support optionnel d'un **webhook de mise à jour authentifié** (Watchtower HTTP API / Portainer, token chiffré dans `CredentialVault`) avec attente du healthcheck et refresh auto.
-- [ ] **Lot 2 — Gestionnaire de Packages Unifié (Noyau, Apps, Thèmes & Extensions)** *(effort `M`)* :
-  - Unifier la gestion des paquets externes (`apps/external/`, futurs thèmes/vues communautaires) autour d'un **registre de catalogues signés** (manifestes JSON + sommes `SHA-256` / signatures Ed25519 optionnelles) et d'une file de mises à jour groupées avec prévisualisation des notes de version (*changelog*).
-  - **Canaux de livraison (*Release Channels*)** : choix par instance entre `stable` (tags SemVer `v*.*.*`), `beta` / pré-versions, ou `main` (suivi continu pour serveurs de démo).
-  - **Vérifications d'intégrité & Pré-requis** : contrôle de compatibilité version PHP / extensions / version minimale du noyau Atelier avant toute installation ou mise à jour de package.
+- [x] **Lot 2 — Gestionnaire de Packages Unifié (Noyau, Apps, Thèmes & Extensions)** *(effort `M` — livré & testé)* :
+  - **Service unifié (`PackageManagerService`) & UI Settings (`packages-panel.js`)** : unifie le cycle de vie Noyau, Applications externes (`apps/external/`), Thèmes communautaires (`themes/<slug>/` avec liste blanche CSS/polices/images stricte et protection des thèmes noyau) autour d'un **registre de catalogues JSON signés** (sommes **`SHA-256`** obligatoires + vérification de signature **Ed25519** optionnelle via `ext-sodium`) et d'une **file de mises à jour groupées** (`pkg_batch_update`) avec prévisualisation des notes de version (*changelog*).
+  - **Canaux de livraison (*Release Channels*)** : choix par instance entre `stable` (tags SemVer `v*.*.*`), `beta` / pré-versions (`-alpha`/`-beta`/`-rc`), ou `main` (suivi continu).
+  - **Vérifications d'intégrité & Pré-requis** : contrôle version PHP, extensions PHP, version minimale du noyau Atelier et formats d'archives avant toute installation ou mise à jour.
+  - **Compatibilité WASM avancée (`ExternalAppManager` & `StandaloneWebAppManifestSynthesizer` — cas Pyodide)** : détection souple du point d'entrée HTML (`index.html`, `console.html`/`app.html`/`main.html`, ou `.html` unique à la racine) + **purge opt-in sécurisée** sur confirmation Admin explicite (`strip_confirm_token` lié SHA-256) des fichiers scripts/binaires non-web (`.bat`, `.sh`, etc.) sans garantie, tout en maintenant un blocage absolu non-contournable sur `.php`/`.phar`/`.htaccess` dangereux/symlinks/Zip-Slip.
 - [ ] **Lot 3 — Migrations Automatisées, Mode Maintenance & Santé Prod** *(effort `S–M`)* :
   - **Migrations de schéma versionnées** (`storage_schema_version` sur SQLite/JSON) exécutées de façon idempotente et transactionnelle au redémarrage post-update, avec restauration automatique du snapshot en cas d'échec.
   - **Bannière / Mode Maintenance léger** : verrouillage temporaire des écritures pendant une mise à jour ou une restauration de sauvegarde.
@@ -159,7 +160,7 @@ flowchart TB
 ---
 
 ### ☁️ Phase B *(Extensions optionnelles)* — Connecteurs Cloud & Imports Tiers
-- [ ] Connecteurs additionnels dans `ExternalMountManager` : **OneDrive** / **Dropbox**.
+- [ ] Connecteurs additionnels dans `ExternalMountManager` : **OneDrive** / **Dropbox** / **iCloud**.
 - [ ] Assistant OAuth interactif **Google Picker** (`drive.file` / Google Photos Picker API).
 - [ ] Connecteur **Instagram Business/Creator Graph API** & importateur d'archives **Meta / Google Takeout**.
 
@@ -183,4 +184,4 @@ flowchart TB
 2. **Phase D (fin)** : Galeries de Livraison Client (proofing, filigrane, sélection) + Marque Blanche *(effort `M` — différenciateur commercial immédiat)*.
 3. **Phase I (Lots 2 → 3)** : Gestionnaire de packages unifié (catalogues signés, canaux `stable`/`beta`/`main`), migrations versionnées et mode maintenance *(effort `M` — socle industriel pré-SaaS)*.
 4. **Phase F** : Démo live publique + Control Plane SaaS (« Atelier Cloud ») *(effort `L` — monétisation récurrente en silos isolés)*.
-5. **Phase B (extensions)** : Connecteurs cloud additionnels (OneDrive/Dropbox/Google Picker/Takeout) selon la demande terrain.
+5. **Phase B (extensions)** : Connecteurs cloud additionnels (OneDrive/Dropbox/iCloud/Google Picker/Takeout) selon la demande terrain.

@@ -2398,6 +2398,49 @@
       return ok ? res.confirm_token : null;
     };
 
+    const askStripForbiddenConfirmation = async (res) => {
+      if (!res || !res.requires_strip_confirmation || !res.strip_confirm_token) return null;
+      const list = Array.isArray(res.blocked_files) ? res.blocked_files : [];
+      const preview = list.slice(0, 10).join(', ') + (list.length > 10 ? ` (+${list.length - 10})` : '');
+      const msg = t('ext_apps.strip_forbidden_confirm_msg', {
+        count: res.blocked_count || list.length || 1,
+        files: preview
+      });
+      const ok = settingsApp && settingsApp.dialog && typeof settingsApp.dialog.confirm === 'function'
+        ? await settingsApp.dialog.confirm({
+            title: t('ext_apps.strip_forbidden_confirm_title'),
+            message: msg,
+            confirmText: t('ext_apps.strip_forbidden_confirm_btn')
+          })
+        : window.confirm(msg);
+      return ok ? res.strip_confirm_token : null;
+    };
+
+    const runInstallWithConfirmations = async (sendFn) => {
+      const tokens = { size: '', strip: '' };
+      let res = await sendFn(tokens);
+      for (let round = 0; round < 2; round++) {
+        if (res && res.requires_strip_confirmation && res.strip_confirm_token && !tokens.strip) {
+          const st = await askStripForbiddenConfirmation(res);
+          if (!st) break;
+          tokens.strip = st;
+          setStatus('⏳ ' + t('ext_apps.installing_status'));
+          res = await sendFn(tokens);
+          continue;
+        }
+        if (res && res.requires_size_confirmation && res.confirm_token && !tokens.size) {
+          const sz = await askLargeArchiveConfirmation(res);
+          if (!sz) break;
+          tokens.size = sz;
+          setStatus('⏳ ' + t('ext_apps.installing_status'));
+          res = await sendFn(tokens);
+          continue;
+        }
+        break;
+      }
+      return res;
+    };
+
     // Bind ZIP install
     const zipForm = container.querySelector('#extAppsZipForm');
     if (zipForm) {
@@ -2410,28 +2453,27 @@
           setStatus('⚠️ ' + t('ext_apps.select_zip_error'), true);
           return;
         }
-        const buildFd = (confirmToken) => {
+        const buildFd = (tokens) => {
           const fd = new FormData();
           fd.append('archive', file, file.name);
           if (repoInput && repoInput.value.trim()) {
             fd.append('github_repo', repoInput.value.trim());
           }
-          if (confirmToken) {
-            fd.append('size_confirm_token', confirmToken);
+          if (tokens && tokens.size) {
+            fd.append('size_confirm_token', tokens.size);
+          }
+          if (tokens && tokens.strip) {
+            fd.append('strip_confirm_token', tokens.strip);
           }
           return fd;
         };
         setStatus('⏳ ' + t('ext_apps.installing_status'));
-        let res = await settingsApp.api.upload('install_external_app_zip', buildFd(''));
-        if (res && res.requires_size_confirmation && res.confirm_token) {
-          const token = await askLargeArchiveConfirmation(res);
-          if (token) {
-            setStatus('⏳ ' + t('ext_apps.installing_status'));
-            res = await settingsApp.api.upload('install_external_app_zip', buildFd(token));
-          }
-        }
+        const res = await runInstallWithConfirmations((tokens) => settingsApp.api.upload('install_external_app_zip', buildFd(tokens)));
         if (res && res.success) {
           settingsApp.toast.success(t('ext_apps.installed_toast', { name: (res.app && res.app.name) || file.name }));
+          if (Array.isArray(res.stripped_files) && res.stripped_files.length > 0) {
+            settingsApp.toast.info(t('ext_apps.stripped_files_toast', { count: res.stripped_files.length }));
+          }
           renderExternalAppsSection(container, settingsApp, { needsReload: true });
         } else {
           setStatus('❌ ' + ((res && res.error) || t('ext_apps.error_generic')), true);
@@ -2456,16 +2498,15 @@
           url,
           github_repo: repoInput ? repoInput.value.trim() : ''
         };
-        let res = await settingsApp.api.post('install_external_app_url', basePayload);
-        if (res && res.requires_size_confirmation && res.confirm_token) {
-          const token = await askLargeArchiveConfirmation(res);
-          if (token) {
-            setStatus('⏳ ' + t('ext_apps.installing_status'));
-            res = await settingsApp.api.post('install_external_app_url', Object.assign({}, basePayload, { size_confirm_token: token }));
-          }
-        }
+        const res = await runInstallWithConfirmations((tokens) => settingsApp.api.post('install_external_app_url', Object.assign({}, basePayload, {
+          size_confirm_token: tokens.size || undefined,
+          strip_confirm_token: tokens.strip || undefined
+        })));
         if (res && res.success) {
           settingsApp.toast.success(t('ext_apps.installed_toast', { name: (res.app && res.app.name) || url }));
+          if (Array.isArray(res.stripped_files) && res.stripped_files.length > 0) {
+            settingsApp.toast.info(t('ext_apps.stripped_files_toast', { count: res.stripped_files.length }));
+          }
           renderExternalAppsSection(container, settingsApp, { needsReload: true });
         } else {
           setStatus('❌ ' + ((res && res.error) || t('ext_apps.error_generic')), true);
@@ -2501,14 +2542,11 @@
         const ver = btn.dataset.version || '';
         btn.disabled = true;
         setStatus('⏳ ' + t('ext_apps.installing_status'));
-        let res = await settingsApp.api.post('approve_external_app_update', { app_id: appId });
-        if (res && res.requires_size_confirmation && res.confirm_token) {
-          const token = await askLargeArchiveConfirmation(res);
-          if (token) {
-            setStatus('⏳ ' + t('ext_apps.installing_status'));
-            res = await settingsApp.api.post('approve_external_app_update', { app_id: appId, size_confirm_token: token });
-          }
-        }
+        const res = await runInstallWithConfirmations((tokens) => settingsApp.api.post('approve_external_app_update', {
+          app_id: appId,
+          size_confirm_token: tokens.size || undefined,
+          strip_confirm_token: tokens.strip || undefined
+        }));
         if (res && res.success) {
           settingsApp.toast.success(t('ext_apps.update_approved_toast', { name: appName, version: ver }));
           renderExternalAppsSection(container, settingsApp, { needsReload: true });

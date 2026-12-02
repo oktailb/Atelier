@@ -31,7 +31,17 @@ class ExternalAppManager {
     private const DEFAULT_MAX_ZIP_ENTRIES = 5000;
     private const SIZE_CONFIRM_TTL_SECONDS = 180; // One-time SHA-256-bound confirmation token lifetime
 
-    /** Server-side executable extensions strictly forbidden inside extracted web app bundles */
+    /** Server-side web executable extensions ALWAYS hard-blocked (never strippable via opt-in) */
+    private const HARD_FORBIDDEN_SERVER_EXTS = [
+        'php', 'phtml', 'php3', 'php4', 'php5', 'php7', 'php8', 'phps', 'phar', 'inc', 'cgi'
+    ];
+
+    /** Non-web script/binary extensions blocked by default, but purgeable upon explicit admin confirmation */
+    private const STRIPPABLE_NON_WEB_EXTS = [
+        'pl', 'py', 'rb', 'sh', 'bash', 'zsh', 'exe', 'dll', 'bat', 'cmd', 'com', 'ps1', 'vbs', 'msi'
+    ];
+
+    /** Complete set of extensions forbidden inside extracted web app bundles */
     private const FORBIDDEN_BUNDLE_EXTS = [
         'php', 'phtml', 'php3', 'php4', 'php5', 'php7', 'php8', 'phps', 'phar', 'inc',
         'cgi', 'pl', 'py', 'rb', 'sh', 'bash', 'zsh', 'exe', 'dll', 'bat', 'cmd', 'com', 'ps1', 'vbs', 'msi'
@@ -521,6 +531,40 @@ class ExternalAppManager {
         $declaredUncompressed = (int)$audit['declared_uncompressed'];
         $largestEntryBytes = (int)$audit['largest_entry_bytes'];
         $largestEntryName = (string)$audit['largest_entry_name'];
+        $strippableBlocked = (array)($audit['strippable_blocked'] ?? []);
+        $strippableBlockedTotal = (int)($audit['strippable_blocked_total'] ?? count($strippableBlocked));
+
+        $archiveSha256 = '';
+        $needStripPurge = ($strippableBlockedTotal > 0);
+        $stripTokenToConsume = '';
+        if ($needStripPurge) {
+            $archiveSha256 = (string)(@hash_file('sha256', $zipFilePath) ?: '');
+            $providedStripToken = trim((string)($meta['strip_confirm_token'] ?? ''));
+            $stripApproved = !empty($meta['strip_forbidden']);
+            if (!$stripApproved && $providedStripToken !== '' && $archiveSha256 !== '') {
+                $stripApproved = self::verifyStripConfirmationToken($providedStripToken, $archiveSha256, false);
+                if ($stripApproved) {
+                    $stripTokenToConsume = $providedStripToken;
+                }
+            }
+            if (!$stripApproved) {
+                $stripToken = self::issueStripConfirmationToken($archiveSha256, $strippableBlockedTotal);
+                $sampleFile = basename((string)($strippableBlocked[0] ?? 'script'));
+                return [
+                    'success'                     => false,
+                    'status'                      => 409,
+                    'requires_strip_confirmation' => true,
+                    'strip_confirm_token'         => $stripToken,
+                    'blocked_files'               => array_slice($strippableBlocked, 0, 50),
+                    'blocked_count'               => $strippableBlockedTotal,
+                    'error'                       => sprintf(
+                        'Archive contains %d non-web/script file(s) (e.g. "%s") blocked by security policy. You may install anyway by permanently purging these files (no guarantee).',
+                        $strippableBlockedTotal,
+                        $sampleFile
+                    )
+                ];
+            }
+        }
 
         // Anti-Zip-Bomb ratio & two-tier confirmation gate (prevents automated bypasses while allowing large legitimate WASM apps)
         $compressionRatio = $zipSize > 0 ? round($declaredUncompressed / $zipSize, 2) : 0.0;
@@ -540,7 +584,9 @@ class ExternalAppManager {
         $effectiveSingleLimit = $softSingleBytes;
         $effectiveTotalLimit = $softTotalBytes;
         if ($exceedsSoftSingle || $exceedsSoftTotal) {
-            $archiveSha256 = (string)(@hash_file('sha256', $zipFilePath) ?: '');
+            if ($archiveSha256 === '') {
+                $archiveSha256 = (string)(@hash_file('sha256', $zipFilePath) ?: '');
+            }
             $providedToken = trim((string)($meta['size_confirm_token'] ?? ''));
             $approved = ($providedToken !== '' && $archiveSha256 !== '')
                 ? self::consumeSizeConfirmationToken($providedToken, $archiveSha256)
@@ -588,6 +634,18 @@ class ExternalAppManager {
             ]);
         }
 
+        if ($stripTokenToConsume !== '' && $archiveSha256 !== '') {
+            self::verifyStripConfirmationToken($stripTokenToConsume, $archiveSha256, true);
+        }
+        if ($needStripPurge) {
+            AuditLogger::log($root, 'external_app_strip_forbidden_confirmed', basename($archiveName), 'ok', [
+                'format'        => $format,
+                'sha256'        => substr($archiveSha256, 0, 16),
+                'blocked_count' => $strippableBlockedTotal,
+                'sample'        => array_slice($strippableBlocked, 0, 10)
+            ]);
+        }
+
         $stagingDir = ConfigStore::getStorageDir($root) . '/.app_staging_' . bin2hex(random_bytes(6));
         if (!@mkdir($stagingDir, 0755, true)) {
             return ['success' => false, 'status' => 500, 'error' => 'Failed to create temporary staging directory.'];
@@ -601,7 +659,8 @@ class ExternalAppManager {
             $stagingDir,
             $effectiveSingleLimit,
             $effectiveTotalLimit,
-            $maxZipEntries
+            $maxZipEntries,
+            $needStripPurge
         );
         if (empty($extractRes['success'])) {
             self::rrmdir($stagingDir);
@@ -609,7 +668,7 @@ class ExternalAppManager {
         }
         $strippedFiles = (array)($extractRes['stripped_files'] ?? []);
 
-        // Unwrap single top-level directory (e.g. `gridcraft-web-0.20.0/index.html`)
+        // Unwrap single top-level directory (e.g. `gridcraft-web-0.20.0/index.html` or `pyodide/console.html`)
         $sourceDir = $stagingDir;
         $suggestedFolder = self::stripArchiveExtension($archiveName);
         if (count($topSegments) === 1) {
@@ -624,7 +683,7 @@ class ExternalAppManager {
         $htmlEntry = StandaloneWebAppManifestSynthesizer::detectHtmlEntryFile($sourceDir);
         if ($htmlEntry === null || (int)@filesize($sourceDir . '/' . $htmlEntry) <= 0) {
             self::rrmdir($stagingDir);
-            return ['success' => false, 'status' => 400, 'error' => 'Archive does not contain a valid non-empty index.html entrypoint.'];
+            return ['success' => false, 'status' => 400, 'error' => 'Archive does not contain a valid non-empty HTML entrypoint (index.html, console.html, or unique root .html).'];
         }
 
         $safeFolder = preg_replace('/[^a-zA-Z0-9._-]+/', '-', (string)$suggestedFolder);
@@ -705,11 +764,12 @@ class ExternalAppManager {
             'archive_format' => $format,
             'stripped_files' => $strippedFiles,
             'app'            => [
-                'id'      => $appId,
-                'name'    => (string)($synth['name'] ?? $appId),
-                'version' => $newVersion,
-                'folder'  => $safeFolder,
-                'rel_dir' => 'apps/external/' . $safeFolder
+                'id'         => $appId,
+                'name'       => (string)($synth['name'] ?? $appId),
+                'version'    => $newVersion,
+                'folder'     => $safeFolder,
+                'entry_html' => $htmlEntry,
+                'rel_dir'    => 'apps/external/' . $safeFolder
             ]
         ];
     }
@@ -932,9 +992,11 @@ class ExternalAppManager {
             return ['success' => false, 'status' => 404, 'error' => 'No downloadable pending update found for this application.'];
         }
         return self::installFromUrl($projectRoot, (string)$pending['download_url'], [
-            'github_repo'        => (string)($entry['github_repo'] ?? ''),
-            'asset_pattern'      => (string)($entry['asset_pattern'] ?? ''),
-            'size_confirm_token' => trim((string)($opts['size_confirm_token'] ?? ''))
+            'github_repo'         => (string)($entry['github_repo'] ?? ''),
+            'asset_pattern'       => (string)($entry['asset_pattern'] ?? ''),
+            'size_confirm_token'  => trim((string)($opts['size_confirm_token'] ?? '')),
+            'strip_confirm_token' => trim((string)($opts['strip_confirm_token'] ?? '')),
+            'strip_forbidden'     => !empty($opts['strip_forbidden'])
         ]);
     }
 
@@ -1216,8 +1278,17 @@ class ExternalAppManager {
                 return null;
             }
             $ext = strtolower(pathinfo($bn, PATHINFO_EXTENSION));
-            if (in_array($ext, self::FORBIDDEN_BUNDLE_EXTS, true) || FormatRegistry::hasForbiddenDoubleExtension($bn)) {
+            if (in_array($ext, self::HARD_FORBIDDEN_SERVER_EXTS, true) || FormatRegistry::hasForbiddenDoubleExtension($bn)) {
                 return ['success' => false, 'status' => 400, 'error' => "Forbidden server-executable file (.{$ext}) inside archive: {$bn}"];
+            }
+            if (in_array($ext, self::STRIPPABLE_NON_WEB_EXTS, true)) {
+                if (!isset($state['strippable_blocked'])) {
+                    $state['strippable_blocked'] = [];
+                }
+                if (count($state['strippable_blocked']) < 200) {
+                    $state['strippable_blocked'][] = $name;
+                }
+                $state['strippable_blocked_total'] = (int)($state['strippable_blocked_total'] ?? 0) + 1;
             }
         }
 
@@ -1287,11 +1358,13 @@ class ExternalAppManager {
         array $policy
     ): array {
         $state = [
-            'entry_count'           => 0,
-            'declared_uncompressed' => 0,
-            'largest_entry_bytes'   => 0,
-            'largest_entry_name'    => '',
-            'top_segments'          => []
+            'entry_count'              => 0,
+            'declared_uncompressed'    => 0,
+            'largest_entry_bytes'      => 0,
+            'largest_entry_name'       => '',
+            'top_segments'             => [],
+            'strippable_blocked'       => [],
+            'strippable_blocked_total' => 0
         ];
 
         if ($engine === 'php_zip') {
@@ -1559,6 +1632,16 @@ class ExternalAppManager {
         return $entries;
     }
 
+    private static function isStrippableNonWebFile(string $basename): bool {
+        $bn = strtolower(trim($basename));
+        if ($bn === '') return false;
+        $ext = strtolower(pathinfo($bn, PATHINFO_EXTENSION));
+        if ($ext === '' || in_array($ext, self::HARD_FORBIDDEN_SERVER_EXTS, true) || FormatRegistry::hasForbiddenDoubleExtension($bn)) {
+            return false;
+        }
+        return in_array($ext, self::STRIPPABLE_NON_WEB_EXTS, true);
+    }
+
     /**
      * Extracts a pre-audited archive into `$stagingDir` while enforcing real-time or post-extract byte/symlink/htaccess invariants.
      */
@@ -1570,7 +1653,8 @@ class ExternalAppManager {
         string $stagingDir,
         int $effectiveSingleLimit,
         int $effectiveTotalLimit,
-        int $maxEntries
+        int $maxEntries,
+        bool $stripNonWeb = false
     ): array {
         $strippedFiles = [];
 
@@ -1585,7 +1669,7 @@ class ExternalAppManager {
                 $isDir = false;
                 $name = self::normalizeArchiveEntryPath((string)$zip->getNameIndex($i), $isDir);
                 if ($name === '' || $name === '.' || strpos($name, '__MACOSX/') === 0 || $name === '__MACOSX') continue;
-                if (!$isDir && strtolower(basename($name)) === '.htaccess') {
+                if (!$isDir && (strtolower(basename($name)) === '.htaccess' || ($stripNonWeb && self::isStrippableNonWebFile(basename($name))))) {
                     $strippedFiles[] = $name;
                     continue;
                 }
@@ -1641,7 +1725,7 @@ class ExternalAppManager {
                     $isDir = $fi->isDir();
                     $name = self::normalizeArchiveEntryPath((string)$it->getSubPathName(), $isDir);
                     if ($name === '' || $name === '.' || strpos($name, '__MACOSX/') === 0 || $name === '__MACOSX') continue;
-                    if (!$isDir && strtolower(basename($name)) === '.htaccess') {
+                    if (!$isDir && (strtolower(basename($name)) === '.htaccess' || ($stripNonWeb && self::isStrippableNonWebFile(basename($name))))) {
                         $strippedFiles[] = $name;
                         continue;
                     }
@@ -1704,7 +1788,7 @@ class ExternalAppManager {
             if ($res['code'] !== 0) {
                 return ['success' => false, 'status' => 400, 'error' => 'Archive extraction failed (tar error).'];
             }
-            return self::postVerifyStagingDirectory($stagingDir, $effectiveSingleLimit, $effectiveTotalLimit, $maxEntries);
+            return self::postVerifyStagingDirectory($stagingDir, $effectiveSingleLimit, $effectiveTotalLimit, $maxEntries, $stripNonWeb);
         }
 
         if ($engine === 'bin_7z') {
@@ -1732,7 +1816,7 @@ class ExternalAppManager {
                     return ['success' => false, 'status' => 400, 'error' => 'Archive extraction failed (7z error).'];
                 }
             }
-            return self::postVerifyStagingDirectory($stagingDir, $effectiveSingleLimit, $effectiveTotalLimit, $maxEntries);
+            return self::postVerifyStagingDirectory($stagingDir, $effectiveSingleLimit, $effectiveTotalLimit, $maxEntries, $stripNonWeb);
         }
 
         return ['success' => false, 'status' => 500, 'error' => 'No compatible extraction engine available.'];
@@ -1740,13 +1824,14 @@ class ExternalAppManager {
 
     /**
      * Defense-in-depth post-extraction verification for external binary extractors (`tar`, `7z`):
-     * removes `__MACOSX` and `.htaccess`, rejects any symlink, forbidden file, or real size overflow.
+     * removes `__MACOSX`, `.htaccess`, and (when admin-approved) non-web scripts, rejects symlinks, PHP/server executables, or size overflow.
      */
     private static function postVerifyStagingDirectory(
         string $stagingDir,
         int $effectiveSingleLimit,
         int $effectiveTotalLimit,
-        int $maxEntries
+        int $maxEntries,
+        bool $stripNonWeb = false
     ): array {
         if (is_dir($stagingDir . '/__MACOSX')) {
             self::rrmdir($stagingDir . '/__MACOSX');
@@ -1789,8 +1874,16 @@ class ExternalAppManager {
                 return ['success' => false, 'status' => 400, 'error' => "Forbidden web server configuration file ({$bn}) inside archive."];
             }
             $ext = strtolower(pathinfo($bn, PATHINFO_EXTENSION));
-            if (in_array($ext, self::FORBIDDEN_BUNDLE_EXTS, true) || FormatRegistry::hasForbiddenDoubleExtension($bn)) {
+            if (in_array($ext, self::HARD_FORBIDDEN_SERVER_EXTS, true) || FormatRegistry::hasForbiddenDoubleExtension($bn)) {
                 return ['success' => false, 'status' => 400, 'error' => "Forbidden server-executable file (.{$ext}) inside archive: {$bn}"];
+            }
+            if (in_array($ext, self::STRIPPABLE_NON_WEB_EXTS, true)) {
+                if (!$stripNonWeb) {
+                    return ['success' => false, 'status' => 400, 'error' => "Forbidden non-web script/binary (.{$ext}) inside archive: {$bn}"];
+                }
+                @unlink($path);
+                $strippedFiles[] = $rel;
+                continue;
             }
             $sz = max(0, (int)$fi->getSize());
             $totalBytes += $sz;
@@ -1851,6 +1944,46 @@ class ExternalAppManager {
             return null;
         }
         return $entry;
+    }
+
+    private static function issueStripConfirmationToken(string $sha256, int $blockedCount): string {
+        AuthManager::ensureSessionStarted();
+        $now = time();
+        $store = is_array($_SESSION['atelier_zip_strip_confirm'] ?? null) ? $_SESSION['atelier_zip_strip_confirm'] : [];
+        foreach ($store as $k => $v) {
+            if (!is_array($v) || (int)($v['expires_at'] ?? 0) < $now) {
+                unset($store[$k]);
+            }
+        }
+        if (count($store) >= 12) {
+            $store = array_slice($store, -11, null, true);
+        }
+        $token = bin2hex(random_bytes(16));
+        $store[$token] = [
+            'sha256'        => $sha256,
+            'blocked_count' => $blockedCount,
+            'expires_at'    => $now + self::SIZE_CONFIRM_TTL_SECONDS
+        ];
+        $_SESSION['atelier_zip_strip_confirm'] = $store;
+        return $token;
+    }
+
+    private static function verifyStripConfirmationToken(string $token, string $expectedSha256, bool $consume = true): bool {
+        AuthManager::ensureSessionStarted();
+        $store = is_array($_SESSION['atelier_zip_strip_confirm'] ?? null) ? $_SESSION['atelier_zip_strip_confirm'] : [];
+        if (!isset($store[$token]) || !is_array($store[$token])) {
+            return false;
+        }
+        $entry = $store[$token];
+        if ($consume) {
+            unset($store[$token]);
+            $_SESSION['atelier_zip_strip_confirm'] = $store;
+        }
+        if ((int)($entry['expires_at'] ?? 0) < time()) {
+            return false;
+        }
+        $storedSha = (string)($entry['sha256'] ?? '');
+        return ($storedSha !== '' && $expectedSha256 !== '' && hash_equals($storedSha, $expectedSha256));
     }
 
     /**

@@ -4528,6 +4528,123 @@ HTACCESS;
             $lot0BZipOk
         );
 
+        // Phase I (Lot 2): Pyodide flexible HTML entry (console.html) + opt-in strip_confirm_token purge + PackageManagerService
+        $pkgRoot = $this->temp_test_dir . '/phase_i_lot2_pkg';
+        @mkdir($pkgRoot . '/storage', 0755, true);
+        @mkdir($pkgRoot . '/apps/external', 0755, true);
+        @mkdir($pkgRoot . '/themes/dark-pro', 0755, true);
+        file_put_contents($pkgRoot . '/themes/dark-pro/theme.css', ':root { --bg: #000; }');
+
+        $_SESSION['is_admin'] = true;
+        $_SESSION['atelier_admin_logged'] = true;
+
+        $pyodideOk = true;
+        $themeOk = true;
+        if (class_exists('\ZipArchive')) {
+            // 1. Pyodide-like bundle: console.html (no index.html) + pyodide.bat -> 409 strip confirmation -> 200 purged!
+            $pyoZip = $pkgRoot . '/storage/pyodide-0.27.0.zip';
+            $zp = new \ZipArchive();
+            if ($zp->open($pyoZip, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) === true) {
+                $zp->addFromString('pyodide-0.27.0/console.html', '<!doctype html><html><head><title>Pyodide Console</title></head><body>REPL</body></html>');
+                $zp->addFromString('pyodide-0.27.0/pyodide.bat', '@echo off\r\necho helper\r\n');
+                $zp->close();
+            }
+            $r1 = \Atelier\Kernel\ExternalAppManager::installFromArchiveFile($pkgRoot, $pyoZip, 'pyodide-0.27.0.zip');
+            $r2 = (!empty($r1['strip_confirm_token']))
+                ? \Atelier\Kernel\ExternalAppManager::installFromArchiveFile($pkgRoot, $pyoZip, 'pyodide-0.27.0.zip', ['strip_confirm_token' => $r1['strip_confirm_token']])
+                : ['success' => false];
+
+            // 2. Hard-forbidden .php file must NEVER be strippable even with strip_forbidden=true
+            $phpZip = $pkgRoot . '/storage/evil-php.zip';
+            $ze = new \ZipArchive();
+            if ($ze->open($phpZip, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) === true) {
+                $ze->addFromString('evil/index.html', '<html>ok</html>');
+                $ze->addFromString('evil/backdoor.php', '<?php phpinfo();');
+                $ze->close();
+            }
+            $rPhp = \Atelier\Kernel\ExternalAppManager::installFromArchiveFile($pkgRoot, $phpZip, 'evil-php.zip', ['strip_forbidden' => true]);
+
+            $pyodideOk = (
+                empty($r1['success']) && ($r1['status'] ?? 0) === 409 && !empty($r1['requires_strip_confirmation']) &&
+                !empty($r1['strip_confirm_token']) && ($r1['blocked_count'] ?? 0) === 1 &&
+                !empty($r2['success']) && ($r2['status'] ?? 0) === 200 &&
+                ($r2['app']['entry_html'] ?? '') === 'console.html' &&
+                is_file($pkgRoot . '/apps/external/pyodide-0.27.0/console.html') &&
+                !is_file($pkgRoot . '/apps/external/pyodide-0.27.0/pyodide.bat') &&
+                count($r2['stripped_files'] ?? []) === 1 &&
+                empty($rPhp['success']) && ($rPhp['status'] ?? 0) === 400 && empty($rPhp['requires_strip_confirmation'])
+            );
+
+            // 3. Community theme install (valid CSS/JSON) + reject theme containing .js + protect core theme + uninstall
+            $goodThemeZip = $pkgRoot . '/storage/aurora-theme.zip';
+            $zt = new \ZipArchive();
+            if ($zt->open($goodThemeZip, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) === true) {
+                $zt->addFromString('aurora/theme.css', ':root { --accent: #38bdf8; }');
+                $zt->addFromString('aurora/theme.json', json_encode(['id' => 'aurora', 'name' => 'Aurora', 'version' => '1.2.0', 'requires' => ['php' => '7.2']]));
+                $zt->close();
+            }
+            $badThemeZip = $pkgRoot . '/storage/bad-theme.zip';
+            $zb = new \ZipArchive();
+            if ($zb->open($badThemeZip, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) === true) {
+                $zb->addFromString('bad/theme.css', 'body{}');
+                $zb->addFromString('bad/xss.js', 'alert(1)');
+                $zb->close();
+            }
+            $tInstall = \Atelier\Kernel\PackageManagerService::installThemeFromArchive($pkgRoot, $goodThemeZip, 'aurora-theme.zip');
+            $auroraInstalledOnDisk = is_file($pkgRoot . '/themes/aurora/theme.css');
+            $tBad = \Atelier\Kernel\PackageManagerService::installThemeFromArchive($pkgRoot, $badThemeZip, 'bad-theme.zip');
+            $tCoreDel = \Atelier\Kernel\PackageManagerService::uninstallTheme($pkgRoot, 'dark-pro');
+            $tCommDel = \Atelier\Kernel\PackageManagerService::uninstallTheme($pkgRoot, 'aurora');
+
+            $themeOk = (
+                !empty($tInstall['success']) && $auroraInstalledOnDisk &&
+                empty($tBad['success']) && ($tBad['status'] ?? 0) === 400 &&
+                empty($tCoreDel['success']) && ($tCoreDel['status'] ?? 0) === 403 &&
+                !empty($tCommDel['success']) && !is_dir($pkgRoot . '/themes/aurora')
+            );
+        }
+
+        // 4. Release channels, prerequisites, SHA-256 & Ed25519 catalog verification + CSRF MUTATING_ACTIONS
+        $chanOk = (
+            \Atelier\Kernel\PackageManagerService::matchesReleaseChannel('1.2.0', 'stable') === true &&
+            \Atelier\Kernel\PackageManagerService::matchesReleaseChannel('1.2.0-beta.1', 'stable') === false &&
+            \Atelier\Kernel\PackageManagerService::matchesReleaseChannel('1.2.0-beta.1', 'beta') === true &&
+            \Atelier\Kernel\PackageManagerService::matchesReleaseChannel('1.2.0-dev', 'beta') === false &&
+            \Atelier\Kernel\PackageManagerService::matchesReleaseChannel('1.2.0-dev', 'main') === true
+        );
+        $preGood = \Atelier\Kernel\PackageManagerService::checkPrerequisites(['php' => '7.2', 'atelier_min' => '1.0.0'], $pkgRoot);
+        $preBad = \Atelier\Kernel\PackageManagerService::checkPrerequisites(['php' => '99.0', 'extensions' => ['nonexistent_ext_999']], $pkgRoot);
+
+        $sigOk = true;
+        $sampleCatalog = [
+            'name' => 'Official',
+            'packages' => [[
+                'id' => 'demo-wasm', 'kind' => 'app', 'name' => 'Demo', 'version' => '1.0.0',
+                'download_url' => 'https://example.org/demo.zip', 'sha256' => str_repeat('a', 64)
+            ]]
+        ];
+        if (function_exists('sodium_crypto_sign_keypair')) {
+            $kp = sodium_crypto_sign_keypair();
+            $pk = base64_encode(sodium_crypto_sign_publickey($kp));
+            $sk = sodium_crypto_sign_secretkey($kp);
+            $canon = \Atelier\Kernel\PackageManagerService::canonicalizeCatalogPayload($sampleCatalog);
+            $sampleCatalog['signature'] = base64_encode(sodium_crypto_sign_detached($canon, $sk));
+            $vOk = \Atelier\Kernel\PackageManagerService::verifyCatalogSignature($sampleCatalog, $pk);
+            $tampered = $sampleCatalog;
+            $tampered['packages'][0]['version'] = '9.9.9';
+            $vBad = \Atelier\Kernel\PackageManagerService::verifyCatalogSignature($tampered, $pk);
+            $sigOk = !empty($vOk['verified']) && empty($vBad['verified']);
+        }
+        $csrfPkgOk = in_array('pkg_save_policy', \Atelier\Kernel\Actions\ActionRouter::MUTATING_ACTIONS, true)
+            && in_array('pkg_install_from_catalog', \Atelier\Kernel\Actions\ActionRouter::MUTATING_ACTIONS, true)
+            && in_array('pkg_install_theme_archive', \Atelier\Kernel\Actions\ActionRouter::MUTATING_ACTIONS, true)
+            && in_array('pkg_uninstall_theme', \Atelier\Kernel\Actions\ActionRouter::MUTATING_ACTIONS, true)
+            && in_array('pkg_batch_update', \Atelier\Kernel\Actions\ActionRouter::MUTATING_ACTIONS, true);
+
+        $this->assert("Phase I (Lot 2): Pyodide console.html + purge opt-in .bat (409->200, .php bloqué 400), PackageManagerService (canaux, pré-requis, Ed25519, thèmes & CSRF)",
+            $pyodideOk && $themeOk && $chanOk && !empty($preGood['compatible']) && empty($preBad['compatible']) && $sigOk && $csrfPkgOk
+        );
+
         $_SESSION = $saved_sess;
     }
 }

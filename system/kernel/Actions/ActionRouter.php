@@ -121,6 +121,12 @@ class ActionRouter {
         'dismiss_system_update',
         'apply_system_update',
         'rollback_system_update',
+        // Phase I (Lot 2): Unified Package Manager (Admin Only)
+        'pkg_save_policy',
+        'pkg_install_from_catalog',
+        'pkg_install_theme_archive',
+        'pkg_uninstall_theme',
+        'pkg_batch_update',
         // Phase H (Lot 2): Automations (« Workflow Studio »)
         'automation_save_rule',
         'automation_toggle_rule',
@@ -301,6 +307,14 @@ class ActionRouter {
         'dismiss_system_update'       => SystemActions::class,
         'apply_system_update'         => SystemActions::class,
         'rollback_system_update'      => SystemActions::class,
+        // Phase I (Lot 2): Unified Package Manager (Admin Only)
+        'pkg_get_overview'            => SystemActions::class,
+        'pkg_list_catalog'            => SystemActions::class,
+        'pkg_save_policy'             => SystemActions::class,
+        'pkg_install_from_catalog'    => SystemActions::class,
+        'pkg_install_theme_archive'   => SystemActions::class,
+        'pkg_uninstall_theme'         => SystemActions::class,
+        'pkg_batch_update'            => SystemActions::class,
 
         // Media & Search
         'search'                  => MediaActions::class,
