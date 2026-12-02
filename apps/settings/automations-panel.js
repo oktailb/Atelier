@@ -252,6 +252,7 @@
             <label>${esc(t('auto.field_trigger'))}</label>
             <select id="autoTriggerSelect">
               <option value="on_upload" ${draft.trigger_type === 'on_upload' ? 'selected' : ''}>📤 ${esc(t('auto.trig_on_upload'))}</option>
+              <option value="on_file_saved" ${draft.trigger_type === 'on_file_saved' ? 'selected' : ''}>💾 ${esc(t('auto.trig_on_file_saved'))}</option>
               <option value="on_dropbox_upload" ${draft.trigger_type === 'on_dropbox_upload' ? 'selected' : ''}>📥 ${esc(t('auto.trig_on_dropbox_upload'))}</option>
               <option value="on_tag_added" ${draft.trigger_type === 'on_tag_added' ? 'selected' : ''}>🏷️ ${esc(t('auto.trig_on_tag_added'))}</option>
               <option value="schedule" ${draft.trigger_type === 'schedule' ? 'selected' : ''}>⏰ ${esc(t('auto.trig_schedule'))}</option>

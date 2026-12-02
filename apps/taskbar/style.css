@@ -972,3 +972,116 @@ body.no-taskbar #webosDesktop {
   flex: 1;
   accent-color: var(--accent-primary, #6366f1);
 }
+
+/* =========================================================================
+   Phase H (Lot 5): Compagnon Active Memory Suggestions & Quick Action Chips
+   ========================================================================= */
+.copilot-memory-synth-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.copilot-mem-synth-btn {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(99, 102, 241, 0.42);
+  background: rgba(99, 102, 241, 0.14);
+  color: var(--text-main, #f8fafc);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.copilot-mem-synth-btn:hover:not(:disabled) {
+  background: rgba(99, 102, 241, 0.24);
+  border-color: var(--accent-primary, #6366f1);
+}
+.copilot-mem-synth-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.copilot-mem-synth-status {
+  font-size: 0.72rem;
+  color: var(--text-muted, #94a3b8);
+}
+.copilot-mem-suggest-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  margin-bottom: 10px;
+  border-radius: 9px;
+  border: 1px dashed rgba(99, 102, 241, 0.45);
+  background: rgba(99, 102, 241, 0.08);
+}
+.copilot-mem-suggest-title {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--text-main, #f8fafc);
+}
+.copilot-mem-suggest-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  background: var(--bg-card, rgba(255, 255, 255, 0.05));
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+}
+.copilot-mem-suggest-text {
+  font-size: 0.76rem;
+  line-height: 1.35;
+  color: var(--text-main, #e2e8f0);
+}
+.copilot-mem-suggest-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.copilot-mem-accept-btn,
+.copilot-mem-dismiss-btn {
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 0.71rem;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.14));
+}
+.copilot-mem-accept-btn {
+  background: rgba(16, 185, 129, 0.18);
+  border-color: rgba(16, 185, 129, 0.42);
+  color: var(--text-main, #ecfdf5);
+}
+.copilot-mem-accept-btn:hover {
+  background: rgba(16, 185, 129, 0.3);
+}
+.copilot-mem-dismiss-btn {
+  background: transparent;
+  color: var(--text-muted, #94a3b8);
+}
+.copilot-mem-dismiss-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-main, #f8fafc);
+}
+.copilot-quick-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 4px 5px 2px 0;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(99, 102, 241, 0.48);
+  background: rgba(99, 102, 241, 0.16);
+  color: var(--text-main, #f8fafc);
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  vertical-align: middle;
+  transition: background 0.15s ease, transform 0.1s ease;
+}
+.copilot-quick-action-btn:hover {
+  background: rgba(99, 102, 241, 0.28);
+  transform: translateY(-1px);
+}

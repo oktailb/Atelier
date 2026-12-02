@@ -592,6 +592,7 @@
   "auto.field_webhook_secret_ph": "X-Atelier-Signature ヘッダに署名",
   "auto.field_webhook_secret_saved": "••••••••（保存済み）",
   "auto.trig_on_upload": "ファイルアップロード",
+  "auto.trig_on_file_saved": "ファイル保存・更新時",
   "auto.trig_on_dropbox_upload": "ドロップボックス /s/",
   "auto.trig_on_tag_added": "タグ追加時",
   "auto.trig_schedule": "Cron スケジュール",

@@ -23,6 +23,7 @@
       this.dynamicProviders = new Set();
       this._registerCoreOsTools();
       this._registerCoreVfsTools();
+      this._registerPhaseHPlatformTools();
       this._registerNativeAppsProvider();
     }
 
@@ -188,6 +189,7 @@
 
       for (const tool of this.tools.values()) {
         if (tool.appId && disabled.has(tool.appId)) continue;
+        if (!allowVision && (tool.name === 'vfs_view_image' || tool.name === 'craft_screenshot')) continue;
         if (autonomyLevel === 'read_only' && tool.risk !== 'read') continue;
         all.push(tool);
       }
@@ -892,6 +894,403 @@
             }
           });
           return tools;
+        }
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // PHASE H (LOT 5): DYNAMIC PLATFORM CAPABILITIES MANIFEST (ANTI-BLINDNESS)
+    // -------------------------------------------------------------------------
+    /**
+     * Dynamically introspects installed apps, active OS subsystems, vision status, and
+     * registered/on-demand tools so Compagnon ALWAYS knows what Atelier can do.
+     */
+    collectCapabilities(opts = {}) {
+      const autonomyLevel = (opts && opts.autonomyLevel) || 'assisted';
+      const disabledApps = Array.isArray(opts && opts.disabledApps) ? opts.disabledApps : [];
+      const allowVision = !(opts && opts.allowVision === false);
+      const disabled = new Set(disabledApps);
+
+      const installedApps = [];
+      const craftApps = [];
+      const am = (window.sys && window.sys.appManager) || window.AppManager;
+      if (am && typeof am.getAllApps === 'function') {
+        try {
+          (am.getAllApps() || []).forEach((raw) => {
+            const m = (raw && raw.manifest) ? raw.manifest : raw;
+            if (!m || !m.id || FORBIDDEN_APP_IDS.has(m.id) || disabled.has(m.id)) return;
+            installedApps.push(m.id);
+            const idLow = String(m.id).toLowerCase();
+            if (idLow.endsWith('craft') || m.runtime === 'iframe' || m.distribution === 'standalone-web') {
+              craftApps.push(m.id);
+            }
+          });
+        } catch (e) {}
+      }
+
+      const activeTools = this.getAvailableTools(autonomyLevel, disabledApps, { allowVision }).map(t => t.name);
+      return {
+        autonomy_level: autonomyLevel,
+        vision_enabled: allowVision,
+        active_tool_count: activeTools.length,
+        subsystems: {
+          multi_window_hub: true,
+          vfs_vision: allowVision && activeTools.includes('vfs_view_image'),
+          craft_vision_on_launch: allowVision && craftApps.length > 0,
+          craft_dynamic_apps: craftApps,
+          workflow_studio_automations: {
+            available: true,
+            triggers: ['on_upload', 'on_file_saved', 'on_dropbox_upload', 'on_tag_added', 'schedule'],
+            actions: ['auto_tag', 'vfs_move_rename', 'ai_summarize_md', 'send_email', 'webhook'],
+            tools: activeTools.filter(n => n.startsWith('automation_'))
+          },
+          time_machine_cas: {
+            available: true,
+            retention_revisions: 30,
+            named_snapshots: true,
+            visual_diff: Boolean(window.ExplorerTimeMachine),
+            tools: activeTools.filter(n => n.startsWith('tm_'))
+          },
+          document_templates: {
+            available: true,
+            builtins: ['meeting_notes', 'project_tracker', 'budget_sheet', 'structured_note'],
+            custom_folder: '.templates/',
+            tools: activeTools.filter(n => n.includes('template'))
+          },
+          collaborative_soft_lock: Boolean(window.sys && window.sys.presence),
+          command_palette_shortcut: Boolean(window.sys && window.sys.commandPalette) ? 'Ctrl+Shift+P' : null,
+          focus_pomodoro_webaudio: Boolean(window.sys && window.sys.focus),
+          js_sandbox_worker: activeTools.includes('js_sandbox_eval')
+        },
+        installed_apps_count: installedApps.length
+      };
+    }
+
+    formatCapabilitiesPrompt(opts = {}) {
+      const cap = this.collectCapabilities(opts);
+      const sub = cap.subsystems;
+      const lines = [
+        'PLATFORM CAPABILITIES MANIFEST (live auto-discovered):',
+        `- Vision: ${cap.vision_enabled ? 'ENABLED — call vfs_view_image to inspect raster images directly from VFS; launching any Craft app (' + (sub.craft_dynamic_apps.slice(0, 8).join(', ') || 'WordCraft/GridCraft/DeckCraft/PhotoCraft/CADCraft') + ') also unlocks craft_screenshot and craft_* tools automatically.' : 'DISABLED by user settings.'}`,
+        '- Time Machine (CAS SHA-256, 30 revisions + named snapshots + visual diff): use tm_list_versions to inspect history and tm_create_snapshot to create a non-destructive safety checkpoint before risky edits.',
+        '- Workflow Studio Automations (IFTTT): triggers [on_upload, on_file_saved, on_dropbox_upload, on_tag_added, schedule]; actions [auto_tag, vfs_move_rename, ai_summarize_md, send_email, webhook]. Use automation_list to inspect rules/runs and automation_create to propose a new opt-in rule (always requires user confirmation).',
+        '- Document Templates (.templates/ + built-ins meeting_notes, project_tracker, budget_sheet, structured_note): use vfs_list_templates and vfs_create_from_template.',
+        '- Collaborative Soft-Lock presence (90s TTL), Global Command Palette (Ctrl+Shift+P), Focus/Pomodoro + Web Audio soundscapes are built into the OS.',
+        '- Safe Client JS Sandbox: use js_sandbox_eval to run pure data transformations, CSV/JSON aggregations, or math checks in an isolated Web Worker (2s timeout, zero network/DOM/server access).'
+      ];
+      return lines.join('\n');
+    }
+
+    // -------------------------------------------------------------------------
+    // PHASE H (LOT 5): VFS VISION, TIME MACHINE, TEMPLATES, AUTOMATIONS & SANDBOX TOOLS
+    // -------------------------------------------------------------------------
+    _registerPhaseHPlatformTools() {
+      const RASTER_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp']);
+
+      // 1. VFS Vision: inspect raster image directly from VFS (gated on allowVision)
+      this.registerTool({
+        name: 'vfs_view_image',
+        description: 'Inspects a raster image file stored on the VFS (png, jpg, jpeg, webp, gif) visually by attaching a resized capture for multimodal analysis. Never works on SVG or non-image files.',
+        risk: 'read',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'Relative VFS path to the raster image (e.g. "kobe/photo.jpg" or "users/alice/logo.png").' },
+            max_dim: { type: 'integer', description: 'Max width/height in pixels (default 1024, range 256-1280).' }
+          },
+          required: ['path']
+        },
+        handler: async (args) => {
+          const cleanPath = String((args && args.path) || '').replace(/^\/+/, '').trim();
+          if (!cleanPath || cleanPath.includes('..')) {
+            return { success: false, error: 'Invalid image path.' };
+          }
+          const ext = (cleanPath.includes('.') ? cleanPath.split('.').pop() : '').toLowerCase();
+          if (!RASTER_EXTS.has(ext)) {
+            return { success: false, error: `Unsupported format '.${ext}' for visual inspection (raster images png/jpg/webp/gif only).` };
+          }
+          const maxDim = Math.max(256, Math.min(1280, parseInt(args && args.max_dim, 10) || 1024));
+          const url = `system/endpoints/thumb.php?file=${encodeURIComponent(cleanPath)}&raw=1`;
+
+          if (typeof Image === 'undefined' || typeof document === 'undefined') {
+            return { success: false, error: 'Browser image/canvas runtime unavailable.' };
+          }
+
+          return new Promise((resolve) => {
+            const img = new Image();
+            img.crossOrigin = 'anonymous';
+            const timer = setTimeout(() => {
+              resolve({ success: false, error: 'Timed out loading image from VFS.' });
+            }, 12000);
+            img.onload = () => {
+              clearTimeout(timer);
+              try {
+                const natW = img.naturalWidth || img.width || 1;
+                const natH = img.naturalHeight || img.height || 1;
+                const scale = Math.min(1, maxDim / Math.max(natW, natH));
+                const outW = Math.max(1, Math.round(natW * scale));
+                const outH = Math.max(1, Math.round(natH * scale));
+                const canvas = document.createElement('canvas');
+                canvas.width = outW;
+                canvas.height = outH;
+                const ctx2d = canvas.getContext('2d');
+                ctx2d.drawImage(img, 0, 0, outW, outH);
+                const mime = (ext === 'png' && outW * outH <= 512 * 512) ? 'image/png' : 'image/jpeg';
+                const dataUrl = canvas.toDataURL(mime, 0.85);
+                const comma = dataUrl.indexOf(',');
+                const b64 = comma >= 0 ? dataUrl.slice(comma + 1) : '';
+                if (!b64 || b64.length > 1800000) {
+                  resolve({ success: false, error: 'Captured image exceeds safe payload cap.' });
+                  return;
+                }
+                resolve({
+                  success: true,
+                  path: cleanPath,
+                  natural_width: natW,
+                  natural_height: natH,
+                  captured_width: outW,
+                  captured_height: outH,
+                  _vision_image: {
+                    mime_type: mime,
+                    data: b64,
+                    label: cleanPath
+                  }
+                });
+              } catch (err) {
+                resolve({ success: false, error: err && err.message ? err.message : 'Failed to encode image.' });
+              }
+            };
+            img.onerror = () => {
+              clearTimeout(timer);
+              resolve({ success: false, error: 'Unable to load image (not found or access denied).' });
+            };
+            img.src = url;
+          });
+        }
+      });
+
+      // 2. Time Machine: list versions & snapshots
+      this.registerTool({
+        name: 'tm_list_versions',
+        description: 'Lists Time Machine automatic CAS revisions and named snapshots for a VFS file or directory.',
+        risk: 'read',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'Relative VFS path of the file or directory (empty for root snapshots).' }
+          }
+        },
+        handler: async (args, ctx) => {
+          const p = String((args && args.path) || '').replace(/^\/+/, '').trim();
+          const [snapsRes, versRes] = await Promise.all([
+            ctx.api.get('list_snapshots', { path: p }).catch(() => null),
+            p ? ctx.api.get('list_file_versions', { file: p }).catch(() => null) : Promise.resolve(null)
+          ]);
+          return {
+            success: true,
+            path: p,
+            snapshots: (snapsRes && snapsRes.success && Array.isArray(snapsRes.snapshots)) ? snapsRes.snapshots : [],
+            versions: (versRes && versRes.success && Array.isArray(versRes.versions)) ? versRes.versions : []
+          };
+        }
+      });
+
+      // 3. Time Machine: create named snapshot (safety checkpoint before risky changes)
+      this.registerTool({
+        name: 'tm_create_snapshot',
+        description: 'Creates a named Time Machine snapshot (SHA-256 CAS checkpoint) of a VFS file or entire directory before making important edits.',
+        risk: 'mutate_fs',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'Relative VFS path of the file or folder to snapshot.' },
+            label: { type: 'string', description: 'Short snapshot label (e.g. "Before AI refactor").' },
+            note: { type: 'string', description: 'Optional revision note.' }
+          },
+          required: ['path', 'label']
+        },
+        handler: async (args, ctx) => {
+          const res = await ctx.api.post('create_snapshot', {
+            path: String((args && args.path) || '').trim(),
+            label: String((args && args.label) || '').trim(),
+            note: String((args && args.note) || '').trim()
+          });
+          return res || { success: false, error: 'Snapshot creation failed.' };
+        }
+      });
+
+      // 4. Document Templates: list & instantiate
+      this.registerTool({
+        name: 'vfs_list_templates',
+        description: 'Lists available built-in document templates and custom `.templates/` files accessible to the current user.',
+        risk: 'read',
+        parameters: {
+          type: 'object',
+          properties: {
+            dir: { type: 'string', description: 'Optional current directory path to also scan its local .templates/ folder.' }
+          }
+        },
+        handler: async (args, ctx) => {
+          const locale = (window.I18nEngine && window.I18nEngine.currentLocale) || 'fr';
+          const res = await ctx.api.get('list_document_templates', {
+            dir: String((args && args.dir) || '').trim(),
+            locale
+          });
+          return res || { success: false, error: 'Unable to list templates.' };
+        }
+      });
+
+      this.registerTool({
+        name: 'vfs_create_from_template',
+        description: 'Creates a new VFS file instantiated from a built-in or custom `.templates/` template with placeholder substitution.',
+        risk: 'mutate_fs',
+        parameters: {
+          type: 'object',
+          properties: {
+            template_id: { type: 'string', description: 'Template ID from vfs_list_templates (e.g. "builtin:meeting_notes", "builtin:project_tracker", "builtin:budget_sheet", "builtin:structured_note", or "custom:...").' },
+            dir: { type: 'string', description: 'Destination directory path (e.g. "users/alice/boulot").' },
+            filename: { type: 'string', description: 'Destination filename (e.g. "reunion-2026.md").' }
+          },
+          required: ['template_id', 'filename']
+        },
+        handler: async (args, ctx) => {
+          const locale = (window.I18nEngine && window.I18nEngine.currentLocale) || 'fr';
+          const res = await ctx.api.post('create_from_template', {
+            template_id: String((args && args.template_id) || '').trim(),
+            dir: String((args && args.dir) || '').trim(),
+            filename: String((args && args.filename) || '').trim(),
+            locale
+          });
+          if (res && res.success && window.EventBus) {
+            window.EventBus.emit('fs:changed', { action: 'create_file', dir: String((args && args.dir) || '') });
+          }
+          return res || { success: false, error: 'Template creation failed.' };
+        }
+      });
+
+      // 5. Workflow Studio Automations: list & create (proactive opt-in rules)
+      this.registerTool({
+        name: 'automation_list',
+        description: 'Lists the current user\'s Workflow Studio automation rules and recent execution runs.',
+        risk: 'read',
+        parameters: {
+          type: 'object',
+          properties: {
+            include_runs: { type: 'boolean', description: 'Include recent execution logs (default true).' }
+          }
+        },
+        handler: async (args, ctx) => {
+          const includeRuns = !(args && args.include_runs === false);
+          const [rulesRes, runsRes] = await Promise.all([
+            ctx.api.get('automation_list_rules').catch(() => null),
+            includeRuns ? ctx.api.get('automation_list_runs', { limit: 20 }).catch(() => null) : Promise.resolve(null)
+          ]);
+          return {
+            success: Boolean(rulesRes && rulesRes.success),
+            rules: (rulesRes && Array.isArray(rulesRes.rules)) ? rulesRes.rules : [],
+            recent_runs: (runsRes && Array.isArray(runsRes.runs)) ? runsRes.runs : []
+          };
+        }
+      });
+
+      this.registerTool({
+        name: 'automation_create',
+        description: 'Creates a new Workflow Studio automation rule (IFTTT) for the current user. Supports triggers: on_upload, on_file_saved, on_dropbox_upload, on_tag_added, schedule; and actions: auto_tag, vfs_move_rename, ai_summarize_md, send_email, webhook.',
+        risk: 'mutate_fs',
+        parameters: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', description: 'Human-readable rule name.' },
+            trigger_type: { type: 'string', description: 'One of: on_upload, on_file_saved, on_dropbox_upload, on_tag_added, schedule.' },
+            trigger_config: { type: 'object', description: 'Trigger configuration (e.g. {dir, glob}, {dir, tag}, {cron, dir}).' },
+            action_type: { type: 'string', description: 'One of: auto_tag, vfs_move_rename, ai_summarize_md, send_email, webhook.' },
+            action_config: { type: 'object', description: 'Action configuration (e.g. {tags:["budget"]}, {mode:"summarize", output_dir:""}, {target_dir, rename_template}).' },
+            ai_daily_quota: { type: 'integer', description: 'Optional daily AI run cap (1-100, default 20).' }
+          },
+          required: ['name', 'trigger_type', 'action_type']
+        },
+        handler: async (args, ctx) => {
+          const res = await ctx.api.post('automation_save_rule', {
+            name: String((args && args.name) || '').trim(),
+            enabled: true,
+            trigger_type: String((args && args.trigger_type) || 'on_upload').trim(),
+            trigger_config: (args && args.trigger_config && typeof args.trigger_config === 'object') ? args.trigger_config : {},
+            action_type: String((args && args.action_type) || 'auto_tag').trim(),
+            action_config: (args && args.action_config && typeof args.action_config === 'object') ? args.action_config : {},
+            ai_daily_quota: (args && args.ai_daily_quota) ? parseInt(args.ai_daily_quota, 10) : 20
+          });
+          return res || { success: false, error: 'Failed to create automation rule.' };
+        }
+      });
+
+      // 6. Lightweight Isolated Client JS Sandbox (Web Worker, 2s cap, zero DOM/network/server)
+      this.registerTool({
+        name: 'js_sandbox_eval',
+        description: 'Evaluates a pure JavaScript expression or function body on optional JSON `data` inside a locked-down client Web Worker (2s timeout, zero DOM/network/cookie/server access). Ideal for CSV/JSON parsing, math verification, and data aggregation.',
+        risk: 'read',
+        parameters: {
+          type: 'object',
+          properties: {
+            code: { type: 'string', description: 'JS function body receiving `data` and returning a JSON-serializable result (e.g. "return data.reduce((a,b) => a + b, 0);").' },
+            data: { type: 'object', description: 'Optional input object/data passed as `data`.' }
+          },
+          required: ['code']
+        },
+        handler: async (args) => {
+          const code = String((args && args.code) || '').trim();
+          if (!code || code.length > 8000) {
+            return { success: false, error: 'Sandbox code must be between 1 and 8000 characters.' };
+          }
+          const inputData = (args && args.data !== undefined) ? args.data : null;
+
+          if (typeof Worker === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') {
+            return { success: false, error: 'Isolated Web Worker runtime unavailable in this environment.' };
+          }
+
+          const workerSrc = [
+            "'use strict';",
+            "['fe'+'tch','XMLHttpRequest','WebSocket','EventSource','importScripts','indexedDB','caches','BroadcastChannel'].forEach(function(k){ try { Object.defineProperty(self, k, { value: undefined, configurable: false }); } catch(e) { try { self[k] = undefined; } catch(e2) {} } });",
+            "self.onmessage = function(ev) {",
+            "  try {",
+            "    var fn = new Function('data', ev.data.code);",
+            "    var out = fn(ev.data.data);",
+            "    var serialized = JSON.stringify(out);",
+            "    if (serialized && serialized.length > 20000) {",
+            "      self.postMessage({ success: true, result: serialized.slice(0, 20000), truncated: true });",
+            "    } else {",
+            "      self.postMessage({ success: true, result: out });",
+            "    }",
+            "  } catch (err) {",
+            "    self.postMessage({ success: false, error: err && err.message ? err.message : String(err) });",
+            "  }",
+            "};"
+          ].join('\n');
+
+          return new Promise((resolve) => {
+            let blobUrl = '';
+            let worker = null;
+            let settled = false;
+            const finish = (payload) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              try { if (worker) worker.terminate(); } catch (e) {}
+              try { if (blobUrl) URL.revokeObjectURL(blobUrl); } catch (e) {}
+              resolve(payload);
+            };
+            const timer = setTimeout(() => {
+              finish({ success: false, error: 'Sandbox execution timed out (2000ms limit).' });
+            }, 2000);
+            try {
+              blobUrl = URL.createObjectURL(new Blob([workerSrc], { type: 'application/javascript' }));
+              worker = new Worker(blobUrl);
+              worker.onmessage = (e) => finish(e.data || { success: true, result: null });
+              worker.onerror = (e) => finish({ success: false, error: (e && e.message) || 'Sandbox worker error.' });
+              worker.postMessage({ code, data: inputData });
+            } catch (err) {
+              finish({ success: false, error: err && err.message ? err.message : 'Unable to start sandbox worker.' });
+            }
+          });
         }
       });
     }

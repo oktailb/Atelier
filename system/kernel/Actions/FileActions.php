@@ -1188,6 +1188,9 @@ class FileActions {
                     }
                 }
                 CacheManager::invalidateDirCache(dirname($file_full), $base_dir, $thumb_dir_name);
+                \Atelier\Kernel\Automation\AutomationEngine::onFileSaved($project_root, $base_dir, $rel_save, [
+                    'filename' => $filename
+                ]);
                 return ['status' => 200, 'data' => ['success' => true, 'message' => __t('api.msg_file_saved')]];
             }
 

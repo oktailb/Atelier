@@ -118,6 +118,7 @@ class SecurityUnitTestSuite {
         $this->testPhaseHLot2Automations();
         $this->testPhaseHLot3TimeMachine();
         $this->testPhaseHLot4ProductivityAndPresence();
+        $this->testPhaseHLot5CompagnonV2();
 
         $_SESSION = $saved_session;
 
@@ -4195,6 +4196,96 @@ HTACCESS;
             !empty($bobForce['data']['acquired']) &&
             ($bobForce['data']['lock']['holder_username'] ?? '') === 'bob' &&
             ($afterTtl['locked'] ?? true) === false
+        );
+
+        $_SESSION = $saved_sess;
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+    }
+
+    /**
+     * 19. PHASE H LOT 5 — COMPAGNON V2 & DÉCLENCHEUR AUTOMATION on_file_saved
+     */
+    private function testPhaseHLot5CompagnonV2(): void {
+        echo "\n[19] Phase H Lot 5: Compagnon v2 & déclencheur Workflow Studio on_file_saved\n";
+
+        $saved_sess = $_SESSION ?? [];
+        $_SESSION = [];
+
+        $p5_root = $this->temp_test_dir . '/phase_h_lot5_root';
+        $p5_media = $p5_root;
+        $p5_users = $p5_root . '/storage/users';
+        @mkdir($p5_root . '/config', 0755, true);
+        @mkdir($p5_users . '/alice/notes', 0755, true);
+        @mkdir($p5_users . '/bob/notes', 0755, true);
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+
+        $aliceCr = \Atelier\Kernel\Auth\UserManager::createUser($p5_root, $p5_media, [
+            'username' => 'alice', 'display_name' => 'Alice', 'password' => 'AliceL5Pass123!', 'role' => 'user'
+        ]);
+        $bobCr = \Atelier\Kernel\Auth\UserManager::createUser($p5_root, $p5_media, [
+            'username' => 'bob', 'display_name' => 'Bob', 'password' => 'BobL5Pass123!', 'role' => 'user'
+        ]);
+        $alice = $aliceCr['user'];
+        $bob = $bobCr['user'];
+
+        // 1. Create on_file_saved rule for Alice watching users/alice/notes/*.csv -> auto_tag ['budget', 'updated']
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($alice, $p5_root);
+        $ruleRes = \Atelier\Kernel\Automation\AutomationEngine::saveRule($p5_root, [
+            'name'           => 'Watch Budget CSV Saves',
+            'trigger_type'   => 'on_file_saved',
+            'trigger_config' => ['dir' => 'users/alice/notes', 'glob' => '*.csv'],
+            'action_type'    => 'auto_tag',
+            'action_config'  => ['tags' => ['budget', 'updated'], 'append' => true]
+        ], (int)$alice['id'], false);
+
+        // Save a matching CSV via FileActions::save_text_file -> must enqueue & execute on_file_saved
+        $saveCsv = \Atelier\Kernel\Actions\FileActions::handle('save_text_file', [], [
+            'project_root' => $p5_root,
+            'base_dir'     => $p5_media,
+            'raw_body'     => ['file' => 'users/alice/notes/vacances.csv', 'content' => "item,cost\nhotel,420\n"]
+        ]);
+        $job1 = \Atelier\Kernel\Jobs\JobQueueManager::runNextJob($p5_root, $p5_media);
+        $tagsCsv = \Atelier\Kernel\Auth\ShareManager::getItemTags($p5_root, 'users/alice/notes/vacances.csv');
+        $tagNamesCsv = array_map(function ($t) { return is_array($t) ? (string)($t['name'] ?? $t['slug'] ?? '') : (string)$t; }, $tagsCsv);
+
+        // Save a non-matching .txt file -> must NOT trigger the *.csv rule
+        $saveTxt = \Atelier\Kernel\Actions\FileActions::handle('save_text_file', [], [
+            'project_root' => $p5_root,
+            'base_dir'     => $p5_media,
+            'raw_body'     => ['file' => 'users/alice/notes/memo.txt', 'content' => 'just a note']
+        ]);
+        $jobTxt = \Atelier\Kernel\Jobs\JobQueueManager::runNextJob($p5_root, $p5_media);
+
+        // Bob saving in his own folder must NOT trigger Alice's rule
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($bob, $p5_root);
+        $saveBob = \Atelier\Kernel\Actions\FileActions::handle('save_text_file', [], [
+            'project_root' => $p5_root,
+            'base_dir'     => $p5_media,
+            'raw_body'     => ['file' => 'users/bob/notes/vacances.csv', 'content' => "item,cost\ntrain,90\n"]
+        ]);
+        $jobBob = \Atelier\Kernel\Jobs\JobQueueManager::runNextJob($p5_root, $p5_media);
+
+        $this->assert("Phase H Lot 5: Déclencheur on_file_saved (save_text_file -> auto_tag via worker, filtrage glob *.csv & isolation ACL)",
+            in_array('on_file_saved', \Atelier\Kernel\Automation\AutomationEngine::VALID_TRIGGERS, true) &&
+            !empty($ruleRes['success']) &&
+            ($saveCsv['status'] ?? 0) === 200 &&
+            ($job1['status'] ?? '') === 'completed' &&
+            in_array('budget', $tagNamesCsv, true) &&
+            in_array('updated', $tagNamesCsv, true) &&
+            ($saveTxt['status'] ?? 0) === 200 &&
+            $jobTxt === null &&
+            ($saveBob['status'] ?? 0) === 200 &&
+            $jobBob === null,
+            json_encode([
+                'rule' => $ruleRes['success'] ?? false,
+                'saveCsv' => $saveCsv['status'] ?? 0,
+                'job1' => $job1['status'] ?? null,
+                'tags' => $tagNamesCsv,
+                'saveTxt' => $saveTxt['status'] ?? 0,
+                'jobTxt' => $jobTxt ? ($jobTxt['status'] ?? 'non-null') : null,
+                'saveBob' => $saveBob['status'] ?? 0,
+                'jobBob' => $jobBob ? ($jobBob['status'] ?? 'non-null') : null
+            ])
         );
 
         $_SESSION = $saved_sess;

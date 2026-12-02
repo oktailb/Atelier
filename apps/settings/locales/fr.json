@@ -592,6 +592,7 @@
   "auto.field_webhook_secret_ph": "Signe l'en-tête X-Atelier-Signature",
   "auto.field_webhook_secret_saved": "•••••••• (secret enregistré)",
   "auto.trig_on_upload": "Upload fichier",
+  "auto.trig_on_file_saved": "Fichier enregistré / modifié",
   "auto.trig_on_dropbox_upload": "Boîte de dépôt /s/",
   "auto.trig_on_tag_added": "Tag ajouté",
   "auto.trig_schedule": "Planification Cron",

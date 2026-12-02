@@ -3483,6 +3483,169 @@ try {
     !/\bt\s*\([^)]*\)\s*\|\|\s*['"`]/.test(presSrc) &&
     h4LocalesParity
   );
+
+  // ---------------------------------------------------------------------------
+  // Phase H (Lot 5): Compagnon v2 — Dynamic Capabilities Manifest, Phase H Tools,
+  // Direct VFS Vision, Active Human-Validated Memory & Clickable Action Chips
+  // ---------------------------------------------------------------------------
+  const h5RegSrc = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'services', 'AgentToolRegistry.js'), 'utf8');
+  const h5CopSrc = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'services', 'AiCopilotService.js'), 'utf8');
+  const h5AutoPanelSrc = fs.readFileSync(path.join(appsDir, 'settings', 'automations-panel.js'), 'utf8');
+
+  const h5ApiCalls = [];
+  const h5Win = {
+    ATELIER_CURRENT_USER: { id: 1, username: 'alice' },
+    addEventListener() {},
+    dispatchEvent() {},
+    I18nEngine: { t: (k) => k },
+    sys: {
+      appManager: {
+        getAllApps: () => [
+          { id: 'explorer', name: 'Explorateur', category: 'system' },
+          { id: 'wordcraft', name: 'WordCraft', category: 'creative', type: 'webapp' },
+          { id: 'photocraft', name: 'PhotoCraft', category: 'creative', type: 'webapp' }
+        ],
+        getAppTitle: (id) => id
+      },
+      commandPalette: {},
+      presence: {},
+      focus: {},
+      storage: {
+        getAppData: () => null,
+        setAppData: () => {}
+      },
+      api: {
+        get: async (action, payload) => {
+          h5ApiCalls.push({ method: 'GET', action, payload });
+          if (action === 'list_document_templates') {
+            return { success: true, templates: [{ id: 'builtin:meeting_notes', name: 'Meeting', source: 'builtin' }] };
+          }
+          if (action === 'automation_list_rules') {
+            return { success: true, rules: [{ id: 7, name: 'Watch CSV', trigger_type: 'on_file_saved', action_type: 'auto_tag', enabled: true }] };
+          }
+          if (action === 'automation_list_runs') {
+            return { success: true, runs: [] };
+          }
+          return { success: true };
+        },
+        post: async (action, payload) => {
+          h5ApiCalls.push({ method: 'POST', action, payload });
+          if (action === 'ai_chat') {
+            return {
+              success: true,
+              message: { content: '```json\n["Préfère les en-têtes GridCraft en bleu foncé", "Travaille principalement dans /boulot"]\n```' }
+            };
+          }
+          return { success: true };
+        }
+      }
+    }
+  };
+  const h5Doc = { readyState: 'loading', getElementById: () => null, addEventListener() {} };
+  new Function('window', 'document', h5RegSrc)(h5Win, h5Doc);
+  new Function('window', 'document', h5CopSrc)(h5Win, h5Doc);
+
+  const h5Reg = h5Win.sys.agentTools;
+  const h5Cop = h5Win.sys.copilot;
+
+  // 1. Dynamic capabilities manifest (anti-blindness)
+  const h5Caps = h5Reg.collectCapabilities({ autonomyLevel: 'assisted', disabledApps: [], allowVision: true });
+  const h5ManifestStr = h5Reg.formatCapabilitiesPrompt({ autonomyLevel: 'assisted', disabledApps: [], allowVision: true });
+  const h5ToolsVisionOn = h5Reg.getAvailableTools('assisted', [], { allowVision: true });
+  const h5ToolsVisionOff = h5Reg.getAvailableTools('assisted', [], { allowVision: false });
+
+  const h5RequiredTools = [
+    'vfs_view_image', 'tm_list_versions', 'tm_create_snapshot',
+    'vfs_list_templates', 'vfs_create_from_template',
+    'automation_list', 'automation_create', 'js_sandbox_eval'
+  ];
+  const h5AllToolsPresent = h5RequiredTools.every(n => h5ToolsVisionOn.some(t => t.name === n));
+  const h5VisionGated = !h5ToolsVisionOff.some(t => t.name === 'vfs_view_image');
+  const h5HitlConfirmOk = (
+    h5Reg.requiresConfirmation(h5Reg.findTool('automation_create', 'assisted', []), 'assisted', null, {}) === true &&
+    h5Reg.requiresConfirmation(h5Reg.findTool('tm_create_snapshot', 'assisted', []), 'assisted', null, {}) === true &&
+    h5Reg.requiresConfirmation(h5Reg.findTool('vfs_create_from_template', 'assisted', []), 'assisted', null, {}) === true
+  );
+  const h5SvgBlocked = await h5Reg.executeTool('vfs_view_image', { path: 'users/alice/evil.svg' }, { autonomyLevel: 'assisted', allowVision: true });
+  const h5TplRes = await h5Reg.executeTool('vfs_list_templates', {}, { autonomyLevel: 'read_only' });
+  const h5AutoRes = await h5Reg.executeTool('automation_list', {}, { autonomyLevel: 'read_only' });
+
+  // 2. System prompt injects dynamic capabilities manifest
+  const h5SysPrompt = h5Cop._buildSystemPrompt({ active_window: null, open_windows: [] });
+
+  // 3. Human-validated Active Long-Term Memory synthesis (NEVER writes silently to memoryNotes!)
+  h5Cop.canUse = true;
+  h5Cop.selectedModelKey = 'prof_1::gemini-2.5-flash';
+  h5Cop.messages = [
+    { role: 'user', content: 'Je travaille surtout dans /boulot et j aime les tableaux bleu foncé.' },
+    { role: 'assistant', content: 'Bien noté ! Je peux structurer tes tableaux GridCraft ainsi.' }
+  ];
+  const h5SynthRes = await h5Cop.synthesizePreferencesFromChat();
+  const h5ZeroSilentWrites = h5Cop.memoryNotes.length === 0 && h5Cop.memorySuggestions.length === 2;
+  const h5FirstSugId = h5Cop.memorySuggestions[0] && h5Cop.memorySuggestions[0].id;
+  const h5SecondSugId = h5Cop.memorySuggestions[1] && h5Cop.memorySuggestions[1].id;
+  h5Cop.acceptMemorySuggestion(h5FirstSugId);
+  h5Cop.dismissMemorySuggestion(h5SecondSugId);
+  const h5HumanValidatedOk = h5Cop.memoryNotes.length === 1 && h5Cop.memorySuggestions.length === 0;
+
+  // 4. Enriched clickable quick-action chips + XSS escaping
+  const h5MdHtml = h5Win.AiCopilotService.renderSafeMarkdown(
+    'Choisis une piste : [action:Créer un jalon|Crée un snapshot de /boulot] ou `<script>alert(1)</script>` [action:<img src=x>|run]',
+    { allowQuickActions: true }
+  );
+  const h5QuickActionOk = (
+    h5MdHtml.includes('class="copilot-quick-action-btn"') &&
+    h5MdHtml.includes('data-quick-prompt="Crée un snapshot de /boulot"') &&
+    !h5MdHtml.includes('<script>') &&
+    !h5MdHtml.includes('<img')
+  );
+
+  // 5. Locales strict FR/EN/JA parity (core + settings) + zero raw fetch() + zero hardcoded t() fallback
+  const h5SetFr = JSON.parse(fs.readFileSync(path.join(appsDir, 'settings', 'locales', 'fr.json'), 'utf8'));
+  const h5SetEn = JSON.parse(fs.readFileSync(path.join(appsDir, 'settings', 'locales', 'en.json'), 'utf8'));
+  const h5SetJa = JSON.parse(fs.readFileSync(path.join(appsDir, 'settings', 'locales', 'ja.json'), 'utf8'));
+  const h5LocalesOk = (
+    JSON.stringify(Object.keys(h4CoreFr).sort()) === JSON.stringify(Object.keys(h4CoreEn).sort()) &&
+    JSON.stringify(Object.keys(h4CoreFr).sort()) === JSON.stringify(Object.keys(h4CoreJa).sort()) &&
+    JSON.stringify(Object.keys(h5SetFr).sort()) === JSON.stringify(Object.keys(h5SetEn).sort()) &&
+    JSON.stringify(Object.keys(h5SetFr).sort()) === JSON.stringify(Object.keys(h5SetJa).sort()) &&
+    Boolean(h4CoreFr['copilot.mem_synth_btn'] && h4CoreEn['copilot.mem_synth_btn'] && h4CoreJa['copilot.mem_synth_btn']) &&
+    Boolean(h5SetFr['auto.trig_on_file_saved'] && h5SetEn['auto.trig_on_file_saved'] && h5SetJa['auto.trig_on_file_saved'])
+  );
+
+  const h5Checks = {
+    vision_enabled: h5Caps.vision_enabled === true,
+    craft_wordcraft: h5Caps.subsystems.craft_dynamic_apps.includes('wordcraft'),
+    craft_photocraft: h5Caps.subsystems.craft_dynamic_apps.includes('photocraft'),
+    manifest_hdr: h5ManifestStr.includes('PLATFORM CAPABILITIES MANIFEST'),
+    manifest_vision: h5ManifestStr.includes('vfs_view_image'),
+    manifest_saved: h5ManifestStr.includes('on_file_saved'),
+    sys_prompt_manifest: h5SysPrompt.includes('PLATFORM CAPABILITIES MANIFEST'),
+    all_tools: h5AllToolsPresent,
+    vision_gated: h5VisionGated,
+    hitl_confirm: h5HitlConfirmOk,
+    svg_blocked: Boolean(h5SvgBlocked && h5SvgBlocked.success === false),
+    tpl_res: Boolean(h5TplRes && h5TplRes.success && Array.isArray(h5TplRes.templates) && h5TplRes.templates.length === 1),
+    auto_res: Boolean(h5AutoRes && h5AutoRes.success && Array.isArray(h5AutoRes.rules) && h5AutoRes.rules.length === 1),
+    synth_res: Boolean(h5SynthRes && h5SynthRes.success),
+    zero_silent_writes: h5ZeroSilentWrites,
+    human_validated: h5HumanValidatedOk,
+    quick_action: h5QuickActionOk,
+    auto_panel_saved: h5AutoPanelSrc.includes('on_file_saved'),
+    no_fetch_reg: !/\bfetch\s*\(/.test(h5RegSrc),
+    no_fetch_cop: !/\bfetch\s*\(/.test(h5CopSrc),
+    no_fetch_auto: !/\bfetch\s*\(/.test(h5AutoPanelSrc),
+    no_fb_reg: !/\bt\s*\([^)]*\)\s*\|\|\s*['"`]/.test(h5RegSrc),
+    no_fb_cop: !/\bt\s*\([^)]*\)\s*\|\|\s*['"`]/.test(h5CopSrc),
+    no_fb_auto: !/\bt\s*\([^)]*\)\s*\|\|\s*['"`]/.test(h5AutoPanelSrc),
+    locales_ok: h5LocalesOk
+  };
+  const h5FailedKeys = Object.entries(h5Checks).filter(([, v]) => !v).map(([k]) => k);
+
+  assert("Phase H (Lot 5): Compagnon v2 (Manifeste dynamique capacités, 8 outils Phase H, Vision VFS gated, Mémoire active validée, Quick-Actions XSS-safe, zéro fetch & parité FR/EN/JA)",
+    h5FailedKeys.length === 0,
+    h5FailedKeys.length > 0 ? 'failed=' + h5FailedKeys.join(',') : ''
+  );
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }

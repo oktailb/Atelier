@@ -592,6 +592,7 @@
   "auto.field_webhook_secret_ph": "Signs X-Atelier-Signature header",
   "auto.field_webhook_secret_saved": "•••••••• (secret saved)",
   "auto.trig_on_upload": "File upload",
+  "auto.trig_on_file_saved": "File saved / modified",
   "auto.trig_on_dropbox_upload": "Dropbox /s/ upload",
   "auto.trig_on_tag_added": "Tag added",
   "auto.trig_schedule": "Cron schedule",

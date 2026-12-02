@@ -56,6 +56,7 @@ class AutomationEngine {
 
     public const VALID_TRIGGERS = [
         'on_upload',
+        'on_file_saved',
         'on_dropbox_upload',
         'on_tag_added',
         'schedule'
@@ -286,6 +287,20 @@ class AutomationEngine {
             }
         } catch (\Throwable $e) {
             // Non-blocking: automation hook must never break file uploads
+        }
+    }
+
+    /**
+     * Convenience hook invoked after a text/document VFS file is saved (fires `on_file_saved` rules).
+     */
+    public static function onFileSaved(string $projectRoot, string $mediaDir, string $relPath, array $extra = []): void {
+        try {
+            $rel = self::normalizeRelPath($relPath);
+            if ($rel === '') return;
+            $eventData = array_merge($extra, ['path' => $rel]);
+            self::dispatchEvent($projectRoot, $mediaDir, 'on_file_saved', $eventData, 0);
+        } catch (\Throwable $e) {
+            // Non-blocking: automation hook must never break file saves
         }
     }
 
@@ -1141,7 +1156,7 @@ class AutomationEngine {
             }
         }
 
-        if ($triggerType === 'on_upload' || $triggerType === 'on_dropbox_upload') {
+        if ($triggerType === 'on_upload' || $triggerType === 'on_file_saved' || $triggerType === 'on_dropbox_upload') {
             $bn = basename($targetPath);
             $globRaw = trim((string)($cfg['glob'] ?? ''));
             if ($globRaw !== '' && $globRaw !== '*') {
