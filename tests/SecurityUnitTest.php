@@ -5308,6 +5308,18 @@ HTACCESS;
             && $bookPrivacyOk && !empty($bookSubmit['success']) && $slotBlockedAfter
         );
 
+        // Regression guard: SqliteStoreDriver::migrate() must never reference undefined $currentVersion & api.php catches Throwable -> JSON 500
+        $sqliteSrc = (string)@file_get_contents(__DIR__ . '/../system/kernel/Data/SqliteStoreDriver.php');
+        $apiSrc = (string)@file_get_contents(__DIR__ . '/../system/endpoints/api.php');
+        $this->assert(
+            "Régression SQLite/API: SqliteStoreDriver::migrate() utilise empty(\$applied[8]/[9]) (zéro \$currentVersion indéfini) & api.php capture Throwable en JSON 500",
+            strpos($sqliteSrc, '$currentVersion') === false
+            && strpos($sqliteSrc, 'empty($applied[8])') !== false
+            && strpos($sqliteSrc, 'empty($applied[9])') !== false
+            && strpos($sqliteSrc, 'INSERT OR IGNORE INTO schema_migrations') !== false
+            && strpos($apiSrc, 'catch (\Throwable') !== false
+        );
+
         $_SESSION = $saved_sess;
         \Atelier\Kernel\Data\AtelierStore::resetCache();
     }

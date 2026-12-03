@@ -5060,6 +5060,20 @@ try {
       f12Failed.length === 0,
       f12Failed.length > 0 ? 'failed=' + f12Failed.join(',') : ''
     );
+
+    // Regression guard for console errors: Leaflet LF+CRLF SRI, manifest share_target.enctype & mobile-web-app-capable
+    const idxHtml = fs.readFileSync(path.join(rootDir, 'index.php'), 'utf8');
+    const tribIdxHtml = fs.readFileSync(path.join(rootDir, 'apps/tribune/index.php'), 'utf8');
+    const webManifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'manifest.webmanifest'), 'utf8'));
+    assert("Régression Console (SRI / PWA / Meta): Leaflet SRI LF+CRLF, manifest.webmanifest share_target.enctype & mobile-web-app-capable sans apple-mobile-web-app-capable déprécié",
+      idxHtml.includes('sha256-M3v8pcq9A7OYFbJwD+vis7ft9VkhxZzUn4jssyghIwM=') &&
+      idxHtml.includes('sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=') &&
+      idxHtml.includes('<meta name="mobile-web-app-capable" content="yes">') &&
+      !idxHtml.includes('apple-mobile-web-app-capable') &&
+      tribIdxHtml.includes('<meta name="mobile-web-app-capable" content="yes">') &&
+      !tribIdxHtml.includes('apple-mobile-web-app-capable') &&
+      webManifest.share_target && webManifest.share_target.enctype === 'application/x-www-form-urlencoded'
+    );
   }
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);

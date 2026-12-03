@@ -18,6 +18,7 @@
   "share_target": {
     "action": "./?pwa_upload=1",
     "method": "GET",
+    "enctype": "application/x-www-form-urlencoded",
     "params": {
       "title": "title",
       "text": "text",

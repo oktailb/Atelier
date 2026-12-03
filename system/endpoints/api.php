@@ -53,16 +53,30 @@ if (ActionRouter::isMutatingAction($action, $project_root)) {
     }
 }
 
-$result = ActionRouter::dispatch(
-    $action,
-    $raw_body,
-    $real_base_dir,
-    $ignore_list,
-    $media_types,
-    $gallery_title,
-    $thumbnail_dir ?? '.thumbnails',
-    $project_root
-);
+try {
+    $result = ActionRouter::dispatch(
+        $action,
+        $raw_body,
+        $real_base_dir,
+        $ignore_list,
+        $media_types,
+        $gallery_title,
+        $thumbnail_dir ?? '.thumbnails',
+        $project_root
+    );
+} catch (\Throwable $e) {
+    error_log('[Atelier API] Uncaught error for action "' . $action . '": ' . $e->getMessage());
+    http_response_code(500);
+    if (!headers_sent()) {
+        header('Content-Type: application/json; charset=utf-8');
+    }
+    echo json_encode([
+        'success' => false,
+        'code'    => 'internal_error',
+        'error'   => 'Internal server error.'
+    ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    exit;
+}
 
 if ($result === null) {
     http_response_code(404);
