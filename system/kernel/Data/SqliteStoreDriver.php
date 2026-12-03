@@ -594,6 +594,38 @@ class SqliteStoreDriver implements AtelierStoreInterface {
                 throw $e;
             }
         }
+
+        if (empty($applied[10])) {
+            $this->pdo->beginTransaction();
+            try {
+                $existingCols = [];
+                $colStmt = $this->pdo->query("PRAGMA table_info(calendar_events)");
+                if ($colStmt) {
+                    foreach ($colStmt->fetchAll(PDO::FETCH_ASSOC) as $c) {
+                        $existingCols[(string)$c['name']] = true;
+                    }
+                }
+                $alterCols = [
+                    'color'                 => "ALTER TABLE calendar_events ADD COLUMN color TEXT NOT NULL DEFAULT ''",
+                    'automations_json'      => "ALTER TABLE calendar_events ADD COLUMN automations_json TEXT NOT NULL DEFAULT '[]'",
+                    'automations_fired_json'=> "ALTER TABLE calendar_events ADD COLUMN automations_fired_json TEXT NOT NULL DEFAULT '{}'"
+                ];
+                foreach ($alterCols as $colName => $sql) {
+                    if (empty($existingCols[$colName])) {
+                        $this->pdo->exec($sql);
+                    }
+                }
+                $metaIns = $this->pdo->prepare("INSERT OR REPLACE INTO storage_meta (meta_key, meta_value, updated_at) VALUES (?, ?, ?)");
+                $metaIns->execute(['storage_schema_version', '10', time()]);
+
+                $ins = $this->pdo->prepare("INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)");
+                $ins->execute([10, 'atelier_feat12_calendar_enhancements', time()]);
+                $this->pdo->commit();
+            } catch (\Throwable $e) {
+                $this->pdo->rollBack();
+                throw $e;
+            }
+        }
     }
 
     private function buildWhere(array $where): array {

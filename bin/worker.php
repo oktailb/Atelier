@@ -59,6 +59,10 @@ while ($running) {
                 if ($remSent > 0) {
                     echo sprintf("[%s] calendar => sent %d reminder email(s)\n", gmdate('Y-m-d H:i:s'), $remSent);
                 }
+                $autoRan = \Atelier\Apps\Calendar\Backend\CalendarService::processDueAutomations($projectRoot, $nowTs);
+                if ($autoRan > 0) {
+                    echo sprintf("[%s] calendar => executed %d event automation(s)\n", gmdate('Y-m-d H:i:s'), $autoRan);
+                }
             }
         } catch (\Throwable $e) {
             // Never crash worker loop on calendar reminder failure

@@ -16,8 +16,10 @@ namespace Atelier\Apps\Calendar\Backend;
 
 use Atelier\Kernel\Auth\AuditLogger;
 use Atelier\Kernel\Auth\AuthManager;
+use Atelier\Kernel\Config\ConfigStore;
 use Atelier\Kernel\Data\AtelierStore;
 use Atelier\Kernel\Mail\Mailer;
+use Atelier\Kernel\Security\PathValidator;
 
 class CalendarService {
 
@@ -66,6 +68,119 @@ class CalendarService {
     public static function sanitizeColor(string $color): string {
         $c = trim($color);
         return preg_match('/^#[0-9a-fA-F]{6}$/', $c) ? strtolower($c) : '#3b82f6';
+    }
+
+    public static function sanitizeOptionalColor(string $color): string {
+        $c = trim($color);
+        return preg_match('/^#[0-9a-fA-F]{6}$/', $c) ? strtolower($c) : '';
+    }
+
+    public static function sanitizeAutomations($raw): array {
+        if (!is_array($raw)) return [];
+        $validTriggers = ['on_start', 'on_end'];
+        $validActions = ['create_mom', 'send_email', 'send_recap_email'];
+        $out = [];
+        foreach (array_slice($raw, 0, 5) as $idx => $rule) {
+            if (!is_array($rule)) continue;
+            $trigger = trim((string)($rule['trigger'] ?? 'on_start'));
+            $action = trim((string)($rule['action'] ?? ''));
+            if (!in_array($trigger, $validTriggers, true) || !in_array($action, $validActions, true)) {
+                continue;
+            }
+            $id = preg_replace('/[^a-zA-Z0-9_-]/', '', (string)($rule['id'] ?? ''));
+            if ($id === '') $id = 'auto_' . ($idx + 1) . '_' . substr(bin2hex(random_bytes(3)), 0, 6);
+            $offset = max(-120, min(120, (int)($rule['offset_minutes'] ?? 0)));
+            $cfgRaw = is_array($rule['config'] ?? null) ? $rule['config'] : [];
+            $dir = trim(str_replace('\\', '/', (string)($cfgRaw['dir'] ?? 'Documents')), '/');
+            if ($dir === '' || strpos($dir, '..') !== false) $dir = 'Documents';
+            $to = trim((string)($cfgRaw['to'] ?? ''));
+            if ($to !== '' && !filter_var($to, FILTER_VALIDATE_EMAIL)) $to = '';
+            $out[] = [
+                'id'             => mb_substr($id, 0, 32),
+                'trigger'        => $trigger,
+                'offset_minutes' => $offset,
+                'action'         => $action,
+                'config'         => [
+                    'dir'     => mb_substr($dir, 0, 120),
+                    'to'      => $to,
+                    'subject' => mb_substr(trim((string)($cfgRaw['subject'] ?? '')), 0, 160),
+                    'message' => mb_substr(trim((string)($cfgRaw['message'] ?? '')), 0, 1500)
+                ]
+            ];
+        }
+        return $out;
+    }
+
+    public static function sanitizeAttendees(string $projectRoot, array $rawAttendees, array $previousAttendees = []): array {
+        $store = AtelierStore::forRoot($projectRoot);
+        $usersById = [];
+        $usersByName = [];
+        foreach ($store->select('users', ['is_active' => 1]) as $u) {
+            $usersById[(int)$u['id']] = $u;
+            $usersByName[strtolower((string)$u['username'])] = $u;
+        }
+        $prevStatusByKey = [];
+        foreach ($previousAttendees as $pa) {
+            if (!is_array($pa)) continue;
+            $st = in_array($pa['status'] ?? '', ['pending', 'accepted', 'declined'], true) ? $pa['status'] : 'pending';
+            if (!empty($pa['user_id'])) $prevStatusByKey['u:' . (int)$pa['user_id']] = $st;
+            if (!empty($pa['email'])) $prevStatusByKey['e:' . strtolower((string)$pa['email'])] = $st;
+        }
+
+        $out = [];
+        $seen = [];
+        foreach (array_slice($rawAttendees, 0, 30) as $a) {
+            if (is_string($a)) {
+                $s = trim($a);
+                if ($s === '') continue;
+                if (filter_var($s, FILTER_VALIDATE_EMAIL)) {
+                    $a = ['email' => $s, 'name' => strstr($s, '@', true) ?: $s];
+                } else {
+                    $a = ['username' => $s];
+                }
+            }
+            if (!is_array($a)) continue;
+
+            $uid = isset($a['user_id']) && (int)$a['user_id'] > 0 ? (int)$a['user_id'] : null;
+            $uname = strtolower(trim((string)($a['username'] ?? '')));
+            $matchedUser = null;
+            if ($uid !== null && isset($usersById[$uid])) {
+                $matchedUser = $usersById[$uid];
+            } elseif ($uname !== '' && isset($usersByName[$uname])) {
+                $matchedUser = $usersByName[$uname];
+            }
+
+            if ($matchedUser) {
+                $k = 'u:' . (int)$matchedUser['id'];
+                if (isset($seen[$k])) continue;
+                $seen[$k] = true;
+                $st = $prevStatusByKey[$k] ?? (in_array($a['status'] ?? '', ['pending', 'accepted', 'declined'], true) ? $a['status'] : 'pending');
+                $out[] = [
+                    'user_id'  => (int)$matchedUser['id'],
+                    'username' => (string)$matchedUser['username'],
+                    'name'     => (string)($matchedUser['display_name'] ?: $matchedUser['username']),
+                    'email'    => (string)($matchedUser['email'] ?? ''),
+                    'status'   => $st
+                ];
+            } else {
+                $aName = mb_substr(trim((string)($a['name'] ?? '')), 0, 80);
+                $aEmail = trim((string)($a['email'] ?? ''));
+                if ($aEmail !== '' && !filter_var($aEmail, FILTER_VALIDATE_EMAIL)) $aEmail = '';
+                if ($aName === '' && $aEmail === '') continue;
+                $k = $aEmail !== '' ? ('e:' . strtolower($aEmail)) : ('n:' . strtolower($aName));
+                if (isset($seen[$k])) continue;
+                $seen[$k] = true;
+                $st = $prevStatusByKey[$k] ?? (in_array($a['status'] ?? '', ['pending', 'accepted', 'declined'], true) ? $a['status'] : 'pending');
+                $out[] = [
+                    'user_id'  => null,
+                    'username' => '',
+                    'name'     => $aName !== '' ? $aName : (strstr($aEmail, '@', true) ?: $aEmail),
+                    'email'    => $aEmail,
+                    'status'   => $st
+                ];
+            }
+        }
+        return $out;
     }
 
     public static function sanitizeTimezone(string $tz): string {
@@ -462,6 +577,9 @@ class CalendarService {
 
         $baseFormatted = static function (int $occStart, int $occEnd, bool $isRecurring, int $occIdx) use ($ev, $calMeta, $rruleStr, $tzObj): array {
             $att = @json_decode((string)($ev['attendees_json'] ?? '[]'), true);
+            $autos = @json_decode((string)($ev['automations_json'] ?? '[]'), true);
+            $evColor = self::sanitizeOptionalColor((string)($ev['color'] ?? ''));
+            $calColor = (string)($calMeta['color'] ?? '#3b82f6');
             $startIso = (new \DateTimeImmutable('@' . $occStart))->setTimezone($tzObj)->format('c');
             $endIso = (new \DateTimeImmutable('@' . $occEnd))->setTimezone($tzObj)->format('c');
             return [
@@ -469,8 +587,13 @@ class CalendarService {
                 'occurrence_id'    => $isRecurring ? ((int)$ev['id'] . '_' . $occStart) : (string)$ev['id'],
                 'calendar_id'      => (int)$ev['calendar_id'],
                 'calendar_name'    => (string)($calMeta['name'] ?? ''),
-                'calendar_color'   => (string)($calMeta['color'] ?? '#3b82f6'),
+                'calendar_color'   => $calColor,
+                'color'            => $evColor,
+                'effective_color'  => $evColor !== '' ? $evColor : $calColor,
                 'calendar_access'  => (string)($calMeta['access'] ?? 'read'),
+                'is_invitation'    => !empty($calMeta['is_invitation']),
+                'my_rsvp_status'   => $calMeta['my_rsvp_status'] ?? null,
+                'organizer_name'   => (string)($calMeta['organizer_name'] ?? ''),
                 'uid'              => (string)($ev['uid'] ?? ''),
                 'title'            => (string)($ev['title'] ?? ''),
                 'description'      => (string)($ev['description'] ?? ''),
@@ -485,6 +608,7 @@ class CalendarService {
                 'occurrence_index' => $occIdx,
                 'reminder_minutes' => (int)($ev['reminder_minutes'] ?? 0),
                 'attendees'        => is_array($att) ? $att : [],
+                'automations'      => is_array($autos) ? $autos : [],
                 'vfs_path'         => (string)($ev['vfs_path'] ?? '')
             ];
         };
@@ -543,11 +667,49 @@ class CalendarService {
 
         $store = AtelierStore::forRoot($projectRoot);
         $allEvents = $store->select('calendar_events', [], ['start_ts' => 'ASC']);
+        $usersById = [];
+        $allCalsById = [];
+        if ($filterCalendarIds === null && $actorId > 0) {
+            foreach ($store->select('users') as $u) {
+                $usersById[(int)$u['id']] = $u;
+            }
+            foreach ($store->select('calendars') as $cRow) {
+                $allCalsById[(int)$cRow['id']] = $cRow;
+            }
+        }
         $expanded = [];
         foreach ($allEvents as $ev) {
             $cid = (int)($ev['calendar_id'] ?? 0);
-            if (!isset($calMap[$cid])) continue;
-            $occs = self::expandEventOccurrences($ev, $rangeStart, $rangeEnd, $calMap[$cid]);
+            $meta = $calMap[$cid] ?? null;
+
+            // Also surface events where the authenticated user is explicitly invited as an attendee
+            if ($meta === null && $filterCalendarIds === null && $actorId > 0 && !empty($ev['attendees_json'])) {
+                $attList = @json_decode((string)$ev['attendees_json'], true);
+                if (is_array($attList)) {
+                    foreach ($attList as $att) {
+                        if (is_array($att) && !empty($att['user_id']) && (int)$att['user_id'] === $actorId) {
+                            $srcCal = $allCalsById[$cid] ?? [];
+                            $orgUid = (int)($srcCal['owner_user_id'] ?? ($ev['created_by'] ?? 0));
+                            $orgUser = $orgUid > 0 ? ($usersById[$orgUid] ?? null) : null;
+                            $orgName = $orgUser ? (string)($orgUser['display_name'] ?: $orgUser['username']) : 'Atelier';
+                            $meta = [
+                                'id'             => $cid,
+                                'name'           => (string)($srcCal['name'] ?? 'Invitation'),
+                                'color'          => self::sanitizeColor((string)($srcCal['color'] ?? '#8b5cf6')),
+                                'timezone'       => self::sanitizeTimezone((string)($srcCal['timezone'] ?? 'Europe/Paris')),
+                                'access'         => 'invitee',
+                                'is_invitation'  => true,
+                                'my_rsvp_status' => (string)($att['status'] ?? 'pending'),
+                                'organizer_name' => $orgName
+                            ];
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if ($meta === null) continue;
+            $occs = self::expandEventOccurrences($ev, $rangeStart, $rangeEnd, $meta);
             foreach ($occs as $o) {
                 $expanded[] = $o;
             }
@@ -775,23 +937,71 @@ class CalendarService {
             : (string)($existingEv['vfs_path'] ?? '');
         if (strpos($vfsPath, '..') !== false) $vfsPath = '';
 
-        $attendees = [];
-        if (array_key_exists('attendees', $input) && is_array($input['attendees'])) {
-            foreach (array_slice($input['attendees'], 0, 30) as $a) {
-                if (!is_array($a)) continue;
-                $aName = mb_substr(trim((string)($a['name'] ?? '')), 0, 80);
-                $aEmail = trim((string)($a['email'] ?? ''));
-                if ($aName !== '' || ($aEmail !== '' && filter_var($aEmail, FILTER_VALIDATE_EMAIL))) {
-                    $attendees[] = ['name' => $aName, 'email' => $aEmail];
-                }
-            }
-        } elseif ($existingEv && !empty($existingEv['attendees_json'])) {
-            $decodedAtt = @json_decode((string)$existingEv['attendees_json'], true);
-            if (is_array($decodedAtt)) $attendees = $decodedAtt;
-        }
+        $evColor = array_key_exists('color', $input)
+            ? self::sanitizeOptionalColor((string)$input['color'])
+            : self::sanitizeOptionalColor((string)($existingEv['color'] ?? ''));
+
+        $prevAttendees = ($existingEv && !empty($existingEv['attendees_json']))
+            ? (@json_decode((string)$existingEv['attendees_json'], true) ?: [])
+            : [];
+        $attendees = array_key_exists('attendees', $input) && is_array($input['attendees'])
+            ? self::sanitizeAttendees($projectRoot, $input['attendees'], is_array($prevAttendees) ? $prevAttendees : [])
+            : (is_array($prevAttendees) ? $prevAttendees : []);
+
+        $prevAutomations = ($existingEv && !empty($existingEv['automations_json']))
+            ? (@json_decode((string)$existingEv['automations_json'], true) ?: [])
+            : [];
+        $automations = array_key_exists('automations', $input) && is_array($input['automations'])
+            ? self::sanitizeAutomations($input['automations'])
+            : (is_array($prevAutomations) ? $prevAutomations : []);
 
         $conflicts = $allDay ? [] : self::findConflicts($projectRoot, $actorId, $startTs, $endTs, $eventId);
         $now = time();
+
+        // Detect newly added attendees for email invitation notifications
+        $prevKeys = [];
+        foreach (is_array($prevAttendees) ? $prevAttendees : [] as $pa) {
+            if (!empty($pa['user_id'])) $prevKeys['u:' . (int)$pa['user_id']] = true;
+            if (!empty($pa['email'])) $prevKeys['e:' . strtolower((string)$pa['email'])] = true;
+        }
+        $newlyInvited = [];
+        foreach ($attendees as $att) {
+            if (!empty($att['user_id']) && (int)$att['user_id'] === $actorId) continue;
+            $k1 = !empty($att['user_id']) ? ('u:' . (int)$att['user_id']) : '';
+            $k2 = !empty($att['email']) ? ('e:' . strtolower((string)$att['email'])) : '';
+            if (($k1 !== '' && isset($prevKeys[$k1])) || ($k2 !== '' && isset($prevKeys[$k2]))) continue;
+            $newlyInvited[] = $att;
+        }
+
+        $calMetaForFormat = [
+            'name'     => (string)($calRow['name'] ?? ''),
+            'color'    => self::sanitizeColor((string)($calRow['color'] ?? '#3b82f6')),
+            'timezone' => $parseTz,
+            'access'   => $access
+        ];
+
+        $sendInviteMails = static function () use ($projectRoot, $actorId, $store, $newlyInvited, $title, $startTs, $endTs, $loc, $desc, $parseTz): void {
+            if (empty($newlyInvited)) return;
+            $orgUser = $actorId > 0 ? $store->selectOne('users', ['id' => $actorId]) : null;
+            $orgName = $orgUser ? (string)($orgUser['display_name'] ?: $orgUser['username']) : 'Atelier';
+            $tzObj = new \DateTimeZone($parseTz);
+            $sStr = (new \DateTimeImmutable('@' . $startTs))->setTimezone($tzObj)->format('Y-m-d H:i');
+            $eStr = (new \DateTimeImmutable('@' . $endTs))->setTimezone($tzObj)->format('H:i');
+            foreach ($newlyInvited as $inv) {
+                $to = trim((string)($inv['email'] ?? ''));
+                if ($to === '' || !filter_var($to, FILTER_VALIDATE_EMAIL)) continue;
+                Mailer::send(
+                    $projectRoot,
+                    $to,
+                    "[Atelier Calendrier] Invitation : {$title} ({$sStr})",
+                    "Bonjour {$inv['name']},\n\n{$orgName} vous invite à l'événement suivant :\n\n"
+                    . "Titre : {$title}\nDate  : {$sStr} – {$eStr} ({$parseTz})\n"
+                    . ($loc !== '' ? "Lieu  : {$loc}\n" : '')
+                    . ($desc !== '' ? "\nNotes :\n{$desc}\n" : '')
+                    . "\nConnectez-vous à Atelier Calendrier pour accepter ou refuser cette invitation.\n"
+                );
+            }
+        };
 
         if ($existingEv) {
             $store->update('calendar_events', [
@@ -799,53 +1009,113 @@ class CalendarService {
                 'title'            => $title,
                 'description'      => $desc,
                 'location'         => $loc,
+                'color'            => $evColor,
                 'start_ts'         => $startTs,
                 'end_ts'           => $endTs,
                 'all_day'          => $allDay,
                 'rrule'            => $rrule,
                 'reminder_minutes' => $remMin,
                 'attendees_json'   => json_encode($attendees),
+                'automations_json' => json_encode($automations),
                 'vfs_path'         => $vfsPath,
                 'updated_at'       => $now
             ], ['id' => $eventId]);
             $saved = $store->selectOne('calendar_events', ['id' => $eventId]);
+            $sendInviteMails();
             AuditLogger::log($projectRoot, 'calendar_event_update', 'event:' . $eventId, 'ok');
             return [
                 'success'   => true,
                 'status'    => 200,
-                'event'     => self::expandEventOccurrences($saved, $startTs - 1, $endTs + 1)[0] ?? $saved,
+                'event'     => self::expandEventOccurrences($saved, $startTs - 1, $endTs + 1, $calMetaForFormat)[0] ?? $saved,
                 'conflicts' => $conflicts
             ];
         }
 
         $uid = 'evt_' . bin2hex(random_bytes(8)) . '@atelier.local';
         $row = [
-            'calendar_id'          => $calId,
-            'uid'                  => $uid,
-            'title'                => $title,
-            'description'          => $desc,
-            'location'             => $loc,
-            'start_ts'             => $startTs,
-            'end_ts'               => $endTs,
-            'all_day'              => $allDay,
-            'rrule'                => $rrule,
-            'reminder_minutes'     => $remMin,
-            'reminder_sent_for_ts' => 0,
-            'attendees_json'       => json_encode($attendees),
-            'vfs_path'             => $vfsPath,
-            'created_by'           => $actorId,
-            'created_at'           => $now,
-            'updated_at'           => $now
+            'calendar_id'            => $calId,
+            'uid'                    => $uid,
+            'title'                  => $title,
+            'description'            => $desc,
+            'location'               => $loc,
+            'color'                  => $evColor,
+            'start_ts'               => $startTs,
+            'end_ts'                 => $endTs,
+            'all_day'                => $allDay,
+            'rrule'                  => $rrule,
+            'reminder_minutes'       => $remMin,
+            'reminder_sent_for_ts'   => 0,
+            'attendees_json'         => json_encode($attendees),
+            'automations_json'       => json_encode($automations),
+            'automations_fired_json' => '{}',
+            'vfs_path'               => $vfsPath,
+            'created_by'             => $actorId,
+            'created_at'             => $now,
+            'updated_at'             => $now
         ];
         $newId = $store->insert('calendar_events', $row);
         $row['id'] = $newId;
+        $sendInviteMails();
         AuditLogger::log($projectRoot, 'calendar_event_create', 'event:' . $newId, 'ok');
         return [
             'success'   => true,
             'status'    => 200,
-            'event'     => self::expandEventOccurrences($row, $startTs - 1, $endTs + 1)[0] ?? $row,
+            'event'     => self::expandEventOccurrences($row, $startTs - 1, $endTs + 1, $calMetaForFormat)[0] ?? $row,
             'conflicts' => $conflicts
         ];
+    }
+
+    public static function rsvpEvent(string $projectRoot, int $actorId, int $eventId, string $status): array {
+        if ($actorId <= 0) {
+            return ['success' => false, 'status' => 403, 'error' => 'Authenticated user account required for RSVP.'];
+        }
+        $cleanStatus = in_array($status, ['accepted', 'declined', 'pending'], true) ? $status : '';
+        if ($cleanStatus === '') {
+            return ['success' => false, 'status' => 400, 'error' => 'Invalid RSVP status (expected accepted, declined, or pending).'];
+        }
+        $store = AtelierStore::forRoot($projectRoot);
+        $ev = $store->selectOne('calendar_events', ['id' => $eventId]);
+        if (!$ev) {
+            return ['success' => false, 'status' => 404, 'error' => 'Event not found.'];
+        }
+        $attendees = @json_decode((string)($ev['attendees_json'] ?? '[]'), true);
+        if (!is_array($attendees)) $attendees = [];
+        $found = false;
+        $actorLabel = '';
+        foreach ($attendees as &$att) {
+            if (is_array($att) && !empty($att['user_id']) && (int)$att['user_id'] === $actorId) {
+                $att['status'] = $cleanStatus;
+                $actorLabel = (string)($att['name'] ?: $att['username']);
+                $found = true;
+                break;
+            }
+        }
+        unset($att);
+        if (!$found) {
+            return ['success' => false, 'status' => 403, 'error' => 'You are not invited to this event.'];
+        }
+        $store->update('calendar_events', [
+            'attendees_json' => json_encode($attendees),
+            'updated_at'     => time()
+        ], ['id' => $eventId]);
+
+        // Notify organizer via Mailer
+        $cal = $store->selectOne('calendars', ['id' => (int)$ev['calendar_id']]);
+        $ownerId = $cal ? (int)$cal['owner_user_id'] : 0;
+        if ($ownerId > 0 && $ownerId !== $actorId) {
+            $owner = $store->selectOne('users', ['id' => $ownerId]);
+            $ownerEmail = trim((string)($owner['email'] ?? ''));
+            if ($ownerEmail !== '' && filter_var($ownerEmail, FILTER_VALIDATE_EMAIL)) {
+                Mailer::send(
+                    $projectRoot,
+                    $ownerEmail,
+                    "[Atelier Calendrier] Réponse RSVP ({$cleanStatus}) : {$ev['title']}",
+                    "{$actorLabel} a répondu « {$cleanStatus} » à votre invitation « {$ev['title']} ».\n"
+                );
+            }
+        }
+        AuditLogger::log($projectRoot, 'calendar_event_rsvp', 'event:' . $eventId, 'ok', ['status' => $cleanStatus]);
+        return ['success' => true, 'status' => 200, 'rsvp_status' => $cleanStatus, 'attendees' => $attendees];
     }
 
     public static function deleteEvent(string $projectRoot, int $actorId, int $eventId): array {
@@ -1064,6 +1334,252 @@ class CalendarService {
             }
         }
         return $sentCount;
+    }
+
+    // -------------------------------------------------------------------------
+    // EVENT AUTOMATIONS (on_start / on_end: MoM Markdown, Mail, Recap)
+    // -------------------------------------------------------------------------
+
+    private static function executeAutomationRule(
+        string $projectRoot,
+        array $ev,
+        array $cal,
+        ?array $owner,
+        array $rule,
+        int $occStart,
+        int $occEnd
+    ): array {
+        $action = (string)($rule['action'] ?? '');
+        $cfg = is_array($rule['config'] ?? null) ? $rule['config'] : [];
+        $tzName = self::sanitizeTimezone((string)($cal['timezone'] ?? 'Europe/Paris'));
+        $tzObj = new \DateTimeZone($tzName);
+        $dateIso = (new \DateTimeImmutable('@' . $occStart))->setTimezone($tzObj)->format('Y-m-d');
+        $startStr = (new \DateTimeImmutable('@' . $occStart))->setTimezone($tzObj)->format('Y-m-d H:i');
+        $endStr = (new \DateTimeImmutable('@' . $occEnd))->setTimezone($tzObj)->format('H:i');
+
+        $attendees = @json_decode((string)($ev['attendees_json'] ?? '[]'), true);
+        if (!is_array($attendees)) $attendees = [];
+        $attNames = array_map(static function ($a) {
+            $st = (string)($a['status'] ?? 'pending');
+            return trim((string)($a['name'] ?: $a['username'] ?: $a['email'])) . " ({$st})";
+        }, $attendees);
+        $attLine = !empty($attNames) ? implode(', ', $attNames) : '—';
+        $ownerName = $owner ? (string)($owner['display_name'] ?: $owner['username']) : 'Admin';
+        $vfsPath = (string)($ev['vfs_path'] ?? '');
+
+        $renderTpl = static function (string $tpl) use ($ev, $startStr, $endStr, $tzName, $attLine, $vfsPath): string {
+            return strtr($tpl, [
+                '{{title}}'       => (string)($ev['title'] ?? ''),
+                '{{date}}'        => "{$startStr} – {$endStr} ({$tzName})",
+                '{{location}}'    => (string)($ev['location'] ?? ''),
+                '{{description}}' => (string)($ev['description'] ?? ''),
+                '{{attendees}}'   => $attLine,
+                '{{mom_path}}'    => $vfsPath
+            ]);
+        };
+
+        if ($action === 'create_mom') {
+            $mediaDir = rtrim(str_replace('\\', '/', $projectRoot), '/') . '/storage/media';
+            if (is_file($projectRoot . '/config/config.php')) {
+                $cfgArr = ConfigStore::loadConfig($projectRoot);
+                if (!empty($cfgArr['base_dir'])) {
+                    $mediaDir = rtrim(str_replace('\\', '/', (string)$cfgArr['base_dir']), '/');
+                }
+            }
+            $subDir = trim(str_replace('\\', '/', (string)($cfg['dir'] ?? 'Documents')), '/');
+            if ($subDir === '' || strpos($subDir, '..') !== false) $subDir = 'Documents';
+            $slug = trim((string)preg_replace('/[^a-zA-Z0-9_-]+/', '-', iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', (string)($ev['title'] ?? 'reunion')) ?: 'reunion'), '-');
+            if ($slug === '') $slug = 'reunion';
+            $slug = mb_substr($slug, 0, 48);
+            $filename = "MoM_{$dateIso}_{$slug}.md";
+
+            if ($owner && !empty($owner['username'])) {
+                $uname = preg_replace('/[^a-zA-Z0-9._-]/', '', (string)$owner['username']);
+                $usersRoot = PathValidator::getUsersRoot($mediaDir);
+                $targetDir = $usersRoot . '/' . $uname . '/' . $subDir;
+                $relPath = 'users/' . $uname . '/' . $subDir . '/' . $filename;
+            } else {
+                $targetDir = $mediaDir . '/MoM';
+                $relPath = 'MoM/' . $filename;
+            }
+
+            if (!is_dir($targetDir)) {
+                @mkdir($targetDir, 0755, true);
+            }
+            $fullPath = $targetDir . '/' . $filename;
+            if (!file_exists($fullPath)) {
+                $attMd = !empty($attendees)
+                    ? implode("\n", array_map(static fn($a) => "- **{$a['name']}**" . (!empty($a['email']) ? " (`{$a['email']}`)" : '') . " — *" . ($a['status'] ?? 'pending') . "*", $attendees))
+                    : "- {$ownerName}";
+                $md = "# 📝 Compte-Rendu (MoM) — {$ev['title']}\n\n"
+                    . "- **Date** : {$startStr} – {$endStr} ({$tzName})\n"
+                    . "- **Organisateur** : {$ownerName}\n"
+                    . (!empty($ev['location']) ? "- **Lieu / Visio** : {$ev['location']}\n" : '')
+                    . "\n## 👥 Participants\n{$attMd}\n\n"
+                    . "## 📋 Ordre du jour & Contexte\n"
+                    . (!empty($ev['description']) ? "{$ev['description']}\n\n" : "_À compléter._\n\n")
+                    . "## ✅ Décisions\n- \n\n"
+                    . "## 🚀 Actions à suivre\n- [ ] \n";
+                if (@file_put_contents($fullPath, $md, LOCK_EX) === false) {
+                    return ['success' => false, 'action' => $action, 'error' => 'Unable to write MoM file.'];
+                }
+            }
+
+            // Link MoM onto the event if vfs_path was empty
+            if ($vfsPath === '' && !empty($ev['id'])) {
+                $store = AtelierStore::forRoot($projectRoot);
+                $store->update('calendar_events', ['vfs_path' => $relPath, 'updated_at' => time()], ['id' => (int)$ev['id']]);
+            }
+            AuditLogger::log($projectRoot, 'calendar_auto_mom', $relPath, 'ok', ['event_id' => (int)($ev['id'] ?? 0)]);
+            return ['success' => true, 'action' => $action, 'vfs_path' => $relPath];
+        }
+
+        if ($action === 'send_email' || $action === 'send_recap_email') {
+            $recipients = [];
+            $explicitTo = trim((string)($cfg['to'] ?? ''));
+            if ($explicitTo !== '' && filter_var($explicitTo, FILTER_VALIDATE_EMAIL)) {
+                $recipients[] = $explicitTo;
+            } else {
+                foreach ($attendees as $a) {
+                    $em = trim((string)($a['email'] ?? ''));
+                    if ($em !== '' && filter_var($em, FILTER_VALIDATE_EMAIL)) $recipients[] = $em;
+                }
+                $ownerEm = trim((string)($owner['email'] ?? ''));
+                if ($ownerEm !== '' && filter_var($ownerEm, FILTER_VALIDATE_EMAIL)) $recipients[] = $ownerEm;
+            }
+            $recipients = array_values(array_unique($recipients));
+            if (empty($recipients)) {
+                return ['success' => false, 'action' => $action, 'error' => 'No valid recipient email configured.'];
+            }
+
+            $defaultSubj = $action === 'send_recap_email'
+                ? "[Atelier Calendrier] Récapitulatif : {{title}}"
+                : "[Atelier Calendrier] Action automatique : {{title}}";
+            $defaultMsg = $action === 'send_recap_email'
+                ? "Récapitulatif de fin d'événement : {{title}}\nDate : {{date}}\nParticipants : {{attendees}}\n"
+                  . ($vfsPath !== '' ? "Compte-rendu (MoM) : {{mom_path}}\n" : '')
+                  . "\nNotes :\n{{description}}\n"
+                : "Événement : {{title}}\nDate : {{date}}\nLieu : {{location}}\nParticipants : {{attendees}}\n\n{{description}}\n";
+
+            $subject = $renderTpl(trim((string)($cfg['subject'] ?? '')) ?: $defaultSubj);
+            $body = $renderTpl(trim((string)($cfg['message'] ?? '')) ?: $defaultMsg);
+
+            $sent = 0;
+            foreach ($recipients as $to) {
+                $mRes = Mailer::send($projectRoot, $to, $subject, $body);
+                if (!empty($mRes['success'])) $sent++;
+            }
+            AuditLogger::log($projectRoot, 'calendar_auto_mail', 'event:' . (int)($ev['id'] ?? 0), 'ok', ['sent' => $sent]);
+            return ['success' => $sent > 0, 'action' => $action, 'sent' => $sent];
+        }
+
+        return ['success' => false, 'action' => $action, 'error' => 'Unknown automation action.'];
+    }
+
+    /**
+     * Scans calendar events for due `on_start` / `on_end` automations and fires each at most once per occurrence.
+     */
+    public static function processDueAutomations(string $projectRoot, ?int $nowTs = null): int {
+        $now = $nowTs ?? time();
+        $store = AtelierStore::forRoot($projectRoot);
+        $events = $store->select('calendar_events', [], ['start_ts' => 'ASC']);
+        if (empty($events)) return 0;
+
+        $calsById = [];
+        foreach ($store->select('calendars') as $c) {
+            $calsById[(int)$c['id']] = $c;
+        }
+        $usersById = [];
+        foreach ($store->select('users') as $u) {
+            $usersById[(int)$u['id']] = $u;
+        }
+
+        $executed = 0;
+        foreach ($events as $ev) {
+            $rules = @json_decode((string)($ev['automations_json'] ?? '[]'), true);
+            if (!is_array($rules) || empty($rules)) continue;
+            $cal = $calsById[(int)$ev['calendar_id']] ?? null;
+            if (!$cal) continue;
+            $ownerId = (int)($cal['owner_user_id'] ?? 0);
+            $owner = $ownerId > 0 ? ($usersById[$ownerId] ?? null) : null;
+
+            $fired = @json_decode((string)($ev['automations_fired_json'] ?? '{}'), true);
+            if (!is_array($fired)) $fired = [];
+            $firedDirty = false;
+
+            $occs = self::expandEventOccurrences($ev, $now - 7200, $now + 7200, $cal);
+            foreach ($occs as $occ) {
+                $occStart = (int)$occ['start_ts'];
+                $occEnd = (int)$occ['end_ts'];
+                foreach ($rules as $rule) {
+                    if (!is_array($rule) || empty($rule['id'])) continue;
+                    $trig = (string)($rule['trigger'] ?? 'on_start');
+                    $offsetSec = ((int)($rule['offset_minutes'] ?? 0)) * 60;
+                    $fireAt = ($trig === 'on_end' ? $occEnd : $occStart) + $offsetSec;
+                    // Fire within [fireAt, fireAt + 1800s] window (gracefully handles worker restarts)
+                    if ($now < $fireAt || $now > ($fireAt + 1800)) continue;
+                    $dedupKey = $rule['id'] . '_' . $occStart;
+                    if (!empty($fired[$dedupKey])) continue;
+
+                    // Refresh ev vfs_path if an earlier rule (create_mom) just created it
+                    $freshEv = $store->selectOne('calendar_events', ['id' => (int)$ev['id']]) ?: $ev;
+                    $res = self::executeAutomationRule($projectRoot, $freshEv, $cal, $owner, $rule, $occStart, $occEnd);
+                    if (!empty($res['success'])) {
+                        $fired[$dedupKey] = $now;
+                        $firedDirty = true;
+                        $executed++;
+                    }
+                }
+            }
+
+            if ($firedDirty) {
+                // Keep fired log bounded to last 100 entries
+                if (count($fired) > 100) {
+                    $fired = array_slice($fired, -100, null, true);
+                }
+                $store->update('calendar_events', ['automations_fired_json' => json_encode($fired)], ['id' => (int)$ev['id']]);
+            }
+        }
+        return $executed;
+    }
+
+    /**
+     * Manually triggers an event's attached automations immediately (owner/write ACL enforced).
+     */
+    public static function runEventAutomationsNow(string $projectRoot, int $actorId, int $eventId, ?string $ruleId = null): array {
+        $store = AtelierStore::forRoot($projectRoot);
+        $ev = $store->selectOne('calendar_events', ['id' => $eventId]);
+        if (!$ev) {
+            return ['success' => false, 'status' => 404, 'error' => 'Event not found.'];
+        }
+        $access = self::getActorCalendarAccess($projectRoot, $actorId, (int)$ev['calendar_id']);
+        if ($access !== 'owner' && $access !== 'write') {
+            return ['success' => false, 'status' => 403, 'error' => 'Write access denied for this event.'];
+        }
+        $cal = $store->selectOne('calendars', ['id' => (int)$ev['calendar_id']]);
+        if (!$cal) {
+            return ['success' => false, 'status' => 404, 'error' => 'Calendar not found.'];
+        }
+        $ownerId = (int)($cal['owner_user_id'] ?? 0);
+        $owner = $ownerId > 0 ? $store->selectOne('users', ['id' => $ownerId]) : null;
+        $rules = @json_decode((string)($ev['automations_json'] ?? '[]'), true);
+        if (!is_array($rules) || empty($rules)) {
+            return ['success' => false, 'status' => 400, 'error' => 'No automations configured on this event.'];
+        }
+
+        $results = [];
+        foreach ($rules as $rule) {
+            if ($ruleId !== null && $ruleId !== '' && ($rule['id'] ?? '') !== $ruleId) continue;
+            $freshEv = $store->selectOne('calendar_events', ['id' => $eventId]) ?: $ev;
+            $results[] = self::executeAutomationRule($projectRoot, $freshEv, $cal, $owner, $rule, (int)$ev['start_ts'], (int)$ev['end_ts']);
+        }
+        $updatedEv = $store->selectOne('calendar_events', ['id' => $eventId]) ?: $ev;
+        return [
+            'success'  => true,
+            'status'   => 200,
+            'results'  => $results,
+            'vfs_path' => (string)($updatedEv['vfs_path'] ?? '')
+        ];
     }
 
     // -------------------------------------------------------------------------

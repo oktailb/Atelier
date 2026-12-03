@@ -5312,12 +5312,66 @@ HTACCESS;
         $sqliteSrc = (string)@file_get_contents(__DIR__ . '/../system/kernel/Data/SqliteStoreDriver.php');
         $apiSrc = (string)@file_get_contents(__DIR__ . '/../system/endpoints/api.php');
         $this->assert(
-            "Régression SQLite/API: SqliteStoreDriver::migrate() utilise empty(\$applied[8]/[9]) (zéro \$currentVersion indéfini) & api.php capture Throwable en JSON 500",
+            "Régression SQLite/API: SqliteStoreDriver::migrate() utilise empty(\$applied[8]/[9]/[10]) (zéro \$currentVersion indéfini) & api.php capture Throwable en JSON 500",
             strpos($sqliteSrc, '$currentVersion') === false
             && strpos($sqliteSrc, 'empty($applied[8])') !== false
             && strpos($sqliteSrc, 'empty($applied[9])') !== false
+            && strpos($sqliteSrc, 'empty($applied[10])') !== false
             && strpos($sqliteSrc, 'INSERT OR IGNORE INTO schema_migrations') !== false
             && strpos($apiSrc, 'catch (\Throwable') !== false
+        );
+
+        // FEAT-12 Enhancements: custom color, user invitations + RSVP ACL, automated MoM (.md in home VFS) & email actions with worker dedup
+        $calCharlie = \Atelier\Kernel\Auth\UserManager::createUser($calRoot, $calMedia, [
+            'username' => 'calcharlie', 'password' => 'CalCharlie123!', 'email' => 'calcharlie@example.test', 'role' => 'user'
+        ])['user'] ?? [];
+        $enhCsrfOk = \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('calendar_rsvp_event')
+            && \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('calendar_run_event_automations');
+        $enhStart = time() - 60; // already started -> on_start automation due right now
+        $enhEnd = $enhStart + 3600;
+        $enhSave = \Atelier\Apps\Calendar\Backend\CalendarService::saveEvent($calRoot, (int)$calAlice['id'], [
+            'calendar_id' => $aliceCalId,
+            'title'       => 'Atelier Architecture',
+            'color'       => '#8b5cf6',
+            'start_ts'    => $enhStart,
+            'end_ts'      => $enhEnd,
+            'location'    => 'Salle Zenith',
+            'description' => 'Point architecture v2',
+            'attendees'   => [
+                ['user_id' => (int)$calCharlie['id']],
+                ['email' => 'ext@partner.test', 'name' => 'Externe']
+            ],
+            'automations' => [
+                ['id' => 'a_mom', 'trigger' => 'on_start', 'offset_minutes' => 0, 'action' => 'create_mom', 'config' => ['dir' => 'Documents']],
+                ['id' => 'a_mail', 'trigger' => 'on_end', 'offset_minutes' => 0, 'action' => 'send_recap_email', 'config' => []]
+            ]
+        ]);
+        $enhId = (int)($enhSave['event']['id'] ?? 0);
+        // Charlie (not shared on Alice's calendar!) sees the invited event & can RSVP; Bob (not invited) gets 403 on RSVP
+        $charlieInvEvs = \Atelier\Apps\Calendar\Backend\CalendarService::listEventsInRange($calRoot, (int)$calCharlie['id'], $enhStart - 3600, $enhEnd + 3600);
+        $charlieSeesInv = !empty(array_filter($charlieInvEvs, fn($e) => (int)($e['id'] ?? 0) === $enhId && !empty($e['is_invitation']) && ($e['color'] ?? '') === '#8b5cf6'));
+        $charlieRsvpOk = \Atelier\Apps\Calendar\Backend\CalendarService::rsvpEvent($calRoot, (int)$calCharlie['id'], $enhId, 'accepted');
+        $bobRsvp403 = \Atelier\Apps\Calendar\Backend\CalendarService::rsvpEvent($calRoot, (int)$calBob['id'], $enhId, 'accepted');
+
+        // Worker automations: on_start fires create_mom once (deduplicated on 2nd run), links vfs_path & creates Markdown file inside Alice's home
+        $autoRun1 = \Atelier\Apps\Calendar\Backend\CalendarService::processDueAutomations($calRoot, time());
+        $autoRun2 = \Atelier\Apps\Calendar\Backend\CalendarService::processDueAutomations($calRoot, time());
+        $enhAfterStart = $calStore->selectOne('calendar_events', ['id' => $enhId]);
+        $momRel = (string)($enhAfterStart['vfs_path'] ?? '');
+        $momFull = \Atelier\Kernel\Security\PathValidator::getUsersRoot($calMedia) . '/' . substr($momRel, strlen('users/'));
+        $momExists = $momRel !== '' && strpos($momRel, 'users/calalice/Documents/MoM_') === 0 && is_file($momFull) && strpos((string)file_get_contents($momFull), 'Atelier Architecture') !== false;
+        // Simulate end of event -> on_end fires send_recap_email once
+        $autoRunEnd1 = \Atelier\Apps\Calendar\Backend\CalendarService::processDueAutomations($calRoot, $enhEnd + 30);
+        $autoRunEnd2 = \Atelier\Apps\Calendar\Backend\CalendarService::processDueAutomations($calRoot, $enhEnd + 30);
+
+        $this->assert(
+            "FEAT-12 (Évolutions Calendrier): Couleur par événement, invitations utilisateurs + RSVP anti-IDOR (403 non-invité), automations début/fin (MoM .md auto-lié VFS + mail récap dédupliqué) & CSRF",
+            $enhCsrfOk
+            && !empty($enhSave['success']) && ($enhSave['event']['color'] ?? '') === '#8b5cf6'
+            && $charlieSeesInv && !empty($charlieRsvpOk['success']) && ($charlieRsvpOk['rsvp_status'] ?? '') === 'accepted'
+            && ($bobRsvp403['status'] ?? 0) === 403
+            && $autoRun1 === 1 && $autoRun2 === 0 && $momExists
+            && $autoRunEnd1 === 1 && $autoRunEnd2 === 0
         );
 
         $_SESSION = $saved_sess;

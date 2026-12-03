@@ -41,6 +41,8 @@
       "calendar_find_free_slots",
       "calendar_save_event",
       "calendar_delete_event",
+      "calendar_rsvp_event",
+      "calendar_run_event_automations",
       "calendar_export_ics",
       "calendar_import_ics",
       "calendar_run_reminders"
@@ -53,6 +55,8 @@
       "calendar_unshare_calendar",
       "calendar_save_event",
       "calendar_delete_event",
+      "calendar_rsvp_event",
+      "calendar_run_event_automations",
       "calendar_import_ics",
       "calendar_run_reminders"
     ]

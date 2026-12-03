@@ -220,6 +220,114 @@
   border-bottom: 1px solid rgba(99, 102, 241, 0.35);
   font-size: 0.8rem;
 }
+.cal-clipboard-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 14px;
+  background: rgba(16, 185, 129, 0.14);
+  border-bottom: 1px solid rgba(16, 185, 129, 0.35);
+  font-size: 0.79rem;
+}
+.cal-drop-target {
+  background: rgba(37, 99, 235, 0.18) !important;
+  outline: 2px dashed #2563eb;
+  outline-offset: -2px;
+}
+.cal-ev-pill.is-dragging,
+.cal-time-ev.is-dragging {
+  opacity: 0.45;
+}
+.cal-ev-pill.is-selected,
+.cal-time-ev.is-selected {
+  box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px #2563eb;
+}
+.cal-swatch-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.cal-swatch-btn {
+  padding: 3px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-color, rgba(148, 163, 184, 0.35));
+  background: var(--bg-main, transparent);
+  color: var(--text-main, inherit);
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+.cal-swatch-btn.active {
+  border-color: #2563eb;
+  background: rgba(37, 99, 235, 0.14);
+  font-weight: 700;
+}
+.cal-swatch-dot {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+  padding: 0;
+}
+.cal-swatch-dot.active {
+  border-color: var(--text-main, #0f172a);
+  transform: scale(1.15);
+}
+.cal-rsvp-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(139, 92, 246, 0.12);
+  border: 1px solid rgba(139, 92, 246, 0.35);
+  font-size: 0.79rem;
+}
+.cal-subbox {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color, rgba(148, 163, 184, 0.28));
+  background: rgba(148, 163, 184, 0.06);
+}
+.cal-chips-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 5px;
+}
+.cal-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  background: var(--bg-card, rgba(255, 255, 255, 0.85));
+  border: 1px solid var(--border-color, rgba(148, 163, 184, 0.32));
+}
+.cal-chip-rm {
+  border: none;
+  background: transparent;
+  color: #ef4444;
+  cursor: pointer;
+  font-weight: 700;
+  padding: 0 2px;
+}
+.cal-auto-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: var(--bg-card, rgba(255, 255, 255, 0.7));
+  border: 1px solid var(--border-color, rgba(148, 163, 184, 0.25));
+  font-size: 0.75rem;
+}
 
 .cal-viewport {
   flex: 1;

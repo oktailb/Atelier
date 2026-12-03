@@ -128,6 +128,20 @@ class CalendarActions {
             return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
         }
 
+        if ($action === 'calendar_rsvp_event') {
+            $evId = (int)($in['event_id'] ?? ($in['id'] ?? 0));
+            $status = trim((string)($in['status'] ?? ''));
+            $res = CalendarService::rsvpEvent($project_root, $actorId, $evId, $status);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'calendar_run_event_automations') {
+            $evId = (int)($in['event_id'] ?? ($in['id'] ?? 0));
+            $ruleId = isset($in['rule_id']) ? trim((string)$in['rule_id']) : null;
+            $res = CalendarService::runEventAutomationsNow($project_root, $actorId, $evId, $ruleId);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
         if ($action === 'calendar_export_ics') {
             $calId = (int)($in['calendar_id'] ?? 0);
             $cals = CalendarService::listCalendarsForActor($project_root, $actorId);

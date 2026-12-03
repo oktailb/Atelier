@@ -1377,10 +1377,15 @@
             end_local: eInfo ? eInfo.iso : (ev.end_iso || ''),
             local_display: localDisplay,
             all_day: Boolean(ev.all_day),
+            color: ev.effective_color || ev.color || '',
             location: String(ev.location || '').slice(0, 120),
             description: String(ev.description || '').slice(0, 220),
             rrule: ev.rrule || '',
             vfs_path: ev.vfs_path || '',
+            attendees: Array.isArray(ev.attendees) ? ev.attendees.slice(0, 15).map(a => ({ username: a.username || '', name: a.name || '', status: a.status || 'pending' })) : [],
+            automations: Array.isArray(ev.automations) ? ev.automations.map(r => ({ trigger: r.trigger, action: r.action })) : [],
+            is_invitation: Boolean(ev.is_invitation),
+            my_rsvp_status: ev.my_rsvp_status || null,
             reminder_minutes: ev.reminder_minutes !== undefined ? ev.reminder_minutes : null
           };
         });
@@ -1513,12 +1518,15 @@
             start_iso: { type: 'string', description: 'Start datetime ISO-8601 in the user\'s local timezone (e.g. "2026-12-04T18:00:00+09:00").' },
             end_iso: { type: 'string', description: 'End datetime ISO-8601 in the user\'s local timezone (e.g. "2026-12-04T19:00:00+09:00").' },
             calendar_id: { type: 'string', description: 'Optional target calendar ID (defaults to user\'s default calendar).' },
+            color: { type: 'string', description: 'Optional custom hex color for this event (e.g. "#8b5cf6").' },
             all_day: { type: 'boolean', description: 'True for all-day event.' },
             location: { type: 'string', description: 'Optional location or meeting link.' },
             description: { type: 'string', description: 'Optional event notes or agenda.' },
             rrule: { type: 'string', description: 'Optional RFC 5545 recurrence rule (e.g. "FREQ=WEEKLY;INTERVAL=1;COUNT=8").' },
             reminder_minutes: { type: 'integer', description: 'Optional email reminder lead time in minutes before start (e.g. 15, 30, 60).' },
-            vfs_path: { type: 'string', description: 'Optional VFS path to attach a file/note/deck to this event (e.g. "users/alice/docs/reunion.md").' }
+            vfs_path: { type: 'string', description: 'Optional VFS path to attach a file/note/deck to this event (e.g. "users/alice/docs/reunion.md").' },
+            attendees: { type: 'array', items: { type: 'string' }, description: 'Optional list of Atelier usernames (e.g. "bob") or external emails to invite.' },
+            automations: { type: 'array', items: { type: 'object' }, description: 'Optional automated actions on start/end: [{trigger:"on_start"|"on_end", action:"create_mom"|"send_email"|"send_recap_email", config:{dir?,to?,subject?,message?}}].' }
           },
           required: ['title', 'start_iso', 'end_iso']
         },
@@ -1527,6 +1535,7 @@
           const res = await ctx.api.post('calendar_save_event', {
             calendar_id: String((args && args.calendar_id) || '').trim(),
             title: String((args && args.title) || '').trim(),
+            color: String((args && args.color) || '').trim(),
             start_iso: String((args && args.start_iso) || '').trim(),
             end_iso: String((args && args.end_iso) || '').trim(),
             timezone: clockNow.timezone,
@@ -1535,7 +1544,9 @@
             description: String((args && args.description) || '').trim(),
             rrule: String((args && args.rrule) || '').trim(),
             reminder_minutes: (args && args.reminder_minutes !== undefined && args.reminder_minutes !== null) ? parseInt(args.reminder_minutes, 10) : null,
-            vfs_path: String((args && args.vfs_path) || '').trim()
+            vfs_path: String((args && args.vfs_path) || '').trim(),
+            attendees: Array.isArray(args && args.attendees) ? args.attendees : [],
+            automations: Array.isArray(args && args.automations) ? args.automations : []
           });
           if (res && res.success) {
             _notifyCalendarChanged('create', { event_id: res.event && res.event.id });
@@ -1569,9 +1580,11 @@
         handler: async (args, ctx) => {
           const clockNow = this._getLocalClockInfo();
           const payload = { id: String((args && args.id) || '').trim(), timezone: clockNow.timezone };
-          ['calendar_id', 'title', 'start_iso', 'end_iso', 'location', 'description', 'rrule', 'vfs_path'].forEach(k => {
+          ['calendar_id', 'title', 'color', 'start_iso', 'end_iso', 'location', 'description', 'rrule', 'vfs_path'].forEach(k => {
             if (args && args[k] !== undefined) payload[k] = String(args[k]);
           });
+          if (args && Array.isArray(args.attendees)) payload.attendees = args.attendees;
+          if (args && Array.isArray(args.automations)) payload.automations = args.automations;
           if (args && args.all_day !== undefined) payload.all_day = Boolean(args.all_day);
           if (args && args.reminder_minutes !== undefined) {
             payload.reminder_minutes = args.reminder_minutes === null ? null : parseInt(args.reminder_minutes, 10);

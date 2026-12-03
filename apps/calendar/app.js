@@ -108,6 +108,10 @@
       this.modalData = null;
       this.copilotBanner = null;
       this.highlightedSlots = [];
+      this.clipboardEvent = null;
+      this.selectedEventId = null;
+      this.draggingEventOcc = null;
+      this._keydownBound = null;
       this.loading = false;
     }
 
@@ -133,6 +137,10 @@
 
     async onOpen(params = {}) {
       this.registerMenus();
+      if (!this._keydownBound) {
+        this._keydownBound = (e) => this._handleKeydown(e);
+        document.addEventListener('keydown', this._keydownBound);
+      }
       await this.loadAll();
       let filePath = '';
       if (typeof params === 'string') filePath = params;
@@ -143,6 +151,47 @@
       }
       if (filePath && /\.ics$/i.test(filePath)) {
         await this.importIcsFromVfsPath(filePath);
+      }
+    }
+
+    onClose() {
+      if (this._keydownBound) {
+        document.removeEventListener('keydown', this._keydownBound);
+        this._keydownBound = null;
+      }
+    }
+
+    _handleKeydown(e) {
+      if (!this.window) return;
+      const wm = window.WindowManager;
+      if (wm && wm.activeWindowId && wm.activeWindowId !== this.window.id) return;
+      const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
+      const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(e.target && e.target.isContentEditable);
+
+      if (e.key === 'Escape') {
+        if (this.modalMode) {
+          this.modalMode = null;
+          this.modalData = null;
+          this.render();
+          return;
+        }
+        if (this.clipboardEvent) {
+          this.clipboardEvent = null;
+          this.render();
+        }
+        return;
+      }
+      if (isTyping) return;
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && String(e.key).toLowerCase() === 'c' && this.selectedEventId) {
+        const ev = this.events.find(x => String(x.occurrence_id) === String(this.selectedEventId));
+        if (ev) {
+          e.preventDefault();
+          this.copyEvent(ev);
+        }
+      } else if (mod && String(e.key).toLowerCase() === 'v' && this.clipboardEvent) {
+        e.preventDefault();
+        this.pasteEventAt(this.focusDate || new Date(), null);
       }
     }
 
@@ -277,6 +326,101 @@
       return (this.calendars || []).filter(c => c.access === 'owner' || c.access === 'write');
     }
 
+    async ensureShareTargetsLoaded() {
+      if ((this.shareTargets.users && this.shareTargets.users.length > 0) || !this.api || !this.isLoggedIn()) return;
+      try {
+        const tRes = await this.api.get('calendar_list_share_targets');
+        if (tRes && tRes.success) {
+          this.shareTargets = { users: tRes.users || [], groups: tRes.groups || [] };
+        }
+      } catch (e) {}
+    }
+
+    copyEvent(ev) {
+      if (!ev) return;
+      const durationSec = Math.max(900, Number(ev.end_ts || 0) - Number(ev.start_ts || 0));
+      const startDt = new Date(Number(ev.start_ts || 0) * 1000);
+      const writable = this.getWritableCalendars();
+      const targetCalId = (ev.calendar_access === 'owner' || ev.calendar_access === 'write')
+        ? Number(ev.calendar_id || 0)
+        : (writable[0] ? Number(writable[0].id) : 0);
+      this.clipboardEvent = {
+        calendar_id: targetCalId,
+        title: String(ev.title || ''),
+        durationSec,
+        origHour: startDt.getHours(),
+        origMin: startDt.getMinutes(),
+        all_day: Boolean(ev.all_day),
+        color: String(ev.color || ''),
+        location: String(ev.location || ''),
+        description: String(ev.description || ''),
+        rrule: String(ev.rrule || ''),
+        reminder_minutes: Number(ev.reminder_minutes || 0),
+        vfs_path: String(ev.vfs_path || ''),
+        attendees: Array.isArray(ev.attendees) ? JSON.parse(JSON.stringify(ev.attendees)) : [],
+        automations: Array.isArray(ev.automations) ? JSON.parse(JSON.stringify(ev.automations)) : []
+      };
+      if (this.toast) this.toast.info(this.t('cal.event_copied_toast', { title: this.clipboardEvent.title }));
+      this.render();
+    }
+
+    async pasteEventAt(targetDate, targetHour = null, targetMinute = 0) {
+      if (!this.clipboardEvent || !this.api) return;
+      const bp = this.clipboardEvent;
+      const d = targetDate instanceof Date ? new Date(targetDate.getTime()) : new Date();
+      const hh = targetHour !== null ? Number(targetHour) : (bp.all_day ? 0 : bp.origHour);
+      const mm = targetHour !== null ? Number(targetMinute || 0) : (bp.all_day ? 0 : bp.origMin);
+      d.setHours(hh, mm, 0, 0);
+      const startTs = Math.floor(d.getTime() / 1000);
+      const endTs = bp.all_day ? (startTs + 86399) : (startTs + bp.durationSec);
+      const res = await this.api.post('calendar_save_event', {
+        calendar_id: bp.calendar_id || 0,
+        title: bp.title,
+        all_day: bp.all_day,
+        start_ts: startTs,
+        end_ts: endTs,
+        color: bp.color,
+        location: bp.location,
+        description: bp.description,
+        rrule: bp.rrule,
+        reminder_minutes: bp.reminder_minutes,
+        vfs_path: bp.vfs_path,
+        attendees: bp.attendees,
+        automations: bp.automations,
+        timezone: getBrowserTimezone()
+      });
+      if (res && res.success) {
+        if (this.toast) this.toast.success(this.t('cal.event_pasted_toast', { title: bp.title }));
+        await this.loadEvents(true);
+      } else if (this.toast) {
+        this.toast.error((res && res.error) || this.t('cal.error_generic'));
+      }
+    }
+
+    async moveEventTo(ev, newStartTs) {
+      if (!ev || !this.api) return;
+      if (ev.calendar_access !== 'owner' && ev.calendar_access !== 'write') return;
+      const dur = Math.max(900, Number(ev.end_ts) - Number(ev.start_ts));
+      const newEndTs = ev.all_day ? (newStartTs + 86399) : (newStartTs + dur);
+      if (newStartTs === Number(ev.start_ts) && newEndTs === Number(ev.end_ts)) return;
+      const res = await this.api.post('calendar_save_event', {
+        id: Number(ev.id),
+        start_ts: newStartTs,
+        end_ts: newEndTs,
+        timezone: getBrowserTimezone()
+      });
+      if (res && res.success) {
+        const conflictsCnt = Array.isArray(res.conflicts) ? res.conflicts.length : 0;
+        if (this.toast) {
+          if (conflictsCnt > 0) this.toast.warning(this.t('cal.event_saved_conflict_toast', { count: conflictsCnt }));
+          else this.toast.success(this.t('cal.event_moved_toast'));
+        }
+        await this.loadEvents(true);
+      } else if (this.toast) {
+        this.toast.error((res && res.error) || this.t('cal.error_generic'));
+      }
+    }
+
     openEventModal(existingEvent = null, presetDate = null, presetHour = 9, presetEndTs = null) {
       const writable = this.getWritableCalendars();
       const defaultCalId = (existingEvent && existingEvent.calendar_id) || (writable[0] ? writable[0].id : 0);
@@ -291,12 +435,18 @@
       }
 
       const rr = parseRruleUi(existingEvent ? existingEvent.rrule : '');
+      const isInv = Boolean(existingEvent && existingEvent.is_invitation);
+      const isRo = Boolean(existingEvent && (existingEvent.calendar_access === 'read' || isInv));
       this.modalMode = 'event';
       this.modalData = {
         id: existingEvent ? Number(existingEvent.id) : 0,
         calendar_id: defaultCalId,
-        readonly: Boolean(existingEvent && existingEvent.calendar_access === 'read'),
+        readonly: isRo,
+        is_invitation: isInv,
+        my_rsvp_status: existingEvent ? (existingEvent.my_rsvp_status || null) : null,
+        organizer_name: existingEvent ? String(existingEvent.organizer_name || '') : '',
         title: existingEvent ? String(existingEvent.title || '') : '',
+        color: existingEvent ? String(existingEvent.color || '') : '',
         all_day: existingEvent ? Boolean(existingEvent.all_day) : false,
         start_date: toDateInputVal(startDt),
         start_time: toTimeInputVal(startDt),
@@ -307,9 +457,17 @@
         reminder_minutes: existingEvent ? Number(existingEvent.reminder_minutes || 0) : 15,
         location: existingEvent ? String(existingEvent.location || '') : '',
         vfs_path: existingEvent ? String(existingEvent.vfs_path || '') : '',
-        description: existingEvent ? String(existingEvent.description || '') : ''
+        description: existingEvent ? String(existingEvent.description || '') : '',
+        attendees: existingEvent && Array.isArray(existingEvent.attendees) ? JSON.parse(JSON.stringify(existingEvent.attendees)) : [],
+        automations: existingEvent && Array.isArray(existingEvent.automations) ? JSON.parse(JSON.stringify(existingEvent.automations)) : [],
+        _rawEvent: existingEvent || null
       };
       this.render();
+      if (!(this.shareTargets.users && this.shareTargets.users.length > 0)) {
+        this.ensureShareTargetsLoaded().then(() => {
+          if (this.modalMode === 'event' && this.window) this.render();
+        });
+      }
     }
 
     async openCalendarModal(existingCal = null) {
@@ -463,6 +621,16 @@
            </div>`
         : '';
 
+      const clipboardBarHtml = this.clipboardEvent
+        ? `<div class="cal-clipboard-banner" id="calClipboardBanner">
+             <span>📋 ${this.escapeHtml(this.t('cal.clipboard_banner', { title: this.clipboardEvent.title }))}</span>
+             <div style="display:flex;gap:6px;">
+               <button type="button" id="calPasteNowBtn" class="cal-btn cal-btn-sm cal-btn-primary">📋 ${this.escapeHtml(this.t('cal.paste_btn'))}</button>
+               <button type="button" id="calClearClipboardBtn" class="cal-btn cal-btn-sm">✕</button>
+             </div>
+           </div>`
+        : '';
+
       const calListHtml = this.calendars.map((c) => {
         const checked = !this.hiddenCalendarIds.has(Number(c.id));
         const accessBadge = c.access === 'read'
@@ -519,6 +687,7 @@
               </div>
             </div>
             ${bannerHtml}
+            ${clipboardBarHtml}
             <div class="cal-viewport">
               ${slotsBarHtml}
               ${viewportHtml}
@@ -567,7 +736,10 @@
         const isToday = isSameLocalDay(d, today);
         const shown = dayEvs.slice(0, 3).map(ev => {
           const timePrefix = ev.all_day ? '' : `${toTimeInputVal(new Date(ev.start_ts * 1000))} `;
-          return `<div class="cal-ev-pill" data-ev-occ="${this.escapeHtml(ev.occurrence_id)}" style="background:${this.escapeHtml(ev.calendar_color || '#3b82f6')};" title="${this.escapeHtml(ev.title)}">${ev.is_recurring ? '🔁 ' : ''}${this.escapeHtml(timePrefix + ev.title)}</div>`;
+          const evBg = ev.effective_color || ev.color || ev.calendar_color || '#3b82f6';
+          const canDrag = ev.calendar_access === 'owner' || ev.calendar_access === 'write';
+          const icons = `${ev.is_invitation ? '✉️ ' : ''}${ev.is_recurring ? '🔁 ' : ''}${(ev.automations && ev.automations.length) ? '⚡ ' : ''}`;
+          return `<div class="cal-ev-pill ${this.selectedEventId === String(ev.occurrence_id) ? 'is-selected' : ''}" data-ev-occ="${this.escapeHtml(ev.occurrence_id)}" ${canDrag ? 'draggable="true"' : ''} style="background:${this.escapeHtml(evBg)};" title="${this.escapeHtml(ev.title)}">${icons}${this.escapeHtml(timePrefix + ev.title)}</div>`;
         }).join('');
         const more = dayEvs.length > 3 ? `<div class="cal-ev-more">+${dayEvs.length - 3}</div>` : '';
         cells += `
@@ -712,17 +884,20 @@
           const endLbl = toTimeInputVal(new Date(ev.end_ts * 1000));
           const compact = heightPx < 38;
           const showLoc = heightPx >= 58 && ev.location;
-          const bg = this.escapeHtml(ev.calendar_color || '#3b82f6');
+          const bg = this.escapeHtml(ev.effective_color || ev.color || ev.calendar_color || '#3b82f6');
+          const canDrag = ev.calendar_access === 'owner' || ev.calendar_access === 'write';
+          const icons = `${ev.is_invitation ? '✉️ ' : ''}${ev.is_recurring ? '🔁 ' : ''}${(ev.attendees && ev.attendees.length) ? '👥 ' : ''}${(ev.automations && ev.automations.length) ? '⚡ ' : ''}`;
           const tooltip = `${startLbl} – ${endLbl} · ${ev.title}${ev.location ? ' (' + ev.location + ')' : ''}`;
 
           return `
-            <div class="cal-time-ev ${compact ? 'is-compact' : ''}"
+            <div class="cal-time-ev ${compact ? 'is-compact' : ''} ${this.selectedEventId === String(ev.occurrence_id) ? 'is-selected' : ''}"
                  data-ev-occ="${this.escapeHtml(ev.occurrence_id)}"
+                 ${canDrag ? 'draggable="true"' : ''}
                  style="top:${topPx}px;height:${heightPx}px;left:calc(${leftPct.toFixed(2)}% + 2px);width:calc(${widthPct.toFixed(2)}% - 4px);background:${bg};"
                  title="${this.escapeHtml(tooltip)}">
               ${compact
-                ? `<div class="cal-time-ev-inline">${ev.is_recurring ? '🔁 ' : ''}<span>${this.escapeHtml(startLbl)}</span> <strong>${this.escapeHtml(ev.title)}</strong></div>`
-                : `<div class="cal-time-ev-title">${ev.is_recurring ? '🔁 ' : ''}${this.escapeHtml(ev.title)}</div>
+                ? `<div class="cal-time-ev-inline">${icons}<span>${this.escapeHtml(startLbl)}</span> <strong>${this.escapeHtml(ev.title)}</strong></div>`
+                : `<div class="cal-time-ev-title">${icons}${this.escapeHtml(ev.title)}</div>
                    <div class="cal-time-ev-meta">${this.escapeHtml(startLbl)} – ${this.escapeHtml(endLbl)}</div>
                    ${showLoc ? `<div class="cal-time-ev-loc">📍 ${this.escapeHtml(ev.location)}</div>` : ''}`}
             </div>
@@ -781,10 +956,10 @@
             : '';
           return `
             <div class="cal-agenda-item" data-ev-occ="${this.escapeHtml(ev.occurrence_id)}">
-              <div class="cal-agenda-bar" style="background:${this.escapeHtml(ev.calendar_color || '#3b82f6')};"></div>
+              <div class="cal-agenda-bar" style="background:${this.escapeHtml(ev.effective_color || ev.color || ev.calendar_color || '#3b82f6')};"></div>
               <div class="cal-agenda-time">${this.escapeHtml(timeLbl)}</div>
               <div style="flex:1;min-width:0;">
-                <div style="font-weight:700;">${ev.is_recurring ? '🔁 ' : ''}${ev.reminder_minutes > 0 ? '🔔 ' : ''}${this.escapeHtml(ev.title)}</div>
+                <div style="font-weight:700;">${ev.is_invitation ? '✉️ ' : ''}${ev.is_recurring ? '🔁 ' : ''}${ev.reminder_minutes > 0 ? '🔔 ' : ''}${(ev.automations && ev.automations.length) ? '⚡ ' : ''}${this.escapeHtml(ev.title)}</div>
                 <div style="font-size:0.75rem;color:var(--text-muted);margin-top:2px;">
                   ${this.escapeHtml(ev.calendar_name)}${ev.location ? ` · 📍 ${this.escapeHtml(ev.location)}` : ''}
                 </div>
@@ -810,10 +985,64 @@
           `<option value="${c.id}" ${Number(c.id) === Number(d.calendar_id) ? 'selected' : ''}>${this.escapeHtml(c.name)}</option>`
         ).join('');
         const dis = d.readonly ? 'disabled' : '';
+
+        const swatchesHtml = `
+          <div class="cal-swatch-row">
+            <button type="button" class="cal-swatch-btn ${!d.color ? 'active' : ''}" data-pick-color="" ${dis} title="${this.escapeHtml(this.t('cal.color_auto'))}">${this.escapeHtml(this.t('cal.color_auto'))}</button>
+            ${COLOR_SWATCHES.map(hex => `
+              <button type="button" class="cal-swatch-dot ${d.color === hex ? 'active' : ''}" data-pick-color="${hex}" style="background:${hex};" ${dis} title="${hex}"></button>
+            `).join('')}
+            <input type="color" id="calEvColorPicker" value="${this.escapeHtml(d.color || '#3b82f6')}" ${dis} style="width:28px;height:24px;padding:0;border:none;background:transparent;cursor:pointer;" />
+            <input type="hidden" id="calEvColor" value="${this.escapeHtml(d.color || '')}" />
+          </div>
+        `;
+
+        const inviteRsvpHtml = d.is_invitation
+          ? `<div class="cal-rsvp-box">
+               <span>✉️ ${this.escapeHtml(this.t('cal.invited_by', { organizer: d.organizer_name || 'Atelier' }))} · <strong>${this.escapeHtml(this.t('cal.rsvp_' + (d.my_rsvp_status || 'pending')))}</strong></span>
+               <div style="display:flex;gap:6px;">
+                 <button type="button" class="cal-btn cal-btn-sm cal-btn-primary cal-rsvp-btn" data-rsvp="accepted">✅ ${this.escapeHtml(this.t('cal.rsvp_accept_btn'))}</button>
+                 <button type="button" class="cal-btn cal-btn-sm cal-btn-danger cal-rsvp-btn" data-rsvp="declined">❌ ${this.escapeHtml(this.t('cal.rsvp_decline_btn'))}</button>
+               </div>
+             </div>`
+          : '';
+
+        const userInviteOpts = (this.shareTargets.users || []).map(u =>
+          `<option value="${u.id}">👤 ${this.escapeHtml(u.display_name)} (@${this.escapeHtml(u.username)})</option>`
+        ).join('');
+        const attChipsHtml = (d.attendees || []).map((a, idx) => {
+          const stIcon = a.status === 'accepted' ? '✅' : (a.status === 'declined' ? '❌' : '⏳');
+          const lbl = a.name || a.username || a.email || '?';
+          return `<span class="cal-chip">${stIcon} ${this.escapeHtml(lbl)}${a.email ? ` <small style="opacity:.7;">(${this.escapeHtml(a.email)})</small>` : ''}${!d.readonly ? ` <button type="button" class="cal-chip-rm cal-rm-att-btn" data-att-idx="${idx}">×</button>` : ''}</span>`;
+        }).join('');
+
+        const autoRowsHtml = (d.automations || []).map((r, idx) => {
+          const trigLbl = r.trigger === 'on_end' ? this.t('cal.auto_trig_end') : this.t('cal.auto_trig_start');
+          const actLbl = r.action === 'create_mom'
+            ? this.t('cal.auto_act_mom')
+            : (r.action === 'send_recap_email' ? this.t('cal.auto_act_recap') : this.t('cal.auto_act_email'));
+          const detail = r.action === 'create_mom'
+            ? (r.config && r.config.dir ? `📁 ${r.config.dir}` : '📁 Documents')
+            : (r.config && r.config.to ? `→ ${r.config.to}` : `→ ${this.t('cal.auto_all_attendees')}`);
+          return `
+            <div class="cal-auto-row">
+              <span>⚡ <strong>${this.escapeHtml(trigLbl)}</strong> → ${this.escapeHtml(actLbl)} <small style="opacity:.78;">(${this.escapeHtml(detail)})</small></span>
+              ${!d.readonly ? `<button type="button" class="cal-btn cal-btn-sm cal-btn-danger cal-rm-auto-btn" data-auto-idx="${idx}">×</button>` : ''}
+            </div>
+          `;
+        }).join('');
+
         return `
           <div class="cal-modal-backdrop" id="calModalBackdrop">
             <form class="cal-modal" id="calEventForm">
-              <h3 style="margin:0;">📅 ${this.escapeHtml(this.t(d.id ? 'cal.modal_event_edit' : 'cal.modal_event_new'))}</h3>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                <h3 style="margin:0;">📅 ${this.escapeHtml(this.t(d.id ? 'cal.modal_event_edit' : 'cal.modal_event_new'))}</h3>
+                ${d.id ? `<div style="display:flex;gap:5px;">
+                  <button type="button" id="calCopyEvBtn" class="cal-btn cal-btn-sm" title="${this.escapeHtml(this.t('cal.copy_event_btn'))}">📋 ${this.escapeHtml(this.t('cal.copy_event_btn'))}</button>
+                  <button type="button" id="calAiMomBtn" class="cal-btn cal-btn-sm" title="${this.escapeHtml(this.t('cal.ai_prep_btn'))}">✨ ${this.escapeHtml(this.t('cal.ai_prep_btn'))}</button>
+                </div>` : ''}
+              </div>
+              ${inviteRsvpHtml}
               <label class="cal-field">
                 <span>${this.escapeHtml(this.t('cal.field_title'))}</span>
                 <input type="text" id="calEvTitle" value="${this.escapeHtml(d.title)}" placeholder="${this.escapeHtml(this.t('cal.field_title_ph'))}" required ${dis} />
@@ -823,11 +1052,15 @@
                   <span>${this.escapeHtml(this.t('cal.field_calendar'))}</span>
                   <select id="calEvCalId" ${dis}>${calOpts}</select>
                 </label>
-                <label style="display:flex;align-items:center;gap:7px;font-size:0.8rem;margin-top:16px;cursor:pointer;">
-                  <input type="checkbox" id="calEvAllDay" ${d.all_day ? 'checked' : ''} ${dis} />
-                  <span>${this.escapeHtml(this.t('cal.field_all_day'))}</span>
-                </label>
+                <div class="cal-field">
+                  <span>${this.escapeHtml(this.t('cal.field_event_color'))}</span>
+                  ${swatchesHtml}
+                </div>
               </div>
+              <label style="display:flex;align-items:center;gap:7px;font-size:0.8rem;cursor:pointer;">
+                <input type="checkbox" id="calEvAllDay" ${d.all_day ? 'checked' : ''} ${dis} />
+                <span>${this.escapeHtml(this.t('cal.field_all_day'))}</span>
+              </label>
               <div class="cal-form-grid">
                 <label class="cal-field"><span>${this.escapeHtml(this.t('cal.field_start_date'))}</span><input type="date" id="calEvStartDate" value="${this.escapeHtml(d.start_date)}" required ${dis} /></label>
                 <label class="cal-field"><span>${this.escapeHtml(this.t('cal.field_start_time'))}</span><input type="time" id="calEvStartTime" value="${this.escapeHtml(d.start_time)}" ${dis} /></label>
@@ -870,9 +1103,50 @@
                   <span>${this.escapeHtml(this.t('cal.field_vfs_path'))}</span>
                   <div style="display:flex;gap:5px;">
                     <input type="text" id="calEvVfsPath" value="${this.escapeHtml(d.vfs_path)}" style="flex:1;" ${dis} />
+                    ${d.vfs_path ? `<button type="button" class="cal-btn cal-btn-sm cal-open-vfs-btn" data-vfs-path="${this.escapeHtml(d.vfs_path)}" title="${this.escapeHtml(this.t('cal.open_vfs_btn'))}">📄</button>` : ''}
                     ${!d.readonly ? `<button type="button" id="calPickVfsBtn" class="cal-btn cal-btn-sm">📎 ${this.escapeHtml(this.t('cal.pick_vfs_btn'))}</button>` : ''}
                   </div>
                 </label>
+              </div>
+              <div class="cal-subbox">
+                <strong style="font-size:0.78rem;">👥 ${this.escapeHtml(this.t('cal.attendees_title'))}</strong>
+                <div class="cal-chips-wrap">${attChipsHtml || `<span style="font-size:0.74rem;opacity:.65;">${this.escapeHtml(this.t('cal.attendees_empty'))}</span>`}</div>
+                ${!d.readonly ? `
+                  <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;">
+                    <select id="calInviteUserSel" style="flex:1;min-width:130px;padding:5px 7px;border-radius:7px;border:1px solid var(--border-color);background:var(--bg-main);color:var(--text-main);font-size:0.77rem;">
+                      <option value="">${this.escapeHtml(this.t('cal.invite_user_ph'))}</option>
+                      ${userInviteOpts}
+                    </select>
+                    <input type="email" id="calInviteEmailInput" placeholder="${this.escapeHtml(this.t('cal.invite_email_ph'))}" style="flex:1;min-width:140px;padding:5px 7px;border-radius:7px;border:1px solid var(--border-color);background:var(--bg-main);color:var(--text-main);font-size:0.77rem;" />
+                    <button type="button" id="calAddAttendeeBtn" class="cal-btn cal-btn-sm">➕ ${this.escapeHtml(this.t('cal.invite_add_btn'))}</button>
+                  </div>
+                ` : ''}
+              </div>
+              <div class="cal-subbox">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                  <strong style="font-size:0.78rem;">⚡ ${this.escapeHtml(this.t('cal.automations_title'))}</strong>
+                  ${d.id && !d.readonly && d.automations && d.automations.length > 0
+                    ? `<button type="button" id="calRunAutosNowBtn" class="cal-btn cal-btn-sm">▶ ${this.escapeHtml(this.t('cal.auto_run_now_btn'))}</button>`
+                    : ''}
+                </div>
+                <div style="display:flex;flex-direction:column;gap:4px;margin-top:5px;">
+                  ${autoRowsHtml || `<span style="font-size:0.74rem;opacity:.65;">${this.escapeHtml(this.t('cal.automations_empty'))}</span>`}
+                </div>
+                ${!d.readonly ? `
+                  <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;">
+                    <select id="calAutoTrigSel" style="padding:5px 7px;border-radius:7px;border:1px solid var(--border-color);background:var(--bg-main);color:var(--text-main);font-size:0.76rem;">
+                      <option value="on_start">${this.escapeHtml(this.t('cal.auto_trig_start'))}</option>
+                      <option value="on_end">${this.escapeHtml(this.t('cal.auto_trig_end'))}</option>
+                    </select>
+                    <select id="calAutoActSel" style="flex:1;min-width:140px;padding:5px 7px;border-radius:7px;border:1px solid var(--border-color);background:var(--bg-main);color:var(--text-main);font-size:0.76rem;">
+                      <option value="create_mom">📝 ${this.escapeHtml(this.t('cal.auto_act_mom'))}</option>
+                      <option value="send_email">✉️ ${this.escapeHtml(this.t('cal.auto_act_email'))}</option>
+                      <option value="send_recap_email">📬 ${this.escapeHtml(this.t('cal.auto_act_recap'))}</option>
+                    </select>
+                    <input type="text" id="calAutoTargetInput" placeholder="${this.escapeHtml(this.t('cal.auto_target_ph'))}" style="flex:1;min-width:120px;padding:5px 7px;border-radius:7px;border:1px solid var(--border-color);background:var(--bg-main);color:var(--text-main);font-size:0.76rem;" />
+                    <button type="button" id="calAddAutoBtn" class="cal-btn cal-btn-sm">➕ ${this.escapeHtml(this.t('cal.auto_add_btn'))}</button>
+                  </div>
+                ` : ''}
               </div>
               <label class="cal-field">
                 <span>${this.escapeHtml(this.t('cal.field_description'))}</span>
@@ -1046,6 +1320,8 @@
       if (byId('calNextBtn')) byId('calNextBtn').addEventListener('click', () => this.navigate(1));
       if (byId('calDismissBannerBtn')) byId('calDismissBannerBtn').addEventListener('click', () => { this.copilotBanner = null; this.render(); });
       if (byId('calClearSlotsBtn')) byId('calClearSlotsBtn').addEventListener('click', () => { this.highlightedSlots = []; this.render(); });
+      if (byId('calClearClipboardBtn')) byId('calClearClipboardBtn').addEventListener('click', () => { this.clipboardEvent = null; this.render(); });
+      if (byId('calPasteNowBtn')) byId('calPasteNowBtn').addEventListener('click', () => { this.pasteEventAt(this.focusDate || new Date(), null); });
 
       const searchEl = byId('calSearchInput');
       if (searchEl) {
@@ -1096,9 +1372,27 @@
         el.addEventListener('click', (e) => {
           if (e.target.closest('.cal-open-vfs-btn')) return;
           e.stopPropagation();
-          const occ = this.events.find(x => String(x.occurrence_id) === String(el.dataset.evOcc));
+          const occId = String(el.dataset.evOcc || '');
+          this.selectedEventId = occId;
+          const occ = this.events.find(x => String(x.occurrence_id) === occId);
           if (occ) this.openEventModal(occ);
         });
+        if (el.getAttribute('draggable') === 'true') {
+          el.addEventListener('dragstart', (e) => {
+            const occId = String(el.dataset.evOcc || '');
+            this.draggingEventOcc = this.events.find(x => String(x.occurrence_id) === occId) || null;
+            el.classList.add('is-dragging');
+            if (e.dataTransfer) {
+              e.dataTransfer.effectAllowed = 'move';
+              e.dataTransfer.setData('text/plain', occId);
+            }
+          });
+          el.addEventListener('dragend', () => {
+            el.classList.remove('is-dragging');
+            this.draggingEventOcc = null;
+            root.querySelectorAll('.cal-drop-target').forEach(x => x.classList.remove('cal-drop-target'));
+          });
+        }
       });
       root.querySelectorAll('.cal-open-vfs-btn').forEach(btn => {
         btn.addEventListener('click', (e) => {
@@ -1114,17 +1408,219 @@
           const iso = cell.dataset.dayIso;
           if (!iso) return;
           const [y, m, d] = iso.split('-').map(Number);
-          const hour = cell.dataset.hour !== undefined ? Number(cell.dataset.hour) : 9;
-          this.openEventModal(null, new Date(y, m - 1, d), hour);
+          const hasHour = cell.dataset.hour !== undefined;
+          const hour = hasHour ? Number(cell.dataset.hour) : null;
+          if (this.clipboardEvent) {
+            this.pasteEventAt(new Date(y, m - 1, d), hour, 0);
+            return;
+          }
+          this.openEventModal(null, new Date(y, m - 1, d), hasHour ? hour : 9);
+        });
+        cell.addEventListener('dragover', (e) => {
+          if (!this.draggingEventOcc) return;
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+          cell.classList.add('cal-drop-target');
+        });
+        cell.addEventListener('dragleave', () => {
+          cell.classList.remove('cal-drop-target');
+        });
+        cell.addEventListener('drop', (e) => {
+          cell.classList.remove('cal-drop-target');
+          const ev = this.draggingEventOcc
+            || (e.dataTransfer ? this.events.find(x => String(x.occurrence_id) === String(e.dataTransfer.getData('text/plain'))) : null);
+          if (!ev) return;
+          e.preventDefault();
+          const iso = cell.dataset.dayIso;
+          if (!iso) return;
+          const [y, m, d] = iso.split('-').map(Number);
+          const origStart = new Date(Number(ev.start_ts) * 1000);
+          let targetHour = origStart.getHours();
+          let targetMin = origStart.getMinutes();
+          if (cell.dataset.hour !== undefined) {
+            targetHour = Number(cell.dataset.hour);
+            // Snap to 15-minute intervals based on drop Y inside the hour cell
+            const rect = typeof cell.getBoundingClientRect === 'function' ? cell.getBoundingClientRect() : null;
+            if (rect && rect.height > 0 && typeof e.clientY === 'number') {
+              const ratio = Math.max(0, Math.min(0.99, (e.clientY - rect.top) / rect.height));
+              targetMin = Math.floor(ratio * 4) * 15;
+            } else {
+              targetMin = 0;
+            }
+          }
+          const newStartDt = new Date(y, m - 1, d, ev.all_day ? 0 : targetHour, ev.all_day ? 0 : targetMin, 0, 0);
+          this.draggingEventOcc = null;
+          this.moveEventTo(ev, Math.floor(newStartDt.getTime() / 1000));
         });
       });
 
       // Modal bindings
       const closeModal = () => { this.modalMode = null; this.modalData = null; this.render(); };
+      const syncEventFormDraft = () => {
+        if (this.modalMode !== 'event' || !this.modalData) return;
+        const d = this.modalData;
+        if (byId('calEvTitle')) d.title = byId('calEvTitle').value;
+        if (byId('calEvCalId')) d.calendar_id = Number(byId('calEvCalId').value || d.calendar_id);
+        if (byId('calEvColor')) d.color = byId('calEvColor').value;
+        if (byId('calEvAllDay')) d.all_day = Boolean(byId('calEvAllDay').checked);
+        if (byId('calEvStartDate')) d.start_date = byId('calEvStartDate').value;
+        if (byId('calEvStartTime')) d.start_time = byId('calEvStartTime').value;
+        if (byId('calEvEndDate')) d.end_date = byId('calEvEndDate').value;
+        if (byId('calEvEndTime')) d.end_time = byId('calEvEndTime').value;
+        if (byId('calEvRecFreq')) d.rec_freq = byId('calEvRecFreq').value;
+        if (byId('calEvRecCount')) d.rec_count = byId('calEvRecCount').value;
+        if (byId('calEvReminder')) d.reminder_minutes = Number(byId('calEvReminder').value || 0);
+        if (byId('calEvLocation')) d.location = byId('calEvLocation').value;
+        if (byId('calEvVfsPath')) d.vfs_path = byId('calEvVfsPath').value;
+        if (byId('calEvDesc')) d.description = byId('calEvDesc').value;
+      };
+
       if (byId('calCloseModalBtn')) byId('calCloseModalBtn').addEventListener('click', closeModal);
       if (byId('calModalBackdrop')) {
         byId('calModalBackdrop').addEventListener('click', (e) => {
           if (e.target.id === 'calModalBackdrop') closeModal();
+        });
+      }
+
+      // Event modal: Copy & AI Prep/MoM buttons
+      if (byId('calCopyEvBtn')) {
+        byId('calCopyEvBtn').addEventListener('click', () => {
+          const raw = this.modalData && this.modalData._rawEvent;
+          if (raw) {
+            this.modalMode = null;
+            this.modalData = null;
+            this.copyEvent(raw);
+          }
+        });
+      }
+      if (byId('calAiMomBtn')) {
+        byId('calAiMomBtn').addEventListener('click', () => {
+          syncEventFormDraft();
+          const d = this.modalData || {};
+          const attNames = (d.attendees || []).map(a => a.name || a.username || a.email).filter(Boolean).join(', ');
+          const prompt = this.t('cal.ai_msg_event_mom', {
+            title: d.title || '',
+            date: `${d.start_date || ''} ${d.start_time || ''}`.trim(),
+            attendees: attNames || '—',
+            vfs_path: d.vfs_path || '—'
+          });
+          this.askCompagnon(prompt);
+        });
+      }
+
+      // Event modal: Color swatches & color picker
+      root.querySelectorAll('[data-pick-color]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          syncEventFormDraft();
+          this.modalData.color = String(btn.dataset.pickColor || '');
+          this.render();
+        });
+      });
+      if (byId('calEvColorPicker')) {
+        byId('calEvColorPicker').addEventListener('input', (e) => {
+          if (byId('calEvColor')) byId('calEvColor').value = e.target.value;
+          if (this.modalData) this.modalData.color = e.target.value;
+        });
+      }
+
+      // Event modal: RSVP response buttons (for invited users)
+      root.querySelectorAll('.cal-rsvp-btn').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const st = String(btn.dataset.rsvp || '');
+          if (!st || !this.modalData || !this.modalData.id) return;
+          const res = await this.api.post('calendar_rsvp_event', { event_id: this.modalData.id, status: st });
+          if (res && res.success) {
+            if (this.toast) this.toast.success(this.t('cal.rsvp_saved_toast'));
+            this.modalData.my_rsvp_status = st;
+            if (Array.isArray(res.attendees)) this.modalData.attendees = res.attendees;
+            await this.loadEvents(false);
+            this.render();
+          } else if (this.toast) {
+            this.toast.error((res && res.error) || this.t('cal.error_generic'));
+          }
+        });
+      });
+
+      // Event modal: Add / Remove Attendees
+      if (byId('calAddAttendeeBtn')) {
+        byId('calAddAttendeeBtn').addEventListener('click', () => {
+          syncEventFormDraft();
+          const uSel = byId('calInviteUserSel');
+          const emInp = byId('calInviteEmailInput');
+          const list = Array.isArray(this.modalData.attendees) ? this.modalData.attendees : [];
+          if (uSel && uSel.value) {
+            const uid = Number(uSel.value);
+            const u = (this.shareTargets.users || []).find(x => Number(x.id) === uid);
+            if (u && !list.some(a => Number(a.user_id) === uid)) {
+              list.push({ user_id: uid, username: u.username, name: u.display_name || u.username, email: '', status: 'pending' });
+            }
+          }
+          if (emInp && emInp.value.trim()) {
+            const em = emInp.value.trim();
+            if (!list.some(a => String(a.email || '').toLowerCase() === em.toLowerCase())) {
+              list.push({ user_id: null, username: '', name: em.split('@')[0] || em, email: em, status: 'pending' });
+            }
+          }
+          this.modalData.attendees = list;
+          this.render();
+        });
+      }
+      root.querySelectorAll('.cal-rm-att-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          syncEventFormDraft();
+          const idx = Number(btn.dataset.attIdx);
+          if (Array.isArray(this.modalData.attendees) && idx >= 0) {
+            this.modalData.attendees.splice(idx, 1);
+            this.render();
+          }
+        });
+      });
+
+      // Event modal: Add / Remove / Run Now Automations
+      if (byId('calAddAutoBtn')) {
+        byId('calAddAutoBtn').addEventListener('click', () => {
+          syncEventFormDraft();
+          const trig = byId('calAutoTrigSel')?.value || 'on_start';
+          const act = byId('calAutoActSel')?.value || 'create_mom';
+          const targetVal = byId('calAutoTargetInput')?.value.trim() || '';
+          const list = Array.isArray(this.modalData.automations) ? this.modalData.automations : [];
+          if (list.length >= 5) return;
+          const cfg = act === 'create_mom'
+            ? { dir: targetVal || 'Documents' }
+            : { to: targetVal };
+          list.push({
+            id: 'auto_' + Date.now().toString(36),
+            trigger: trig,
+            offset_minutes: 0,
+            action: act,
+            config: cfg
+          });
+          this.modalData.automations = list;
+          this.render();
+        });
+      }
+      root.querySelectorAll('.cal-rm-auto-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          syncEventFormDraft();
+          const idx = Number(btn.dataset.autoIdx);
+          if (Array.isArray(this.modalData.automations) && idx >= 0) {
+            this.modalData.automations.splice(idx, 1);
+            this.render();
+          }
+        });
+      });
+      if (byId('calRunAutosNowBtn')) {
+        byId('calRunAutosNowBtn').addEventListener('click', async () => {
+          if (!this.modalData || !this.modalData.id) return;
+          const res = await this.api.post('calendar_run_event_automations', { event_id: this.modalData.id });
+          if (res && res.success) {
+            if (res.vfs_path) this.modalData.vfs_path = res.vfs_path;
+            if (this.toast) this.toast.success(this.t('cal.auto_ran_toast', { count: (res.results || []).length }));
+            await this.loadEvents(false);
+            this.render();
+          } else if (this.toast) {
+            this.toast.error((res && res.error) || this.t('cal.error_generic'));
+          }
         });
       }
 
@@ -1153,14 +1649,18 @@
             id: this.modalData.id || 0,
             calendar_id: Number(byId('calEvCalId')?.value || 0),
             title: byId('calEvTitle')?.value.trim() || '',
+            color: byId('calEvColor')?.value || '',
             all_day: allDay,
             start_ts: sTs,
             end_ts: eTs,
+            timezone: getBrowserTimezone(),
             rrule,
             reminder_minutes: Number(byId('calEvReminder')?.value || 0),
             location: byId('calEvLocation')?.value.trim() || '',
             vfs_path: byId('calEvVfsPath')?.value.trim() || '',
-            description: byId('calEvDesc')?.value || ''
+            description: byId('calEvDesc')?.value || '',
+            attendees: Array.isArray(this.modalData.attendees) ? this.modalData.attendees : [],
+            automations: Array.isArray(this.modalData.automations) ? this.modalData.automations : []
           });
           if (res && res.success) {
             const conflictsCnt = Array.isArray(res.conflicts) ? res.conflicts.length : 0;
@@ -1376,9 +1876,14 @@
             end_local: formatLocalIso(eDt),
             local_display: formatLocalDisplay(ev.start_ts, ev.end_ts, Boolean(ev.all_day)),
             all_day: Boolean(ev.all_day),
+            color: ev.effective_color || ev.color || '',
             rrule: ev.rrule || '',
             location: ev.location || '',
-            vfs_path: ev.vfs_path || ''
+            vfs_path: ev.vfs_path || '',
+            attendees: Array.isArray(ev.attendees) ? ev.attendees.slice(0, 15).map(a => ({ username: a.username || '', name: a.name || '', status: a.status || 'pending' })) : [],
+            automations: Array.isArray(ev.automations) ? ev.automations.map(r => ({ trigger: r.trigger, action: r.action })) : [],
+            is_invitation: Boolean(ev.is_invitation),
+            my_rsvp_status: ev.my_rsvp_status || null
           };
         }),
         highlighted_free_slots: this.highlightedSlots.slice(0, 10)
@@ -1438,6 +1943,9 @@
               location: { type: 'string', description: 'Optional location or video URL.' },
               description: { type: 'string', description: 'Optional notes.' },
               reminder_minutes: { type: 'integer', description: 'Optional email reminder in minutes (e.g. 15).' },
+              color: { type: 'string', description: 'Optional custom hex color (e.g. "#8b5cf6").' },
+              attendees: { type: 'array', items: { type: 'string' }, description: 'Optional Atelier usernames or emails to invite.' },
+              automations: { type: 'array', items: { type: 'object' }, description: 'Optional start/end automations (create_mom, send_email, send_recap_email).' },
               vfs_path: { type: 'string', description: 'Optional Atelier VFS file path to link (e.g. users/alice/Documents/notes.md).' },
               calendar_id: { type: 'integer', description: 'Optional target calendar ID.' }
             }
@@ -1531,6 +2039,7 @@
         const res = await this.api.post('calendar_save_event', {
           calendar_id: Number(args.calendar_id || 0),
           title,
+          color: String(args.color || ''),
           start_iso: String(args.start_iso),
           end_iso: args.end_iso ? String(args.end_iso) : undefined,
           timezone: getBrowserTimezone(),
@@ -1539,7 +2048,9 @@
           location: String(args.location || ''),
           description: String(args.description || ''),
           reminder_minutes: Number(args.reminder_minutes || 15),
-          vfs_path: String(args.vfs_path || '')
+          vfs_path: String(args.vfs_path || ''),
+          attendees: Array.isArray(args.attendees) ? args.attendees : [],
+          automations: Array.isArray(args.automations) ? args.automations : []
         });
         if (!res || !res.success) {
           return { success: false, rejected: true, error: (res && res.error) || 'Failed to create event.' };
