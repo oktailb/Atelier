@@ -138,5 +138,6 @@
   "cal.auto_run_now_btn": "今すぐ実行",
   "cal.auto_ran_toast": "{count} 件の自動アクションを実行しました。",
   "cal.ai_prep_btn": "AI 準備 / 議事録",
-  "cal.ai_msg_event_mom": "予定「{title}」（{date}、参加者：{attendees}、関連ファイル：{vfs_path}）の準備または議事録（MoM）作成を手伝ってください。"
+  "cal.ai_msg_event_mom": "予定「{title}」（{date}、参加者：{attendees}、関連ファイル：{vfs_path}）の準備または議事録（MoM）作成を手伝ってください。",
+  "cal.recurring_edit_notice": "繰り返し予定：変更はシリーズ全体に適用されます（初回開始日：{start_date}）。"
 }

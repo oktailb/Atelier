@@ -138,5 +138,6 @@
   "cal.auto_run_now_btn": "Run now",
   "cal.auto_ran_toast": "Executed {count} automated action(s).",
   "cal.ai_prep_btn": "AI Prep / MoM",
-  "cal.ai_msg_event_mom": "Help me prepare or draft the Meeting Minutes (MoM) for event \"{title}\" ({date}), attendees: {attendees}, linked file: {vfs_path}."
+  "cal.ai_msg_event_mom": "Help me prepare or draft the Meeting Minutes (MoM) for event \"{title}\" ({date}), attendees: {attendees}, linked file: {vfs_path}.",
+  "cal.recurring_edit_notice": "Recurring event: edits apply to the entire series (original start: {start_date})."
 }

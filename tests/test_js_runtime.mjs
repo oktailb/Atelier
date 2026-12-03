@@ -5061,6 +5061,24 @@ try {
       && tgHtml.includes('draggable="true"')
       && tgHtml.includes('background:#8b5cf6;');
 
+    // Verify recurring series edit & drag preserve master start_ts/end_ts (no shift to Thursday & no multi-day span corruption!)
+    const monStart = Math.floor(new Date(2026, 10, 30, 8, 15, 0).getTime() / 1000);
+    const monEnd = Math.floor(new Date(2026, 10, 30, 17, 30, 0).getTime() / 1000);
+    const thuStart = Math.floor(new Date(2026, 11, 3, 8, 15, 0).getTime() / 1000);
+    const thuEnd = Math.floor(new Date(2026, 11, 3, 17, 30, 0).getTime() / 1000);
+    const recThuOcc = {
+      id: 301, occurrence_id: '301_' + thuStart, calendar_id: 1, calendar_access: 'owner',
+      title: 'Travail', rrule: 'FREQ=DAILY;COUNT=5', is_recurring: true,
+      start_ts: thuStart, end_ts: thuEnd, series_start_ts: monStart, series_end_ts: monEnd, all_day: false
+    };
+    calApp.openEventModal(recThuOcc);
+    const recModalKeepsMonday = calApp.modalData.start_date === '2026-11-30' && calApp.modalData.end_date === '2026-11-30' && calApp.modalData.day_span === 0;
+    calApp.modalMode = null; calApp.modalData = null;
+    const prevPostLen = calApiCalls.length;
+    await calApp.moveEventTo(recThuOcc, thuStart + 2700); // shift +45m -> 09:00
+    const recMoveCall = calApiCalls.slice(prevPostLen).find(c => c.action === 'calendar_save_event');
+    const recMovePreservesMonday = Boolean(recMoveCall && recMoveCall.body.start_ts === monStart + 2700 && recMoveCall.body.end_ts === monEnd + 2700);
+
     // Verify Copy/Paste & Drag-Move helpers
     calApp.copyEvent(workEv);
     const copiedOk = Boolean(calApp.clipboardEvent && calApp.clipboardEvent.title === 'Travail' && calApp.clipboardEvent.color === '#8b5cf6');
@@ -5096,7 +5114,7 @@ try {
       no_raw_fetch: !/\bfetch\s*\(/.test(calAppSrc),
       no_hardcoded_t_fallback: !/this\.t\([^)]*\)\s*\|\|\s*['"`]/.test(calAppSrc),
       css_present: calCssSrc.includes('.cal-app') && calCssSrc.includes('.cal-copilot-banner'),
-      ui_interactions_bound: modalOpenedByClick && viewSwitchedByClick && proportionalGridOk && copiedOk && pasteAndMovePosted,
+      ui_interactions_bound: modalOpenedByClick && viewSwitchedByClick && proportionalGridOk && copiedOk && pasteAndMovePosted && recModalKeepsMonday && recMovePreservesMonday,
       agent_ctx_ok: ctxSnap && ctxSnap.app_id === 'calendar' && Boolean(ctxSnap.user_timezone) && Boolean(ctxSnap.current_local_datetime) && Array.isArray(ctxSnap.calendars) && ctxSnap.calendars.length === 1 && Array.isArray(ctxSnap.visible_events) && /[+-]\d{2}:\d{2}$/.test(ctxSnap.visible_events[0].start_local || ''),
       views_and_validation: Boolean(navWeek.success && navDay.success && navAgenda.success && navBad.rejected === true),
       highlight_slots: Boolean(hiSlots.success && Array.isArray(calApp.highlightedSlots) && calApp.highlightedSlots.length === 1),

@@ -400,13 +400,21 @@
     async moveEventTo(ev, newStartTs) {
       if (!ev || !this.api) return;
       if (ev.calendar_access !== 'owner' && ev.calendar_access !== 'write') return;
-      const dur = Math.max(900, Number(ev.end_ts) - Number(ev.start_ts));
-      const newEndTs = ev.all_day ? (newStartTs + 86399) : (newStartTs + dur);
-      if (newStartTs === Number(ev.start_ts) && newEndTs === Number(ev.end_ts)) return;
+      const origOccStart = Number(ev.start_ts);
+      const deltaTs = newStartTs - origOccStart;
+      if (deltaTs === 0) return;
+
+      // For recurring events, shift the master series start/end by deltaTs so earlier occurrences are NEVER truncated!
+      const baseStart = (ev.is_recurring && ev.series_start_ts) ? Number(ev.series_start_ts) : origOccStart;
+      const baseEnd = (ev.is_recurring && ev.series_end_ts) ? Number(ev.series_end_ts) : Number(ev.end_ts);
+      const dur = Math.max(900, baseEnd - baseStart);
+      const targetStartTs = baseStart + deltaTs;
+      const targetEndTs = ev.all_day ? (targetStartTs + 86399) : (targetStartTs + dur);
+
       const res = await this.api.post('calendar_save_event', {
         id: Number(ev.id),
-        start_ts: newStartTs,
-        end_ts: newEndTs,
+        start_ts: targetStartTs,
+        end_ts: targetEndTs,
         timezone: getBrowserTimezone()
       });
       if (res && res.success) {
@@ -430,19 +438,30 @@
       let endDt = presetEndTs ? new Date(presetEndTs * 1000) : new Date(startDt.getTime() + 3600 * 1000);
 
       if (existingEvent) {
-        startDt = new Date(Number(existingEvent.start_ts) * 1000);
-        endDt = new Date(Number(existingEvent.end_ts) * 1000);
+        // Always edit a recurring series using its true master start/end (never the clicked occurrence's later date!)
+        const masterStart = (existingEvent.is_recurring && existingEvent.series_start_ts)
+          ? Number(existingEvent.series_start_ts)
+          : Number(existingEvent.start_ts);
+        const masterEnd = (existingEvent.is_recurring && existingEvent.series_end_ts)
+          ? Number(existingEvent.series_end_ts)
+          : Number(existingEvent.end_ts);
+        startDt = new Date(masterStart * 1000);
+        endDt = new Date(masterEnd * 1000);
       }
 
       const rr = parseRruleUi(existingEvent ? existingEvent.rrule : '');
       const isInv = Boolean(existingEvent && existingEvent.is_invitation);
       const isRo = Boolean(existingEvent && (existingEvent.calendar_access === 'read' || isInv));
+      const startDayOnly = new Date(startDt.getFullYear(), startDt.getMonth(), startDt.getDate());
+      const endDayOnly = new Date(endDt.getFullYear(), endDt.getMonth(), endDt.getDate());
+      const daySpan = Math.max(0, Math.round((endDayOnly.getTime() - startDayOnly.getTime()) / 86400000));
       this.modalMode = 'event';
       this.modalData = {
         id: existingEvent ? Number(existingEvent.id) : 0,
         calendar_id: defaultCalId,
         readonly: isRo,
         is_invitation: isInv,
+        is_recurring: Boolean(existingEvent && existingEvent.is_recurring),
         my_rsvp_status: existingEvent ? (existingEvent.my_rsvp_status || null) : null,
         organizer_name: existingEvent ? String(existingEvent.organizer_name || '') : '',
         title: existingEvent ? String(existingEvent.title || '') : '',
@@ -452,6 +471,7 @@
         start_time: toTimeInputVal(startDt),
         end_date: toDateInputVal(endDt),
         end_time: toTimeInputVal(endDt),
+        day_span: daySpan,
         rec_freq: rr.freq,
         rec_count: rr.count,
         reminder_minutes: existingEvent ? Number(existingEvent.reminder_minutes || 0) : 15,
@@ -1043,6 +1063,7 @@
                 </div>` : ''}
               </div>
               ${inviteRsvpHtml}
+              ${d.is_recurring && !d.readonly ? `<div style="padding:6px 9px;border-radius:7px;background:rgba(59,130,246,0.1);border:1px solid rgba(59,130,246,0.28);font-size:0.76rem;">🔁 ${this.escapeHtml(this.t('cal.recurring_edit_notice', { start_date: d.start_date }))}</div>` : ''}
               <label class="cal-field">
                 <span>${this.escapeHtml(this.t('cal.field_title'))}</span>
                 <input type="text" id="calEvTitle" value="${this.escapeHtml(d.title)}" placeholder="${this.escapeHtml(this.t('cal.field_title_ph'))}" required ${dis} />
@@ -1479,6 +1500,39 @@
       if (byId('calModalBackdrop')) {
         byId('calModalBackdrop').addEventListener('click', (e) => {
           if (e.target.id === 'calModalBackdrop') closeModal();
+        });
+      }
+
+      // Event modal: keep end_date synchronized when start_date changes (prevents accidental multi-day spans!)
+      if (byId('calEvStartDate') && byId('calEvEndDate')) {
+        byId('calEvStartDate').addEventListener('change', () => {
+          const newStartStr = byId('calEvStartDate').value;
+          if (!newStartStr) return;
+          const [sy, sm, sd] = newStartStr.split('-').map(Number);
+          if (!sy || !sm || !sd) return;
+          const span = Number(this.modalData && this.modalData.day_span !== undefined ? this.modalData.day_span : 0);
+          const shiftedEnd = new Date(sy, sm - 1, sd + Math.max(0, span));
+          byId('calEvEndDate').value = toDateInputVal(shiftedEnd);
+          if (this.modalData) {
+            this.modalData.start_date = newStartStr;
+            this.modalData.end_date = byId('calEvEndDate').value;
+          }
+        });
+        byId('calEvEndDate').addEventListener('change', () => {
+          const sStr = byId('calEvStartDate').value;
+          const eStr = byId('calEvEndDate').value;
+          if (!sStr || !eStr) return;
+          if (eStr < sStr) {
+            byId('calEvEndDate').value = sStr;
+          }
+          const [sy, sm, sd] = sStr.split('-').map(Number);
+          const [ey, em, ed] = byId('calEvEndDate').value.split('-').map(Number);
+          if (sy && ey && this.modalData) {
+            const sD = new Date(sy, sm - 1, sd);
+            const eD = new Date(ey, em - 1, ed);
+            this.modalData.day_span = Math.max(0, Math.round((eD.getTime() - sD.getTime()) / 86400000));
+            this.modalData.end_date = byId('calEvEndDate').value;
+          }
         });
       }
 
@@ -2073,20 +2127,21 @@
             valid_events: this.getFilteredEvents().slice(0, 15).map((e, i) => `e${i + 1}:${e.title}`)
           };
         }
-        const res = await this.api.post('calendar_save_event', {
+        const payload = {
           id: target.id,
           calendar_id: target.calendar_id,
-          title: args.title !== undefined ? String(args.title) : target.title,
-          start_iso: args.start_iso !== undefined ? String(args.start_iso) : target.start_iso,
-          end_iso: args.end_iso !== undefined ? String(args.end_iso) : target.end_iso,
-          timezone: getBrowserTimezone(),
-          all_day: target.all_day,
-          rrule: target.rrule || '',
-          location: args.location !== undefined ? String(args.location) : target.location,
-          description: args.description !== undefined ? String(args.description) : target.description,
-          reminder_minutes: target.reminder_minutes || 0,
-          vfs_path: args.vfs_path !== undefined ? String(args.vfs_path) : target.vfs_path
-        });
+          timezone: getBrowserTimezone()
+        };
+        if (args.title !== undefined) payload.title = String(args.title);
+        if (args.color !== undefined) payload.color = String(args.color);
+        if (args.start_iso !== undefined) payload.start_iso = String(args.start_iso);
+        if (args.end_iso !== undefined) payload.end_iso = String(args.end_iso);
+        if (args.location !== undefined) payload.location = String(args.location);
+        if (args.description !== undefined) payload.description = String(args.description);
+        if (args.vfs_path !== undefined) payload.vfs_path = String(args.vfs_path);
+        if (Array.isArray(args.attendees)) payload.attendees = args.attendees;
+        if (Array.isArray(args.automations)) payload.automations = args.automations;
+        const res = await this.api.post('calendar_save_event', payload);
         if (!res || !res.success) {
           return { success: false, rejected: true, error: (res && res.error) || 'Failed to update event.' };
         }

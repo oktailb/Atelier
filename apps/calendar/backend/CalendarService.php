@@ -575,7 +575,7 @@ class CalendarService {
         $tzName = self::sanitizeTimezone((string)($calMeta['timezone'] ?? 'UTC'));
         $tzObj = new \DateTimeZone($tzName);
 
-        $baseFormatted = static function (int $occStart, int $occEnd, bool $isRecurring, int $occIdx) use ($ev, $calMeta, $rruleStr, $tzObj): array {
+        $baseFormatted = static function (int $occStart, int $occEnd, bool $isRecurring, int $occIdx) use ($ev, $calMeta, $rruleStr, $tzObj, $startTs, $endTs): array {
             $att = @json_decode((string)($ev['attendees_json'] ?? '[]'), true);
             $autos = @json_decode((string)($ev['automations_json'] ?? '[]'), true);
             $evColor = self::sanitizeOptionalColor((string)($ev['color'] ?? ''));
@@ -600,6 +600,8 @@ class CalendarService {
                 'location'         => (string)($ev['location'] ?? ''),
                 'start_ts'         => $occStart,
                 'end_ts'           => $occEnd,
+                'series_start_ts'  => $startTs,
+                'series_end_ts'    => $endTs,
                 'start_iso'        => $startIso,
                 'end_iso'          => $endIso,
                 'all_day'          => !empty($ev['all_day']),

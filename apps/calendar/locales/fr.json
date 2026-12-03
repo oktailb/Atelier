@@ -138,5 +138,6 @@
   "cal.auto_run_now_btn": "Exécuter maintenant",
   "cal.auto_ran_toast": "{count} action(s) automatique(s) exécutée(s).",
   "cal.ai_prep_btn": "Préparer / MoM IA",
-  "cal.ai_msg_event_mom": "Aide-moi à préparer ou rédiger le compte-rendu (MoM) de l'événement « {title} » ({date}), participants : {attendees}, document lié : {vfs_path}."
+  "cal.ai_msg_event_mom": "Aide-moi à préparer ou rédiger le compte-rendu (MoM) de l'événement « {title} » ({date}), participants : {attendees}, document lié : {vfs_path}.",
+  "cal.recurring_edit_notice": "Événement récurrent : les modifications s'appliquent à toute la série (début initial : {start_date})."
 }
