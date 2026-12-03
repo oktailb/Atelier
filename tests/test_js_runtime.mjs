@@ -4809,6 +4809,118 @@ try {
       lot3JsFailed.length > 0 ? 'failed=' + lot3JsFailed.join(',') : ''
     );
   }
+
+  // =========================================================================
+  // FEAT-31: Compagnon BYOK FinOps (Usage bar, immutable prefix, tool truncation,
+  // auto-compaction, auxiliary routing, circuit breakers, Settings UI & Spend Cap guide)
+  // =========================================================================
+  {
+    const copilotSrc = fs.readFileSync(path.join(rootDir, 'system/userland/services/AiCopilotService.js'), 'utf8');
+    const aiPanelSrc = fs.readFileSync(path.join(appsDir, 'settings', 'ai-panel.js'), 'utf8');
+    const rootFr = JSON.parse(fs.readFileSync(path.join(rootDir, 'locales/fr.json'), 'utf8')).translations;
+    const rootEn = JSON.parse(fs.readFileSync(path.join(rootDir, 'locales/en.json'), 'utf8')).translations;
+    const rootJa = JSON.parse(fs.readFileSync(path.join(rootDir, 'locales/ja.json'), 'utf8')).translations;
+    const setFr = JSON.parse(fs.readFileSync(path.join(appsDir, 'settings/locales/fr.json'), 'utf8'));
+    const setEn = JSON.parse(fs.readFileSync(path.join(appsDir, 'settings/locales/en.json'), 'utf8'));
+    const setJa = JSON.parse(fs.readFileSync(path.join(appsDir, 'settings/locales/ja.json'), 'utf8'));
+
+    const rootParity = JSON.stringify(Object.keys(rootFr).sort()) === JSON.stringify(Object.keys(rootEn).sort()) &&
+      JSON.stringify(Object.keys(rootFr).sort()) === JSON.stringify(Object.keys(rootJa).sort());
+    const setParity = JSON.stringify(Object.keys(setFr).sort()) === JSON.stringify(Object.keys(setEn).sort()) &&
+      JSON.stringify(Object.keys(setFr).sort()) === JSON.stringify(Object.keys(setJa).sort());
+
+    // Runtime sandbox check of AiCopilotService FinOps helpers, usage bar, aux routing & tool output truncation
+    const f31UsageEl = { innerHTML: '', querySelector: () => null };
+    const f31Doc = {
+      readyState: 'complete',
+      getElementById: (id) => (id === 'copilotUsageBar' ? f31UsageEl : null),
+      querySelector: () => null,
+      addEventListener() {}
+    };
+    const f31ApiPosts = [];
+    const f31Win = {
+      ATELIER_CURRENT_USER: { id: 1, username: 'alice', role: 'user' },
+      I18nEngine: { t: (k, p) => { let s = rootFr[k] || k; if (p) Object.entries(p).forEach(([a, b]) => { s = s.replaceAll('{' + a + '}', String(b)); }); return s; } },
+      EventBus: { on() {}, emit() {} },
+      sys: {
+        api: {
+          get: async () => ({ success: true }),
+          post: async (action, body) => {
+            f31ApiPosts.push({ action, body });
+            if (action === 'ai_chat') {
+              return {
+                success: true,
+                message: { role: 'assistant', content: '- Summary bullet 1' },
+                usage: { input_tokens: 12400, output_tokens: 600, thought_tokens: 1200, cached_tokens: 8000, tool_use_tokens: 0, total_tokens: 14200 },
+                cost_estimate: { cost_usd: 0.031, saved_by_cache_usd: 0.009, long_context_tier: false, local_free: false }
+              };
+            }
+            return { success: true };
+          }
+        },
+        toast: { success() {}, warning() {}, error() {} }
+      }
+    };
+    new Function('window', 'document', copilotSrc)(f31Win, f31Doc);
+    const cp = f31Win.sys.copilot;
+    const CpCls = f31Win.AiCopilotService;
+
+    // 1. truncateToolOutput preserves success/error and caps huge JSON dumps
+    const hugeDump = { success: true, path: 'docs/big.log', stdout: 'A'.repeat(25000) };
+    const truncatedStr = CpCls.truncateToolOutput(hugeDump, 1200);
+    const truncatedObj = JSON.parse(truncatedStr);
+    const truncOk = truncatedStr.length <= 1350 && truncatedObj._truncated === true && truncatedObj.success === true && truncatedObj.path === 'docs/big.log';
+
+    // 2. Immutable system prompt does NOT embed live desktop context JSON (preserves Context Caching)
+    cp.config = {
+      auxiliary_profile_id: 'p_flash',
+      auxiliary_model: 'gemini-2.5-flash-lite',
+      thinking_budget: 'low',
+      eco_mode: 'flex',
+      context_caching: true,
+      auto_compact_threshold: 48000,
+      session_cost_cap_usd: 0.50,
+      iteration_confirm_threshold: 10
+    };
+    cp.selectedModelKey = 'p_pro::gemini-2.5-pro';
+    cp.canUse = true;
+    const immSys = cp._buildSystemPrompt();
+    const dynApp = cp._buildDynamicContextAppendix({ active_window: { window_id: 'w1' } });
+    const prefixSplitOk = !immSys.includes('[LIVE_DESKTOP_CONTEXT]') && dynApp.includes('[LIVE_DESKTOP_CONTEXT]');
+
+    // 3. Auxiliary routing + compactConversation routes to Flash-Lite with thinking_budget='off' and updates usage bar
+    const auxRoute = cp._getAuxiliaryRoute();
+    cp.messages = [
+      { role: 'user', content: 'Turn 1' }, { role: 'assistant', content: 'Ans 1' },
+      { role: 'user', content: 'Turn 2' }, { role: 'assistant', content: 'Ans 2' },
+      { role: 'user', content: 'Turn 3' }, { role: 'assistant', content: 'Ans 3' },
+      { role: 'user', content: 'Turn 4' }, { role: 'assistant', content: 'Ans 4' }
+    ];
+    const compRes = await cp.compactConversation({ silent: true, keepRecent: 4 });
+    const compPost = f31ApiPosts.find(c => c.action === 'ai_chat');
+    const usageBarOk = f31UsageEl.innerHTML.includes('12.4k in') &&
+      f31UsageEl.innerHTML.includes('Cache 65%') &&
+      f31UsageEl.innerHTML.includes('1.2k');
+
+    const f31JsChecks = {
+      root_parity: rootParity,
+      settings_parity: setParity,
+      no_raw_fetch: !/\bfetch\s*\(/.test(copilotSrc) && !/\bfetch\s*\(/.test(aiPanelSrc),
+      no_hardcoded_t_fallback: !/t\([^)]*\)\s*\|\|\s*['"`]/.test(aiPanelSrc),
+      truncation: truncOk,
+      immutable_prefix: prefixSplitOk,
+      aux_routing: auxRoute.profileId === 'p_flash' && auxRoute.model === 'gemini-2.5-flash-lite' && auxRoute.isAuxiliary === true,
+      compaction_ok: Boolean(compRes && compRes.success && compRes.compacted_count === 4 && compPost && compPost.body.model === 'gemini-2.5-flash-lite' && compPost.body.thinking_budget === 'off'),
+      usage_bar_telemetry: usageBarOk,
+      circuit_breakers_present: copilotSrc.includes('finops_cost_cap') && copilotSrc.includes('finops_iteration_pause') && copilotSrc.includes('consecutiveErrCount >= 3'),
+      settings_finops_ui: aiPanelSrc.includes('aiFinopsSection') && aiPanelSrc.includes('aiAuxProfile') && aiPanelSrc.includes('aiThinkingBudget') && aiPanelSrc.includes('aiEcoMode') && aiPanelSrc.includes('aiSessionCostCap') && aiPanelSrc.includes('ai.help_spend_cap_title')
+    };
+    const f31JsFailed = Object.entries(f31JsChecks).filter(([, v]) => !v).map(([k]) => k);
+    assert("FEAT-31 (Compagnon FinOps BYOK): Télémétrie coût/cache/thinking, préfixe immuable, troncature outils, compaction auxiliaire, coupe-circuits, UI Settings/Spend Cap & parité FR/EN/JA",
+      f31JsFailed.length === 0,
+      f31JsFailed.length > 0 ? 'failed=' + f31JsFailed.join(',') : ''
+    );
+  }
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }

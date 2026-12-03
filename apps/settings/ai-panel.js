@@ -243,6 +243,18 @@
             `<option value="${esc(p.id)}" ${p.id === activeProfileId ? 'selected' : ''}>${esc(p.label)}</option>`
           ).join('');
 
+      const auxProfileId = cfg.auxiliary_profile_id || '';
+      const auxModel = cfg.auxiliary_model || '';
+      const auxProfileOpts = `<option value="">${esc(t('ai.finops_aux_same_as_main'))}</option>` + selectableProfiles.map(p =>
+        `<option value="${esc(p.id)}" ${p.id === auxProfileId ? 'selected' : ''}>${esc(p.label)}</option>`
+      ).join('');
+      const thinkingBudget = cfg.thinking_budget || 'auto';
+      const ecoMode = cfg.eco_mode || 'standard';
+      const contextCaching = cfg.context_caching !== false;
+      const autoCompactThr = cfg.auto_compact_threshold !== undefined ? cfg.auto_compact_threshold : 48000;
+      const sessionCostCap = cfg.session_cost_cap_usd !== undefined ? cfg.session_cost_cap_usd : 0;
+      const iterConfirmThr = cfg.iteration_confirm_threshold !== undefined ? cfg.iteration_confirm_threshold : 10;
+
       const modelDataList = activeModelsList.map(m => `<option value="${esc(m)}"></option>`).join('');
 
       behaviorCardHtml = window.sys.ui.card({
@@ -277,6 +289,55 @@
               <input type="checkbox" id="aiVisionEnabled" ${cfg.vision_enabled ? 'checked' : ''} />
               <span>👁️ ${esc(t('ai.vision_label'))}</span>
             </label>
+
+            <div id="aiFinopsSection" style="padding:11px;border-radius:8px;border:1px solid var(--border-color);background:var(--bg-main);display:flex;flex-direction:column;gap:10px;">
+              <div style="font-size:0.82rem;font-weight:700;color:var(--text-main);">💰 ${esc(t('ai.finops_section_title'))}</div>
+              <div style="font-size:0.75rem;color:var(--text-muted);">${esc(t('ai.finops_section_desc'))}</div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:10px;">
+                <label style="${labelStyle}">
+                  <span>${esc(t('ai.finops_aux_profile_label'))}</span>
+                  <select id="aiAuxProfile" style="${inputStyle}">${auxProfileOpts}</select>
+                </label>
+                <label style="${labelStyle}">
+                  <span>${esc(t('ai.finops_aux_model_label'))}</span>
+                  <input type="text" id="aiAuxModel" value="${esc(auxModel)}" placeholder="gemini-2.5-flash-lite / gpt-4o-mini" style="${inputStyle}" />
+                </label>
+                <label style="${labelStyle}">
+                  <span>${esc(t('ai.finops_thinking_label'))}</span>
+                  <select id="aiThinkingBudget" style="${inputStyle}">
+                    <option value="auto" ${thinkingBudget === 'auto' ? 'selected' : ''}>${esc(t('ai.finops_thinking_auto'))}</option>
+                    <option value="off" ${thinkingBudget === 'off' ? 'selected' : ''}>${esc(t('ai.finops_thinking_off'))}</option>
+                    <option value="low" ${thinkingBudget === 'low' ? 'selected' : ''}>${esc(t('ai.finops_thinking_low'))}</option>
+                    <option value="medium" ${thinkingBudget === 'medium' ? 'selected' : ''}>${esc(t('ai.finops_thinking_medium'))}</option>
+                    <option value="high" ${thinkingBudget === 'high' ? 'selected' : ''}>${esc(t('ai.finops_thinking_high'))}</option>
+                  </select>
+                </label>
+                <label style="${labelStyle}">
+                  <span>${esc(t('ai.finops_eco_label'))}</span>
+                  <select id="aiEcoMode" style="${inputStyle}">
+                    <option value="standard" ${ecoMode === 'standard' ? 'selected' : ''}>${esc(t('ai.finops_eco_standard'))}</option>
+                    <option value="flex" ${ecoMode === 'flex' ? 'selected' : ''}>${esc(t('ai.finops_eco_flex'))}</option>
+                    <option value="batch" ${ecoMode === 'batch' ? 'selected' : ''}>${esc(t('ai.finops_eco_batch'))}</option>
+                  </select>
+                </label>
+                <label style="${labelStyle}">
+                  <span>${esc(t('ai.finops_compact_threshold_label'))}</span>
+                  <input type="number" id="aiAutoCompactThreshold" min="0" max="180000" step="4000" value="${esc(autoCompactThr)}" style="${inputStyle}" />
+                </label>
+                <label style="${labelStyle}">
+                  <span>${esc(t('ai.finops_cost_cap_label'))}</span>
+                  <input type="number" id="aiSessionCostCap" min="0" max="500" step="0.05" value="${esc(sessionCostCap)}" style="${inputStyle}" />
+                </label>
+                <label style="${labelStyle}">
+                  <span>${esc(t('ai.finops_iter_confirm_label'))}</span>
+                  <input type="number" id="aiIterConfirmThreshold" min="0" max="25" value="${esc(iterConfirmThr)}" style="${inputStyle}" />
+                </label>
+              </div>
+              <label style="display:flex;align-items:center;gap:8px;font-size:0.79rem;color:var(--text-main);">
+                <input type="checkbox" id="aiContextCaching" ${contextCaching ? 'checked' : ''} />
+                <span>⚡ ${esc(t('ai.finops_caching_label'))}</span>
+              </label>
+            </div>
             <label style="${labelStyle}">
               <span>${esc(t('ai.system_prompt_label'))}</span>
               <textarea id="aiSystemPrompt" rows="3" maxlength="4000" placeholder="${esc(t('ai.system_prompt_placeholder'))}" style="${inputStyle};resize:vertical;font-family:inherit;">${esc(cfg.system_prompt || '')}</textarea>
@@ -427,6 +488,10 @@
       }
       if (presetInfo && presetInfo.docs_url && /^https?:\/\//i.test(presetInfo.docs_url)) {
         lines.push(`<a href="${esc(presetInfo.docs_url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-primary,#6366f1);font-weight:600;text-decoration:underline;">🔗 ${esc(t('ai.help_open_portal'))} (${esc(presetInfo.label || '')})</a>`);
+      }
+      // FEAT-31 (Step 3): BYOK billing safety (Project Spend Cap) & Paid-Tier privacy guidance
+      if (presetInfo && presetInfo.requires_api_key) {
+        lines.push(`🛡️ <strong>${esc(t('ai.help_spend_cap_title'))}</strong> — ${esc(t('ai.help_spend_cap_desc'))}`);
       }
       if (lines.length === 0) {
         helpBoxEl.style.display = 'none';
@@ -611,9 +676,17 @@
           config: {
             active_profile_id: container.querySelector('#aiActiveProfile')?.value || '',
             active_model: container.querySelector('#aiActiveModel')?.value.trim() || '',
+            auxiliary_profile_id: container.querySelector('#aiAuxProfile')?.value || '',
+            auxiliary_model: container.querySelector('#aiAuxModel')?.value.trim() || '',
             autonomy_level: container.querySelector('#aiAutonomyLevel')?.value || 'assisted',
             max_tool_steps: Number(container.querySelector('#aiMaxSteps')?.value || 8),
             vision_enabled: Boolean(container.querySelector('#aiVisionEnabled')?.checked),
+            context_caching: Boolean(container.querySelector('#aiContextCaching')?.checked),
+            auto_compact_threshold: Number(container.querySelector('#aiAutoCompactThreshold')?.value ?? 48000),
+            thinking_budget: container.querySelector('#aiThinkingBudget')?.value || 'auto',
+            eco_mode: container.querySelector('#aiEcoMode')?.value || 'standard',
+            session_cost_cap_usd: Number(container.querySelector('#aiSessionCostCap')?.value ?? 0),
+            iteration_confirm_threshold: Number(container.querySelector('#aiIterConfirmThreshold')?.value ?? 10),
             system_prompt: container.querySelector('#aiSystemPrompt')?.value || '',
             disabled_apps: disabledApps
           }

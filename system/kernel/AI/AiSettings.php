@@ -23,6 +23,8 @@ class AiSettings {
 
     public const VALID_PROVIDER_TYPES = ['openai_compat', 'anthropic', 'gemini', 'ollama'];
     public const VALID_AUTONOMY_LEVELS = ['read_only', 'assisted', 'autonomous_app'];
+    public const VALID_THINKING_BUDGETS = ['auto', 'off', 'low', 'medium', 'high'];
+    public const VALID_ECO_MODES = ['standard', 'flex', 'batch'];
     public const MAX_PROFILES_PER_USER = 10;
 
     public const PROVIDER_PRESETS = [
@@ -117,14 +119,22 @@ class AiSettings {
     ];
 
     public const DEFAULT_USER_CONFIG = [
-        'profiles'          => [],
-        'active_profile_id' => '',
-        'active_model'      => '',
-        'autonomy_level'    => 'assisted',
-        'system_prompt'     => '',
-        'max_tool_steps'    => 12,
-        'vision_enabled'    => true,
-        'disabled_apps'     => []
+        'profiles'                    => [],
+        'active_profile_id'           => '',
+        'active_model'                => '',
+        'auxiliary_profile_id'        => '',
+        'auxiliary_model'             => '',
+        'autonomy_level'              => 'assisted',
+        'system_prompt'               => '',
+        'max_tool_steps'              => 12,
+        'vision_enabled'              => true,
+        'disabled_apps'               => [],
+        'context_caching'             => true,
+        'auto_compact_threshold'      => 48000,
+        'thinking_budget'             => 'auto',
+        'eco_mode'                    => 'standard',
+        'session_cost_cap_usd'        => 0.0,
+        'iteration_confirm_threshold' => 10
     ];
 
     public static function getProfilesDir(string $projectRoot): string {
@@ -332,17 +342,36 @@ class AiSettings {
             ];
         }
 
+        $compactThr = (int)($raw['auto_compact_threshold'] ?? 48000);
+        if ($compactThr !== 0) {
+            $compactThr = max(8000, min(180000, $compactThr));
+        }
+        $costCap = max(0.0, min(500.0, round((float)($raw['session_cost_cap_usd'] ?? 0.0), 4)));
+        $iterConfirm = max(0, min(25, (int)($raw['iteration_confirm_threshold'] ?? 10)));
+
         return [
-            'profiles'          => $cleanProfiles,
-            'active_profile_id' => (string)($raw['active_profile_id'] ?? ''),
-            'active_model'      => (string)($raw['active_model'] ?? ''),
-            'autonomy_level'    => in_array($raw['autonomy_level'] ?? '', self::VALID_AUTONOMY_LEVELS, true)
+            'profiles'                    => $cleanProfiles,
+            'active_profile_id'           => (string)($raw['active_profile_id'] ?? ''),
+            'active_model'                => (string)($raw['active_model'] ?? ''),
+            'auxiliary_profile_id'        => (string)($raw['auxiliary_profile_id'] ?? ''),
+            'auxiliary_model'             => (string)($raw['auxiliary_model'] ?? ''),
+            'autonomy_level'              => in_array($raw['autonomy_level'] ?? '', self::VALID_AUTONOMY_LEVELS, true)
                 ? (string)$raw['autonomy_level']
                 : 'assisted',
-            'system_prompt'     => (string)($raw['system_prompt'] ?? ''),
-            'max_tool_steps'    => max(1, min((int)$policy['max_tool_steps'], (int)($raw['max_tool_steps'] ?? 8))),
-            'vision_enabled'    => !array_key_exists('vision_enabled', $raw) || !empty($raw['vision_enabled']),
-            'disabled_apps'     => self::sanitizeAppIdList($raw['disabled_apps'] ?? [])
+            'system_prompt'               => (string)($raw['system_prompt'] ?? ''),
+            'max_tool_steps'              => max(1, min((int)$policy['max_tool_steps'], (int)($raw['max_tool_steps'] ?? 8))),
+            'vision_enabled'              => !array_key_exists('vision_enabled', $raw) || !empty($raw['vision_enabled']),
+            'disabled_apps'               => self::sanitizeAppIdList($raw['disabled_apps'] ?? []),
+            'context_caching'             => !array_key_exists('context_caching', $raw) || !empty($raw['context_caching']),
+            'auto_compact_threshold'      => $compactThr,
+            'thinking_budget'             => in_array($raw['thinking_budget'] ?? '', self::VALID_THINKING_BUDGETS, true)
+                ? (string)$raw['thinking_budget']
+                : 'auto',
+            'eco_mode'                    => in_array($raw['eco_mode'] ?? '', self::VALID_ECO_MODES, true)
+                ? (string)$raw['eco_mode']
+                : 'standard',
+            'session_cost_cap_usd'        => $costCap,
+            'iteration_confirm_threshold' => $iterConfirm
         ];
     }
 
@@ -435,16 +464,59 @@ class AiSettings {
             ? self::sanitizeModelName((string)$input['active_model'])
             : (string)($existing['active_model'] ?? '');
 
+        $auxProfileId = array_key_exists('auxiliary_profile_id', $input)
+            ? preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$input['auxiliary_profile_id'])
+            : (string)($existing['auxiliary_profile_id'] ?? '');
+
+        $auxModel = array_key_exists('auxiliary_model', $input)
+            ? self::sanitizeModelName((string)$input['auxiliary_model'])
+            : (string)($existing['auxiliary_model'] ?? '');
+
+        $contextCaching = array_key_exists('context_caching', $input)
+            ? (bool)$input['context_caching']
+            : (!array_key_exists('context_caching', $existing) || !empty($existing['context_caching']));
+
+        $compactThr = array_key_exists('auto_compact_threshold', $input)
+            ? (int)$input['auto_compact_threshold']
+            : (int)($existing['auto_compact_threshold'] ?? 48000);
+        if ($compactThr !== 0) {
+            $compactThr = max(8000, min(180000, $compactThr));
+        }
+
+        $thinkingBudget = array_key_exists('thinking_budget', $input)
+            ? (in_array($input['thinking_budget'], self::VALID_THINKING_BUDGETS, true) ? (string)$input['thinking_budget'] : 'auto')
+            : (in_array($existing['thinking_budget'] ?? '', self::VALID_THINKING_BUDGETS, true) ? (string)$existing['thinking_budget'] : 'auto');
+
+        $ecoMode = array_key_exists('eco_mode', $input)
+            ? (in_array($input['eco_mode'], self::VALID_ECO_MODES, true) ? (string)$input['eco_mode'] : 'standard')
+            : (in_array($existing['eco_mode'] ?? '', self::VALID_ECO_MODES, true) ? (string)$existing['eco_mode'] : 'standard');
+
+        $costCap = array_key_exists('session_cost_cap_usd', $input)
+            ? max(0.0, min(500.0, round((float)$input['session_cost_cap_usd'], 4)))
+            : max(0.0, min(500.0, round((float)($existing['session_cost_cap_usd'] ?? 0.0), 4)));
+
+        $iterConfirm = array_key_exists('iteration_confirm_threshold', $input)
+            ? max(0, min(25, (int)$input['iteration_confirm_threshold']))
+            : max(0, min(25, (int)($existing['iteration_confirm_threshold'] ?? 10)));
+
         $payload = [
-            'profiles'          => $nextProfiles,
-            'active_profile_id' => $activeProfileId,
-            'active_model'      => $activeModel,
-            'autonomy_level'    => $autonomy,
-            'system_prompt'     => $systemPrompt,
-            'max_tool_steps'    => $maxSteps,
-            'vision_enabled'    => $vision,
-            'disabled_apps'     => $disabledApps,
-            'updated_at'        => time()
+            'profiles'                    => $nextProfiles,
+            'active_profile_id'           => $activeProfileId,
+            'active_model'                => $activeModel,
+            'auxiliary_profile_id'        => $auxProfileId,
+            'auxiliary_model'             => $auxModel,
+            'autonomy_level'              => $autonomy,
+            'system_prompt'               => $systemPrompt,
+            'max_tool_steps'              => $maxSteps,
+            'vision_enabled'              => $vision,
+            'disabled_apps'               => $disabledApps,
+            'context_caching'             => $contextCaching,
+            'auto_compact_threshold'      => $compactThr,
+            'thinking_budget'             => $thinkingBudget,
+            'eco_mode'                    => $ecoMode,
+            'session_cost_cap_usd'        => $costCap,
+            'iteration_confirm_threshold' => $iterConfirm,
+            'updated_at'                  => time()
         ];
 
         $encrypted = CredentialVault::encryptJson($projectRoot, $payload);

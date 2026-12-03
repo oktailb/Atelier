@@ -228,12 +228,178 @@ class LlmGateway {
             ];
         }
 
+        $resolvedModel = (string)($parsed['model'] ?? $model);
+        $normalizedUsage = self::normalizeUsage($type, is_array($parsed['usage'] ?? null) ? $parsed['usage'] : null);
+        $ecoMode = (string)($options['eco_mode'] ?? 'standard');
+        $costEstimate = LlmPricingCatalog::estimateCost($type, $resolvedModel, $normalizedUsage, $ecoMode);
+
         return [
-            'success' => true,
-            'status'  => 200,
-            'model'   => $parsed['model'] ?? $model,
-            'message' => $parsed['message'],
-            'usage'   => $parsed['usage'] ?? null
+            'success'       => true,
+            'status'        => 200,
+            'model'         => $resolvedModel,
+            'message'       => $parsed['message'],
+            'usage'         => $normalizedUsage,
+            'cost_estimate' => $costEstimate
+        ];
+    }
+
+    /**
+     * Normalizes provider-specific token usage objects into a single uniform breakdown:
+     *   input_tokens, output_tokens, thought_tokens, cached_tokens, tool_use_tokens, total_tokens.
+     */
+    public static function normalizeUsage(string $type, ?array $raw): array {
+        $empty = [
+            'input_tokens'    => 0,
+            'output_tokens'   => 0,
+            'thought_tokens'  => 0,
+            'cached_tokens'   => 0,
+            'tool_use_tokens' => 0,
+            'total_tokens'    => 0
+        ];
+        if (!is_array($raw) || empty($raw)) {
+            return $empty;
+        }
+
+        $t = strtolower(trim($type));
+
+        if ($t === 'gemini') {
+            $in = max(0, (int)($raw['promptTokenCount'] ?? 0));
+            $out = max(0, (int)($raw['candidatesTokenCount'] ?? 0));
+            $thought = max(0, (int)($raw['thoughtsTokenCount'] ?? 0));
+            $cached = max(0, (int)($raw['cachedContentTokenCount'] ?? 0));
+            $toolUse = max(0, (int)($raw['toolUsePromptTokenCount'] ?? 0));
+            $total = max($in + $out + $thought + $toolUse, (int)($raw['totalTokenCount'] ?? 0));
+            return [
+                'input_tokens'    => $in,
+                'output_tokens'   => $out,
+                'thought_tokens'  => $thought,
+                'cached_tokens'   => min($in, $cached),
+                'tool_use_tokens' => $toolUse,
+                'total_tokens'    => $total
+            ];
+        }
+
+        if ($t === 'anthropic') {
+            $baseIn = max(0, (int)($raw['input_tokens'] ?? 0));
+            $cacheCreate = max(0, (int)($raw['cache_creation_input_tokens'] ?? 0));
+            $cacheRead = max(0, (int)($raw['cache_read_input_tokens'] ?? 0));
+            $in = $baseIn + $cacheCreate + $cacheRead;
+            $out = max(0, (int)($raw['output_tokens'] ?? 0));
+            $thought = max(0, (int)($raw['thinking_tokens'] ?? 0));
+            return [
+                'input_tokens'    => $in,
+                'output_tokens'   => $out,
+                'thought_tokens'  => $thought,
+                'cached_tokens'   => min($in, $cacheRead),
+                'tool_use_tokens' => 0,
+                'total_tokens'    => $in + $out + $thought
+            ];
+        }
+
+        // OpenAI / OpenRouter / Mistral / Ollama
+        $in = max(0, (int)($raw['prompt_tokens'] ?? ($raw['input_tokens'] ?? 0)));
+        $out = max(0, (int)($raw['completion_tokens'] ?? ($raw['output_tokens'] ?? 0)));
+        $thought = max(0, (int)($raw['completion_tokens_details']['reasoning_tokens'] ?? 0));
+        // OpenAI includes reasoning_tokens inside completion_tokens; separate visible vs thinking without double-counting
+        $visibleOut = ($thought > 0 && $out >= $thought) ? ($out - $thought) : $out;
+        $cached = max(0, (int)($raw['prompt_tokens_details']['cached_tokens'] ?? 0));
+        $total = max($in + $visibleOut + $thought, (int)($raw['total_tokens'] ?? 0));
+
+        return [
+            'input_tokens'    => $in,
+            'output_tokens'   => $visibleOut,
+            'thought_tokens'  => $thought,
+            'cached_tokens'   => min($in, $cached),
+            'tool_use_tokens' => 0,
+            'total_tokens'    => $total
+        ];
+    }
+
+    /**
+     * Fast, zero-network heuristic token estimator (~4 chars/token + 258 tokens/image).
+     */
+    public static function estimateTokensLocally(array $messages, array $tools = []): int {
+        $chars = 0;
+        $images = 0;
+        foreach ($messages as $m) {
+            if (!is_array($m)) continue;
+            $chars += strlen((string)($m['content'] ?? '')) + 16;
+            if (!empty($m['tool_calls']) && is_array($m['tool_calls'])) {
+                $chars += strlen((string)json_encode($m['tool_calls'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+            }
+            if (!empty($m['images']) && is_array($m['images'])) {
+                $images += min(3, count($m['images']));
+            }
+        }
+        if (!empty($tools)) {
+            $chars += strlen((string)json_encode($tools, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        }
+        return max(1, (int)ceil($chars / 4.0) + ($images * 258));
+    }
+
+    /**
+     * Pre-flight token counter: calls Gemini's free `:countTokens` API natively when provider is Gemini,
+     * falling back cleanly to the deterministic local estimator for other providers or offline errors.
+     */
+    public static function countTokens(
+        array $profile,
+        array $messages,
+        array $tools = [],
+        bool $allowPrivateLan = false,
+        array $allowedDomains = [],
+        ?callable $transport = null
+    ): array {
+        $type = strtolower((string)($profile['type'] ?? 'openai_compat'));
+        $baseUrl = rtrim((string)($profile['base_url'] ?? ''), '/');
+        $apiKey = preg_replace('/[\r\n\0]+/', '', (string)($profile['api_key'] ?? ''));
+        $model = (string)($profile['model'] ?? '');
+
+        $inputTokens = self::estimateTokensLocally($messages, $tools);
+        $exact = false;
+
+        if ($type === 'gemini' && $model !== '') {
+            if ($baseUrl === '') {
+                $baseUrl = 'https://generativelanguage.googleapis.com';
+            }
+            $built = self::buildProviderRequest('gemini', $baseUrl, $apiKey, $model, $messages, $tools, []);
+            $countBody = ['contents' => $built['body']['contents'] ?? []];
+            if (!empty($built['body']['systemInstruction'])) {
+                $countBody['systemInstruction'] = $built['body']['systemInstruction'];
+            }
+            if (!empty($built['body']['tools'])) {
+                $countBody['tools'] = $built['body']['tools'];
+            }
+            $countUrl = $baseUrl . '/v1beta/models/' . rawurlencode($model) . ':countTokens';
+            $res = self::sendJsonRequest(
+                'POST',
+                $countUrl,
+                $built['headers'],
+                $countBody,
+                $allowPrivateLan,
+                $allowedDomains,
+                15,
+                $transport
+            );
+            if (!empty($res['success']) && is_array($res['json'] ?? null) && isset($res['json']['totalTokens'])) {
+                $inputTokens = max(0, (int)$res['json']['totalTokens']);
+                $exact = true;
+            }
+        }
+
+        $threshold = LlmPricingCatalog::LONG_CONTEXT_THRESHOLD;
+        $warnAt = (int)round($threshold * LlmPricingCatalog::LONG_CONTEXT_WARNING_RATIO);
+        $estCost = LlmPricingCatalog::estimateCost($type, $model, ['input_tokens' => $inputTokens]);
+
+        return [
+            'success'                => true,
+            'status'                 => 200,
+            'model'                  => $model,
+            'input_tokens'           => $inputTokens,
+            'exact'                  => $exact,
+            'long_context_threshold' => $threshold,
+            'long_context_warning'   => ($inputTokens >= $warnAt),
+            'long_context_exceeded'  => ($inputTokens > $threshold),
+            'estimated_input_usd'    => $estCost['input_cost_usd']
         ];
     }
 
@@ -252,6 +418,19 @@ class LlmGateway {
         $apiKey = preg_replace('/[\r\n\0]+/', '', $apiKey);
         $maxTokens = max(64, min(16384, (int)($options['max_tokens'] ?? 2048)));
         $temperature = isset($options['temperature']) ? max(0.0, min(2.0, (float)$options['temperature'])) : 0.3;
+        $contextCaching = !array_key_exists('context_caching', $options) || !empty($options['context_caching']);
+        $thinkingBudget = strtolower(trim((string)($options['thinking_budget'] ?? 'auto')));
+        $ecoMode = strtolower(trim((string)($options['eco_mode'] ?? 'standard')));
+        $cachedContent = trim((string)($options['cached_content'] ?? ''));
+
+        // FEAT-31 (Step 2): Deterministically sort tool definitions by name so prompt/tool prefixes remain byte-stable for Context Caching
+        if (!empty($tools)) {
+            usort($tools, static function ($a, $b): int {
+                $na = is_array($a) ? (string)($a['name'] ?? '') : '';
+                $nb = is_array($b) ? (string)($b['name'] ?? '') : '';
+                return strcmp($na, $nb);
+            });
+        }
 
         if ($type === 'anthropic') {
             $sysParts = [];
@@ -321,7 +500,16 @@ class LlmGateway {
                 'messages'    => $anthMsgs
             ];
             if (!empty($sysParts)) {
-                $body['system'] = implode("\n\n", $sysParts);
+                $sysText = implode("\n\n", $sysParts);
+                if ($contextCaching) {
+                    $body['system'] = [[
+                        'type'          => 'text',
+                        'text'          => $sysText,
+                        'cache_control' => ['type' => 'ephemeral']
+                    ]];
+                } else {
+                    $body['system'] = $sysText;
+                }
             }
             if (!empty($tools)) {
                 $anthTools = [];
@@ -334,7 +522,20 @@ class LlmGateway {
                     ];
                 }
                 if (!empty($anthTools)) {
+                    if ($contextCaching) {
+                        $anthTools[count($anthTools) - 1]['cache_control'] = ['type' => 'ephemeral'];
+                    }
                     $body['tools'] = $anthTools;
+                }
+            }
+            // Anthropic extended thinking budget control
+            if (in_array($thinkingBudget, ['low', 'medium', 'high'], true)) {
+                $anthBudgets = ['low' => 1024, 'medium' => 4096, 'high' => 10240];
+                $tb = $anthBudgets[$thinkingBudget];
+                $body['thinking'] = ['type' => 'enabled', 'budget_tokens' => $tb];
+                $body['temperature'] = 1.0;
+                if ($body['max_tokens'] <= $tb) {
+                    $body['max_tokens'] = $tb + 1024;
                 }
             }
 
@@ -417,13 +618,22 @@ class LlmGateway {
                 $contents[] = ['role' => ($role === 'assistant' ? 'model' : 'user'), 'parts' => $parts];
             }
 
+            $genCfg = [
+                'temperature'     => $temperature,
+                'maxOutputTokens' => $maxTokens
+            ];
+            // FEAT-31 (Step 2): Gemini thinkingBudget calibration (`off`, `low`, `medium`, `high`)
+            $geminiBudgets = ['off' => 0, 'low' => 1024, 'medium' => 4096, 'high' => 12288];
+            if (isset($geminiBudgets[$thinkingBudget])) {
+                $genCfg['thinkingConfig'] = ['thinkingBudget' => $geminiBudgets[$thinkingBudget]];
+            }
             $body = [
                 'contents'         => $contents,
-                'generationConfig' => [
-                    'temperature'     => $temperature,
-                    'maxOutputTokens' => $maxTokens
-                ]
+                'generationConfig' => $genCfg
             ];
+            if ($cachedContent !== '' && preg_match('#^cachedContents/[a-zA-Z0-9._-]+$#', $cachedContent)) {
+                $body['cachedContent'] = $cachedContent;
+            }
             if (!empty($sysParts)) {
                 $body['systemInstruction'] = ['parts' => [['text' => implode("\n\n", $sysParts)]]];
             }
@@ -509,6 +719,13 @@ class LlmGateway {
             'temperature' => $temperature,
             'max_tokens'  => $maxTokens
         ];
+        // FEAT-31 (Step 2): OpenAI reasoning_effort & Eco Flex tier
+        if (in_array($thinkingBudget, ['low', 'medium', 'high'], true) && preg_match('/(?:^|\/)(?:o1|o3|o4)\b/i', $model)) {
+            $body['reasoning_effort'] = $thinkingBudget;
+        }
+        if ($ecoMode === 'flex' && stripos($baseUrl, 'api.openai.com') !== false) {
+            $body['service_tier'] = 'flex';
+        }
         if (!empty($tools)) {
             $oaTools = [];
             foreach ($tools as $t) {

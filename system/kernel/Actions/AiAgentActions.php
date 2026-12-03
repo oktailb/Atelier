@@ -14,6 +14,7 @@ namespace Atelier\Kernel\Actions;
 
 use Atelier\Kernel\AI\AiSettings;
 use Atelier\Kernel\AI\LlmGateway;
+use Atelier\Kernel\AI\LlmPricingCatalog;
 use Atelier\Kernel\Auth\AuditLogger;
 use Atelier\Kernel\Auth\AuthManager;
 use Atelier\Kernel\Config\ConfigStore;
@@ -53,6 +54,7 @@ class AiAgentActions {
                     'shared_provider_model'   => $policy['shared_provider']['default_model'],
                     'shared_provider_models'  => $policy['shared_provider']['models']
                 ],
+                'pricing_catalog'  => LlmPricingCatalog::getPublicCatalog(),
                 'config'           => AiSettings::getUserConfigForUi($project_root)
             ];
             if ($isAdmin) {
@@ -190,10 +192,15 @@ class AiAgentActions {
                 return ['status' => 400, 'data' => ['success' => false, 'error' => 'No AI provider profile configured. Configure one in Control Panel → AI & Agent.']];
             }
 
+            $userCfg = AiSettings::getUserConfigForUi($project_root);
             $tools = is_array($in['tools'] ?? null) ? array_slice($in['tools'], 0, 50) : [];
             $options = [
-                'max_tokens'  => isset($in['max_tokens']) ? (int)$in['max_tokens'] : 2048,
-                'temperature' => isset($in['temperature']) ? (float)$in['temperature'] : 0.3
+                'max_tokens'      => isset($in['max_tokens']) ? (int)$in['max_tokens'] : 2048,
+                'temperature'     => isset($in['temperature']) ? (float)$in['temperature'] : 0.3,
+                'context_caching' => array_key_exists('context_caching', $in) ? !empty($in['context_caching']) : !empty($userCfg['context_caching']),
+                'thinking_budget' => isset($in['thinking_budget']) ? (string)$in['thinking_budget'] : (string)($userCfg['thinking_budget'] ?? 'auto'),
+                'eco_mode'        => isset($in['eco_mode']) ? (string)$in['eco_mode'] : (string)($userCfg['eco_mode'] ?? 'standard'),
+                'cached_content'  => isset($in['cached_content']) ? trim((string)$in['cached_content']) : ''
             ];
 
             $res = LlmGateway::chat(
@@ -210,6 +217,45 @@ class AiAgentActions {
                 'tools_cnt'  => count($tools)
             ]);
 
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'ai_count_tokens') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            if (!AiSettings::canCurrentUserUseAgent($project_root, $base_dir)) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => 'AI Agent is disabled for your account.']];
+            }
+
+            $policy = AiSettings::loadAdminPolicy($project_root);
+            $scope = AiSettings::getCurrentActorScope() ?: 'anon';
+            $rlKey = 'ai_count_' . md5($scope . '|' . RateLimiter::getClientIp());
+            if (!RateLimiter::check($rlKey, 60, 60)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => __t('api.err_rate_limit')]];
+            }
+            RateLimiter::increment($rlKey);
+
+            $messages = is_array($in['messages'] ?? null) ? $in['messages'] : [];
+            if (empty($messages) || count($messages) > 60) {
+                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Messages array is required (1-60 messages).']];
+            }
+
+            $profileId = trim((string)($in['profile_id'] ?? ''));
+            $model = trim((string)($in['model'] ?? ''));
+            $profile = AiSettings::resolveProfileForExecution($project_root, $profileId, $model);
+            if ($profile === null) {
+                return ['status' => 400, 'data' => ['success' => false, 'error' => 'No AI provider profile configured.']];
+            }
+
+            $tools = is_array($in['tools'] ?? null) ? array_slice($in['tools'], 0, 50) : [];
+            $res = LlmGateway::countTokens(
+                $profile,
+                $messages,
+                $tools,
+                (bool)$policy['allow_private_lan'],
+                (array)$policy['allowed_domains']
+            );
             return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
         }
 

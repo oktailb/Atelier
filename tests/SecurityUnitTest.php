@@ -5059,6 +5059,111 @@ HTACCESS;
             && count($releaseEmails) === 1
         );
 
+        // =====================================================================
+        // FEAT-31: Compagnon BYOK FinOps (Token telemetry, pricing, countTokens,
+        // Context Caching, thinking budget, Eco mode & Settings persistence)
+        // =====================================================================
+        $f31Mutating = \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('ai_count_tokens', $lot3Root);
+        $_SESSION = [];
+        $f31Guest403 = \Atelier\Kernel\Actions\ActionRouter::dispatch('ai_count_tokens', [
+            'messages' => [['role' => 'user', 'content' => 'hello']]
+        ], $lot3Media, [], [], 'Atelier', '.thumbnails', $lot3Root);
+
+        // Usage normalization across Gemini / Anthropic / OpenAI + >200k Pro cliff + Eco 50% discount + Ollama $0
+        $gUsage = \Atelier\Kernel\AI\LlmGateway::normalizeUsage('gemini', [
+            'promptTokenCount'        => 220000,
+            'candidatesTokenCount'    => 1000,
+            'thoughtsTokenCount'      => 4000,
+            'cachedContentTokenCount' => 120000,
+            'toolUsePromptTokenCount' => 500,
+            'totalTokenCount'         => 225500
+        ]);
+        $aUsage = \Atelier\Kernel\AI\LlmGateway::normalizeUsage('anthropic', [
+            'input_tokens'               => 2000,
+            'cache_read_input_tokens'    => 10000,
+            'cache_creation_input_tokens'=> 1000,
+            'output_tokens'              => 800
+        ]);
+        $oUsage = \Atelier\Kernel\AI\LlmGateway::normalizeUsage('openai_compat', [
+            'prompt_tokens'             => 5000,
+            'completion_tokens'         => 1500,
+            'prompt_tokens_details'     => ['cached_tokens' => 3000],
+            'completion_tokens_details' => ['reasoning_tokens' => 900]
+        ]);
+        $gEstStd = \Atelier\Kernel\AI\LlmPricingCatalog::estimateCost('gemini', 'gemini-2.5-pro', $gUsage, 'standard');
+        $gEstEco = \Atelier\Kernel\AI\LlmPricingCatalog::estimateCost('gemini', 'gemini-2.5-pro', $gUsage, 'flex');
+        $ollEst  = \Atelier\Kernel\AI\LlmPricingCatalog::estimateCost('ollama', 'llama3.2', ['input_tokens' => 80000, 'output_tokens' => 4000]);
+
+        // countTokens Gemini native :countTokens + deterministic sorted tools + Anthropic cache_control + thinkingConfig + Flex
+        $cntUrl = '';
+        $cntRes = \Atelier\Kernel\AI\LlmGateway::countTokens(
+            ['type' => 'gemini', 'base_url' => 'https://generativelanguage.googleapis.com', 'api_key' => 'k', 'model' => 'gemini-2.5-pro'],
+            [['role' => 'system', 'content' => 'Sys'], ['role' => 'user', 'content' => 'Hi']],
+            [['name' => 'z_t', 'description' => 'Z'], ['name' => 'a_t', 'description' => 'A']],
+            false,
+            [],
+            function ($m, $u) use (&$cntUrl) {
+                $cntUrl = $u;
+                return ['success' => true, 'status' => 200, 'json' => ['totalTokens' => 205000]];
+            }
+        );
+        $anthBuilt = \Atelier\Kernel\AI\LlmGateway::buildProviderRequest('anthropic', 'https://api.anthropic.com', 'k', 'claude-sonnet-4',
+            [['role' => 'system', 'content' => 'Fixed'], ['role' => 'user', 'content' => 'Q']],
+            [['name' => 'z_t', 'description' => 'Z'], ['name' => 'a_t', 'description' => 'A']],
+            ['context_caching' => true, 'thinking_budget' => 'low']
+        );
+        $gemBuilt = \Atelier\Kernel\AI\LlmGateway::buildProviderRequest('gemini', 'https://generativelanguage.googleapis.com', 'k', 'gemini-2.5-pro',
+            [['role' => 'system', 'content' => 'Fixed'], ['role' => 'user', 'content' => 'Q']],
+            [['name' => 'z_t', 'description' => 'Z'], ['name' => 'a_t', 'description' => 'A']],
+            ['thinking_budget' => 'off', 'cached_content' => 'cachedContents/atelier_01']
+        );
+        $oaBuilt = \Atelier\Kernel\AI\LlmGateway::buildProviderRequest('openai_compat', 'https://api.openai.com/v1', 'k', 'o4-mini',
+            [['role' => 'user', 'content' => 'Q']],
+            [],
+            ['thinking_budget' => 'medium', 'eco_mode' => 'flex']
+        );
+
+        // User FinOps settings persistence & ai_get_config pricing_catalog
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uLot3User, $lot3Root);
+        $f31Save = \Atelier\Kernel\AI\AiSettings::saveUserConfig($lot3Root, [
+            'auxiliary_profile_id'        => 'p_aux',
+            'auxiliary_model'             => 'gemini-2.5-flash-lite',
+            'context_caching'             => true,
+            'auto_compact_threshold'      => 32000,
+            'thinking_budget'             => 'low',
+            'eco_mode'                    => 'flex',
+            'session_cost_cap_usd'        => 0.50,
+            'iteration_confirm_threshold' => 8
+        ]);
+        $f31GetCfg = \Atelier\Kernel\Actions\ActionRouter::dispatch('ai_get_config', [], $lot3Media, [], [], 'Atelier', '.thumbnails', $lot3Root);
+
+        $this->assert(
+            "FEAT-31 (Compagnon FinOps BYOK): ai_count_tokens CSRF/403, normalisation usage/thinking/cache, seuil >200k, Eco -50%, Context Caching, thinkingConfig & persistance config",
+            $f31Mutating
+            && ($f31Guest403['status'] ?? 0) === 403
+            && $gUsage['thought_tokens'] === 4000 && $gUsage['cached_tokens'] === 120000
+            && $aUsage['input_tokens'] === 13000 && $aUsage['cached_tokens'] === 10000
+            && $oUsage['output_tokens'] === 600 && $oUsage['thought_tokens'] === 900 && $oUsage['cached_tokens'] === 3000
+            && $gEstStd['long_context_tier'] === true && $gEstStd['thought_cost_usd'] > $gEstStd['output_cost_usd']
+            && abs($gEstEco['cost_usd'] - ($gEstStd['cost_usd'] * 0.5)) < 0.0001
+            && $ollEst['cost_usd'] === 0.0 && $ollEst['local_free'] === true
+            && strpos($cntUrl, ':countTokens') !== false && $cntRes['exact'] === true && $cntRes['long_context_exceeded'] === true
+            && ($anthBuilt['body']['system'][0]['cache_control']['type'] ?? '') === 'ephemeral'
+            && ($anthBuilt['body']['tools'][0]['name'] ?? '') === 'a_t'
+            && ($anthBuilt['body']['tools'][1]['cache_control']['type'] ?? '') === 'ephemeral'
+            && ($anthBuilt['body']['thinking']['budget_tokens'] ?? 0) === 1024
+            && ($gemBuilt['body']['tools'][0]['functionDeclarations'][0]['name'] ?? '') === 'a_t'
+            && ($gemBuilt['body']['generationConfig']['thinkingConfig']['thinkingBudget'] ?? -1) === 0
+            && ($gemBuilt['body']['cachedContent'] ?? '') === 'cachedContents/atelier_01'
+            && ($oaBuilt['body']['reasoning_effort'] ?? '') === 'medium'
+            && ($oaBuilt['body']['service_tier'] ?? '') === 'flex'
+            && !empty($f31Save['success'])
+            && ($f31Save['config']['auxiliary_model'] ?? '') === 'gemini-2.5-flash-lite'
+            && (float)($f31Save['config']['session_cost_cap_usd'] ?? 0) === 0.5
+            && ($f31Save['config']['iteration_confirm_threshold'] ?? 0) === 8
+            && !empty($f31GetCfg['data']['pricing_catalog']['models'])
+        );
+
         $_SESSION = $saved_sess;
         \Atelier\Kernel\Data\AtelierStore::resetCache();
     }

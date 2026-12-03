@@ -115,6 +115,7 @@ class ActionRouter {
         'ai_save_admin_policy',
         'ai_test_profile',
         'ai_chat',
+        'ai_count_tokens',
         'ai_save_history',
         // Phase I (Lot 1): System Update & Deployment Watch (SuperAdmin Only)
         'save_system_update_settings',
@@ -254,6 +255,7 @@ class ActionRouter {
         'ai_save_admin_policy'    => AiAgentActions::class,
         'ai_test_profile'         => AiAgentActions::class,
         'ai_chat'                 => AiAgentActions::class,
+        'ai_count_tokens'         => AiAgentActions::class,
         'ai_get_history'          => AiAgentActions::class,
         'ai_save_history'         => AiAgentActions::class,
         // Phase H (Lot 2): Automations (« Workflow Studio »)
