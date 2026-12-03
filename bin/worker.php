@@ -51,6 +51,18 @@ while ($running) {
         } catch (\Throwable $e) {
             // Never crash worker loop on schedule check failure
         }
+        try {
+            $calSvcFile = $projectRoot . '/apps/calendar/backend/CalendarService.php';
+            if (is_file($calSvcFile)) {
+                require_once $calSvcFile;
+                $remSent = \Atelier\Apps\Calendar\Backend\CalendarService::processDueReminders($projectRoot, $nowTs);
+                if ($remSent > 0) {
+                    echo sprintf("[%s] calendar => sent %d reminder email(s)\n", gmdate('Y-m-d H:i:s'), $remSent);
+                }
+            }
+        } catch (\Throwable $e) {
+            // Never crash worker loop on calendar reminder failure
+        }
     }
 
     $job = JobQueueManager::runNextJob($projectRoot, $mediaDir, $mtypes);

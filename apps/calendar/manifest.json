@@ -1,0 +1,60 @@
+{
+  "id": "calendar",
+  "name": "Calendrier & Agenda",
+  "version": "1.0.0",
+  "icon": "📅",
+  "author": "GallusTech",
+  "category": "productivity",
+  "extensions": ["ics"],
+  "mimeTypes": ["text/calendar"],
+  "locales": {
+    "fr": {
+      "title": "Calendrier & Agenda Partagé",
+      "description": "Agendas multi-couleurs, partages utilisateurs/groupes, récurrences, import/export .ics, prise de RDV et Compagnon IA"
+    },
+    "en": {
+      "title": "Calendar & Shared Agendas",
+      "description": "Multi-color calendars, user/group sharing, recurrences, .ics import/export, booking links & AI Compagnon"
+    },
+    "ja": {
+      "title": "カレンダー＆共有スケジュール",
+      "description": "マルチカレンダー、ユーザー／グループ共有、繰り返し予定、.ics 入出力、予約リンク、AI Compagnon 連携"
+    }
+  },
+  "entry": {
+    "js": "app.js",
+    "css": "app.css"
+  },
+  "backend": {
+    "file": "backend/CalendarActions.php",
+    "class": "Atelier\\Apps\\Calendar\\Backend\\CalendarActions",
+    "actions": [
+      "calendar_list_calendars",
+      "calendar_list_share_targets",
+      "calendar_save_calendar",
+      "calendar_delete_calendar",
+      "calendar_rotate_tokens",
+      "calendar_share_calendar",
+      "calendar_unshare_calendar",
+      "calendar_list_events",
+      "calendar_search_events",
+      "calendar_find_free_slots",
+      "calendar_save_event",
+      "calendar_delete_event",
+      "calendar_export_ics",
+      "calendar_import_ics",
+      "calendar_run_reminders"
+    ],
+    "mutating_actions": [
+      "calendar_save_calendar",
+      "calendar_delete_calendar",
+      "calendar_rotate_tokens",
+      "calendar_share_calendar",
+      "calendar_unshare_calendar",
+      "calendar_save_event",
+      "calendar_delete_event",
+      "calendar_import_ics",
+      "calendar_run_reminders"
+    ]
+  }
+}

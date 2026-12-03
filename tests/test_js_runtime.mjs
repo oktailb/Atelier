@@ -4921,6 +4921,146 @@ try {
       f31JsFailed.length > 0 ? 'failed=' + f31JsFailed.join(',') : ''
     );
   }
+
+  // FEAT-12: Calendar WebOSApp UI, FR/EN/JA Locale Parity, Live Compagnon-First Contract & Always-Available AgentToolRegistry Calendar Tools
+  {
+    const calManifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/calendar/manifest.json'), 'utf8'));
+    const calAppSrc = fs.readFileSync(path.join(rootDir, 'apps/calendar/app.js'), 'utf8');
+    const calCssSrc = fs.readFileSync(path.join(rootDir, 'apps/calendar/app.css'), 'utf8');
+    const calFr = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/calendar/locales/fr.json'), 'utf8'));
+    const calEn = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/calendar/locales/en.json'), 'utf8'));
+    const calJa = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/calendar/locales/ja.json'), 'utf8'));
+    const calFrKeys = Object.keys(calFr).sort();
+    const calLocaleParity = calFrKeys.length >= 90 &&
+      JSON.stringify(calFrKeys) === JSON.stringify(Object.keys(calEn).sort()) &&
+      JSON.stringify(calFrKeys) === JSON.stringify(Object.keys(calJa).sort());
+
+    const webosAppSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebOSApp.js'), 'utf8');
+    const atrSrc = fs.readFileSync(path.join(rootDir, 'system/userland/services/AgentToolRegistry.js'), 'utf8');
+
+    // Minimal DOM element mock for CalendarApp sandbox
+    const makeEl = (id = '') => {
+      const el = {
+        id,
+        innerHTML: '',
+        textContent: '',
+        value: '',
+        style: {},
+        dataset: {},
+        className: '',
+        classList: { _s: new Set(), add(...a) { a.forEach(x => this._s.add(x)); }, remove(...a) { a.forEach(x => this._s.delete(x)); }, toggle(x, f) { if (f === undefined) { this._s.has(x) ? this._s.delete(x) : this._s.add(x); } else { f ? this._s.add(x) : this._s.delete(x); } }, contains(x) { return this._s.has(x); } },
+        addEventListener() {},
+        removeEventListener() {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        appendChild() {},
+        focus() {}
+      };
+      return el;
+    };
+    const calBodyEl = makeEl('cal-win-body');
+    const calDomMap = { 'cal-win-body': calBodyEl };
+    const calDoc = {
+      readyState: 'complete',
+      getElementById: (id) => calDomMap[id] || null,
+      createElement: () => makeEl(),
+      body: makeEl('body'),
+      addEventListener() {}
+    };
+    const emittedEvents = [];
+    const calApiCalls = [];
+    const calWin = {
+      ATELIER_CURRENT_USER: { id: 1, username: 'alice', display_name: 'Alice', role: 'user' },
+      I18nEngine: { currentLocale: 'fr', t: (k, p) => { let s = calFr[k] || k; if (p) Object.entries(p).forEach(([a, b]) => { s = s.replaceAll('{' + a + '}', String(b)); }); return s; } },
+      EventBus: { on() {}, emit(ev, d) { emittedEvents.push({ ev, d }); } },
+      WindowManager: {
+        windows: new Map([['calendar', { id: 'calendar', appId: 'calendar', title: 'Calendrier', state: 'normal', contentEl: calBodyEl }]]),
+        activeWindowId: 'calendar',
+        create: () => ({ id: 'calendar', appId: 'calendar', contentEl: calBodyEl }),
+        focus() {}
+      },
+      sys: {
+        api: {
+          get: async (action, params) => {
+            calApiCalls.push({ method: 'GET', action, params });
+            if (action === 'calendar_list_calendars') {
+              return { success: true, calendars: [{ id: 1, name: 'Personnel', color: '#2563eb', access: 'owner', permission: 'owner', is_default: true, timezone: 'Europe/Paris' }] };
+            }
+            if (action === 'calendar_list_events' || action === 'calendar_search_events') {
+              return { success: true, events: [{ id: 10, calendar_id: 1, calendar_name: 'Personnel', calendar_color: '#2563eb', title: 'Sprint Review', start_ts: Math.floor(Date.now() / 1000) + 3600, end_ts: Math.floor(Date.now() / 1000) + 7200, start_iso: new Date(Date.now() + 3600000).toISOString(), end_iso: new Date(Date.now() + 7200000).toISOString(), all_day: false, location: 'Salle B', description: 'Point produit', vfs_path: 'users/alice/sprint.md' }] };
+            }
+            if (action === 'calendar_find_free_slots') {
+              return { success: true, slots: [{ start_ts: Math.floor(Date.now() / 1000) + 10800, end_ts: Math.floor(Date.now() / 1000) + 14400, start_iso: new Date(Date.now() + 10800000).toISOString(), end_iso: new Date(Date.now() + 14400000).toISOString(), local_label: 'Demain 10:00 – 11:00', duration_min: 60 }] };
+            }
+            return { success: true };
+          },
+          post: async (action, body) => {
+            calApiCalls.push({ method: 'POST', action, body });
+            if (action === 'calendar_save_event') {
+              return { success: true, event: { id: 99, title: body.title || 'New', start_iso: body.start_iso, end_iso: body.end_iso }, conflicts: [] };
+            }
+            if (action === 'calendar_delete_event') {
+              return { success: true };
+            }
+            return { success: true };
+          }
+        },
+        toast: { success() {}, warning() {}, error() {}, info() {} }
+      }
+    };
+    calWin.window = calWin;
+    new Function('window', 'document', webosAppSrc)(calWin, calDoc);
+    new Function('window', 'document', calAppSrc)(calWin, calDoc);
+    new Function('window', 'document', atrSrc)(calWin, calDoc);
+
+    const calApp = calWin.CalendarApp;
+    const atr = calWin.sys.agentTools;
+    calApp.window = { id: 'calendar', bodyEl: calBodyEl };
+    await calApp.loadAll();
+
+    // Test CalendarApp views & Compagnon-First live contract
+    const ctxSnap = calApp.getAgentContext();
+    const navWeek = await calApp.executeAgentTool('navigate_view', { view: 'week' });
+    const navDay = await calApp.executeAgentTool('navigate_view', { view: 'day' });
+    const navAgenda = await calApp.executeAgentTool('navigate_view', { view: 'agenda' });
+    const navBad = await calApp.executeAgentTool('navigate_view', { view: 'invalid_view' });
+    const hiSlots = await calApp.executeAgentTool('highlight_free_slots', { duration_min: 60 });
+
+    // Test always-available global AgentToolRegistry Calendar tools + disabledApps opt-out + capabilities manifest
+    const allToolsAssisted = atr.getAvailableTools('assisted', []);
+    const allToolsDisabled = atr.getAvailableTools('assisted', ['calendar']);
+    const globalCalNames = ['calendar_list_events', 'calendar_find_free_slots', 'calendar_create_event', 'calendar_update_event', 'calendar_delete_event'];
+    const globalCalPresent = globalCalNames.every(n => allToolsAssisted.some(t => t.name === n));
+    const globalCalBlockedWhenDisabled = globalCalNames.every(n => !allToolsDisabled.some(t => t.name === n));
+    const createTool = allToolsAssisted.find(t => t.name === 'calendar_create_event');
+    const deleteTool = allToolsAssisted.find(t => t.name === 'calendar_delete_event');
+    const listRes = await atr.executeTool('calendar_list_events', {}, { autonomyLevel: 'assisted', api: calWin.sys.api });
+    const slotsRes = await atr.executeTool('calendar_find_free_slots', { duration_min: 60 }, { autonomyLevel: 'assisted', api: calWin.sys.api });
+    const createRes = await atr.executeTool('calendar_create_event', { title: 'Focus IA', start_iso: '2026-12-05T09:00:00Z', end_iso: '2026-12-05T10:30:00Z', vfs_path: 'users/alice/plan.md' }, { autonomyLevel: 'assisted', api: calWin.sys.api });
+    const capPrompt = atr.formatCapabilitiesPrompt({ autonomyLevel: 'assisted', disabledApps: [] });
+
+    const f12Failed = Object.entries({
+      manifest_ok: calManifest.id === 'calendar' && calManifest.category === 'productivity' && calManifest.extensions.includes('ics') && calManifest.backend.mutating_actions.includes('calendar_save_event'),
+      locale_parity: calLocaleParity,
+      no_raw_fetch: !/\bfetch\s*\(/.test(calAppSrc),
+      no_hardcoded_t_fallback: !/this\.t\([^)]*\)\s*\|\|\s*['"`]/.test(calAppSrc),
+      css_present: calCssSrc.includes('.cal-app') && calCssSrc.includes('.cal-copilot-banner'),
+      agent_ctx_ok: ctxSnap && ctxSnap.app_id === 'calendar' && Array.isArray(ctxSnap.calendars) && ctxSnap.calendars.length === 1,
+      views_and_validation: Boolean(navWeek.success && navDay.success && navAgenda.success && navBad.rejected === true),
+      highlight_slots: Boolean(hiSlots.success && Array.isArray(calApp.highlightedSlots) && calApp.highlightedSlots.length === 1),
+      global_tools_registered: globalCalPresent && createTool.risk === 'mutate_fs' && deleteTool.risk === 'destructive',
+      disabled_apps_enforced: globalCalBlockedWhenDisabled,
+      untrusted_wrapper_ok: Boolean(listRes.success && typeof listRes.events_wrapped === 'string' && listRes.events_wrapped.includes('[UNTRUSTED_CALENDAR_EVENTS]')),
+      slots_tool_ok: Boolean(slotsRes.success && slotsRes.count === 1),
+      create_emits_event: Boolean(createRes.success && emittedEvents.some(e => e.ev === 'calendar:changed' && e.d.action === 'create')),
+      capabilities_prompt: capPrompt.includes('calendar_list_events') && capPrompt.includes('calendar_find_free_slots')
+    }).filter(([, v]) => !v).map(([k]) => k);
+
+    assert("FEAT-12 (Calendrier & Compagnon-First): App CalendarApp (4 vues, .ics, VFS, parité FR/EN/JA, zéro fetch), contrat live & 5 outils globaux AgentToolRegistry avec [UNTRUSTED_CALENDAR_EVENTS] et opt-out disabled_apps",
+      f12Failed.length === 0,
+      f12Failed.length > 0 ? 'failed=' + f12Failed.join(',') : ''
+    );
+  }
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }

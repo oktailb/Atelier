@@ -18,7 +18,7 @@ Ce document recense les évolutions produit restantes (**Phase 4**) pour **Ateli
 | `FEAT-06` | 🔗 Pont VFS Bidirectionnel pour Apps Externes (`WebAppHost` Open/Save Hook) | **P4 (Haute)** | `M` | `WebAppHost` | ✅ Fait |
 | `FEAT-09` | 📚 Guide & Kit Développeur d'Applications WebOS (`docs/apps-guide.md` + `template-app`) | **P4 (Moyenne)** | `S` | — | ✅ Fait |
 | `FEAT-31` | 💰 Compagnon FinOps BYOK — Observabilité Tokens, Caching, Routage & Coupe-Circuits | **P4 (Haute)** | `M` | `LlmGateway`, `AiCopilotService` | ✅ Fait |
-| `FEAT-12` | 📅 Calendrier, Agenda Partagé & CalDAV (`.ics`, rappels worker, Compagnon) | **P4 (Haute)** | `M` | `AtelierStore`, `Mailer` | ⬜ À faire |
+| `FEAT-12` | 📅 Calendrier, Agenda Partagé & CalDAV (`.ics`, rappels worker, Compagnon) | **P4 (Haute)** | `M` | `AtelierStore`, `Mailer` | ✅ Fait |
 | `FEAT-13` | 🗳️ Sondages, Prise de Date & Formulaires Publics (`/f/<token>`, façon Framadate) | **P4 (Haute)** | `S` | `FEAT-12` *(optionnel)* | ⬜ À faire |
 | `FEAT-15` | ✅ Kanban & Gestionnaire de Tâches (`apps/tasks`, VFS + Compagnon) | **P4 (Haute)** | `M` | — | ⬜ À faire |
 | `FEAT-16` | 🧠 Notes & Second Cerveau Wiki (`apps/notes`, `.md` + `[[wiki-links]]` + graphe) | **P4 (Haute)** | `M` | `doc-viewer` | ⬜ À faire |
@@ -204,7 +204,7 @@ Ce document recense les évolutions produit restantes (**Phase 4**) pour **Ateli
 
 ---
 
-### - [ ] `FEAT-12` — 📅 Calendrier, Agenda Partagé & CalDAV (`apps/calendar`)
+### - [x] `FEAT-12` — 📅 Calendrier, Agenda Partagé & CalDAV (`apps/calendar`)
 - **Priorité** : `P4 (Haute)` | **Complexité** : `M` | **Dépendances** : `AtelierStore`, `bin/worker.php`, `Mailer`
 - **Description technique** :
   - Catégorie `productivity` | Icône `📅` | Locales autonomes `apps/calendar/locales/{fr,en,ja}.json`.
@@ -213,7 +213,8 @@ Ce document recense les évolutions produit restantes (**Phase 4**) pour **Ateli
   - **Prise de rendez-vous** : page publique optionnelle `/book/<token>` exposant uniquement les créneaux libres configurés par l'utilisateur.
   - **Compagnon-First** : consultation des disponibilités (`list_events`, `find_free_slots`), synthèse de la journée/semaine, et création/déplacement d'événements en HITL (*« bloque 2h demain matin pour le dossier client »*).
 - **Rapport d'exécution** :
-  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+  - *Statut* : `Terminé` | *Schéma* : `v9 (atelier_feat12_calendar)` | *Tests* : `383/383 PHP Sécurité + 314/314 PHP Fonctionnel + 400/400 JS Runtime = 1 097/1 097 PASS`
+  - *Livrables* : `apps/calendar/` (`manifest.json`, `app.js`, `app.css`, `locales/{fr,en,ja}.json`, `backend/CalendarService.php`, `backend/CalendarActions.php`), endpoint public `system/endpoints/calendar_public.php` (`/cal/<token>.ics` & `/book/<token>`), rappels e-mail dédupliqués dans `bin/worker.php`, et **Compagnon-First complet** (contrat live `WebOSApp` + 5 outils globaux `calendar_*` toujours disponibles dans `AgentToolRegistry.js` avec protection `[UNTRUSTED_CALENDAR_EVENTS]`, surbrillance visuelle des créneaux libres et attachement VFS `vfs_path`).
 
 ---
 

@@ -25,7 +25,7 @@ use Atelier\Kernel\SystemUpdateService;
 
 class MaintenanceAndMigrationService {
 
-    public const TARGET_SCHEMA_VERSION = 8;
+    public const TARGET_SCHEMA_VERSION = 9;
     public const DEFAULT_MAINTENANCE_TTL = 600; // 10 minutes safety auto-expiry
     public const MAX_MAINTENANCE_TTL = 86400;   // 24 hours max
 
@@ -63,7 +63,8 @@ class MaintenanceAndMigrationService {
         5 => 'atelier_phase_b_external_mounts_and_file_index',
         6 => 'atelier_phase_c_webdav_app_passwords_and_jobs',
         7 => 'atelier_phase_h_lot2_automations',
-        8 => 'atelier_phase_i_lot3_storage_schema_tracking'
+        8 => 'atelier_phase_i_lot3_storage_schema_tracking',
+        9 => 'atelier_feat12_calendar'
     ];
 
     private static function normalizeRoot(string $projectRoot): string {
@@ -342,11 +343,13 @@ class MaintenanceAndMigrationService {
                         }
                     }
 
-                    // Ensure migration v8 metadata row is recorded idempotently
-                    if (empty($applied[8])) {
-                        $ins = $pdo->prepare("INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)");
-                        $ins->execute([8, self::MIGRATION_CATALOG[8], time()]);
-                        $appliedNow[] = ['version' => 8, 'name' => self::MIGRATION_CATALOG[8]];
+                    // Ensure latest catalog version rows are recorded idempotently
+                    foreach (self::MIGRATION_CATALOG as $ver => $name) {
+                        if ($ver >= 8 && empty($applied[$ver])) {
+                            $ins = $pdo->prepare("INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)");
+                            $ins->execute([$ver, $name, time()]);
+                            $appliedNow[] = ['version' => $ver, 'name' => $name];
+                        }
                     }
 
                     if ($extraStepRunner !== null) {

@@ -40,7 +40,11 @@ class SqliteStoreDriver implements AtelierStoreInterface {
         'app_passwords',
         'background_jobs',
         'automation_rules',
-        'automation_runs'
+        'automation_runs',
+        'storage_meta',
+        'calendars',
+        'calendar_shares',
+        'calendar_events'
     ];
 
     public function __construct(string $dbPath) {
@@ -514,6 +518,76 @@ class SqliteStoreDriver implements AtelierStoreInterface {
 
                 $ins = $this->pdo->prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)");
                 $ins->execute([8, 'atelier_phase_i_lot3_storage_schema_tracking', time()]);
+                $this->pdo->commit();
+            } catch (\Throwable $e) {
+                $this->pdo->rollBack();
+                throw $e;
+            }
+        }
+
+        if ($currentVersion < 9) {
+            $this->pdo->beginTransaction();
+            try {
+                $this->pdo->exec("
+                    CREATE TABLE IF NOT EXISTS calendars (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        owner_user_id INTEGER NOT NULL DEFAULT 0,
+                        name TEXT NOT NULL,
+                        color TEXT NOT NULL DEFAULT '#3b82f6',
+                        description TEXT NOT NULL DEFAULT '',
+                        timezone TEXT NOT NULL DEFAULT 'Europe/Paris',
+                        is_default INTEGER NOT NULL DEFAULT 0,
+                        feed_token TEXT NOT NULL DEFAULT '',
+                        booking_enabled INTEGER NOT NULL DEFAULT 0,
+                        booking_token TEXT NOT NULL DEFAULT '',
+                        booking_config_json TEXT NOT NULL DEFAULT '{}',
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_calendars_owner ON calendars(owner_user_id);
+                    CREATE INDEX IF NOT EXISTS idx_calendars_feed ON calendars(feed_token);
+                    CREATE INDEX IF NOT EXISTS idx_calendars_booking ON calendars(booking_token);
+
+                    CREATE TABLE IF NOT EXISTS calendar_shares (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        calendar_id INTEGER NOT NULL,
+                        target_type TEXT NOT NULL DEFAULT 'user',
+                        target_id INTEGER NOT NULL,
+                        permission TEXT NOT NULL DEFAULT 'read',
+                        created_at INTEGER NOT NULL,
+                        FOREIGN KEY (calendar_id) REFERENCES calendars(id) ON DELETE CASCADE
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_cal_shares_cal ON calendar_shares(calendar_id);
+                    CREATE INDEX IF NOT EXISTS idx_cal_shares_target ON calendar_shares(target_type, target_id);
+
+                    CREATE TABLE IF NOT EXISTS calendar_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        calendar_id INTEGER NOT NULL,
+                        uid TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        description TEXT NOT NULL DEFAULT '',
+                        location TEXT NOT NULL DEFAULT '',
+                        start_ts INTEGER NOT NULL,
+                        end_ts INTEGER NOT NULL,
+                        all_day INTEGER NOT NULL DEFAULT 0,
+                        rrule TEXT NOT NULL DEFAULT '',
+                        reminder_minutes INTEGER NOT NULL DEFAULT 0,
+                        reminder_sent_for_ts INTEGER NOT NULL DEFAULT 0,
+                        attendees_json TEXT NOT NULL DEFAULT '[]',
+                        vfs_path TEXT NOT NULL DEFAULT '',
+                        created_by INTEGER NOT NULL DEFAULT 0,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        FOREIGN KEY (calendar_id) REFERENCES calendars(id) ON DELETE CASCADE
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_cal_events_cal ON calendar_events(calendar_id, start_ts);
+                    CREATE INDEX IF NOT EXISTS idx_cal_events_range ON calendar_events(start_ts, end_ts);
+                ");
+                $metaIns = $this->pdo->prepare("INSERT OR REPLACE INTO storage_meta (meta_key, meta_value, updated_at) VALUES (?, ?, ?)");
+                $metaIns->execute(['storage_schema_version', '9', time()]);
+
+                $ins = $this->pdo->prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)");
+                $ins->execute([9, 'atelier_feat12_calendar', time()]);
                 $this->pdo->commit();
             } catch (\Throwable $e) {
                 $this->pdo->rollBack();

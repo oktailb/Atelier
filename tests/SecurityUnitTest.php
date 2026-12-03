@@ -5164,6 +5164,150 @@ HTACCESS;
             && !empty($f31GetCfg['data']['pricing_catalog']['models'])
         );
 
+        // 19. FEAT-12: Calendrier, Agenda Partagé, RRULE, iCalendar (.ics), Rappels Worker & Page Booking /book/<token>
+        require_once __DIR__ . '/../apps/calendar/backend/CalendarService.php';
+        $calRoot = $this->temp_test_dir . '/feat12_cal_sandbox';
+        $calMedia = $calRoot . '/storage/media';
+        @mkdir($calMedia, 0755, true);
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+        $calAlice = \Atelier\Kernel\Auth\UserManager::createUser($calRoot, $calMedia, [
+            'username' => 'calalice', 'password' => 'CalAlice123!', 'email' => 'calalice@example.test', 'role' => 'user'
+        ])['user'] ?? [];
+        $calBob = \Atelier\Kernel\Auth\UserManager::createUser($calRoot, $calMedia, [
+            'username' => 'calbob', 'password' => 'CalBob123!', 'email' => 'calbob@example.test', 'role' => 'user'
+        ])['user'] ?? [];
+
+        // Dynamic plugin CSRF discovery & guest 403
+        $calCsrfOk = \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('calendar_save_event')
+            && \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('calendar_delete_event')
+            && \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('calendar_share_calendar')
+            && \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('calendar_import_ics')
+            && !\Atelier\Kernel\Actions\ActionRouter::isMutatingAction('calendar_list_events');
+        $_SESSION = [];
+        $repoRoot = dirname(__DIR__);
+        $calGuestList = \Atelier\Kernel\Actions\ActionRouter::dispatch('calendar_list_calendars', [], $calMedia, [], [], 'Atelier', '.thumbnails', $repoRoot);
+        $calGuestSave = \Atelier\Kernel\Actions\ActionRouter::dispatch('calendar_save_event', [], $calMedia, [], [], 'Atelier', '.thumbnails', $repoRoot);
+
+        // Alice creates default calendar + recurring weekly event + VFS-linked event
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($calAlice, $calRoot);
+        $aliceCals = \Atelier\Apps\Calendar\Backend\CalendarService::listCalendarsForActor($calRoot, (int)$calAlice['id']);
+        $aliceCalId = (int)($aliceCals[0]['id'] ?? 0);
+        // Enable public booking on Alice's calendar
+        $aliceCalUpd = \Atelier\Apps\Calendar\Backend\CalendarService::saveCalendar($calRoot, (int)$calAlice['id'], [
+            'id'              => $aliceCalId,
+            'name'            => 'Agenda Alice',
+            'color'           => '#2563eb',
+            'timezone'        => 'UTC',
+            'booking_enabled' => true,
+            'booking_config'  => ['duration_min' => 60, 'work_start_hour' => 9, 'work_end_hour' => 17, 'work_days' => [1, 2, 3, 4, 5, 6, 7], 'buffer_min' => 0]
+        ]);
+        $aliceFeedTok = (string)($aliceCalUpd['calendar']['feed_token'] ?? '');
+        $aliceBookTok = (string)($aliceCalUpd['calendar']['booking_token'] ?? '');
+
+        $baseDay = strtotime('tomorrow 10:00:00 UTC');
+        $recSave = \Atelier\Apps\Calendar\Backend\CalendarService::saveEvent($calRoot, (int)$calAlice['id'], [
+            'calendar_id'      => $aliceCalId,
+            'title'            => 'Point Hebdo Confidentiel',
+            'location'         => 'Salle Alpha',
+            'description'      => 'Revue hebdo',
+            'start_ts'         => $baseDay,
+            'end_ts'           => $baseDay + 3600,
+            'rrule'            => 'FREQ=WEEKLY;COUNT=4',
+            'reminder_minutes' => 30,
+            'vfs_path'         => 'users/calalice/notes.md'
+        ]);
+        $recEvId = (int)($recSave['event']['id'] ?? 0);
+        // Overlapping event -> conflict detection
+        $overlapSave = \Atelier\Apps\Calendar\Backend\CalendarService::saveEvent($calRoot, (int)$calAlice['id'], [
+            'calendar_id' => $aliceCalId,
+            'title'       => 'Appel Client Chevauchant',
+            'start_ts'    => $baseDay + 1800,
+            'end_ts'      => $baseDay + 5400
+        ]);
+        $expandedAlice = \Atelier\Apps\Calendar\Backend\CalendarService::listEventsInRange($calRoot, (int)$calAlice['id'], $baseDay - 3600, $baseDay + 35 * 86400);
+        $weeklyCount = count(array_filter($expandedAlice, fn($e) => ($e['id'] ?? 0) === $recEvId));
+
+        // Anti-IDOR: Bob cannot see or write/delete Alice's private calendar
+        $bobCalsBefore = \Atelier\Apps\Calendar\Backend\CalendarService::listCalendarsForActor($calRoot, (int)$calBob['id']);
+        $bobSeesAliceBefore = !empty(array_filter($bobCalsBefore, fn($c) => (int)$c['id'] === $aliceCalId));
+        $bobWriteBlocked = \Atelier\Apps\Calendar\Backend\CalendarService::saveEvent($calRoot, (int)$calBob['id'], [
+            'calendar_id' => $aliceCalId, 'title' => 'IDOR', 'start_ts' => $baseDay + 7200, 'end_ts' => $baseDay + 10800
+        ]);
+        $bobDelBlocked = \Atelier\Apps\Calendar\Backend\CalendarService::deleteEvent($calRoot, (int)$calBob['id'], $recEvId);
+
+        // User share (read) -> Bob sees 4 expanded occurrences, still 403 on write
+        \Atelier\Apps\Calendar\Backend\CalendarService::shareCalendar($calRoot, (int)$calAlice['id'], $aliceCalId, 'user', (int)$calBob['id'], 'read');
+        $bobEventsRead = \Atelier\Apps\Calendar\Backend\CalendarService::listEventsInRange($calRoot, (int)$calBob['id'], $baseDay - 3600, $baseDay + 35 * 86400);
+        $bobReadSees4 = count(array_filter($bobEventsRead, fn($e) => ($e['id'] ?? 0) === $recEvId)) === 4;
+        $bobWriteStill403 = \Atelier\Apps\Calendar\Backend\CalendarService::saveEvent($calRoot, (int)$calBob['id'], [
+            'calendar_id' => $aliceCalId, 'title' => 'WriteDenied', 'start_ts' => $baseDay + 7200, 'end_ts' => $baseDay + 10800
+        ]);
+
+        // Group share (write) -> Bob can create & partially update on shared calendar
+        $calStore = \Atelier\Kernel\Data\AtelierStore::forRoot($calRoot);
+        $grpId = $calStore->insert('groups', ['name' => 'EquipeCal', 'created_at' => time()]);
+        $calStore->insert('group_members', ['group_id' => $grpId, 'user_id' => (int)$calBob['id'], 'added_at' => time()]);
+        \Atelier\Apps\Calendar\Backend\CalendarService::shareCalendar($calRoot, (int)$calAlice['id'], $aliceCalId, 'group', (int)$grpId, 'write');
+        $bobWriteOk = \Atelier\Apps\Calendar\Backend\CalendarService::saveEvent($calRoot, (int)$calBob['id'], [
+            'calendar_id' => $aliceCalId, 'title' => 'Créé par Bob', 'location' => 'Bureau 2', 'start_ts' => $baseDay + 10800, 'end_ts' => $baseDay + 14400
+        ]);
+        $bobEvId = (int)($bobWriteOk['event']['id'] ?? 0);
+        // Partial update preserves title & start_ts while changing location
+        $bobPartialUpd = \Atelier\Apps\Calendar\Backend\CalendarService::saveEvent($calRoot, (int)$calBob['id'], [
+            'id' => $bobEvId, 'location' => 'Salle Visio 9'
+        ]);
+
+        // Free-slot finder skips Alice's busy block [10:00..11:30]
+        $freeSlots = \Atelier\Apps\Calendar\Backend\CalendarService::findFreeSlots($calRoot, (int)$calAlice['id'], $baseDay - 3600, $baseDay + 24 * 3600, 60, 9, 17, [1, 2, 3, 4, 5, 6, 7], 'UTC', 0, [$aliceCalId], 10);
+        $slotsSkipBusy = !empty($freeSlots) && empty(array_filter($freeSlots, fn($s) => $s['start_ts'] < ($baseDay + 5400) && $s['end_ts'] > $baseDay));
+
+        // RFC 5545 .ics export + roundtrip import into Bob's personal calendar
+        $icsText = \Atelier\Apps\Calendar\Backend\CalendarService::exportCalendarIcs($calRoot, $aliceCalUpd['calendar']);
+        $bobPersonalId = (int)($bobCalsBefore[0]['id'] ?? 0);
+        $icsImport = \Atelier\Apps\Calendar\Backend\CalendarService::importIcs($calRoot, (int)$calBob['id'], $bobPersonalId, $icsText);
+
+        // Worker email reminder + deduplication (event starting in 10 min with 30 min reminder)
+        $dueStart = time() + 600;
+        \Atelier\Apps\Calendar\Backend\CalendarService::saveEvent($calRoot, (int)$calAlice['id'], [
+            'calendar_id' => $aliceCalId, 'title' => 'Rappel Imminent', 'start_ts' => $dueStart, 'end_ts' => $dueStart + 1800, 'reminder_minutes' => 30
+        ]);
+        $remRun1 = \Atelier\Apps\Calendar\Backend\CalendarService::processDueReminders($calRoot, time());
+        $remRun2 = \Atelier\Apps\Calendar\Backend\CalendarService::processDueReminders($calRoot, time());
+        $calOutbox = \Atelier\Kernel\Mail\Mailer::listOutbox($calRoot, 10);
+
+        // Public feed token & privacy-preserving public booking (/book/<token>)
+        $feedCal = \Atelier\Apps\Calendar\Backend\CalendarService::getCalendarByFeedToken($calRoot, $aliceFeedTok);
+        $bookInfo = \Atelier\Apps\Calendar\Backend\CalendarService::getPublicBookingInfo($calRoot, $aliceBookTok);
+        $bookJson = json_encode($bookInfo);
+        $bookPrivacyOk = is_array($bookInfo) && !empty($bookInfo['available_slots']) && strpos($bookJson, 'Point Hebdo Confidentiel') === false;
+        $chosenSlotTs = (int)($bookInfo['available_slots'][0]['start_ts'] ?? 0);
+        $bookSubmit = \Atelier\Apps\Calendar\Backend\CalendarService::submitPublicBooking($calRoot, $aliceBookTok, [
+            'start_ts' => $chosenSlotTs,
+            'name'     => 'Jean Visiteur',
+            'email'    => 'jean@visiteur.test',
+            'note'     => 'Démo produit'
+        ]);
+        $bookInfoAfter = \Atelier\Apps\Calendar\Backend\CalendarService::getPublicBookingInfo($calRoot, $aliceBookTok);
+        $slotBlockedAfter = empty(array_filter($bookInfoAfter['available_slots'] ?? [], fn($s) => (int)$s['start_ts'] === $chosenSlotTs));
+
+        $this->assert(
+            "FEAT-12 (Calendrier & Agenda Partagé): CSRF dynamique, 403 invité, anti-IDOR, partage user/groupe RW, RRULE×4, conflits, créneaux libres, .ics roundtrip, rappels worker dédupliqués & /book/<token> sans fuite",
+            $calCsrfOk
+            && ($calGuestList['status'] ?? 0) === 403 && ($calGuestSave['status'] ?? 0) === 403
+            && !empty($recSave['success']) && $weeklyCount === 4
+            && !empty($overlapSave['conflicts'])
+            && !$bobSeesAliceBefore && ($bobWriteBlocked['status'] ?? 0) === 403 && ($bobDelBlocked['status'] ?? 0) === 403
+            && $bobReadSees4 && ($bobWriteStill403['status'] ?? 0) === 403
+            && !empty($bobWriteOk['success']) && !empty($bobPartialUpd['success'])
+            && ($bobPartialUpd['event']['title'] ?? '') === 'Créé par Bob' && ($bobPartialUpd['event']['location'] ?? '') === 'Salle Visio 9'
+            && $slotsSkipBusy
+            && strpos($icsText, 'BEGIN:VCALENDAR') !== false && strpos($icsText, 'RRULE:FREQ=WEEKLY;COUNT=4') !== false
+            && !empty($icsImport['success']) && ($icsImport['imported'] ?? 0) >= 3
+            && $remRun1 === 1 && $remRun2 === 0 && !empty($calOutbox)
+            && !empty($feedCal) && (int)$feedCal['id'] === $aliceCalId
+            && $bookPrivacyOk && !empty($bookSubmit['success']) && $slotBlockedAfter
+        );
+
         $_SESSION = $saved_sess;
         \Atelier\Kernel\Data\AtelierStore::resetCache();
     }

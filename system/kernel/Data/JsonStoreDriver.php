@@ -32,7 +32,11 @@ class JsonStoreDriver implements AtelierStoreInterface {
         'app_passwords',
         'background_jobs',
         'automation_rules',
-        'automation_runs'
+        'automation_runs',
+        'storage_meta',
+        'calendars',
+        'calendar_shares',
+        'calendar_events'
     ];
 
     private const UNIQUE_COLUMNS = [
