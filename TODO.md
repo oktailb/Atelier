@@ -16,9 +16,28 @@ Ce document recense les évolutions produit restantes (**Phase 4**) pour **Ateli
 | ID | Titre | Priorité | Complexité | Dépendances | Statut |
 |---|---|:---:|:---:|---|:---:|
 | `FEAT-06` | 🔗 Pont VFS Bidirectionnel pour Apps Externes (`WebAppHost` Open/Save Hook) | **P4 (Haute)** | `M` | `WebAppHost` | ✅ Fait |
-| `FEAT-05` | 🛠️ CLI & Terminal WebOS / VFS (100 % sans shell OS) | **P4 (Moyenne)** | `M` | — | ⬜ À faire |
 | `FEAT-09` | 📚 Guide & Kit Développeur d'Applications WebOS (`docs/apps-guide.md` + `template-app`) | **P4 (Moyenne)** | `S` | — | ✅ Fait |
+| `FEAT-12` | 📅 Calendrier, Agenda Partagé & CalDAV (`.ics`, rappels worker, Compagnon) | **P4 (Haute)** | `M` | `AtelierStore`, `Mailer` | ⬜ À faire |
+| `FEAT-13` | 🗳️ Sondages, Prise de Date & Formulaires Publics (`/f/<token>`, façon Framadate) | **P4 (Haute)** | `S` | `FEAT-12` *(optionnel)* | ⬜ À faire |
+| `FEAT-15` | ✅ Kanban & Gestionnaire de Tâches (`apps/tasks`, VFS + Compagnon) | **P4 (Haute)** | `M` | — | ⬜ À faire |
+| `FEAT-16` | 🧠 Notes & Second Cerveau Wiki (`apps/notes`, `.md` + `[[wiki-links]]` + graphe) | **P4 (Haute)** | `M` | `doc-viewer` | ⬜ À faire |
+| `FEAT-22` | 📸 Timeline Photos, Albums Virtuels & Déduplication (`apps/photos`, découplé `image-viewer`/`maps`) | **P4 (Haute)** | `M–L` | `FileIndexManager`, `image-viewer`, `maps` | ⬜ À faire |
+| `FEAT-19` | 🎥 Visio & Partage d'Écran WebRTC P2P (`apps/meet`, signalisation PHP + `/m/<token>`) | **P4 (Haute)** | `M–L` | `AtelierStore` *(TURN opt.)* | ⬜ À faire |
+| `FEAT-23` | 💬 Liseuse BD / Mangas & Comics `.cbz`/`.cbr` (`apps/comics-reader`, complément `epubReader`) | **P4 (Moyenne)** | `S` | `ArchiveEngine` | ⬜ À faire |
+| `FEAT-25` | 🔐 Coffre-fort de Mots de Passe Zero-Knowledge E2EE (`apps/vault`, WebCrypto + TOTP) | **P4 (Moyenne)** | `M` | WebCrypto | ⬜ À faire |
+| `FEAT-21` | 📰 Lecteur RSS, Podcasts & « Lire plus tard » (`apps/reader`, worker + revue IA) | **P4 (Moyenne)** | `S–M` | `bin/worker.php`, `UrlValidator` | ⬜ À faire |
+| `FEAT-20` | 💬 Messagerie Privée & Salons d'Équipe (`apps/chat`, DM/groupes + E2EE opt.) | **P4 (Moyenne)** | `M` | `AtelierStore`, `users.public_key` | ⬜ À faire |
+| `FEAT-14` | 📇 Carnet d'Adresses & vCard / CardDAV Léger (`apps/contacts`) | **P4 (Moyenne)** | `S–M` | `AtelierStore` | ⬜ À faire |
+| `FEAT-17` | 📊 Tableur Léger CSV/TSV & Formules (`apps/sheets`) | **P4 (Moyenne)** | `M` | VFS | ⬜ À faire |
+| `FEAT-18` | 🎨 Tableau Blanc Infini & Schémas (`apps/whiteboard`, post-its + Mermaid IA) | **P4 (Moyenne)** | `M` | Canvas/SVG | ⬜ À faire |
+| `FEAT-26` | 🧰 Boîte à Outils Développeur & Fichiers (« Swiss Army Knife », `apps/toolbox`) | **P4 (Moyenne)** | `S` | — | ⬜ À faire |
+| `FEAT-24` | 🎙️ Dictaphone, Mémo Vocal & Studio Audio Léger (`apps/recorder`) | **P4 (Moyenne)** | `S` | Web Audio / VFS | ⬜ À faire |
+| `FEAT-05` | 🛠️ CLI & Terminal WebOS / VFS (100 % sans shell OS) | **P4 (Moyenne)** | `M` | — | ⬜ À faire |
 | `FEAT-10` | 👥 Jeux Multijoueurs & Table Virtuelle de JDR / VTT (`apps/games/*`) | **P4 (Moyenne)** | `XL` | — | ⬜ À faire |
+| `FEAT-29` | 🏠 Tableau de Bord & Widgets Bureau (`apps/dashboard` — agenda, tâches, RSS, quota) | **P4 (Moyenne)** | `S–M` | `FEAT-12`, `FEAT-15`, `FEAT-21` | ⬜ À faire |
+| `FEAT-27` | 💶 Suivi de Budget & Finances Personnelles (`apps/budget`, CSV/OFX local & IA) | **P4 (Basse)** | `M` | VFS | ⬜ À faire |
+| `FEAT-28` | 🍳 Hub Maison : Recettes `.md`, Courses Partagées & Garanties (`apps/home-hub`) | **P4 (Basse)** | `S–M` | VFS, Groupes | ⬜ À faire |
+| `FEAT-30` | 🧊 Visionneuse 3D `.stl`/`.obj`/`.gltf`/`.glb` (`apps/model-viewer`) | **P4 (Basse)** | `M` | WebGL / VFS | ⬜ À faire |
 | `FEAT-08` | 🕹️ Émulateurs Rétro 8/16-Bits & Doom Wasm (`apps/retro-station`) | **P4 (Basse)** | `L` | `WebAppHost` | ⬜ À faire |
 | `FEAT-11` | 🔌 Atelier d'Émulation Matérielle Modulaire & Chimères (`apps/silicon-lab`) | **P4 (R&D)** | `XL` | `FEAT-08` | ⬜ À faire |
 | `FEAT-07` | 🗄️ Visionneuse SQLite Client-Side (`apps/sql-viewer` — Optionnel) | **P4 (En réflexion)** | `M` | — | 💭 En réflexion |
@@ -174,3 +193,240 @@ Ce document recense les évolutions produit restantes (**Phase 4**) pour **Ateli
   - *Date / Commit* : `—`
   - *Tests & Vérifications* : `—`
   - *Notes / Incidents* : `—`
+
+---
+
+## 🌟 Nouvelles Applications Cloud, Productivité, Communication & Vie Quotidienne (`FEAT-12` – `FEAT-30`)
+
+> [!TIP]
+> Toutes ces applications respectent les invariants d'**Atelier by GallusTech** : stack légère **PHP + SQLite/JSON + JS Vanilla**, zéro grosse dépendance externe obligatoire, locales isolées `apps/<app>/locales/{fr,en,ja}.json`, respect strict des ACL/quotas/CSRF et contrat **Compagnon-First** (`getAgentContext()` / `executeAgentTool()`).
+
+---
+
+### - [ ] `FEAT-12` — 📅 Calendrier, Agenda Partagé & CalDAV (`apps/calendar`)
+- **Priorité** : `P4 (Haute)` | **Complexité** : `M` | **Dépendances** : `AtelierStore`, `bin/worker.php`, `Mailer`
+- **Description technique** :
+  - Catégorie `productivity` | Icône `📅` | Locales autonomes `apps/calendar/locales/{fr,en,ja}.json`.
+  - **Vues & Agendas** : vues Mois / Semaine / Jour / Agenda, multi-calendriers colorés (personnel, famille, projets partagés avec des utilisateurs ou groupes Atelier), événements récurrents (`RRULE` simple : quotidien, hebdomadaire, mensuel, annuel), fuseaux horaires et recherche.
+  - **Interopérabilité & Rappels** : import/export standard **`.ics` (iCalendar)**, flux abonnement privé en lecture seule (jeton signé), rappels e-mail automatiques traités par `bin/worker.php` + `Mailer`, et à terme exposition **CalDAV** légère sur le modèle de `/dav/`.
+  - **Prise de rendez-vous** : page publique optionnelle `/book/<token>` exposant uniquement les créneaux libres configurés par l'utilisateur.
+  - **Compagnon-First** : consultation des disponibilités (`list_events`, `find_free_slots`), synthèse de la journée/semaine, et création/déplacement d'événements en HITL (*« bloque 2h demain matin pour le dossier client »*).
+- **Rapport d'exécution** :
+  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+
+---
+
+### - [ ] `FEAT-13` — 🗳️ Sondages, Prise de Date & Formulaires Publics (`apps/polls`)
+- **Priorité** : `P4 (Haute)` | **Complexité** : `S` | **Dépendances** : `FEAT-12` *(intégration optionnelle)*
+- **Description technique** :
+  - Catégorie `productivity` | Icône `🗳️` | Locales autonomes `apps/polls/locales/{fr,en,ja}.json`.
+  - **Prise de date (façon Framadate / Doodle)** : création rapide d'un sondage de créneaux (Oui / Si besoin / Non) ou de choix multiples, partageable par lien public `/f/<token>` (avec date d'expiration, mot de passe ou limite de réponses optionnels, anti-spam `RateLimiter`).
+  - **Formulaires légers** : collecte structurée (texte, choix unique/multiple, date, note) avec export 1-clic des réponses en `.csv` dans le VFS et création directe de l'événement retenu dans `apps/calendar`.
+  - **Compagnon-First** : création guidée d'un sondage, synthèse des résultats et détection automatique du créneau majoritaire.
+- **Rapport d'exécution** :
+  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+
+---
+
+### - [ ] `FEAT-14` — 📇 Carnet d'Adresses & vCard / CardDAV Léger (`apps/contacts`)
+- **Priorité** : `P4 (Moyenne)` | **Complexité** : `S–M` | **Dépendances** : `AtelierStore`
+- **Description technique** :
+  - Catégorie `productivity` | Icône `📇` | Locales autonomes `apps/contacts/locales/{fr,en,ja}.json`.
+  - Fiches contacts complètes (nom, e-mails, téléphones, adresses, organisation, anniversaire relié au Calendrier, avatar depuis le VFS, tags/groupes), carnets personnels + carnets partagés par groupe Atelier et annuaire interne des comptes actifs.
+  - Import/export standard **`.vcf` (vCard 3.0/4.0)**, déduplication assistée, et exposition **CardDAV** légère ultérieure.
+  - **Compagnon-First** : recherche rapide de contact (`search_contacts`) et brouillon de fiche structurée à partir d'un texte/signature copié (validation HITL).
+- **Rapport d'exécution** :
+  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+
+---
+
+### - [ ] `FEAT-15` — ✅ Kanban & Gestionnaire de Tâches (`apps/tasks`)
+- **Priorité** : `P4 (Haute)` | **Complexité** : `M` | **Dépendances** : Aucune *(synergie `FEAT-12` Calendrier & Workflow Studio)*
+- **Description technique** :
+  - Catégorie `productivity` | Icône `✅` | Locales autonomes `apps/tasks/locales/{fr,en,ja}.json`.
+  - Tableaux Kanban glisser-déposer (colonnes personnalisables, sous-tâches/checklists, priorités, étiquettes, dates d'échéance synchronisées avec le Calendrier, assignation multi-utilisateurs sur les tableaux partagés, pièces jointes pointant vers le VFS).
+  - **Portabilité VFS & Time Machine** : option de sauvegarde directe d'un tableau au format `.kanban.json` ou Markdown dans un dossier du VFS (versionné dans Time Machine CAS et synchronisable en WebDAV).
+  - **Compagnon-First** : lecture du tableau (`get_board`), ajout/déplacement de cartes en HITL, et synergie multi-fenêtres avec `doc-viewer` (*« extrait les actions de ce compte-rendu et crée les cartes Kanban »*).
+- **Rapport d'exécution** :
+  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+
+---
+
+### - [ ] `FEAT-16` — 🧠 Notes & Second Cerveau Wiki (`apps/notes`)
+- **Priorité** : `P4 (Haute)` | **Complexité** : `M` | **Dépendances** : `doc-viewer` *(réutilisation sanitisation Markdown)*
+- **Description technique** :
+  - Catégorie `productivity` | Icône `🧠` | Locales autonomes `apps/notes/locales/{fr,en,ja}.json`.
+  - Prise de notes ultra-rapide stockée sous forme de **vrais fichiers `.md`** dans `users/<me>/Documents/Notes/` (100 % ouvert, portable WebDAV, protégé par Time Machine CAS et Soft-Lock).
+  - **Fonctionnalités *Obsidian-lite*** : liens bidirectionnels `[[Note]]` + panneau *Backlinks*, tags `#sujet`, vue **Graphe de connaissances** interactive (Canvas/SVG), recherche plein-texte instantanée via l'index SQLite et capture rapide depuis la Palette `Ctrl+Shift+P`.
+  - **Compagnon-First** : recherche sémantique/mots-clés dans les notes personnelles (`search_notes`), création/enrichissement de notes structurées et synthèse transversale d'un dossier de notes.
+- **Rapport d'exécution** :
+  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+
+---
+
+### - [ ] `FEAT-17` — 📊 Tableur Léger CSV/TSV & Formules (`apps/sheets`)
+- **Priorité** : `P4 (Moyenne)` | **Complexité** : `M` | **Dépendances** : VFS *(associations `.csv`, `.tsv`)*
+- **Description technique** :
+  - Catégorie `productivity` | Icône `📊` | Locales autonomes `apps/sheets/locales/{fr,en,ja}.json`.
+  - Éditeur tabulaire fluide pour `.csv` / `.tsv` (sans serveur Collabora/OnlyOffice) : édition de cellules au clavier, ajout/suppression de lignes/colonnes, tri & filtres multi-colonnes, formules usuelles (`SUM`, `AVG`, `MIN`, `MAX`, `COUNT`, `IF`, références `A1:B10` évaluées dans un parseur sûr sans `eval`), graphiques SVG rapides (barres/courbes/camembert) et respect du Soft-Lock.
+  - **Compagnon-First** : analyse statistique du tableau (`get_sheet_summary`), génération de formules/colonnes calculées et nettoyage de données en HITL.
+- **Rapport d'exécution** :
+  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+
+---
+
+### - [ ] `FEAT-18` — 🎨 Tableau Blanc Infini & Schémas (`apps/whiteboard`)
+- **Priorité** : `P4 (Moyenne)` | **Complexité** : `M` | **Dépendances** : VFS *(extensions `.board.json`, export `.png`/`.svg`)*
+- **Description technique** :
+  - Catégorie `productivity` | Icône `🎨` | Locales autonomes `apps/whiteboard/locales/{fr,en,ja}.json`.
+  - Canvas infini (zoom/pan fluide) avec outils dessin main levée, formes géométriques, connecteurs/flèches aimantés, post-its colorés, zones texte, collage d'images directement depuis le VFS, historique Annuler/Rétablir et export PNG/SVG vers le VFS.
+  - **Compagnon-First** : génération automatique de mindmaps, organigrammes ou schémas d'architecture (JSON de nœuds/arêtes ou import Mermaid) déposés directement sur le tableau.
+- **Rapport d'exécution** :
+  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+
+---
+
+### - [ ] `FEAT-19` — 🎥 Visio & Partage d'Écran WebRTC P2P (`apps/meet`)
+- **Priorité** : `P4 (Haute)` | **Complexité** : `M–L` | **Dépendances** : `AtelierStore` *(serveur TURN `coturn` optionnel en Docker)*
+- **Description technique** :
+  - Catégorie `communication` | Icône `🎥` | Locales autonomes `apps/meet/locales/{fr,en,ja}.json`.
+  - **Architecture adaptée à PHP (zéro Node.js requis)** :
+    - **Mode P2P WebRTC maillé (2 à 5 participants)** : signalisation légère en pur PHP + SQLite (échange SDP/ICE par polling rapide 1 s ou SSE court, purge automatique des salles inactives), STUN configurable + support `coturn` (identifiants temporaires HMAC) dans `docker-compose.yml` pour traverser les NAT/pare-feux stricts.
+    - **Mode Pont SFU (> 6 participants, optionnel)** : configuration admin vers une instance externe Jitsi / LiveKit auto-hébergée.
+  - **Expérience réunion intégrée** : salles éphémères partageables par lien invité `/m/<token>` (avec salle d'attente / mot de passe optionnel), audio/vidéo, **partage d'écran** (`getDisplayMedia`), chat texte de séance, et bloc-notes collaboratif enregistré en Markdown dans le VFS.
+  - **Compagnon-First** : prise de notes assistée et génération du compte-rendu + actions Kanban en fin de réunion.
+- **Rapport d'exécution** :
+  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+
+---
+
+### - [ ] `FEAT-20` — 💬 Messagerie Privée & Salons d'Équipe (`apps/chat`)
+- **Priorité** : `P4 (Moyenne)` | **Complexité** : `M` | **Dépendances** : `AtelierStore`, `users.public_key`
+- **Description technique** :
+  - Catégorie `communication` | Icône `💬` | Locales autonomes `apps/chat/locales/{fr,en,ja}.json`.
+  - Complément **privé et interne** à `apps/tribune` (qui reste un bouchot public/externe) : messages directs 1-à-1 entre comptes Atelier et salons privés associés aux groupes RBAC.
+  - **Intégration VFS & Sécurité** : glisser-déposer de fichiers VFS avec aperçus sécurisés, réactions, recherche dans l'historique, notifications en barre des tâches, et option de **chiffrement de bout en bout (E2EE)** exploitant les colonnes `public_key` / `key_salt` déjà présentes dans la table `users`.
+  - **Compagnon-First** : résumé des messages non lus d'un salon (encapsulé `[UNTRUSTED_CHAT_MESSAGES]`) et rédaction de brouillons de réponse (publication strictement HITL).
+- **Rapport d'exécution** :
+  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+
+---
+
+### - [ ] `FEAT-21` — 📰 Lecteur RSS, Podcasts & « Lire plus tard » (`apps/reader`)
+- **Priorité** : `P4 (Moyenne)` | **Complexité** : `S–M` | **Dépendances** : `bin/worker.php`, `UrlValidator`
+- **Description technique** :
+  - Catégorie `communication` | Icône `📰` | Locales autonomes `apps/reader/locales/{fr,en,ja}.json`.
+  - Agrégateur **RSS 2.0 / Atom / JSON Feed** par utilisateur (dossiers thématiques, import/export **OPML**, statut lu/favori, lecture audio intégrée des flux Podcasts via `audio-player`).
+  - Rafraîchissement planifié par `bin/worker.php` via `UrlValidator::safeCurlFetch` (anti-SSRF strict + sanitisation HTML DOMPurify-like côté client).
+  - **Mode « Lire plus tard »** : sauvegarde d'un article nettoyé en fichier Markdown dans `users/<me>/Documents/Lectures/`.
+  - **Compagnon-First** : **revue de presse quotidienne / thématique** synthétisant les articles non lus (avec liens sources vérifiés et protection anti-prompt-injection `[UNTRUSTED_FEED_CONTENT]`).
+- **Rapport d'exécution** :
+  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+
+---
+
+### - [ ] `FEAT-22` — 📸 Timeline Photos, Albums Virtuels & Déduplication (`apps/photos`)
+- **Priorité** : `P4 (Haute)` | **Complexité** : `M–L` | **Dépendances** : `FileIndexManager` (SQLite), `image-viewer`, `maps`
+- **Description technique** :
+  - Catégorie `media` | Icône `📸` | Locales autonomes `apps/photos/locales/{fr,en,ja}.json` | **Ne déclare pas `mimeTypes`/`extensions` `image/*`** (évite toute collision avec `image-viewer`).
+  - **Défi d'architecture — Photothèque découplée (zéro duplication avec `image-viewer`, `maps` et `explorer`)** :
+    1. **Source de vérité unique dans le noyau (`FileIndexManager` + `MediaCatalogService`)** : enrichir la table SQLite `file_index` avec `taken_at` (`EXIF DateTimeOriginal`, fallback `mtime`), `camera_model`, `width`, `height`, `sha256` (calculé en tâche de fond par `bin/worker.php`), plus les tables `virtual_albums` / `virtual_album_items` — API de requêtage média unique respectant les ACL `DotfileManager`/`ShareManager`.
+    2. **Délégation stricte de la visionneuse & retouche à `apps/image-viewer`** : `apps/photos` ne réimplémente ni lightbox, ni panneau EXIF, ni studio de retouche ; cliquer une photo ouvre `image-viewer` en lui passant la **playlist virtuelle** (mois, recherche ou album virtuel courant) via `AppManager`, avec synchronisation retour des favoris/tags/légendes via `EventBus`.
+    3. **Délégation stricte de la cartographie Leaflet à `apps/maps`** : aucun second moteur Leaflet embarqué dans `apps/photos` ; un bouton *« Voir sur la carte 🗺️ »* transmet le jeu de photos filtré (année, album, tags) à `apps/maps` (et réciproquement, `apps/maps` peut ouvrir la photo dans `image-viewer` ou filtrer dans `apps/photos`). À terme, la modale Leaflet historique de `apps/explorer` (`ExplorerMapManager`) pourra elle aussi être unifiée vers `apps/maps`.
+  - **Fonctionnalités propres à `apps/photos` (façon Immich / Google Photos)** :
+    - **Frise chronologique infinie** regroupée par Année / Mois / Jour (curseur temporel latéral), filtres transversaux par appareil photo, présence GPS, favoris, tags ou plage de dates.
+    - **Albums virtuels** (une même photo dans plusieurs albums sans jamais dupliquer le fichier sur disque) + partage d'album familial en 1 clic via `/s/<token>`.
+    - **Souvenirs « Ce jour-là »** (photos prises à la même date les années précédentes) et **Détecteur de doublons** exacts (`sha256`) pour libérer du quota.
+  - **Compagnon-First** : création d'albums thématiques par critères EXIF/date/lieu/tags, recherche dans la photothèque et légendage assisté par Vision (`vfs_view_image`).
+- **Rapport d'exécution** :
+  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+
+---
+
+### - [ ] `FEAT-23` — 📚 Liseuse BD, Mangas & Comics `.cbz`/`.cbr` (`apps/comics-reader`)
+- **Priorité** : `P4 (Moyenne)` | **Complexité** : `S` | **Dépendances** : `ArchiveEngine` *(complément naturel à l'`epubReader` tiers)*
+- **Description technique** :
+  - Catégorie `media` | Icône `🗯️` | Locales autonomes `apps/comics-reader/locales/{fr,en,ja}.json`.
+  - **Ciblée sur les formats non couverts par l'`epubReader` tiers** : ouverture directe des archives **`.cbz`** (ZIP natif via `ZipArchive` / `ArchiveEngine`, sans tout extraire sur disque), **`.cbr`** (RAR si `unrar`/`7z` présent via `BinaryLocator`) et **`.cbt`** (TAR).
+  - **Confort de lecture** : modes page simple / **double-page** (avec détection intelligente des planches panoramiques), sens de lecture **Occidental (LTR) ou Manga (RTL)**, ajustement hauteur/largeur, loupe de zoom, préchargement silencieux des 2 pages suivantes, raccourcis clavier/tactile, et **sauvegarde automatique de la page courante + marque-pages** par utilisateur (`users.preferences_json` / `AtelierStore`).
+  - **Sécurité** : filtrage strict des entrées image raster uniquement (`.jpg`, `.jpeg`, `.png`, `.webp`, `.gif`), protection Zip-Slip/Zip-Bomb, en-têtes `CSP: sandbox` + `nosniff`.
+  - **Compagnon-First** : état de lecture (`get_state` : titre, page courante/total, marque-pages), navigation (`go_to_page`) et résumé/note de lecture dans le VFS.
+- **Rapport d'exécution** :
+  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+
+---
+
+### - [ ] `FEAT-24` — 🎙️ Dictaphone, Mémo Vocal & Studio Audio Léger (`apps/recorder`)
+- **Priorité** : `P4 (Moyenne)` | **Complexité** : `S` | **Dépendances** : Web Audio API / `MediaRecorder` / VFS
+- **Description technique** :
+  - Catégorie `media` | Icône `🎙️` | Locales autonomes `apps/recorder/locales/{fr,en,ja}.json`.
+  - Enregistrement micro directement depuis le navigateur avec visualiseur de forme d'onde temps réel, pause/reprise, marquage de chapitres/timestamps en direct, découpe début/fin simple, et sauvegarde 1-clic dans `users/<me>/Music/` ou `Documents/` (`.webm`/`.ogg`/`.wav`).
+  - Idéal pour mémos vocaux, prises de notes rapides, cours ou enregistrement local d'idées.
+- **Rapport d'exécution** :
+  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+
+---
+
+### - [ ] `FEAT-25` — 🔐 Coffre-fort de Mots de Passe Zero-Knowledge E2EE (`apps/vault`)
+- **Priorité** : `P4 (Moyenne)` | **Complexité** : `M` | **Dépendances** : WebCrypto API (`SubtleCrypto`), `AtelierStore`
+- **Description technique** :
+  - Catégorie `utilities` | Icône `🔐` | Locales autonomes `apps/vault/locales/{fr,en,ja}.json`.
+  - **Architecture strictement Zero-Knowledge** : chiffrement/déchiffrement **100 % côté client** via WebCrypto (`AES-256-GCM` + dérivation `PBKDF2-SHA256` ≥ 600 000 itérations depuis un mot de passe maître jamais transmis au serveur) ; le serveur ne stocke qu'un blob chiffré + sel par utilisateur.
+  - **Fonctionnalités** : coffres fiches identifiants / notes sécurisées / clés SSH, **générateur de mots de passe & passphrases**, générateur de codes **2FA TOTP** intégré (compatible RFC 6238), verrouillage automatique après inactivité, purge automatique du presse-papiers après 30 s, et import/export chiffré (Bitwarden JSON / KeePass CSV).
+  - **Sécurité Compagnon** : comme `settings`, `vault` est **strictement exclu** de `AgentToolRegistry` (`FORBIDDEN_APP_IDS`) — aucune IA ne peut lire ou interagir avec le coffre.
+- **Rapport d'exécution** :
+  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+
+---
+
+### - [ ] `FEAT-26` — 🧰 Boîte à Outils Développeur & Fichiers (« Swiss Army Knife », `apps/toolbox`)
+- **Priorité** : `P4 (Moyenne)` | **Complexité** : `S` | **Dépendances** : Aucune *(100 % client-side JS)*
+- **Description technique** :
+  - Catégorie `development` | Icône `🧰` | Locales autonomes `apps/toolbox/locales/{fr,en,ja}.json`.
+  - Collection d'outils instantanés hors-ligne en un seul onglet : formateur/validateur **JSON / YAML / XML**, testeur **Regex** avec groupes surlignés, encodeur/décodeur **Base64 / URL / JWT** (inspection sans envoi réseau), calculateur de **Hash (SHA-256/512)** sur texte ou fichier VFS, générateur **UUID v4 / QR Code SVG**, convertisseur couleurs (`HEX`/`RGB`/`HSL` + contraste WCAG) & timestamps Unix/ISO, et comparateur **Diff** rapide entre deux fichiers du VFS.
+  - **Compagnon-First** : peut appeler les transformateurs et expliquer une regex ou un diff directement dans la fenêtre.
+- **Rapport d'exécution** :
+  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+
+---
+
+### - [ ] `FEAT-27` — 💶 Suivi de Budget & Finances Personnelles (`apps/budget`)
+- **Priorité** : `P4 (Basse)` | **Complexité** : `M` | **Dépendances** : VFS *(import `.csv`/`.ofx`)*
+- **Description technique** :
+  - Catégorie `productivity` | Icône `💶` | Locales autonomes `apps/budget/locales/{fr,en,ja}.json`.
+  - Gestion budgétaire 100 % locale et souveraine (aucune connexion bancaire tierce obligatoire) : import de relevés `.csv` / `.ofx` depuis le VFS, catégorisation par règles automatiques, budgets mensuels par catégorie, suivi d'abonnements récurrents et graphiques SVG d'évolution des dépenses/épargne.
+  - **Compagnon-First** : analyse des postes de dépenses, détection d'anomalies/doublons d'abonnements et catégorisation assistée (validation HITL).
+- **Rapport d'exécution** :
+  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+
+---
+
+### - [ ] `FEAT-28` — 🍳 Hub Maison : Recettes, Courses Partagées & Garanties (`apps/home-hub`)
+- **Priorité** : `P4 (Basse)` | **Complexité** : `S–M` | **Dépendances** : VFS, Groupes Atelier
+- **Description technique** :
+  - Catégorie `utilities` | Icône `🍳` | Locales autonomes `apps/home-hub/locales/{fr,en,ja}.json`.
+  - **Carnet de Recettes** stocké en `.md` / JSON illustré avec des photos du VFS, recalcul automatique des quantités selon le nombre de convives, mode « Cuisine » (écran épuré gros caractères + minuteurs intégrés), et envoi 1-clic des ingrédients vers une **Liste de courses partagée** entre membres d'un groupe famille.
+  - **Coffre Garanties & Maison** : suivi des appareils/factures/garanties pointant directement vers les PDF/scans rangés dans le VFS, avec rappel avant fin de garantie via `bin/worker.php`.
+  - **Compagnon-First** : idées de menus à partir d'ingrédients disponibles, conversion d'unités et génération automatique de la liste de courses.
+- **Rapport d'exécution** :
+  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+
+---
+
+### - [ ] `FEAT-29` — 🏠 Tableau de Bord & Widgets Bureau (`apps/dashboard`)
+- **Priorité** : `P4 (Moyenne)` | **Complexité** : `S–M` | **Dépendances** : `FEAT-12`, `FEAT-15`, `FEAT-21` *(modularité progressive)*
+- **Description technique** :
+  - Catégorie `system` | Icône `🏠` | Locales autonomes `apps/dashboard/locales/{fr,en,ja}.json`.
+  - Vue synthétique configurable par utilisateur (en fenêtre ou en panneau widgets sur le Bureau) regroupant des cartes légères : horloge/date, prochains rendez-vous (`apps/calendar`), tâches prioritaires du jour (`apps/tasks`), derniers articles non lus (`apps/reader`), fichiers récents & jauge de quota VFS, et raccourcis rapides Compagnon.
+- **Rapport d'exécution** :
+  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+
+---
+
+### - [ ] `FEAT-30` — 🧊 Visionneuse 3D `.stl` / `.obj` / `.gltf` / `.glb` (`apps/model-viewer`)
+- **Priorité** : `P4 (Basse)` | **Complexité** : `M` | **Dépendances** : WebGL / VFS
+- **Description technique** :
+  - Catégorie `media` | Icône `🧊` | Locales autonomes `apps/model-viewer/locales/{fr,en,ja}.json`.
+  - Ouverture directe depuis l'Explorateur des modèles 3D (`.stl` binaire/ASCII, `.obj`, `.gltf`, `.glb` — très utile pour impression 3D, CAO légère ou assets créatifs) : rotation/zoom/pan fluides, mode filaire (*wireframe*), affichage des dimensions exactes (boîte englobante en mm), changement d'éclairage/matériau et capture d'instantané PNG enregistrée dans le VFS.
+- **Rapport d'exécution** :
+  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
