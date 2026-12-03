@@ -5038,6 +5038,24 @@ try {
     const viewSwitchedByClick = calApp.view === 'week';
     calApp.view = 'month';
 
+    // Verify proportional Week/Day time-grid height (9h15 event > 400px vs 30m event <= 26px)
+    const sampleDay = new Date(2026, 11, 3, 0, 0, 0);
+    const workEv = {
+      id: 201, occurrence_id: '201', calendar_id: 1, calendar_color: '#3b82f6', title: 'Travail',
+      start_ts: Math.floor(new Date(2026, 11, 3, 8, 15, 0).getTime() / 1000),
+      end_ts: Math.floor(new Date(2026, 11, 3, 17, 30, 0).getTime() / 1000),
+      all_day: false
+    };
+    const dentEv = {
+      id: 202, occurrence_id: '202', calendar_id: 1, calendar_color: '#3b82f6', title: 'Dentiste',
+      start_ts: Math.floor(new Date(2026, 11, 3, 13, 30, 0).getTime() / 1000),
+      end_ts: Math.floor(new Date(2026, 11, 3, 14, 0, 0).getTime() / 1000),
+      all_day: false
+    };
+    const tgHtml = calApp.renderTimeGrid([sampleDay], [workEv, dentEv]);
+    const hMatches = Array.from(tgHtml.matchAll(/class="cal-time-ev[^"]*"[^>]*style="[^"]*height:(\d+)px;/g)).map(m => Number(m[1]));
+    const proportionalGridOk = hMatches.length === 2 && hMatches[0] > 400 && hMatches[1] <= 26 && tgHtml.includes('width:calc(50.00% - 4px)');
+
     // Test CalendarApp views & Compagnon-First live contract
     const ctxSnap = calApp.getAgentContext();
     const navWeek = await calApp.executeAgentTool('navigate_view', { view: 'week' });
@@ -5065,7 +5083,7 @@ try {
       no_raw_fetch: !/\bfetch\s*\(/.test(calAppSrc),
       no_hardcoded_t_fallback: !/this\.t\([^)]*\)\s*\|\|\s*['"`]/.test(calAppSrc),
       css_present: calCssSrc.includes('.cal-app') && calCssSrc.includes('.cal-copilot-banner'),
-      ui_interactions_bound: modalOpenedByClick && viewSwitchedByClick,
+      ui_interactions_bound: modalOpenedByClick && viewSwitchedByClick && proportionalGridOk,
       agent_ctx_ok: ctxSnap && ctxSnap.app_id === 'calendar' && Boolean(ctxSnap.user_timezone) && Boolean(ctxSnap.current_local_datetime) && Array.isArray(ctxSnap.calendars) && ctxSnap.calendars.length === 1 && Array.isArray(ctxSnap.visible_events) && /[+-]\d{2}:\d{2}$/.test(ctxSnap.visible_events[0].start_local || ''),
       views_and_validation: Boolean(navWeek.success && navDay.success && navAgenda.success && navBad.rejected === true),
       highlight_slots: Boolean(hiSlots.success && Array.isArray(calApp.highlightedSlots) && calApp.highlightedSlots.length === 1),

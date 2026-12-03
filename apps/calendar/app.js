@@ -595,29 +595,166 @@
     renderTimeGrid(days, events) {
       const loc = (window.I18nEngine && window.I18nEngine.currentLocale) || 'fr';
       const today = new Date();
+      const HOUR_PX = 48;
+
+      // Determine visible hour bounds (default 07:00–22:00, auto-expanding if an event starts earlier or ends later)
+      let startHour = 7;
+      let endHour = 22;
+      const dayTimedMap = new Map();
+      const dayAllDayMap = new Map();
+      let hasAnyAllDay = false;
+
+      days.forEach(d => {
+        const key = toDateInputVal(d);
+        const dayStartTs = Math.floor(new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0).getTime() / 1000);
+        const dayEndTs = dayStartTs + 86400;
+        const timed = [];
+        const allDay = [];
+
+        events.forEach(ev => {
+          if (ev.end_ts <= dayStartTs || ev.start_ts >= dayEndTs) return;
+          if (ev.all_day) {
+            allDay.push(ev);
+            hasAnyAllDay = true;
+            return;
+          }
+          const clampedStart = Math.max(ev.start_ts, dayStartTs);
+          const clampedEnd = Math.min(Math.max(ev.end_ts, ev.start_ts + 900), dayEndTs);
+          const sMin = (clampedStart - dayStartTs) / 60;
+          const eMin = Math.max(sMin + 15, (clampedEnd - dayStartTs) / 60);
+          startHour = Math.min(startHour, Math.floor(sMin / 60));
+          endHour = Math.max(endHour, Math.min(24, Math.ceil(eMin / 60)));
+          timed.push({ ev, sMin, eMin });
+        });
+
+        // Compute side-by-side overlap columns for this day
+        timed.sort((a, b) => (a.sMin - b.sMin) || ((b.eMin - b.sMin) - (a.eMin - a.sMin)));
+        let cluster = [];
+        let clusterEnd = -1;
+        const flushCluster = () => {
+          if (cluster.length === 0) return;
+          const colEnds = [];
+          cluster.forEach(item => {
+            let colIdx = colEnds.findIndex(endM => endM <= item.sMin);
+            if (colIdx === -1) {
+              colIdx = colEnds.length;
+              colEnds.push(item.eMin);
+            } else {
+              colEnds[colIdx] = item.eMin;
+            }
+            item.col = colIdx;
+          });
+          const totalCols = Math.max(1, colEnds.length);
+          cluster.forEach(item => { item.totalCols = totalCols; });
+          cluster = [];
+          clusterEnd = -1;
+        };
+        timed.forEach(item => {
+          if (cluster.length > 0 && item.sMin >= clusterEnd) {
+            flushCluster();
+          }
+          cluster.push(item);
+          clusterEnd = Math.max(clusterEnd, item.eMin);
+        });
+        flushCluster();
+
+        dayTimedMap.set(key, timed);
+        dayAllDayMap.set(key, allDay);
+      });
+
+      const totalHours = Math.max(1, endHour - startHour);
+      const totalHeightPx = totalHours * HOUR_PX;
+      const colTemplate = `54px repeat(${days.length}, minmax(0, 1fr))`;
+
       const hdrCols = days.map(d => {
         const lbl = d.toLocaleDateString(loc, { weekday: 'short', day: 'numeric' });
-        const cls = isSameLocalDay(d, today) ? 'style="color:#2563eb;font-weight:800;"' : '';
-        return `<th ${cls}>${this.escapeHtml(lbl)}</th>`;
+        const isTd = isSameLocalDay(d, today);
+        return `<div class="cal-tg-day-hdr ${isTd ? 'is-today' : ''}">${this.escapeHtml(lbl)}</div>`;
       }).join('');
 
-      let rows = '';
-      for (let h = 7; h <= 21; h++) {
-        const cols = days.map(d => {
-          const slotStart = Math.floor(new Date(d.getFullYear(), d.getMonth(), d.getDate(), h, 0, 0).getTime() / 1000);
-          const slotEnd = slotStart + 3599;
-          const cellEvs = events.filter(ev => !ev.all_day && ev.start_ts >= slotStart && ev.start_ts <= slotEnd);
-          const pills = cellEvs.map(ev => `
-            <div class="cal-ev-pill" data-ev-occ="${this.escapeHtml(ev.occurrence_id)}" style="background:${this.escapeHtml(ev.calendar_color || '#3b82f6')};margin-bottom:2px;" title="${this.escapeHtml(ev.title)}">
-              ${this.escapeHtml(toTimeInputVal(new Date(ev.start_ts * 1000)) + ' ' + ev.title)}
-            </div>
-          `).join('');
-          return `<td class="cal-time-slot-cell" data-day-iso="${toDateInputVal(d)}" data-hour="${h}">${pills}</td>`;
-        }).join('');
-        rows += `<tr><td class="cal-time-col">${pad2(h)}:00</td>${cols}</tr>`;
+      const allDayRowHtml = hasAnyAllDay
+        ? `<div class="cal-tg-allday-row" style="grid-template-columns:${colTemplate};">
+             <div class="cal-tg-allday-lbl">${this.escapeHtml(this.t('cal.all_day'))}</div>
+             ${days.map(d => {
+               const items = dayAllDayMap.get(toDateInputVal(d)) || [];
+               return `<div class="cal-tg-allday-cell">${items.map(ev =>
+                 `<div class="cal-ev-pill" data-ev-occ="${this.escapeHtml(ev.occurrence_id)}" style="background:${this.escapeHtml(ev.calendar_color || '#3b82f6')};" title="${this.escapeHtml(ev.title)}">${ev.is_recurring ? '🔁 ' : ''}${this.escapeHtml(ev.title)}</div>`
+               ).join('')}</div>`;
+             }).join('')}
+           </div>`
+        : '';
+
+      let axisHtml = '';
+      for (let h = startHour; h < endHour; h++) {
+        axisHtml += `<div class="cal-tg-hour-lbl" style="height:${HOUR_PX}px;">${pad2(h)}:00</div>`;
       }
 
-      return `<table class="cal-time-table"><thead><tr><th class="cal-time-col"></th>${hdrCols}</tr></thead><tbody>${rows}</tbody></table>`;
+      const nowMin = today.getHours() * 60 + today.getMinutes();
+      const showNowLine = nowMin >= startHour * 60 && nowMin <= endHour * 60;
+      const nowTopPx = Math.round(((nowMin - startHour * 60) / 60) * HOUR_PX);
+
+      const dayColsHtml = days.map(d => {
+        const key = toDateInputVal(d);
+        const isTd = isSameLocalDay(d, today);
+        let slotsHtml = '';
+        for (let h = startHour; h < endHour; h++) {
+          slotsHtml += `<div class="cal-time-slot-cell" style="height:${HOUR_PX}px;" data-day-iso="${key}" data-hour="${h}"></div>`;
+        }
+
+        const timed = dayTimedMap.get(key) || [];
+        const blocksHtml = timed.map(({ ev, sMin, eMin, col, totalCols }) => {
+          const topPx = Math.max(0, Math.round(((sMin - startHour * 60) / 60) * HOUR_PX));
+          const rawHeightPx = Math.round(((eMin - sMin) / 60) * HOUR_PX) - 2;
+          const heightPx = Math.max(22, Math.min(totalHeightPx - topPx - 1, rawHeightPx));
+          const leftPct = (col * 100) / totalCols;
+          const widthPct = 100 / totalCols;
+          const startLbl = toTimeInputVal(new Date(ev.start_ts * 1000));
+          const endLbl = toTimeInputVal(new Date(ev.end_ts * 1000));
+          const compact = heightPx < 38;
+          const showLoc = heightPx >= 58 && ev.location;
+          const bg = this.escapeHtml(ev.calendar_color || '#3b82f6');
+          const tooltip = `${startLbl} – ${endLbl} · ${ev.title}${ev.location ? ' (' + ev.location + ')' : ''}`;
+
+          return `
+            <div class="cal-time-ev ${compact ? 'is-compact' : ''}"
+                 data-ev-occ="${this.escapeHtml(ev.occurrence_id)}"
+                 style="top:${topPx}px;height:${heightPx}px;left:calc(${leftPct.toFixed(2)}% + 2px);width:calc(${widthPct.toFixed(2)}% - 4px);background:${bg};"
+                 title="${this.escapeHtml(tooltip)}">
+              ${compact
+                ? `<div class="cal-time-ev-inline">${ev.is_recurring ? '🔁 ' : ''}<span>${this.escapeHtml(startLbl)}</span> <strong>${this.escapeHtml(ev.title)}</strong></div>`
+                : `<div class="cal-time-ev-title">${ev.is_recurring ? '🔁 ' : ''}${this.escapeHtml(ev.title)}</div>
+                   <div class="cal-time-ev-meta">${this.escapeHtml(startLbl)} – ${this.escapeHtml(endLbl)}</div>
+                   ${showLoc ? `<div class="cal-time-ev-loc">📍 ${this.escapeHtml(ev.location)}</div>` : ''}`}
+            </div>
+          `;
+        }).join('');
+
+        const nowLineHtml = (isTd && showNowLine)
+          ? `<div class="cal-tg-now-line" style="top:${nowTopPx}px;"></div>`
+          : '';
+
+        return `
+          <div class="cal-tg-day-col ${isTd ? 'is-today' : ''}" style="height:${totalHeightPx}px;">
+            ${slotsHtml}
+            ${nowLineHtml}
+            ${blocksHtml}
+          </div>
+        `;
+      }).join('');
+
+      return `
+        <div class="cal-timegrid">
+          <div class="cal-tg-header" style="grid-template-columns:${colTemplate};">
+            <div class="cal-tg-corner"></div>
+            ${hdrCols}
+          </div>
+          ${allDayRowHtml}
+          <div class="cal-tg-body" style="grid-template-columns:${colTemplate};">
+            <div class="cal-tg-axis" style="height:${totalHeightPx}px;">${axisHtml}</div>
+            ${dayColsHtml}
+          </div>
+        </div>
+      `;
     }
 
     renderAgendaView(events) {
