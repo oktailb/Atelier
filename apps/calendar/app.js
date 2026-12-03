@@ -27,6 +27,36 @@
     return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
   }
 
+  function getBrowserTimezone() {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    } catch (e) {
+      return 'UTC';
+    }
+  }
+
+  function formatUtcOffset(d) {
+    const offMin = -d.getTimezoneOffset();
+    const sign = offMin >= 0 ? '+' : '-';
+    const abs = Math.abs(offMin);
+    return `${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`;
+  }
+
+  function formatLocalIso(d) {
+    return `${toDateInputVal(d)}T${toTimeInputVal(d)}:${pad2(d.getSeconds())}${formatUtcOffset(d)}`;
+  }
+
+  function formatLocalDisplay(startTs, endTs, allDay) {
+    const s = new Date(Number(startTs) * 1000);
+    const e = new Date(Number(endTs) * 1000);
+    const loc = (window.I18nEngine && window.I18nEngine.currentLocale) || 'fr';
+    const dayStr = s.toLocaleDateString(loc, { weekday: 'long', year: 'numeric', month: 'short', day: 'numeric' });
+    const tz = getBrowserTimezone();
+    const off = formatUtcOffset(s);
+    if (allDay) return `${dayStr} (${tz}, UTC${off})`;
+    return `${dayStr}, ${toTimeInputVal(s)} – ${toTimeInputVal(e)} (${tz}, UTC${off})`;
+  }
+
   function parseLocalDateTime(dateStr, timeStr) {
     const [y, m, day] = String(dateStr || '').split('-').map(Number);
     if (!y || !m || !day) return null;
@@ -189,7 +219,7 @@
       this.loading = true;
       if (this.window) this.render();
       try {
-        const calRes = await this.api.get('calendar_list_calendars');
+        const calRes = await this.api.get('calendar_list_calendars', { timezone: getBrowserTimezone() });
         if (calRes && calRes.success && Array.isArray(calRes.calendars)) {
           this.calendars = calRes.calendars;
         }
@@ -1172,33 +1202,48 @@
 
     getAgentContext() {
       const filtered = this.getFilteredEvents();
+      const now = new Date();
+      const userTz = getBrowserTimezone();
+      const utcOff = formatUtcOffset(now);
+      const loc = (window.I18nEngine && window.I18nEngine.currentLocale) || 'fr';
+      const nowHuman = `${now.toLocaleDateString(loc, { weekday: 'long', year: 'numeric', month: 'short', day: 'numeric' })}, ${toTimeInputVal(now)} (${userTz}, UTC${utcOff})`;
       return {
         app_id: 'calendar',
         window_id: this.window ? this.window.id : null,
+        user_timezone: userTz,
+        utc_offset: utcOff,
+        current_local_datetime: nowHuman,
+        timezone_note: 'All start_local / end_local / local_display values are already in the user\'s browser timezone. Always report times in user_timezone, never shift to UTC.',
         view: this.view,
-        focus_date: toDateInputVal(this.focusDate || new Date()),
+        focus_date: toDateInputVal(this.focusDate || now),
         search_query: this.searchQuery || '',
         calendars: this.calendars.slice(0, 15).map((c, idx) => ({
           short_id: `c${idx + 1}`,
           id: c.id,
           name: c.name,
           access: c.access,
+          timezone: c.timezone || userTz,
           visible: !this.hiddenCalendarIds.has(Number(c.id))
         })),
         visible_events_count: filtered.length,
-        visible_events: filtered.slice(0, 25).map((ev, idx) => ({
-          short_id: `e${idx + 1}`,
-          id: ev.id,
-          calendar_id: ev.calendar_id,
-          calendar_name: ev.calendar_name,
-          title: ev.title,
-          start_iso: ev.start_iso,
-          end_iso: ev.end_iso,
-          all_day: Boolean(ev.all_day),
-          rrule: ev.rrule || '',
-          location: ev.location || '',
-          vfs_path: ev.vfs_path || ''
-        })),
+        visible_events: filtered.slice(0, 25).map((ev, idx) => {
+          const sDt = new Date(Number(ev.start_ts) * 1000);
+          const eDt = new Date(Number(ev.end_ts) * 1000);
+          return {
+            short_id: `e${idx + 1}`,
+            id: ev.id,
+            calendar_id: ev.calendar_id,
+            calendar_name: ev.calendar_name,
+            title: ev.title,
+            start_local: formatLocalIso(sDt),
+            end_local: formatLocalIso(eDt),
+            local_display: formatLocalDisplay(ev.start_ts, ev.end_ts, Boolean(ev.all_day)),
+            all_day: Boolean(ev.all_day),
+            rrule: ev.rrule || '',
+            location: ev.location || '',
+            vfs_path: ev.vfs_path || ''
+          };
+        }),
         highlighted_free_slots: this.highlightedSlots.slice(0, 10)
       };
     }
@@ -1327,7 +1372,8 @@
           duration_min: Number(args.duration_min || 60),
           work_start_hour: args.work_start_hour !== undefined ? Number(args.work_start_hour) : 9,
           work_end_hour: args.work_end_hour !== undefined ? Number(args.work_end_hour) : 18,
-          max_slots: Number(args.max_slots || 6)
+          max_slots: Number(args.max_slots || 6),
+          timezone: getBrowserTimezone()
         };
         if (args.start_iso) params.start = String(args.start_iso);
         if (args.end_iso) params.end = String(args.end_iso);
@@ -1337,7 +1383,7 @@
         }
         this.highlightedSlots = Array.isArray(res.slots) ? res.slots : [];
         this.showCopilotBanner(`${this.highlightedSlots.length} créneau(x) libre(s) (${params.duration_min} min) mis en avant`);
-        return { success: true, slots: this.highlightedSlots, duration_min: params.duration_min };
+        return { success: true, timezone: params.timezone, slots: this.highlightedSlots, duration_min: params.duration_min };
       }
 
       if (toolName === 'create_event') {
@@ -1350,6 +1396,7 @@
           title,
           start_iso: String(args.start_iso),
           end_iso: args.end_iso ? String(args.end_iso) : undefined,
+          timezone: getBrowserTimezone(),
           all_day: Boolean(args.all_day),
           rrule: String(args.rrule || ''),
           location: String(args.location || ''),
@@ -1384,6 +1431,7 @@
           title: args.title !== undefined ? String(args.title) : target.title,
           start_iso: args.start_iso !== undefined ? String(args.start_iso) : target.start_iso,
           end_iso: args.end_iso !== undefined ? String(args.end_iso) : target.end_iso,
+          timezone: getBrowserTimezone(),
           all_day: target.all_day,
           rrule: target.rrule || '',
           location: args.location !== undefined ? String(args.location) : target.location,

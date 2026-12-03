@@ -109,7 +109,7 @@ class CalendarService {
     /**
      * Ensures the authenticated actor has at least one personal default calendar.
      */
-    public static function ensureDefaultCalendar(string $projectRoot, int $actorId): array {
+    public static function ensureDefaultCalendar(string $projectRoot, int $actorId, string $defaultTz = 'Europe/Paris'): array {
         $store = AtelierStore::forRoot($projectRoot);
         $owned = $store->select('calendars', ['owner_user_id' => $actorId], ['id' => 'ASC']);
         if (!empty($owned)) {
@@ -121,7 +121,7 @@ class CalendarService {
             'name'                => 'Personnel',
             'color'               => '#3b82f6',
             'description'         => '',
-            'timezone'            => 'Europe/Paris',
+            'timezone'            => self::sanitizeTimezone($defaultTz),
             'is_default'          => 1,
             'feed_token'          => self::generateToken(),
             'booking_enabled'     => 0,
@@ -162,8 +162,8 @@ class CalendarService {
     /**
      * Lists all calendars visible to the actor (owned + shared via user or group).
      */
-    public static function listCalendarsForActor(string $projectRoot, int $actorId): array {
-        self::ensureDefaultCalendar($projectRoot, $actorId);
+    public static function listCalendarsForActor(string $projectRoot, int $actorId, string $defaultTz = 'Europe/Paris'): array {
+        self::ensureDefaultCalendar($projectRoot, $actorId, $defaultTz);
         $store = AtelierStore::forRoot($projectRoot);
         $allCals = $store->select('calendars', [], ['id' => 'ASC']);
         $allShares = $store->select('calendar_shares', [], ['id' => 'ASC']);
@@ -457,8 +457,13 @@ class CalendarService {
         $rruleStr = trim((string)($ev['rrule'] ?? ''));
         $rule = self::parseRrule($rruleStr);
 
-        $baseFormatted = static function (int $occStart, int $occEnd, bool $isRecurring, int $occIdx) use ($ev, $calMeta, $rruleStr): array {
+        $tzName = self::sanitizeTimezone((string)($calMeta['timezone'] ?? 'UTC'));
+        $tzObj = new \DateTimeZone($tzName);
+
+        $baseFormatted = static function (int $occStart, int $occEnd, bool $isRecurring, int $occIdx) use ($ev, $calMeta, $rruleStr, $tzObj): array {
             $att = @json_decode((string)($ev['attendees_json'] ?? '[]'), true);
+            $startIso = (new \DateTimeImmutable('@' . $occStart))->setTimezone($tzObj)->format('c');
+            $endIso = (new \DateTimeImmutable('@' . $occEnd))->setTimezone($tzObj)->format('c');
             return [
                 'id'               => (int)$ev['id'],
                 'occurrence_id'    => $isRecurring ? ((int)$ev['id'] . '_' . $occStart) : (string)$ev['id'],
@@ -472,8 +477,8 @@ class CalendarService {
                 'location'         => (string)($ev['location'] ?? ''),
                 'start_ts'         => $occStart,
                 'end_ts'           => $occEnd,
-                'start_iso'        => gmdate('c', $occStart),
-                'end_iso'          => gmdate('c', $occEnd),
+                'start_iso'        => $startIso,
+                'end_iso'          => $endIso,
                 'all_day'          => !empty($ev['all_day']),
                 'rrule'            => $rruleStr,
                 'is_recurring'     => $isRecurring,
@@ -673,13 +678,22 @@ class CalendarService {
         return $slots;
     }
 
-    public static function parseTimestamp($val): ?int {
+    public static function parseTimestamp($val, ?string $defaultTz = null): ?int {
         if (is_int($val) || (is_string($val) && ctype_digit(trim($val)))) {
             $ts = (int)$val;
             return $ts > 0 ? $ts : null;
         }
         $str = trim((string)$val);
         if ($str === '') return null;
+        if ($defaultTz !== null && $defaultTz !== '' && !preg_match('/(?:Z|[+-]\d{2}:?\d{2})$/i', $str)) {
+            try {
+                $dt = new \DateTimeImmutable($str, new \DateTimeZone(self::sanitizeTimezone($defaultTz)));
+                $ts = $dt->getTimestamp();
+                return $ts > 0 ? $ts : null;
+            } catch (\Throwable $e) {
+                // fall through to strtotime
+            }
+        }
         $ts = strtotime($str);
         return ($ts !== false && $ts > 0) ? $ts : null;
     }
@@ -721,9 +735,14 @@ class CalendarService {
             return ['success' => false, 'status' => 400, 'error' => 'Event title is required.'];
         }
 
+        $calRow = $store->selectOne('calendars', ['id' => $calId]);
+        $parseTz = !empty($input['timezone'])
+            ? self::sanitizeTimezone((string)$input['timezone'])
+            : ($calRow ? self::sanitizeTimezone((string)($calRow['timezone'] ?? 'Europe/Paris')) : 'Europe/Paris');
+
         $hasStartInput = array_key_exists('start_ts', $input) || array_key_exists('start_iso', $input) || array_key_exists('start', $input);
         $startTs = $hasStartInput
-            ? self::parseTimestamp($input['start_ts'] ?? ($input['start_iso'] ?? ($input['start'] ?? null)))
+            ? self::parseTimestamp($input['start_ts'] ?? ($input['start_iso'] ?? ($input['start'] ?? null)), $parseTz)
             : ($existingEv ? (int)$existingEv['start_ts'] : null);
         if ($startTs === null) {
             return ['success' => false, 'status' => 400, 'error' => 'Valid start date/time is required.'];
@@ -733,7 +752,7 @@ class CalendarService {
             : ($existingEv ? (int)$existingEv['all_day'] : 0);
         $hasEndInput = array_key_exists('end_ts', $input) || array_key_exists('end_iso', $input) || array_key_exists('end', $input);
         $endTs = $hasEndInput
-            ? self::parseTimestamp($input['end_ts'] ?? ($input['end_iso'] ?? ($input['end'] ?? null)))
+            ? self::parseTimestamp($input['end_ts'] ?? ($input['end_iso'] ?? ($input['end'] ?? null)), $parseTz)
             : ($existingEv ? (int)$existingEv['end_ts'] : null);
         if ($endTs === null || $endTs < $startTs) {
             $endTs = $allDay ? ($startTs + 86399) : ($startTs + 3600);

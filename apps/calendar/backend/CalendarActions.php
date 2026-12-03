@@ -26,7 +26,8 @@ class CalendarActions {
         }
 
         if ($action === 'calendar_list_calendars') {
-            $cals = CalendarService::listCalendarsForActor($project_root, $actorId);
+            $tz = CalendarService::sanitizeTimezone((string)($in['timezone'] ?? 'Europe/Paris'));
+            $cals = CalendarService::listCalendarsForActor($project_root, $actorId, $tz);
             return ['status' => 200, 'data' => ['success' => true, 'calendars' => $cals]];
         }
 
