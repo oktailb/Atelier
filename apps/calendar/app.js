@@ -104,8 +104,15 @@
     async onOpen(params = {}) {
       this.registerMenus();
       await this.loadAll();
-      if (params && params.file && /\.ics$/i.test(String(params.file))) {
-        await this.importIcsFromVfsPath(String(params.file));
+      let filePath = '';
+      if (typeof params === 'string') filePath = params;
+      else if (params && typeof params === 'object') {
+        if (typeof params.file === 'string') filePath = params.file;
+        else if (params.file && typeof params.file.path === 'string') filePath = params.file.path;
+        else if (typeof params.path === 'string') filePath = params.path;
+      }
+      if (filePath && /\.ics$/i.test(filePath)) {
+        await this.importIcsFromVfsPath(filePath);
       }
     }
 
@@ -855,8 +862,11 @@
       return '';
     }
 
-    bindEvents() {
-      const root = this.containerEl;
+    bindEvents(container) {
+      const root = container
+        || document.getElementById(`${this.id}BodyContent`)
+        || document.getElementById(`${this.id}AppContainer`)
+        || (this.window && this.window.bodyEl);
       if (!root) return;
 
       const byId = (id) => root.querySelector('#' + id);
@@ -928,7 +938,7 @@
           e.stopPropagation();
           const p = btn.dataset.vfsPath;
           if (p && window.sys && window.sys.appManager && typeof window.sys.appManager.openFile === 'function') {
-            window.sys.appManager.openFile(p);
+            window.sys.appManager.openFile({ path: p, name: p.split('/').pop() || p });
           }
         });
       });

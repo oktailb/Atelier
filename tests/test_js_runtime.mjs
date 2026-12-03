@@ -4938,8 +4938,9 @@ try {
     const webosAppSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebOSApp.js'), 'utf8');
     const atrSrc = fs.readFileSync(path.join(rootDir, 'system/userland/services/AgentToolRegistry.js'), 'utf8');
 
-    // Minimal DOM element mock for CalendarApp sandbox
+    // Minimal DOM element mock for CalendarApp sandbox (supports real bindEvents + click dispatch!)
     const makeEl = (id = '') => {
+      const listeners = {};
       const el = {
         id,
         innerHTML: '',
@@ -4949,8 +4950,11 @@ try {
         dataset: {},
         className: '',
         classList: { _s: new Set(), add(...a) { a.forEach(x => this._s.add(x)); }, remove(...a) { a.forEach(x => this._s.delete(x)); }, toggle(x, f) { if (f === undefined) { this._s.has(x) ? this._s.delete(x) : this._s.add(x); } else { f ? this._s.add(x) : this._s.delete(x); } }, contains(x) { return this._s.has(x); } },
-        addEventListener() {},
+        addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
         removeEventListener() {},
+        trigger(type, ev = { preventDefault() {}, stopPropagation() {}, target: { closest: () => null } }) {
+          (listeners[type] || []).forEach(fn => fn(ev));
+        },
         querySelector: () => null,
         querySelectorAll: () => [],
         appendChild() {},
@@ -4958,8 +4962,16 @@ try {
       };
       return el;
     };
-    const calBodyEl = makeEl('cal-win-body');
-    const calDomMap = { 'cal-win-body': calBodyEl };
+    const calNewEventBtn = makeEl('calNewEventBtn');
+    const calViewWeekBtn = makeEl('calViewWeekBtn');
+    calViewWeekBtn.dataset.calView = 'week';
+    const calBodyEl = makeEl('calendarBodyContent');
+    calBodyEl.querySelector = (sel) => (sel === '#calNewEventBtn' ? calNewEventBtn : null);
+    calBodyEl.querySelectorAll = (sel) => (sel === '[data-cal-view]' ? [calViewWeekBtn] : []);
+    const calContainerEl = makeEl('calendarAppContainer');
+    calContainerEl.querySelector = calBodyEl.querySelector;
+    calContainerEl.querySelectorAll = calBodyEl.querySelectorAll;
+    const calDomMap = { calendarAppContainer: calContainerEl, calendarBodyContent: calBodyEl };
     const calDoc = {
       readyState: 'complete',
       getElementById: (id) => calDomMap[id] || null,
@@ -5018,6 +5030,14 @@ try {
     calApp.window = { id: 'calendar', bodyEl: calBodyEl };
     await calApp.loadAll();
 
+    // Verify real UI interaction bindings via WebOSApp.render() -> bindEvents(container)
+    calNewEventBtn.trigger('click');
+    const modalOpenedByClick = calApp.modalMode === 'event';
+    calApp.modalMode = null;
+    calViewWeekBtn.trigger('click');
+    const viewSwitchedByClick = calApp.view === 'week';
+    calApp.view = 'month';
+
     // Test CalendarApp views & Compagnon-First live contract
     const ctxSnap = calApp.getAgentContext();
     const navWeek = await calApp.executeAgentTool('navigate_view', { view: 'week' });
@@ -5045,6 +5065,7 @@ try {
       no_raw_fetch: !/\bfetch\s*\(/.test(calAppSrc),
       no_hardcoded_t_fallback: !/this\.t\([^)]*\)\s*\|\|\s*['"`]/.test(calAppSrc),
       css_present: calCssSrc.includes('.cal-app') && calCssSrc.includes('.cal-copilot-banner'),
+      ui_interactions_bound: modalOpenedByClick && viewSwitchedByClick,
       agent_ctx_ok: ctxSnap && ctxSnap.app_id === 'calendar' && Array.isArray(ctxSnap.calendars) && ctxSnap.calendars.length === 1,
       views_and_validation: Boolean(navWeek.success && navDay.success && navAgenda.success && navBad.rejected === true),
       highlight_slots: Boolean(hiSlots.success && Array.isArray(calApp.highlightedSlots) && calApp.highlightedSlots.length === 1),

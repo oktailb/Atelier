@@ -1,4 +1,12 @@
 /* Atelier by GallusTech - FEAT-12: Calendar & Shared Agendas (Theme-aware Light & Dark) */
+#calendarAppContainer {
+  padding: 0 !important;
+}
+#calendarBodyContent {
+  height: 100%;
+  overflow: hidden !important;
+}
+
 .cal-app {
   display: flex;
   height: 100%;
