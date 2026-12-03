@@ -139,5 +139,21 @@
   "cal.auto_ran_toast": "{count} action(s) automatique(s) exécutée(s).",
   "cal.ai_prep_btn": "Préparer / MoM IA",
   "cal.ai_msg_event_mom": "Aide-moi à préparer ou rédiger le compte-rendu (MoM) de l'événement « {title} » ({date}), participants : {attendees}, document lié : {vfs_path}.",
-  "cal.recurring_edit_notice": "Événement récurrent : les modifications s'appliquent à toute la série (début initial : {start_date})."
+  "cal.recurring_edit_notice": "Événement récurrent : les modifications s'appliquent à toute la série (début initial : {start_date}).",
+  "cal.event_resized_toast": "Durée de l'événement mise à jour.",
+  "cal.occurrence_excluded_toast": "Occurrence du {date} retirée de la série.",
+  "cal.sub_synced_toast": "Abonnement synchronisé ({count} événement(s)).",
+  "cal.sub_sync_btn": "Synchroniser cet abonnement .ics",
+  "cal.sub_url_label": "URL d'abonnement .ics externe (optionnel, lecture seule)",
+  "cal.realtime_reminder_toast": "🔔 Rappel : « {title} » commence dans {minutes} min",
+  "cal.ctx_edit": "Modifier",
+  "cal.ctx_dup_day": "Dupliquer (+1 jour)",
+  "cal.ctx_dup_week": "Dupliquer (+1 semaine)",
+  "cal.ctx_exclude_occ": "Supprimer cette occurrence uniquement",
+  "cal.resize_hint": "Glisser pour ajuster la durée",
+  "cal.scope_series": "Toute la série",
+  "cal.scope_single": "Uniquement le {date}",
+  "cal.exclude_occ_btn": "Retirer le {date}",
+  "cal.field_byday": "Jours de récurrence (BYDAY)",
+  "cal.weekdays_preset_btn": "Jours ouvrés (L–V)"
 }

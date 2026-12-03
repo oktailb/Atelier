@@ -20,10 +20,12 @@ use Atelier\Kernel\Config\ConfigStore;
 use Atelier\Kernel\Data\AtelierStore;
 use Atelier\Kernel\Mail\Mailer;
 use Atelier\Kernel\Security\PathValidator;
+use Atelier\Kernel\Security\UrlValidator;
 
 class CalendarService {
 
     public const VALID_FREQS = ['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY'];
+    public const VALID_BYDAYS = ['MO' => 1, 'TU' => 2, 'WE' => 3, 'TH' => 4, 'FR' => 5, 'SA' => 6, 'SU' => 7];
     public const MAX_EXPANSION_OCCURRENCES = 366;
     public const MAX_ICS_IMPORT_EVENTS = 200;
 
@@ -263,6 +265,9 @@ class CalendarService {
             'access'          => $access, // 'owner' | 'write' | 'read'
             'booking_enabled' => !empty($cal['booking_enabled']),
             'booking_config'  => self::sanitizeBookingConfig($bookingCfg),
+            'source_url'      => (string)($cal['source_url'] ?? ''),
+            'is_subscription' => trim((string)($cal['source_url'] ?? '')) !== '',
+            'last_synced_at'  => (int)($cal['last_synced_at'] ?? 0),
             'created_at'      => (int)($cal['created_at'] ?? 0),
             'updated_at'      => (int)($cal['updated_at'] ?? 0)
         ];
@@ -346,6 +351,13 @@ class CalendarService {
         $tz = self::sanitizeTimezone((string)($input['timezone'] ?? 'Europe/Paris'));
         $bookingEnabled = !empty($input['booking_enabled']) ? 1 : 0;
         $bookingCfg = self::sanitizeBookingConfig($input['booking_config'] ?? []);
+        $sourceUrl = trim((string)($input['source_url'] ?? ''));
+        if ($sourceUrl !== '') {
+            if (!preg_match('#^https?://#i', $sourceUrl) || !UrlValidator::isSafePublicUrl($sourceUrl)) {
+                return ['success' => false, 'status' => 400, 'error' => 'Subscription URL must be a valid public HTTP(S) URL.'];
+            }
+            $sourceUrl = mb_substr($sourceUrl, 0, 500);
+        }
         $now = time();
 
         if ($calId > 0) {
@@ -356,7 +368,7 @@ class CalendarService {
             if ((int)$existing['owner_user_id'] !== $actorId) {
                 return ['success' => false, 'status' => 403, 'error' => 'Only the calendar owner can modify calendar settings.'];
             }
-            $store->update('calendars', [
+            $upd = [
                 'name'                => $name,
                 'color'               => $color,
                 'description'         => $desc,
@@ -364,7 +376,11 @@ class CalendarService {
                 'booking_enabled'     => $bookingEnabled,
                 'booking_config_json' => json_encode($bookingCfg),
                 'updated_at'          => $now
-            ], ['id' => $calId]);
+            ];
+            if (array_key_exists('source_url', $input)) {
+                $upd['source_url'] = $sourceUrl;
+            }
+            $store->update('calendars', $upd, ['id' => $calId]);
             $updated = $store->selectOne('calendars', ['id' => $calId]);
             AuditLogger::log($projectRoot, 'calendar_update', 'calendar:' . $calId, 'ok');
             return ['success' => true, 'status' => 200, 'calendar' => self::formatCalendarRow($updated, 'owner')];
@@ -385,6 +401,8 @@ class CalendarService {
             'booking_enabled'     => $bookingEnabled,
             'booking_token'       => self::generateToken(),
             'booking_config_json' => json_encode($bookingCfg),
+            'source_url'          => $sourceUrl,
+            'last_synced_at'      => 0,
             'created_at'          => $now,
             'updated_at'          => $now
         ];
@@ -526,6 +544,18 @@ class CalendarService {
             $iv = max(1, min(365, (int)$map['INTERVAL']));
             if ($iv > 1) $out[] = 'INTERVAL=' . $iv;
         }
+        if (isset($map['BYDAY'])) {
+            $days = [];
+            foreach (explode(',', $map['BYDAY']) as $tok) {
+                $d = strtoupper(trim($tok));
+                if (isset(self::VALID_BYDAYS[$d]) && !in_array($d, $days, true)) {
+                    $days[] = $d;
+                }
+            }
+            if (!empty($days)) {
+                $out[] = 'BYDAY=' . implode(',', $days);
+            }
+        }
         if (isset($map['COUNT'])) {
             $cnt = max(1, min(365, (int)$map['COUNT']));
             $out[] = 'COUNT=' . $cnt;
@@ -538,11 +568,20 @@ class CalendarService {
     public static function parseRrule(string $rrule): ?array {
         $clean = self::sanitizeRrule($rrule);
         if ($clean === '') return null;
-        $parsed = ['freq' => '', 'interval' => 1, 'count' => null, 'until' => null];
+        $parsed = ['freq' => '', 'interval' => 1, 'byday' => [], 'count' => null, 'until' => null];
         foreach (explode(';', $clean) as $seg) {
             [$k, $v] = array_pad(explode('=', $seg, 2), 2, '');
             if ($k === 'FREQ') $parsed['freq'] = $v;
             elseif ($k === 'INTERVAL') $parsed['interval'] = max(1, (int)$v);
+            elseif ($k === 'BYDAY') {
+                foreach (explode(',', $v) as $tok) {
+                    $d = strtoupper(trim($tok));
+                    if (isset(self::VALID_BYDAYS[$d])) {
+                        $parsed['byday'][] = self::VALID_BYDAYS[$d]; // ISO weekday 1..7
+                    }
+                }
+                $parsed['byday'] = array_values(array_unique($parsed['byday']));
+            }
             elseif ($k === 'COUNT') $parsed['count'] = max(1, min(365, (int)$v));
             elseif ($k === 'UNTIL') {
                 $dt = strlen($v) === 8
@@ -552,6 +591,19 @@ class CalendarService {
             }
         }
         return $parsed['freq'] !== '' ? $parsed : null;
+    }
+
+    private static function parseExdates($rawJson): array {
+        $arr = is_array($rawJson) ? $rawJson : @json_decode((string)$rawJson, true);
+        if (!is_array($arr)) return [];
+        $out = [];
+        foreach (array_slice($arr, 0, 200) as $v) {
+            $s = trim((string)$v);
+            if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $s) && !in_array($s, $out, true)) {
+                $out[] = $s;
+            }
+        }
+        return $out;
     }
 
     private static function advanceOccurrence(\DateTimeImmutable $dt, string $freq, int $interval): \DateTimeImmutable {
@@ -611,6 +663,7 @@ class CalendarService {
                 'reminder_minutes' => (int)($ev['reminder_minutes'] ?? 0),
                 'attendees'        => is_array($att) ? $att : [],
                 'automations'      => is_array($autos) ? $autos : [],
+                'exdates'          => self::parseExdates($ev['exdates_json'] ?? '[]'),
                 'vfs_path'         => (string)($ev['vfs_path'] ?? '')
             ];
         };
@@ -624,19 +677,56 @@ class CalendarService {
 
         $out = [];
         $tzName = self::sanitizeTimezone((string)($calMeta['timezone'] ?? 'Europe/Paris'));
-        $dt = (new \DateTimeImmutable('@' . $startTs))->setTimezone(new \DateTimeZone($tzName));
+        $tzExpand = new \DateTimeZone($tzName);
+        $dt = (new \DateTimeImmutable('@' . $startTs))->setTimezone($tzExpand);
         $maxCount = $rule['count'] ?? self::MAX_EXPANSION_OCCURRENCES;
         $untilTs = $rule['until'] ?? $rangeEnd;
         $hardEnd = min($rangeEnd, $untilTs);
+        $exdatesSet = array_flip(self::parseExdates($ev['exdates_json'] ?? '[]'));
+        $byday = $rule['byday'] ?? [];
+
+        if (!empty($byday) && in_array($rule['freq'], ['DAILY', 'WEEKLY'], true)) {
+            $cursor = $dt;
+            $baseMonday = $dt->modify('monday this week')->setTime(0, 0, 0);
+            $matchedCount = 0;
+            for ($scan = 0; $scan < 1500 && $matchedCount < self::MAX_EXPANSION_OCCURRENCES && $matchedCount < $maxCount; $scan++) {
+                $occStart = $cursor->getTimestamp();
+                if ($occStart > $hardEnd) {
+                    break;
+                }
+                $isoDow = (int)$cursor->format('N'); // 1=Mon..7=Sun
+                $weekOk = true;
+                if ($rule['freq'] === 'WEEKLY' && $rule['interval'] > 1) {
+                    $curMonday = $cursor->modify('monday this week')->setTime(0, 0, 0);
+                    $weekDiff = (int)round(($curMonday->getTimestamp() - $baseMonday->getTimestamp()) / (7 * 86400));
+                    $weekOk = ($weekDiff >= 0 && ($weekDiff % $rule['interval']) === 0);
+                }
+                if ($weekOk && in_array($isoDow, $byday, true)) {
+                    $occDateKey = $cursor->format('Y-m-d');
+                    if (!isset($exdatesSet[$occDateKey])) {
+                        $occEnd = $occStart + $duration;
+                        if ($occEnd >= $rangeStart && $occStart <= $rangeEnd) {
+                            $out[] = $baseFormatted($occStart, $occEnd, true, $matchedCount);
+                        }
+                    }
+                    $matchedCount++;
+                }
+                $cursor = $cursor->modify('+1 day');
+            }
+            return $out;
+        }
 
         for ($i = 0; $i < self::MAX_EXPANSION_OCCURRENCES && $i < $maxCount; $i++) {
             $occStart = $dt->getTimestamp();
             if ($occStart > $hardEnd) {
                 break;
             }
-            $occEnd = $occStart + $duration;
-            if ($occEnd >= $rangeStart && $occStart <= $rangeEnd) {
-                $out[] = $baseFormatted($occStart, $occEnd, true, $i);
+            $occDateKey = $dt->format('Y-m-d');
+            if (!isset($exdatesSet[$occDateKey])) {
+                $occEnd = $occStart + $duration;
+                if ($occEnd >= $rangeStart && $occStart <= $rangeEnd) {
+                    $out[] = $baseFormatted($occStart, $occEnd, true, $i);
+                }
             }
             $dt = self::advanceOccurrence($dt, $rule['freq'], $rule['interval']);
         }
@@ -1120,6 +1210,133 @@ class CalendarService {
         return ['success' => true, 'status' => 200, 'rsvp_status' => $cleanStatus, 'attendees' => $attendees];
     }
 
+    /**
+     * Excludes a single date (`YYYY-MM-DD`) from a recurring event via `exdates_json` (RFC 5545 EXDATE).
+     */
+    public static function excludeOccurrence(string $projectRoot, int $actorId, int $eventId, string $dateIso): array {
+        $cleanDate = trim($dateIso);
+        if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $cleanDate)) {
+            return ['success' => false, 'status' => 400, 'error' => 'Valid occurrence date (YYYY-MM-DD) is required.'];
+        }
+        $store = AtelierStore::forRoot($projectRoot);
+        $ev = $store->selectOne('calendar_events', ['id' => $eventId]);
+        if (!$ev) {
+            return ['success' => false, 'status' => 404, 'error' => 'Event not found.'];
+        }
+        $access = self::getActorCalendarAccess($projectRoot, $actorId, (int)$ev['calendar_id']);
+        if ($access !== 'owner' && $access !== 'write') {
+            return ['success' => false, 'status' => 403, 'error' => 'Write access denied for this event.'];
+        }
+        $exdates = self::parseExdates($ev['exdates_json'] ?? '[]');
+        if (!in_array($cleanDate, $exdates, true)) {
+            $exdates[] = $cleanDate;
+        }
+        $store->update('calendar_events', [
+            'exdates_json' => json_encode(array_values($exdates)),
+            'updated_at'   => time()
+        ], ['id' => $eventId]);
+        AuditLogger::log($projectRoot, 'calendar_event_exdate', "event:{$eventId}@{$cleanDate}", 'ok');
+        return ['success' => true, 'status' => 200, 'exdates' => $exdates];
+    }
+
+    /**
+     * Splits a single occurrence out of a recurring series (adds EXDATE to master + creates standalone edited event).
+     */
+    public static function editSingleOccurrence(string $projectRoot, int $actorId, int $eventId, string $occDateIso, array $override): array {
+        $exRes = self::excludeOccurrence($projectRoot, $actorId, $eventId, $occDateIso);
+        if (empty($exRes['success'])) {
+            return $exRes;
+        }
+        $store = AtelierStore::forRoot($projectRoot);
+        $master = $store->selectOne('calendar_events', ['id' => $eventId]);
+        if (!$master) {
+            return ['success' => false, 'status' => 404, 'error' => 'Event not found.'];
+        }
+        $payload = [
+            'calendar_id'      => (int)($override['calendar_id'] ?? $master['calendar_id']),
+            'title'            => array_key_exists('title', $override) ? $override['title'] : $master['title'],
+            'description'      => array_key_exists('description', $override) ? $override['description'] : ($master['description'] ?? ''),
+            'location'         => array_key_exists('location', $override) ? $override['location'] : ($master['location'] ?? ''),
+            'color'            => array_key_exists('color', $override) ? $override['color'] : ($master['color'] ?? ''),
+            'start_ts'         => $override['start_ts'] ?? null,
+            'end_ts'           => $override['end_ts'] ?? null,
+            'start_iso'        => $override['start_iso'] ?? null,
+            'end_iso'          => $override['end_iso'] ?? null,
+            'timezone'         => $override['timezone'] ?? null,
+            'all_day'          => array_key_exists('all_day', $override) ? $override['all_day'] : !empty($master['all_day']),
+            'rrule'            => '',
+            'reminder_minutes' => array_key_exists('reminder_minutes', $override) ? $override['reminder_minutes'] : (int)($master['reminder_minutes'] ?? 0),
+            'vfs_path'         => array_key_exists('vfs_path', $override) ? $override['vfs_path'] : ($master['vfs_path'] ?? ''),
+            'attendees'        => array_key_exists('attendees', $override) ? $override['attendees'] : (@json_decode((string)($master['attendees_json'] ?? '[]'), true) ?: []),
+            'automations'      => array_key_exists('automations', $override) ? $override['automations'] : (@json_decode((string)($master['automations_json'] ?? '[]'), true) ?: [])
+        ];
+        return self::saveEvent($projectRoot, $actorId, $payload);
+    }
+
+    /**
+     * Refreshes an external read-only `.ics` subscription calendar (anti-SSRF via UrlValidator).
+     */
+    public static function syncExternalSubscription(string $projectRoot, int $actorId, int $calId, ?callable $httpFetcher = null): array {
+        $store = AtelierStore::forRoot($projectRoot);
+        $cal = $store->selectOne('calendars', ['id' => $calId]);
+        if (!$cal) {
+            return ['success' => false, 'status' => 404, 'error' => 'Calendar not found.'];
+        }
+        if ($actorId >= 0 && (int)$cal['owner_user_id'] !== $actorId) {
+            return ['success' => false, 'status' => 403, 'error' => 'Only the calendar owner can sync subscriptions.'];
+        }
+        $url = trim((string)($cal['source_url'] ?? ''));
+        if ($url === '' || !UrlValidator::isSafePublicUrl($url)) {
+            return ['success' => false, 'status' => 400, 'error' => 'Invalid or blocked subscription URL.'];
+        }
+
+        if ($httpFetcher !== null) {
+            $resp = $httpFetcher($url);
+        } else {
+            $resp = UrlValidator::safeCurlFetch($url, [
+                'timeout'     => 12,
+                'max_bytes'   => 2 * 1024 * 1024,
+                'user_agent'  => 'Atelier-Calendar-Sync/1.0'
+            ]);
+        }
+        $body = is_array($resp) ? (string)($resp['body'] ?? '') : (string)$resp;
+        if (empty($resp['success']) && $httpFetcher === null) {
+            return ['success' => false, 'status' => 502, 'error' => (string)($resp['error'] ?? 'Unable to fetch remote .ics feed.')];
+        }
+        if (strpos($body, 'BEGIN:VCALENDAR') === false) {
+            return ['success' => false, 'status' => 422, 'error' => 'Remote URL did not return a valid VCALENDAR (.ics) feed.'];
+        }
+
+        $ownerId = (int)$cal['owner_user_id'];
+        // Replace existing synced events cleanly
+        $store->delete('calendar_events', ['calendar_id' => $calId]);
+        $imp = self::importIcs($projectRoot, $ownerId, $calId, $body);
+        $now = time();
+        $store->update('calendars', ['last_synced_at' => $now, 'updated_at' => $now], ['id' => $calId]);
+        AuditLogger::log($projectRoot, 'calendar_sub_sync', 'calendar:' . $calId, 'ok', ['imported' => (int)($imp['imported'] ?? 0)]);
+        return [
+            'success'        => true,
+            'status'         => 200,
+            'imported'       => (int)($imp['imported'] ?? 0),
+            'last_synced_at' => $now
+        ];
+    }
+
+    public static function syncAllExternalSubscriptions(string $projectRoot, int $minIntervalSec = 3600): int {
+        $store = AtelierStore::forRoot($projectRoot);
+        $now = time();
+        $synced = 0;
+        foreach ($store->select('calendars') as $c) {
+            $url = trim((string)($c['source_url'] ?? ''));
+            if ($url === '') continue;
+            $last = (int)($c['last_synced_at'] ?? 0);
+            if ($last > 0 && ($now - $last) < $minIntervalSec) continue;
+            $res = self::syncExternalSubscription($projectRoot, -1, (int)$c['id']);
+            if (!empty($res['success'])) $synced++;
+        }
+        return $synced;
+    }
+
     public static function deleteEvent(string $projectRoot, int $actorId, int $eventId): array {
         $store = AtelierStore::forRoot($projectRoot);
         $existing = $store->selectOne('calendar_events', ['id' => $eventId]);
@@ -1184,6 +1401,11 @@ class CalendarService {
             if (!empty($ev['rrule'])) {
                 $cleanRr = self::sanitizeRrule((string)$ev['rrule']);
                 if ($cleanRr !== '') $lines[] = 'RRULE:' . $cleanRr;
+            }
+            $exdates = self::parseExdates($ev['exdates_json'] ?? '[]');
+            if (!empty($exdates)) {
+                $exFormatted = array_map(static fn($d) => str_replace('-', '', $d), $exdates);
+                $lines[] = 'EXDATE;VALUE=DATE:' . implode(',', $exFormatted);
             }
             $lines[] = 'END:VEVENT';
         }

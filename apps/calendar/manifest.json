@@ -43,6 +43,9 @@
       "calendar_delete_event",
       "calendar_rsvp_event",
       "calendar_run_event_automations",
+      "calendar_exclude_occurrence",
+      "calendar_edit_single_occurrence",
+      "calendar_sync_subscription",
       "calendar_export_ics",
       "calendar_import_ics",
       "calendar_run_reminders"
@@ -57,6 +60,9 @@
       "calendar_delete_event",
       "calendar_rsvp_event",
       "calendar_run_event_automations",
+      "calendar_exclude_occurrence",
+      "calendar_edit_single_occurrence",
+      "calendar_sync_subscription",
       "calendar_import_ics",
       "calendar_run_reminders"
     ]

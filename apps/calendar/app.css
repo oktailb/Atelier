@@ -518,6 +518,188 @@
   filter: brightness(1.08);
   z-index: 4;
 }
+.cal-time-ev-resize {
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  bottom: 0;
+  height: 7px;
+  cursor: ns-resize;
+  border-radius: 0 0 5px 5px;
+}
+.cal-time-ev-resize::after {
+  content: '';
+  display: block;
+  width: 24px;
+  height: 2px;
+  margin: 3px auto 0;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.45);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.cal-time-ev:hover .cal-time-ev-resize::after {
+  opacity: 1;
+}
+
+/* Sidebar Mini-Calendar */
+.cal-mini-cal {
+  border: 1px solid var(--border-color, rgba(148, 163, 184, 0.28));
+  border-radius: 10px;
+  padding: 8px;
+  background: var(--bg-main, rgba(255, 255, 255, 0.45));
+}
+.cal-mini-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+.cal-mini-title {
+  font-size: 0.76rem;
+  font-weight: 700;
+  text-transform: capitalize;
+}
+.cal-mini-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+  text-align: center;
+}
+.cal-mini-dow {
+  font-size: 0.64rem;
+  font-weight: 700;
+  color: var(--text-muted, #64748b);
+  padding-bottom: 2px;
+}
+.cal-mini-day {
+  position: relative;
+  border: none;
+  background: transparent;
+  color: var(--text-main, inherit);
+  font-size: 0.69rem;
+  height: 24px;
+  border-radius: 6px;
+  cursor: pointer;
+  padding: 0;
+}
+.cal-mini-day:hover {
+  background: rgba(59, 130, 246, 0.14);
+}
+.cal-mini-day.is-other {
+  opacity: 0.38;
+}
+.cal-mini-day.is-today {
+  background: #2563eb;
+  color: #ffffff;
+  font-weight: 700;
+}
+.cal-mini-day.is-focus:not(.is-today) {
+  outline: 1.5px solid #2563eb;
+  font-weight: 700;
+}
+.cal-mini-day.has-ev::after {
+  content: '';
+  position: absolute;
+  bottom: 2px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: #3b82f6;
+}
+.cal-mini-day.is-today.has-ev::after {
+  background: #ffffff;
+}
+
+/* Right-Click Context Menu */
+.cal-ctx-menu {
+  position: absolute;
+  z-index: 60;
+  min-width: 196px;
+  padding: 5px;
+  border-radius: 10px;
+  background: var(--bg-card, #ffffff);
+  border: 1px solid var(--border-color, rgba(148, 163, 184, 0.38));
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cal-ctx-item {
+  border: none;
+  background: transparent;
+  color: var(--text-main, inherit);
+  text-align: left;
+  padding: 6px 9px;
+  border-radius: 7px;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+.cal-ctx-item:hover {
+  background: rgba(59, 130, 246, 0.13);
+}
+.cal-ctx-item.cal-ctx-danger {
+  color: #ef4444;
+}
+.cal-ctx-item.cal-ctx-danger:hover {
+  background: rgba(239, 68, 68, 0.13);
+}
+.cal-ctx-colors {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-top: 1px solid var(--border-color, rgba(148, 163, 184, 0.22));
+  border-bottom: 1px solid var(--border-color, rgba(148, 163, 184, 0.22));
+  margin: 2px 0;
+}
+.cal-ctx-color-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+  padding: 0;
+}
+.cal-ctx-color-dot:hover {
+  transform: scale(1.18);
+  border-color: var(--text-main, #0f172a);
+}
+
+/* Recurring Scope & BYDAY Pills */
+.cal-rec-scope-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(59, 130, 246, 0.1);
+  border: 1px solid rgba(59, 130, 246, 0.28);
+}
+.cal-byday-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.cal-byday-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color, rgba(148, 163, 184, 0.35));
+  background: var(--bg-card, rgba(255, 255, 255, 0.7));
+  font-size: 0.74rem;
+  cursor: pointer;
+}
+.cal-byday-pill input {
+  display: none;
+}
+.cal-byday-pill.active {
+  background: #2563eb;
+  color: #ffffff;
+  border-color: #2563eb;
+  font-weight: 700;
+}
 .cal-time-ev.is-compact {
   padding: 2px 5px;
   justify-content: center;

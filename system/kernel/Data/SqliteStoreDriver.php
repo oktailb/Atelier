@@ -626,6 +626,46 @@ class SqliteStoreDriver implements AtelierStoreInterface {
                 throw $e;
             }
         }
+
+        if (empty($applied[11])) {
+            $this->pdo->beginTransaction();
+            try {
+                $evCols = [];
+                $st1 = $this->pdo->query("PRAGMA table_info(calendar_events)");
+                if ($st1) {
+                    foreach ($st1->fetchAll(PDO::FETCH_ASSOC) as $c) {
+                        $evCols[(string)$c['name']] = true;
+                    }
+                }
+                if (empty($evCols['exdates_json'])) {
+                    $this->pdo->exec("ALTER TABLE calendar_events ADD COLUMN exdates_json TEXT NOT NULL DEFAULT '[]'");
+                }
+
+                $calCols = [];
+                $st2 = $this->pdo->query("PRAGMA table_info(calendars)");
+                if ($st2) {
+                    foreach ($st2->fetchAll(PDO::FETCH_ASSOC) as $c) {
+                        $calCols[(string)$c['name']] = true;
+                    }
+                }
+                if (empty($calCols['source_url'])) {
+                    $this->pdo->exec("ALTER TABLE calendars ADD COLUMN source_url TEXT NOT NULL DEFAULT ''");
+                }
+                if (empty($calCols['last_synced_at'])) {
+                    $this->pdo->exec("ALTER TABLE calendars ADD COLUMN last_synced_at INTEGER NOT NULL DEFAULT 0");
+                }
+
+                $metaIns = $this->pdo->prepare("INSERT OR REPLACE INTO storage_meta (meta_key, meta_value, updated_at) VALUES (?, ?, ?)");
+                $metaIns->execute(['storage_schema_version', '11', time()]);
+
+                $ins = $this->pdo->prepare("INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)");
+                $ins->execute([11, 'atelier_feat12_calendar_polish', time()]);
+                $this->pdo->commit();
+            } catch (\Throwable $e) {
+                $this->pdo->rollBack();
+                throw $e;
+            }
+        }
     }
 
     private function buildWhere(array $where): array {

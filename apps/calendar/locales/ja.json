@@ -139,5 +139,21 @@
   "cal.auto_ran_toast": "{count} 件の自動アクションを実行しました。",
   "cal.ai_prep_btn": "AI 準備 / 議事録",
   "cal.ai_msg_event_mom": "予定「{title}」（{date}、参加者：{attendees}、関連ファイル：{vfs_path}）の準備または議事録（MoM）作成を手伝ってください。",
-  "cal.recurring_edit_notice": "繰り返し予定：変更はシリーズ全体に適用されます（初回開始日：{start_date}）。"
+  "cal.recurring_edit_notice": "繰り返し予定：変更はシリーズ全体に適用されます（初回開始日：{start_date}）。",
+  "cal.event_resized_toast": "予定の長さを更新しました。",
+  "cal.occurrence_excluded_toast": "{date} の回をシリーズから除外しました。",
+  "cal.sub_synced_toast": "購読カレンダーを同期しました（{count} 件）。",
+  "cal.sub_sync_btn": "この .ics 購読を同期",
+  "cal.sub_url_label": "外部 .ics 購読 URL（任意・読み取り専用）",
+  "cal.realtime_reminder_toast": "🔔 リマインダー：「{title}」が {minutes} 分後に開始します",
+  "cal.ctx_edit": "編集",
+  "cal.ctx_dup_day": "複製（+1日）",
+  "cal.ctx_dup_week": "複製（+1週間）",
+  "cal.ctx_exclude_occ": "この回のみ削除",
+  "cal.resize_hint": "ドラッグして長さを調整",
+  "cal.scope_series": "シリーズ全体",
+  "cal.scope_single": "{date} のみ変更",
+  "cal.exclude_occ_btn": "{date} を除外",
+  "cal.field_byday": "繰り返し曜日 (BYDAY)",
+  "cal.weekdays_preset_btn": "平日のみ (月〜金)"
 }

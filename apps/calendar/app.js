@@ -77,14 +77,33 @@
     return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
   }
 
+  const BYDAY_CODES = ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'];
+
   function parseRruleUi(rrule) {
     const s = String(rrule || '').toUpperCase();
     const mFreq = s.match(/FREQ=(DAILY|WEEKLY|MONTHLY|YEARLY)/);
     const mCnt = s.match(/COUNT=(\d+)/);
+    const mBy = s.match(/BYDAY=([A-Z,]+)/);
+    const byday = mBy
+      ? mBy[1].split(',').map(x => x.trim()).filter(x => BYDAY_CODES.includes(x))
+      : [];
     return {
       freq: mFreq ? mFreq[1] : '',
-      count: mCnt ? mCnt[1] : ''
+      count: mCnt ? mCnt[1] : '',
+      byday
     };
+  }
+
+  function buildRruleUi(freq, count, byday) {
+    if (!freq) return '';
+    const parts = [`FREQ=${freq}`];
+    if ((freq === 'WEEKLY' || freq === 'DAILY') && Array.isArray(byday) && byday.length > 0) {
+      const clean = byday.filter(d => BYDAY_CODES.includes(d));
+      if (clean.length > 0) parts.push(`BYDAY=${clean.join(',')}`);
+    }
+    const cnt = parseInt(count, 10);
+    if (cnt > 0 && cnt <= 365) parts.push(`COUNT=${cnt}`);
+    return parts.join(';');
   }
 
   class CalendarApp extends WebOSApp {
@@ -99,6 +118,7 @@
 
       this.view = 'month'; // 'month' | 'week' | 'day' | 'agenda'
       this.focusDate = new Date();
+      this.miniMonthDate = new Date();
       this.calendars = [];
       this.hiddenCalendarIds = new Set();
       this.events = [];
@@ -111,7 +131,10 @@
       this.clipboardEvent = null;
       this.selectedEventId = null;
       this.draggingEventOcc = null;
+      this.contextMenu = null; // { x, y, type: 'event'|'slot', event?, dayIso?, hour? }
       this._keydownBound = null;
+      this._reminderTimer = null;
+      this._notifiedReminders = new Set();
       this.loading = false;
     }
 
@@ -141,7 +164,9 @@
         this._keydownBound = (e) => this._handleKeydown(e);
         document.addEventListener('keydown', this._keydownBound);
       }
+      this._startRealtimeReminderLoop();
       await this.loadAll();
+      this._checkRealtimeReminders();
       let filePath = '';
       if (typeof params === 'string') filePath = params;
       else if (params && typeof params === 'object') {
@@ -158,6 +183,58 @@
       if (this._keydownBound) {
         document.removeEventListener('keydown', this._keydownBound);
         this._keydownBound = null;
+      }
+      if (this._reminderTimer) {
+        clearInterval(this._reminderTimer);
+        this._reminderTimer = null;
+      }
+      this.contextMenu = null;
+    }
+
+    _startRealtimeReminderLoop() {
+      if (this._reminderTimer) return;
+      this._reminderTimer = setInterval(() => this._checkRealtimeReminders(), 30000);
+    }
+
+    _playChime() {
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        const ctx = new AC();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(660, ctx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.14);
+        gain.gain.setValueAtTime(0.06, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.36);
+      } catch (e) {}
+    }
+
+    _checkRealtimeReminders() {
+      if (!this.isLoggedIn() || !Array.isArray(this.events) || this.events.length === 0) return;
+      const nowSec = Math.floor(Date.now() / 1000);
+      for (const ev of this.events) {
+        const remMin = Number(ev.reminder_minutes || 0);
+        if (remMin <= 0 || ev.all_day) continue;
+        const startSec = Number(ev.start_ts || 0);
+        const diffSec = startSec - nowSec;
+        if (diffSec > 0 && diffSec <= remMin * 60) {
+          const key = `cal_rem_${ev.occurrence_id}`;
+          if (this._notifiedReminders.has(key)) continue;
+          try { if (window.sessionStorage && window.sessionStorage.getItem(key)) continue; } catch (e) {}
+          this._notifiedReminders.add(key);
+          try { if (window.sessionStorage) window.sessionStorage.setItem(key, '1'); } catch (e) {}
+          const minsLeft = Math.max(1, Math.round(diffSec / 60));
+          if (this.toast) {
+            this.toast.info(this.t('cal.realtime_reminder_toast', { title: ev.title, minutes: minsLeft }));
+          }
+          this._playChime();
+        }
       }
     }
 
@@ -429,7 +506,101 @@
       }
     }
 
+    async resizeEventDuration(ev, newDurationSec) {
+      if (!ev || !this.api) return;
+      if (ev.calendar_access !== 'owner' && ev.calendar_access !== 'write') return;
+      const safeDur = Math.max(900, Math.min(86400, Math.round(newDurationSec / 900) * 900));
+      const baseStart = (ev.is_recurring && ev.series_start_ts) ? Number(ev.series_start_ts) : Number(ev.start_ts);
+      const baseEnd = (ev.is_recurring && ev.series_end_ts) ? Number(ev.series_end_ts) : Number(ev.end_ts);
+      if ((baseEnd - baseStart) === safeDur) return;
+      const res = await this.api.post('calendar_save_event', {
+        id: Number(ev.id),
+        start_ts: baseStart,
+        end_ts: baseStart + safeDur,
+        timezone: getBrowserTimezone()
+      });
+      if (res && res.success) {
+        if (this.toast) this.toast.success(this.t('cal.event_resized_toast'));
+        await this.loadEvents(true);
+      } else if (this.toast) {
+        this.toast.error((res && res.error) || this.t('cal.error_generic'));
+      }
+    }
+
+    async duplicateEventByDays(ev, deltaDays = 1) {
+      if (!ev || !this.api) return;
+      const dur = Math.max(900, Number(ev.end_ts) - Number(ev.start_ts));
+      const s = new Date(Number(ev.start_ts) * 1000);
+      s.setDate(s.getDate() + deltaDays);
+      const newStartTs = Math.floor(s.getTime() / 1000);
+      const writable = this.getWritableCalendars();
+      const targetCalId = (ev.calendar_access === 'owner' || ev.calendar_access === 'write')
+        ? Number(ev.calendar_id || 0)
+        : (writable[0] ? Number(writable[0].id) : 0);
+      const res = await this.api.post('calendar_save_event', {
+        calendar_id: targetCalId,
+        title: ev.title,
+        color: ev.color || '',
+        all_day: Boolean(ev.all_day),
+        start_ts: newStartTs,
+        end_ts: ev.all_day ? (newStartTs + 86399) : (newStartTs + dur),
+        location: ev.location || '',
+        description: ev.description || '',
+        reminder_minutes: Number(ev.reminder_minutes || 0),
+        vfs_path: ev.vfs_path || '',
+        attendees: Array.isArray(ev.attendees) ? ev.attendees : [],
+        automations: Array.isArray(ev.automations) ? ev.automations : [],
+        timezone: getBrowserTimezone()
+      });
+      if (res && res.success) {
+        if (this.toast) this.toast.success(this.t('cal.event_pasted_toast', { title: ev.title }));
+        await this.loadEvents(true);
+      }
+    }
+
+    async quickRecolorEvent(ev, hex) {
+      if (!ev || !this.api) return;
+      if (ev.calendar_access !== 'owner' && ev.calendar_access !== 'write') return;
+      const res = await this.api.post('calendar_save_event', {
+        id: Number(ev.id),
+        color: String(hex || ''),
+        timezone: getBrowserTimezone()
+      });
+      if (res && res.success) {
+        await this.loadEvents(true);
+      }
+    }
+
+    async excludeSingleOccurrence(ev, dateIso = null) {
+      if (!ev || !this.api) return;
+      const iso = dateIso || toDateInputVal(new Date(Number(ev.start_ts) * 1000));
+      const res = await this.api.post('calendar_exclude_occurrence', {
+        event_id: Number(ev.id),
+        date: iso
+      });
+      if (res && res.success) {
+        if (this.toast) this.toast.success(this.t('cal.occurrence_excluded_toast', { date: iso }));
+        this.modalMode = null;
+        this.modalData = null;
+        await this.loadEvents(true);
+      } else if (this.toast) {
+        this.toast.error((res && res.error) || this.t('cal.error_generic'));
+      }
+    }
+
+    async syncSubscription(calId) {
+      if (!this.api || !calId) return;
+      const res = await this.api.post('calendar_sync_subscription', { calendar_id: Number(calId) });
+      if (res && res.success) {
+        if (this.toast) this.toast.success(this.t('cal.sub_synced_toast', { count: res.imported || 0 }));
+        await this.loadAll();
+      } else if (this.toast) {
+        this.toast.error((res && res.error) || this.t('cal.error_generic'));
+      }
+    }
+
     openEventModal(existingEvent = null, presetDate = null, presetHour = 9, presetEndTs = null) {
+      this.contextMenu = null;
       const writable = this.getWritableCalendars();
       const defaultCalId = (existingEvent && existingEvent.calendar_id) || (writable[0] ? writable[0].id : 0);
       let startDt = presetDate ? new Date(presetDate.getTime()) : new Date(this.focusDate.getTime());
@@ -437,7 +608,11 @@
       else if (presetHour !== null) startDt.setHours(presetHour, 0, 0, 0);
       let endDt = presetEndTs ? new Date(presetEndTs * 1000) : new Date(startDt.getTime() + 3600 * 1000);
 
+      let occStartDt = startDt;
+      let occEndDt = endDt;
       if (existingEvent) {
+        occStartDt = new Date(Number(existingEvent.start_ts) * 1000);
+        occEndDt = new Date(Number(existingEvent.end_ts) * 1000);
         // Always edit a recurring series using its true master start/end (never the clicked occurrence's later date!)
         const masterStart = (existingEvent.is_recurring && existingEvent.series_start_ts)
           ? Number(existingEvent.series_start_ts)
@@ -462,6 +637,16 @@
         readonly: isRo,
         is_invitation: isInv,
         is_recurring: Boolean(existingEvent && existingEvent.is_recurring),
+        edit_scope: 'series', // 'series' | 'single'
+        occ_date: toDateInputVal(occStartDt),
+        occ_start_date: toDateInputVal(occStartDt),
+        occ_start_time: toTimeInputVal(occStartDt),
+        occ_end_date: toDateInputVal(occEndDt),
+        occ_end_time: toTimeInputVal(occEndDt),
+        series_start_date: toDateInputVal(startDt),
+        series_start_time: toTimeInputVal(startDt),
+        series_end_date: toDateInputVal(endDt),
+        series_end_time: toTimeInputVal(endDt),
         my_rsvp_status: existingEvent ? (existingEvent.my_rsvp_status || null) : null,
         organizer_name: existingEvent ? String(existingEvent.organizer_name || '') : '',
         title: existingEvent ? String(existingEvent.title || '') : '',
@@ -474,6 +659,7 @@
         day_span: daySpan,
         rec_freq: rr.freq,
         rec_count: rr.count,
+        rec_byday: rr.byday || [],
         reminder_minutes: existingEvent ? Number(existingEvent.reminder_minutes || 0) : 15,
         location: existingEvent ? String(existingEvent.location || '') : '',
         vfs_path: existingEvent ? String(existingEvent.vfs_path || '') : '',
@@ -656,11 +842,15 @@
         const accessBadge = c.access === 'read'
           ? `<span style="font-size:0.65rem;opacity:0.7;">(${this.escapeHtml(this.t('cal.access_read_badge'))})</span>`
           : (c.access === 'write' ? `<span style="font-size:0.65rem;opacity:0.7;">(${this.escapeHtml(this.t('cal.access_write_badge'))})</span>` : '');
+        const subSyncBtn = (c.access === 'owner' && c.is_subscription)
+          ? `<button type="button" class="cal-icon-btn cal-sync-sub-btn" data-cal-id="${c.id}" title="${this.escapeHtml(this.t('cal.sub_sync_btn'))}">🔄</button>`
+          : '';
         return `
           <div class="cal-list-row">
             <input type="checkbox" class="cal-vis-chk" data-cal-id="${c.id}" ${checked ? 'checked' : ''} />
             <span class="cal-dot" style="background:${this.escapeHtml(c.color)};"></span>
-            <span class="cal-list-name" title="${this.escapeHtml(c.name)}">${this.escapeHtml(c.name)} ${accessBadge}</span>
+            <span class="cal-list-name" title="${this.escapeHtml(c.name)}">${c.is_subscription ? '🌐 ' : ''}${this.escapeHtml(c.name)} ${accessBadge}</span>
+            ${subSyncBtn}
             ${c.access === 'owner' ? `<button type="button" class="cal-icon-btn cal-edit-cal-btn" data-cal-id="${c.id}" title="${this.escapeHtml(this.t('cal.modal_cal_edit'))}">⚙️</button>` : ''}
           </div>
         `;
@@ -670,6 +860,7 @@
         <div class="cal-app" id="calAppRoot">
           <aside class="cal-sidebar">
             <button type="button" id="calNewEventBtn" class="cal-btn cal-btn-primary">➕ ${this.escapeHtml(this.t('cal.new_event_btn'))}</button>
+            ${this.renderMiniCalendar(filteredEvents)}
             <div>
               <div class="cal-section-title">
                 <span>${this.escapeHtml(this.t('cal.my_calendars'))}</span>
@@ -714,8 +905,83 @@
             </div>
           </section>
           ${this.renderModal()}
+          ${this.renderContextMenu()}
         </div>
       `;
+    }
+
+    renderMiniCalendar(events) {
+      const m = this.miniMonthDate || this.focusDate || new Date();
+      const first = new Date(m.getFullYear(), m.getMonth(), 1);
+      const start = startOfWeekMonday(first);
+      const today = new Date();
+      const focus = this.focusDate || today;
+      const loc = (window.I18nEngine && window.I18nEngine.currentLocale) || 'fr';
+      let title = `${m.getFullYear()}-${pad2(m.getMonth() + 1)}`;
+      try { title = first.toLocaleDateString(loc, { month: 'short', year: 'numeric' }); } catch (e) {}
+
+      const eventDays = new Set();
+      (events || []).forEach(ev => {
+        if (ev.start_ts) eventDays.add(toDateInputVal(new Date(Number(ev.start_ts) * 1000)));
+      });
+
+      const dows = [1, 2, 3, 4, 5, 6, 7].map(i => `<span class="cal-mini-dow">${this.escapeHtml(this.t('cal.dow_' + i).slice(0, 1))}</span>`).join('');
+      let daysHtml = '';
+      for (let i = 0; i < 42; i++) {
+        const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i);
+        const iso = toDateInputVal(d);
+        const other = d.getMonth() !== m.getMonth();
+        const isTd = isSameLocalDay(d, today);
+        const isFoc = isSameLocalDay(d, focus);
+        const hasEv = eventDays.has(iso);
+        daysHtml += `<button type="button" class="cal-mini-day ${other ? 'is-other' : ''} ${isTd ? 'is-today' : ''} ${isFoc ? 'is-focus' : ''} ${hasEv ? 'has-ev' : ''}" data-mini-day="${iso}">${d.getDate()}</button>`;
+      }
+
+      return `
+        <div class="cal-mini-cal">
+          <div class="cal-mini-hdr">
+            <button type="button" id="calMiniPrevBtn" class="cal-icon-btn">◀</button>
+            <span class="cal-mini-title">${this.escapeHtml(title)}</span>
+            <button type="button" id="calMiniNextBtn" class="cal-icon-btn">▶</button>
+          </div>
+          <div class="cal-mini-grid">${dows}${daysHtml}</div>
+        </div>
+      `;
+    }
+
+    renderContextMenu() {
+      const cm = this.contextMenu;
+      if (!cm) return '';
+      const style = `left:${Math.max(8, Math.round(cm.x))}px;top:${Math.max(8, Math.round(cm.y))}px;`;
+      if (cm.type === 'event' && cm.event) {
+        const ev = cm.event;
+        const writable = ev.calendar_access === 'owner' || ev.calendar_access === 'write';
+        const quickColors = writable
+          ? `<div class="cal-ctx-colors">${COLOR_SWATCHES.slice(0, 6).map(hex =>
+              `<button type="button" class="cal-ctx-color-dot" data-ctx-color="${hex}" style="background:${hex};" title="${hex}"></button>`
+            ).join('')}</div>`
+          : '';
+        return `
+          <div class="cal-ctx-menu" id="calCtxMenu" style="${style}">
+            <button type="button" class="cal-ctx-item" data-ctx-act="edit">✏️ ${this.escapeHtml(this.t('cal.ctx_edit'))}</button>
+            <button type="button" class="cal-ctx-item" data-ctx-act="copy">📋 ${this.escapeHtml(this.t('cal.copy_event_btn'))}</button>
+            <button type="button" class="cal-ctx-item" data-ctx-act="dup_day">📄 ${this.escapeHtml(this.t('cal.ctx_dup_day'))}</button>
+            <button type="button" class="cal-ctx-item" data-ctx-act="dup_week">📅 ${this.escapeHtml(this.t('cal.ctx_dup_week'))}</button>
+            ${quickColors}
+            ${writable && ev.is_recurring ? `<button type="button" class="cal-ctx-item cal-ctx-danger" data-ctx-act="exclude_occ">🚫 ${this.escapeHtml(this.t('cal.ctx_exclude_occ'))}</button>` : ''}
+            ${writable ? `<button type="button" class="cal-ctx-item cal-ctx-danger" data-ctx-act="delete">🗑️ ${this.escapeHtml(this.t('cal.delete_btn'))}</button>` : ''}
+          </div>
+        `;
+      }
+      if (cm.type === 'slot') {
+        return `
+          <div class="cal-ctx-menu" id="calCtxMenu" style="${style}">
+            <button type="button" class="cal-ctx-item" data-ctx-act="new_here">➕ ${this.escapeHtml(this.t('cal.new_event_btn'))}</button>
+            ${this.clipboardEvent ? `<button type="button" class="cal-ctx-item" data-ctx-act="paste_here">📋 ${this.escapeHtml(this.t('cal.paste_btn'))} « ${this.escapeHtml(this.clipboardEvent.title)} »</button>` : ''}
+          </div>
+        `;
+      }
+      return '';
     }
 
     formatPeriodLabel() {
@@ -920,6 +1186,7 @@
                 : `<div class="cal-time-ev-title">${icons}${this.escapeHtml(ev.title)}</div>
                    <div class="cal-time-ev-meta">${this.escapeHtml(startLbl)} – ${this.escapeHtml(endLbl)}</div>
                    ${showLoc ? `<div class="cal-time-ev-loc">📍 ${this.escapeHtml(ev.location)}</div>` : ''}`}
+              ${canDrag ? `<div class="cal-time-ev-resize" data-resize-occ="${this.escapeHtml(ev.occurrence_id)}" title="${this.escapeHtml(this.t('cal.resize_hint'))}"></div>` : ''}
             </div>
           `;
         }).join('');
@@ -1063,7 +1330,16 @@
                 </div>` : ''}
               </div>
               ${inviteRsvpHtml}
-              ${d.is_recurring && !d.readonly ? `<div style="padding:6px 9px;border-radius:7px;background:rgba(59,130,246,0.1);border:1px solid rgba(59,130,246,0.28);font-size:0.76rem;">🔁 ${this.escapeHtml(this.t('cal.recurring_edit_notice', { start_date: d.start_date }))}</div>` : ''}
+              ${d.is_recurring && !d.readonly ? `
+                <div class="cal-rec-scope-box">
+                  <div style="font-size:0.76rem;margin-bottom:6px;">🔁 ${this.escapeHtml(this.t('cal.recurring_edit_notice', { start_date: d.series_start_date || d.start_date }))}</div>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                    <button type="button" class="cal-btn cal-btn-sm ${d.edit_scope === 'series' ? 'cal-btn-primary' : ''}" data-rec-scope="series">${this.escapeHtml(this.t('cal.scope_series'))}</button>
+                    <button type="button" class="cal-btn cal-btn-sm ${d.edit_scope === 'single' ? 'cal-btn-primary' : ''}" data-rec-scope="single">${this.escapeHtml(this.t('cal.scope_single', { date: d.occ_date }))}</button>
+                    <button type="button" id="calExcludeOccBtn" class="cal-btn cal-btn-sm cal-btn-danger">🚫 ${this.escapeHtml(this.t('cal.exclude_occ_btn', { date: d.occ_date }))}</button>
+                  </div>
+                </div>
+              ` : ''}
               <label class="cal-field">
                 <span>${this.escapeHtml(this.t('cal.field_title'))}</span>
                 <input type="text" id="calEvTitle" value="${this.escapeHtml(d.title)}" placeholder="${this.escapeHtml(this.t('cal.field_title_ph'))}" required ${dis} />
@@ -1115,6 +1391,20 @@
                   </select>
                 </label>
               </div>
+              ${d.edit_scope !== 'single' && (d.rec_freq === 'WEEKLY' || d.rec_freq === 'DAILY') ? `
+                <div class="cal-subbox" id="calBydayBox">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;">
+                    <span style="font-size:0.75rem;font-weight:700;">📅 ${this.escapeHtml(this.t('cal.field_byday'))}</span>
+                    ${!d.readonly ? `<button type="button" id="calWeekdaysPresetBtn" class="cal-btn cal-btn-sm">${this.escapeHtml(this.t('cal.weekdays_preset_btn'))}</button>` : ''}
+                  </div>
+                  <div class="cal-byday-row">
+                    ${BYDAY_CODES.map((code, idx) => {
+                      const active = Array.isArray(d.rec_byday) && d.rec_byday.includes(code);
+                      return `<label class="cal-byday-pill ${active ? 'active' : ''}"><input type="checkbox" class="cal-byday-chk" value="${code}" ${active ? 'checked' : ''} ${dis} /><span>${this.escapeHtml(this.t('cal.dow_' + (idx + 1)))}</span></label>`;
+                    }).join('')}
+                  </div>
+                </div>
+              ` : ''}
               <div class="cal-form-grid">
                 <label class="cal-field">
                   <span>${this.escapeHtml(this.t('cal.field_location'))}</span>
@@ -1222,6 +1512,10 @@
                   <input type="text" id="calTzInput" value="${this.escapeHtml(c.timezone || 'Europe/Paris')}" />
                 </label>
               </div>
+              <label class="cal-field">
+                <span>🌐 ${this.escapeHtml(this.t('cal.sub_url_label'))}</span>
+                <input type="url" id="calSourceUrlInput" value="${this.escapeHtml(c.source_url || '')}" placeholder="https://example.org/holidays.ics" />
+              </label>
 
               <div style="padding-top:8px;border-top:1px solid var(--border-color);">
                 <div style="font-weight:700;font-size:0.8rem;margin-bottom:6px;">🔗 ${this.escapeHtml(this.t('cal.links_title'))}</div>
@@ -1344,6 +1638,93 @@
       if (byId('calClearClipboardBtn')) byId('calClearClipboardBtn').addEventListener('click', () => { this.clipboardEvent = null; this.render(); });
       if (byId('calPasteNowBtn')) byId('calPasteNowBtn').addEventListener('click', () => { this.pasteEventAt(this.focusDate || new Date(), null); });
 
+      // Mini-calendar navigation & jump
+      if (byId('calMiniPrevBtn')) {
+        byId('calMiniPrevBtn').addEventListener('click', () => {
+          const m = this.miniMonthDate || new Date();
+          this.miniMonthDate = new Date(m.getFullYear(), m.getMonth() - 1, 1);
+          this.render();
+        });
+      }
+      if (byId('calMiniNextBtn')) {
+        byId('calMiniNextBtn').addEventListener('click', () => {
+          const m = this.miniMonthDate || new Date();
+          this.miniMonthDate = new Date(m.getFullYear(), m.getMonth() + 1, 1);
+          this.render();
+        });
+      }
+      root.querySelectorAll('[data-mini-day]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const [y, m, d] = String(btn.dataset.miniDay || '').split('-').map(Number);
+          if (!y || !m || !d) return;
+          this.focusDate = new Date(y, m - 1, d);
+          this.miniMonthDate = new Date(y, m - 1, 1);
+          this.loadEvents(true);
+        });
+      });
+
+      // External .ics subscription sync button in sidebar
+      root.querySelectorAll('.cal-sync-sub-btn').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.syncSubscription(Number(btn.dataset.calId));
+        });
+      });
+
+      // Close context menu on any root click outside the menu
+      const appRoot = byId('calAppRoot');
+      if (appRoot && this.contextMenu) {
+        appRoot.addEventListener('click', (e) => {
+          if (!e.target.closest('#calCtxMenu')) {
+            this.contextMenu = null;
+            this.render();
+          }
+        });
+      }
+
+      // Context menu item bindings
+      if (byId('calCtxMenu') && this.contextMenu) {
+        const cm = this.contextMenu;
+        root.querySelectorAll('[data-ctx-act]').forEach(btn => {
+          btn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            const act = btn.dataset.ctxAct;
+            this.contextMenu = null;
+            if (act === 'edit' && cm.event) this.openEventModal(cm.event);
+            else if (act === 'copy' && cm.event) this.copyEvent(cm.event);
+            else if (act === 'dup_day' && cm.event) await this.duplicateEventByDays(cm.event, 1);
+            else if (act === 'dup_week' && cm.event) await this.duplicateEventByDays(cm.event, 7);
+            else if (act === 'exclude_occ' && cm.event) await this.excludeSingleOccurrence(cm.event);
+            else if (act === 'delete' && cm.event) {
+              const ok = this.dialog
+                ? await this.dialog.confirm({ title: this.t('cal.delete_btn'), message: this.t('cal.delete_event_confirm'), danger: true })
+                : window.confirm(this.t('cal.delete_event_confirm'));
+              if (ok) {
+                const res = await this.api.post('calendar_delete_event', { id: Number(cm.event.id) });
+                if (res && res.success) {
+                  if (this.toast) this.toast.success(this.t('cal.event_deleted_toast'));
+                  await this.loadEvents(true);
+                }
+              }
+            } else if (act === 'new_here' && cm.dayIso) {
+              const [y, m, d] = cm.dayIso.split('-').map(Number);
+              this.openEventModal(null, new Date(y, m - 1, d), cm.hour !== null ? cm.hour : 9);
+            } else if (act === 'paste_here' && cm.dayIso) {
+              const [y, m, d] = cm.dayIso.split('-').map(Number);
+              await this.pasteEventAt(new Date(y, m - 1, d), cm.hour, 0);
+            }
+          });
+        });
+        root.querySelectorAll('[data-ctx-color]').forEach(dot => {
+          dot.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            const hex = dot.dataset.ctxColor;
+            this.contextMenu = null;
+            if (cm.event) await this.quickRecolorEvent(cm.event, hex);
+          });
+        });
+      }
+
       const searchEl = byId('calSearchInput');
       if (searchEl) {
         searchEl.addEventListener('input', () => {
@@ -1391,15 +1772,35 @@
       });
       root.querySelectorAll('[data-ev-occ]').forEach(el => {
         el.addEventListener('click', (e) => {
-          if (e.target.closest('.cal-open-vfs-btn')) return;
+          if (e.target.closest('.cal-open-vfs-btn') || e.target.closest('.cal-time-ev-resize')) return;
           e.stopPropagation();
           const occId = String(el.dataset.evOcc || '');
           this.selectedEventId = occId;
           const occ = this.events.find(x => String(x.occurrence_id) === occId);
           if (occ) this.openEventModal(occ);
         });
+        el.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const occId = String(el.dataset.evOcc || '');
+          const occ = this.events.find(x => String(x.occurrence_id) === occId);
+          if (!occ) return;
+          const appEl = byId('calAppRoot');
+          const rect = (appEl && typeof appEl.getBoundingClientRect === 'function') ? appEl.getBoundingClientRect() : { left: 0, top: 0 };
+          this.contextMenu = {
+            type: 'event',
+            event: occ,
+            x: Math.min(Math.max(8, e.clientX - rect.left), Math.max(8, (rect.width || 600) - 210)),
+            y: Math.min(Math.max(8, e.clientY - rect.top), Math.max(8, (rect.height || 500) - 260))
+          };
+          this.render();
+        });
         if (el.getAttribute('draggable') === 'true') {
           el.addEventListener('dragstart', (e) => {
+            if (e.target && e.target.classList && e.target.classList.contains('cal-time-ev-resize')) {
+              e.preventDefault();
+              return;
+            }
             const occId = String(el.dataset.evOcc || '');
             this.draggingEventOcc = this.events.find(x => String(x.occurrence_id) === occId) || null;
             el.classList.add('is-dragging');
@@ -1414,6 +1815,49 @@
             root.querySelectorAll('.cal-drop-target').forEach(x => x.classList.remove('cal-drop-target'));
           });
         }
+      });
+
+      // Vertical mouse resize handles in Week/Day time grid (15-min snap, 48px = 60min)
+      root.querySelectorAll('.cal-time-ev-resize').forEach(handle => {
+        handle.addEventListener('mousedown', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const occId = String(handle.dataset.resizeOcc || '');
+          const ev = this.events.find(x => String(x.occurrence_id) === occId);
+          const block = handle.closest('.cal-time-ev');
+          if (!ev || !block) return;
+          const startY = e.clientY;
+          const baseDurSec = Math.max(900, Number(ev.end_ts) - Number(ev.start_ts));
+          const origHeight = block.getBoundingClientRect().height || Math.round((baseDurSec / 3600) * 48);
+          let pendingDurSec = baseDurSec;
+          block.setAttribute('draggable', 'false');
+
+          const onMove = (mv) => {
+            const deltaY = mv.clientY - startY;
+            const deltaQuarterHours = Math.round(deltaY / 12); // 12px = 15 min
+            pendingDurSec = Math.max(900, baseDurSec + deltaQuarterHours * 900);
+            const newHeight = Math.max(22, Math.round((pendingDurSec / 3600) * 48) - 2);
+            block.style.height = `${newHeight}px`;
+            const metaEl = block.querySelector('.cal-time-ev-meta');
+            if (metaEl) {
+              const sLbl = toTimeInputVal(new Date(Number(ev.start_ts) * 1000));
+              const eLbl = toTimeInputVal(new Date((Number(ev.start_ts) + pendingDurSec) * 1000));
+              metaEl.textContent = `${sLbl} – ${eLbl}`;
+            }
+          };
+          const onUp = () => {
+            document.removeEventListener('mousemove', onMove);
+            document.removeEventListener('mouseup', onUp);
+            block.setAttribute('draggable', 'true');
+            if (pendingDurSec !== baseDurSec) {
+              this.resizeEventDuration(ev, pendingDurSec);
+            } else {
+              block.style.height = `${origHeight}px`;
+            }
+          };
+          document.addEventListener('mousemove', onMove);
+          document.addEventListener('mouseup', onUp);
+        });
       });
       root.querySelectorAll('.cal-open-vfs-btn').forEach(btn => {
         btn.addEventListener('click', (e) => {
@@ -1436,6 +1880,21 @@
             return;
           }
           this.openEventModal(null, new Date(y, m - 1, d), hasHour ? hour : 9);
+        });
+        cell.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          const iso = cell.dataset.dayIso;
+          if (!iso) return;
+          const appEl = byId('calAppRoot');
+          const rect = (appEl && typeof appEl.getBoundingClientRect === 'function') ? appEl.getBoundingClientRect() : { left: 0, top: 0 };
+          this.contextMenu = {
+            type: 'slot',
+            dayIso: iso,
+            hour: cell.dataset.hour !== undefined ? Number(cell.dataset.hour) : null,
+            x: Math.min(Math.max(8, e.clientX - rect.left), Math.max(8, (rect.width || 600) - 210)),
+            y: Math.min(Math.max(8, e.clientY - rect.top), Math.max(8, (rect.height || 500) - 140))
+          };
+          this.render();
         });
         cell.addEventListener('dragover', (e) => {
           if (!this.draggingEventOcc) return;
@@ -1533,6 +1992,61 @@
             this.modalData.day_span = Math.max(0, Math.round((eD.getTime() - sD.getTime()) / 86400000));
             this.modalData.end_date = byId('calEvEndDate').value;
           }
+        });
+      }
+
+      // Event modal: recurring scope toggle ('series' vs 'single'), exclude single occurrence & BYDAY weekdays
+      root.querySelectorAll('[data-rec-scope]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          syncEventFormDraft();
+          const scope = btn.dataset.recScope === 'single' ? 'single' : 'series';
+          this.modalData.edit_scope = scope;
+          if (scope === 'single') {
+            this.modalData.start_date = this.modalData.occ_start_date;
+            this.modalData.start_time = this.modalData.occ_start_time;
+            this.modalData.end_date = this.modalData.occ_end_date;
+            this.modalData.end_time = this.modalData.occ_end_time;
+          } else {
+            this.modalData.start_date = this.modalData.series_start_date;
+            this.modalData.start_time = this.modalData.series_start_time;
+            this.modalData.end_date = this.modalData.series_end_date;
+            this.modalData.end_time = this.modalData.series_end_time;
+          }
+          this.render();
+        });
+      });
+      if (byId('calExcludeOccBtn')) {
+        byId('calExcludeOccBtn').addEventListener('click', async () => {
+          if (!this.modalData || !this.modalData.id) return;
+          await this.excludeSingleOccurrence({ id: this.modalData.id }, this.modalData.occ_date);
+        });
+      }
+      if (byId('calEvRecFreq')) {
+        byId('calEvRecFreq').addEventListener('change', () => {
+          syncEventFormDraft();
+          this.render();
+        });
+      }
+      root.querySelectorAll('.cal-byday-chk').forEach(chk => {
+        chk.addEventListener('change', () => {
+          syncEventFormDraft();
+          const cur = Array.isArray(this.modalData.rec_byday) ? [...this.modalData.rec_byday] : [];
+          const code = chk.value;
+          if (chk.checked && !cur.includes(code)) cur.push(code);
+          else if (!chk.checked) {
+            const idx = cur.indexOf(code);
+            if (idx >= 0) cur.splice(idx, 1);
+          }
+          this.modalData.rec_byday = BYDAY_CODES.filter(c => cur.includes(c));
+          this.render();
+        });
+      });
+      if (byId('calWeekdaysPresetBtn')) {
+        byId('calWeekdaysPresetBtn').addEventListener('click', () => {
+          syncEventFormDraft();
+          this.modalData.rec_freq = 'WEEKLY';
+          this.modalData.rec_byday = ['MO', 'TU', 'WE', 'TH', 'FR'];
+          this.render();
         });
       }
 
@@ -1697,9 +2211,11 @@
           const eTs = parseLocalDateTime(byId('calEvEndDate')?.value, allDay ? '23:59' : byId('calEvEndTime')?.value);
           const freq = byId('calEvRecFreq')?.value || '';
           const cnt = byId('calEvRecCount')?.value.trim() || '';
-          const rrule = freq ? (`FREQ=${freq}` + (cnt ? `;COUNT=${cnt}` : '')) : '';
+          const byday = Array.isArray(this.modalData.rec_byday) ? this.modalData.rec_byday : [];
+          const rrule = buildRruleUi(freq, cnt, byday);
+          const isSingleSplit = Boolean(this.modalData.id && this.modalData.is_recurring && this.modalData.edit_scope === 'single');
 
-          const res = await this.api.post('calendar_save_event', {
+          const evPayload = {
             id: this.modalData.id || 0,
             calendar_id: Number(byId('calEvCalId')?.value || 0),
             title: byId('calEvTitle')?.value.trim() || '',
@@ -1708,14 +2224,22 @@
             start_ts: sTs,
             end_ts: eTs,
             timezone: getBrowserTimezone(),
-            rrule,
+            rrule: isSingleSplit ? '' : rrule,
             reminder_minutes: Number(byId('calEvReminder')?.value || 0),
             location: byId('calEvLocation')?.value.trim() || '',
             vfs_path: byId('calEvVfsPath')?.value.trim() || '',
             description: byId('calEvDesc')?.value || '',
             attendees: Array.isArray(this.modalData.attendees) ? this.modalData.attendees : [],
             automations: Array.isArray(this.modalData.automations) ? this.modalData.automations : []
-          });
+          };
+
+          const res = isSingleSplit
+            ? await this.api.post('calendar_edit_single_occurrence', {
+                event_id: this.modalData.id,
+                occurrence_date: this.modalData.occ_date,
+                event: evPayload
+              })
+            : await this.api.post('calendar_save_event', evPayload);
           if (res && res.success) {
             const conflictsCnt = Array.isArray(res.conflicts) ? res.conflicts.length : 0;
             if (this.toast) {
@@ -1749,11 +2273,13 @@
       if (byId('calCalendarForm')) {
         byId('calCalendarForm').addEventListener('submit', async (e) => {
           e.preventDefault();
+          const srcUrl = byId('calSourceUrlInput')?.value.trim() || '';
           const res = await this.api.post('calendar_save_calendar', {
             id: this.modalData.id || 0,
             name: byId('calNameInput')?.value.trim() || '',
             color: byId('calColorInput')?.value || '#3b82f6',
             timezone: byId('calTzInput')?.value.trim() || 'Europe/Paris',
+            source_url: srcUrl,
             booking_enabled: Boolean(byId('calBookingEnabled')?.checked),
             booking_config: {
               duration_min: Number(byId('calBookDur')?.value || 30),
@@ -1763,8 +2289,13 @@
           });
           if (res && res.success) {
             if (this.toast) this.toast.success(this.t('cal.cal_saved_toast'));
+            const savedCalId = res.calendar && res.calendar.id;
             closeModal();
-            await this.loadAll();
+            if (srcUrl && savedCalId) {
+              await this.syncSubscription(savedCalId);
+            } else {
+              await this.loadAll();
+            }
           } else if (this.toast) {
             this.toast.error((res && res.error) || this.t('cal.error_generic'));
           }

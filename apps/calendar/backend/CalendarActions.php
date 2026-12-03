@@ -142,6 +142,27 @@ class CalendarActions {
             return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
         }
 
+        if ($action === 'calendar_exclude_occurrence') {
+            $evId = (int)($in['event_id'] ?? ($in['id'] ?? 0));
+            $dateIso = trim((string)($in['date'] ?? ($in['date_iso'] ?? '')));
+            $res = CalendarService::excludeOccurrence($project_root, $actorId, $evId, $dateIso);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'calendar_edit_single_occurrence') {
+            $evId = (int)($in['event_id'] ?? ($in['id'] ?? 0));
+            $dateIso = trim((string)($in['occurrence_date'] ?? ($in['date'] ?? '')));
+            $override = is_array($in['event'] ?? null) ? $in['event'] : $in;
+            $res = CalendarService::editSingleOccurrence($project_root, $actorId, $evId, $dateIso, $override);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'calendar_sync_subscription') {
+            $calId = (int)($in['calendar_id'] ?? ($in['id'] ?? 0));
+            $res = CalendarService::syncExternalSubscription($project_root, $actorId, $calId);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
         if ($action === 'calendar_export_ics') {
             $calId = (int)($in['calendar_id'] ?? 0);
             $cals = CalendarService::listCalendarsForActor($project_root, $actorId);

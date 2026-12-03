@@ -63,6 +63,10 @@ while ($running) {
                 if ($autoRan > 0) {
                     echo sprintf("[%s] calendar => executed %d event automation(s)\n", gmdate('Y-m-d H:i:s'), $autoRan);
                 }
+                $subSynced = \Atelier\Apps\Calendar\Backend\CalendarService::syncAllExternalSubscriptions($projectRoot, 3600);
+                if ($subSynced > 0) {
+                    echo sprintf("[%s] calendar => synced %d external .ics subscription(s)\n", gmdate('Y-m-d H:i:s'), $subSynced);
+                }
             }
         } catch (\Throwable $e) {
             // Never crash worker loop on calendar reminder failure

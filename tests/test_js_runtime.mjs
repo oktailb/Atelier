@@ -5059,7 +5059,17 @@ try {
     const proportionalGridOk = hMatches.length === 2 && hMatches[0] > 400 && hMatches[1] <= 26
       && tgHtml.includes('width:calc(50.00% - 4px)')
       && tgHtml.includes('draggable="true"')
+      && tgHtml.includes('cal-time-ev-resize')
       && tgHtml.includes('background:#8b5cf6;');
+
+    // Verify mini-calendar & context menu rendering + resizeEventDuration helper
+    const miniCalHtml = calApp.renderMiniCalendar([workEv]);
+    const miniCalOk = miniCalHtml.includes('cal-mini-cal') && miniCalHtml.includes('data-mini-day="2026-12-03"');
+    calApp.contextMenu = { type: 'event', event: workEv, x: 40, y: 40 };
+    const ctxMenuHtml = calApp.renderContextMenu();
+    const ctxMenuOk = ctxMenuHtml.includes('cal-ctx-menu') && ctxMenuHtml.includes('data-ctx-act="dup_week"') && ctxMenuHtml.includes('data-ctx-color=');
+    calApp.contextMenu = null;
+    await calApp.resizeEventDuration(workEv, 3600 * 4);
 
     // Verify recurring series edit & drag preserve master start_ts/end_ts (no shift to Thursday & no multi-day span corruption!)
     const monStart = Math.floor(new Date(2026, 10, 30, 8, 15, 0).getTime() / 1000);
@@ -5114,7 +5124,7 @@ try {
       no_raw_fetch: !/\bfetch\s*\(/.test(calAppSrc),
       no_hardcoded_t_fallback: !/this\.t\([^)]*\)\s*\|\|\s*['"`]/.test(calAppSrc),
       css_present: calCssSrc.includes('.cal-app') && calCssSrc.includes('.cal-copilot-banner'),
-      ui_interactions_bound: modalOpenedByClick && viewSwitchedByClick && proportionalGridOk && copiedOk && pasteAndMovePosted && recModalKeepsMonday && recMovePreservesMonday,
+      ui_interactions_bound: modalOpenedByClick && viewSwitchedByClick && proportionalGridOk && miniCalOk && ctxMenuOk && copiedOk && pasteAndMovePosted && recModalKeepsMonday && recMovePreservesMonday,
       agent_ctx_ok: ctxSnap && ctxSnap.app_id === 'calendar' && Boolean(ctxSnap.user_timezone) && Boolean(ctxSnap.current_local_datetime) && Array.isArray(ctxSnap.calendars) && ctxSnap.calendars.length === 1 && Array.isArray(ctxSnap.visible_events) && /[+-]\d{2}:\d{2}$/.test(ctxSnap.visible_events[0].start_local || ''),
       views_and_validation: Boolean(navWeek.success && navDay.success && navAgenda.success && navBad.rejected === true),
       highlight_slots: Boolean(hiSlots.success && Array.isArray(calApp.highlightedSlots) && calApp.highlightedSlots.length === 1),

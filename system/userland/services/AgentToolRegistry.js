@@ -1522,7 +1522,7 @@
             all_day: { type: 'boolean', description: 'True for all-day event.' },
             location: { type: 'string', description: 'Optional location or meeting link.' },
             description: { type: 'string', description: 'Optional event notes or agenda.' },
-            rrule: { type: 'string', description: 'Optional RFC 5545 recurrence rule (e.g. "FREQ=WEEKLY;INTERVAL=1;COUNT=8").' },
+            rrule: { type: 'string', description: 'Optional RFC 5545 recurrence rule supporting BYDAY (e.g. "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR" for weekdays, or "FREQ=WEEKLY;INTERVAL=1;COUNT=8").' },
             reminder_minutes: { type: 'integer', description: 'Optional email reminder lead time in minutes before start (e.g. 15, 30, 60).' },
             vfs_path: { type: 'string', description: 'Optional VFS path to attach a file/note/deck to this event (e.g. "users/alice/docs/reunion.md").' },
             attendees: { type: 'array', items: { type: 'string' }, description: 'Optional list of Atelier usernames (e.g. "bob") or external emails to invite.' },

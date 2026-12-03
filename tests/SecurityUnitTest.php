@@ -5312,11 +5312,12 @@ HTACCESS;
         $sqliteSrc = (string)@file_get_contents(__DIR__ . '/../system/kernel/Data/SqliteStoreDriver.php');
         $apiSrc = (string)@file_get_contents(__DIR__ . '/../system/endpoints/api.php');
         $this->assert(
-            "Régression SQLite/API: SqliteStoreDriver::migrate() utilise empty(\$applied[8]/[9]/[10]) (zéro \$currentVersion indéfini) & api.php capture Throwable en JSON 500",
+            "Régression SQLite/API: SqliteStoreDriver::migrate() utilise empty(\$applied[8]/[9]/[10]/[11]) (zéro \$currentVersion indéfini) & api.php capture Throwable en JSON 500",
             strpos($sqliteSrc, '$currentVersion') === false
             && strpos($sqliteSrc, 'empty($applied[8])') !== false
             && strpos($sqliteSrc, 'empty($applied[9])') !== false
             && strpos($sqliteSrc, 'empty($applied[10])') !== false
+            && strpos($sqliteSrc, 'empty($applied[11])') !== false
             && strpos($sqliteSrc, 'INSERT OR IGNORE INTO schema_migrations') !== false
             && strpos($apiSrc, 'catch (\Throwable') !== false
         );
@@ -5372,6 +5373,65 @@ HTACCESS;
             && ($bobRsvp403['status'] ?? 0) === 403
             && $autoRun1 === 1 && $autoRun2 === 0 && $momExists
             && $autoRunEnd1 === 1 && $autoRunEnd2 === 0
+        );
+
+        // FEAT-12 Polish: BYDAY weekdays (Mon-Fri skips Sat/Sun), EXDATE single-occurrence exclusion & split-edit, external .ics subscription SSRF + sync
+        $polCsrfOk = \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('calendar_exclude_occurrence')
+            && \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('calendar_edit_single_occurrence')
+            && \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('calendar_sync_subscription');
+        // Monday 2026-11-30 08:15 UTC -> 17:30 UTC, FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;COUNT=10 (2 full work weeks, ZERO Sat/Sun!)
+        $wkMonStart = gmmktime(8, 15, 0, 11, 30, 2026);
+        $wkMonEnd = gmmktime(17, 30, 0, 11, 30, 2026);
+        $bydaySave = \Atelier\Apps\Calendar\Backend\CalendarService::saveEvent($calRoot, (int)$calAlice['id'], [
+            'calendar_id' => $aliceCalId,
+            'title'       => 'Travail Jours Ouvrés',
+            'start_ts'    => $wkMonStart,
+            'end_ts'      => $wkMonEnd,
+            'rrule'       => 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;COUNT=10'
+        ]);
+        $bydayId = (int)($bydaySave['event']['id'] ?? 0);
+        $bydayOccs = \Atelier\Apps\Calendar\Backend\CalendarService::listEventsInRange($calRoot, (int)$calAlice['id'], $wkMonStart - 3600, $wkMonStart + 21 * 86400, [$aliceCalId]);
+        $workOccs = array_values(array_filter($bydayOccs, fn($e) => (int)($e['id'] ?? 0) === $bydayId));
+        $noWeekendOccs = count($workOccs) === 10 && empty(array_filter($workOccs, fn($e) => in_array((int)gmdate('N', (int)$e['start_ts']), [6, 7], true)));
+
+        // Exclude Wednesday 2026-12-02 (holiday) -> drops to 9 occurrences & ICS exports EXDATE
+        $exRes = \Atelier\Apps\Calendar\Backend\CalendarService::excludeOccurrence($calRoot, (int)$calAlice['id'], $bydayId, '2026-12-02');
+        $afterExOccs = array_values(array_filter(
+            \Atelier\Apps\Calendar\Backend\CalendarService::listEventsInRange($calRoot, (int)$calAlice['id'], $wkMonStart - 3600, $wkMonStart + 21 * 86400, [$aliceCalId]),
+            fn($e) => (int)($e['id'] ?? 0) === $bydayId
+        ));
+        $icsWithEx = \Atelier\Apps\Calendar\Backend\CalendarService::exportCalendarIcs($calRoot, $aliceCalUpd['calendar']);
+
+        // Split-edit Friday 2026-12-04 into a half-day standalone event (series drops to 8 + 1 standalone)
+        $splitRes = \Atelier\Apps\Calendar\Backend\CalendarService::editSingleOccurrence($calRoot, (int)$calAlice['id'], $bydayId, '2026-12-04', [
+            'title'    => 'Travail Demi-Journée',
+            'start_ts' => gmmktime(8, 15, 0, 12, 4, 2026),
+            'end_ts'   => gmmktime(12, 0, 0, 12, 4, 2026)
+        ]);
+        $afterSplitAll = \Atelier\Apps\Calendar\Backend\CalendarService::listEventsInRange($calRoot, (int)$calAlice['id'], $wkMonStart - 3600, $wkMonStart + 21 * 86400, [$aliceCalId]);
+        $seriesCountAfterSplit = count(array_filter($afterSplitAll, fn($e) => (int)($e['id'] ?? 0) === $bydayId));
+        $splitStandaloneFound = !empty(array_filter($afterSplitAll, fn($e) => ($e['title'] ?? '') === 'Travail Demi-Journée' && empty($e['is_recurring'])));
+
+        // External .ics subscription: SSRF localhost blocked (400), public URL accepted & synced cleanly via injected fetcher
+        $ssrfSubBlocked = \Atelier\Apps\Calendar\Backend\CalendarService::saveCalendar($calRoot, (int)$calAlice['id'], [
+            'name' => 'Bad Sub', 'source_url' => 'http://127.0.0.1/secret.ics'
+        ]);
+        $goodSub = \Atelier\Apps\Calendar\Backend\CalendarService::saveCalendar($calRoot, (int)$calAlice['id'], [
+            'name' => 'Jours Fériés', 'color' => '#10b981', 'source_url' => 'https://example.org/holidays.ics'
+        ]);
+        $subCalId = (int)($goodSub['calendar']['id'] ?? 0);
+        $sampleFeed = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20261225\r\nDTEND;VALUE=DATE:20261226\r\nSUMMARY:Noel\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        $subSyncRes = \Atelier\Apps\Calendar\Backend\CalendarService::syncExternalSubscription($calRoot, (int)$calAlice['id'], $subCalId, fn($u) => ['success' => true, 'body' => $sampleFeed]);
+
+        $this->assert(
+            "FEAT-12 (Finitions Calendrier): BYDAY Lun-Ven (zéro week-end), EXDATE exclusion unique + export ICS, split-edit occurrence isolée, abonnement .ics externe anti-SSRF & CSRF",
+            $polCsrfOk
+            && $noWeekendOccs
+            && !empty($exRes['success']) && count($afterExOccs) === 9
+            && strpos($icsWithEx, 'EXDATE;VALUE=DATE:20261202') !== false
+            && !empty($splitRes['success']) && $seriesCountAfterSplit === 8 && $splitStandaloneFound
+            && ($ssrfSubBlocked['status'] ?? 0) === 400
+            && !empty($goodSub['success']) && !empty($subSyncRes['success']) && ($subSyncRes['imported'] ?? 0) === 1
         );
 
         $_SESSION = $saved_sess;
