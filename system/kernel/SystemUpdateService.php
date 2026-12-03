@@ -17,6 +17,7 @@ use Atelier\Kernel\Auth\AuditLogger;
 use Atelier\Kernel\Backup\InstanceBackupService;
 use Atelier\Kernel\Config\ConfigStore;
 use Atelier\Kernel\Media\BinaryLocator;
+use Atelier\Kernel\Ops\MaintenanceAndMigrationService;
 use Atelier\Kernel\Security\UrlValidator;
 use Atelier\Kernel\Storage\CredentialVault;
 
@@ -119,7 +120,13 @@ class SystemUpdateService {
             'docker_webhook_allow_lan' => false,
             'docker_webhook_token_enc' => '',
             'dismissed_sha'            => '',
-            'last_update'              => null
+            'last_update'              => null,
+            'ops_notify_email'         => '',
+            'ops_notify_on_release'    => true,
+            'ops_notify_on_update'     => true,
+            'ops_webhook_url'          => '',
+            'ops_webhook_secret_enc'   => '',
+            'ops_last_notified_sha'    => ''
         ];
         $path = self::getSettingsPath($projectRoot);
         if (!is_file($path)) {
@@ -171,7 +178,12 @@ class SystemUpdateService {
             'docker_webhook_url'       => (string)($settings['docker_webhook_url'] ?? ''),
             'docker_webhook_allow_lan' => !empty($settings['docker_webhook_allow_lan']),
             'docker_webhook_token_set' => !empty($settings['docker_webhook_token_enc']),
-            'dismissed_sha'            => (string)($settings['dismissed_sha'] ?? '')
+            'dismissed_sha'            => (string)($settings['dismissed_sha'] ?? ''),
+            'ops_notify_email'         => (string)($settings['ops_notify_email'] ?? ''),
+            'ops_notify_on_release'    => !empty($settings['ops_notify_on_release']),
+            'ops_notify_on_update'     => !empty($settings['ops_notify_on_update']),
+            'ops_webhook_url'          => (string)($settings['ops_webhook_url'] ?? ''),
+            'ops_webhook_secret_set'   => !empty($settings['ops_webhook_secret_enc'])
         ];
     }
 
@@ -540,6 +552,28 @@ class SystemUpdateService {
         $dismissedSha = (string)($settings['dismissed_sha'] ?? '');
         $dismissed = ($remoteSha !== '' && $dismissedSha !== '' && hash_equals($dismissedSha, $remoteSha));
 
+        // Phase I (Lot 3): Trigger deduplicated Ops alert when a new remote release SHA is detected
+        $updateAvailable = !empty($remoteData['update_available']);
+        $lastNotifiedSha = (string)($settings['ops_last_notified_sha'] ?? '');
+        if (
+            $updateAvailable
+            && $remoteSha !== ''
+            && ($lastNotifiedSha === '' || !hash_equals($lastNotifiedSha, $remoteSha))
+            && !empty($settings['ops_notify_on_release'])
+            && (trim((string)($settings['ops_notify_email'] ?? '')) !== '' || trim((string)($settings['ops_webhook_url'] ?? '')) !== '')
+        ) {
+            MaintenanceAndMigrationService::notifyOps($root, 'release_detected', [
+                'repository'     => $repo,
+                'branch'         => $branch,
+                'local_sha'      => $localSha !== '' ? substr($localSha, 0, 7) : 'unknown',
+                'remote_sha'     => substr($remoteSha, 0, 7),
+                'commits_behind' => (int)($remoteData['commits_behind'] ?? 0),
+                'compare_url'    => (string)($remoteData['compare_url'] ?? '')
+            ]);
+            $settings['ops_last_notified_sha'] = $remoteSha;
+            self::persistSettings($root, $settings);
+        }
+
         $lastUpdate = is_array($settings['last_update'] ?? null) ? $settings['last_update'] : null;
         $canRollback = ($env['mode'] === 'git'
             && $publicSettings['self_update_effective']
@@ -796,13 +830,55 @@ class SystemUpdateService {
             $tokenEnc = CredentialVault::encryptJson($root, ['token' => trim($input['docker_webhook_token'])]);
         }
 
+        // Phase I (Lot 3): Ops notification settings (Email + anti-SSRF HMAC-SHA256 Webhook)
+        $opsEmail = array_key_exists('ops_notify_email', $input)
+            ? trim((string)$input['ops_notify_email'])
+            : (string)($current['ops_notify_email'] ?? '');
+        if ($opsEmail !== '' && !filter_var($opsEmail, FILTER_VALIDATE_EMAIL)) {
+            return ['success' => false, 'status' => 400, 'error' => 'Invalid Ops notification email address.'];
+        }
+
+        $opsOnRelease = array_key_exists('ops_notify_on_release', $input)
+            ? !empty($input['ops_notify_on_release'])
+            : !empty($current['ops_notify_on_release']);
+
+        $opsOnUpdate = array_key_exists('ops_notify_on_update', $input)
+            ? !empty($input['ops_notify_on_update'])
+            : !empty($current['ops_notify_on_update']);
+
+        $opsWebhookUrl = array_key_exists('ops_webhook_url', $input)
+            ? trim((string)$input['ops_webhook_url'])
+            : (string)($current['ops_webhook_url'] ?? '');
+        if ($opsWebhookUrl !== '') {
+            $opsValidated = UrlValidator::resolveAndValidateUrl($opsWebhookUrl);
+            if ($opsValidated === null) {
+                return [
+                    'success' => false,
+                    'status'  => 400,
+                    'error'   => 'Ops webhook URL rejected by anti-SSRF policy (public HTTP/HTTPS required).'
+                ];
+            }
+        }
+
+        $opsSecretEnc = (string)($current['ops_webhook_secret_enc'] ?? '');
+        if (!empty($input['clear_ops_webhook_secret'])) {
+            $opsSecretEnc = '';
+        } elseif (isset($input['ops_webhook_secret']) && is_string($input['ops_webhook_secret']) && trim($input['ops_webhook_secret']) !== '') {
+            $opsSecretEnc = CredentialVault::encryptJson($root, ['secret' => trim($input['ops_webhook_secret'])]);
+        }
+
         $updated = array_merge($current, [
             'github_repo'              => $repo,
             'branch'                   => $branch,
             'allow_self_update'        => $allowSelfUpdate,
             'docker_webhook_url'       => $webhookUrl,
             'docker_webhook_allow_lan' => $allowLan,
-            'docker_webhook_token_enc' => $tokenEnc
+            'docker_webhook_token_enc' => $tokenEnc,
+            'ops_notify_email'         => $opsEmail,
+            'ops_notify_on_release'    => $opsOnRelease,
+            'ops_notify_on_update'     => $opsOnUpdate,
+            'ops_webhook_url'          => $opsWebhookUrl,
+            'ops_webhook_secret_enc'   => $opsSecretEnc
         ]);
 
         if (!self::persistSettings($root, $updated)) {
@@ -962,6 +1038,9 @@ class SystemUpdateService {
             return ['success' => false, 'status' => 409, 'error' => 'Another system update is already in progress.'];
         }
 
+        $maintWasActive = !empty(MaintenanceAndMigrationService::getMaintenanceStatus($root)['active']);
+        $maintActivatedHere = false;
+
         try {
             $settings = self::loadSettings($root);
             $env = self::detectEnvironment($root, $commandRunner);
@@ -1014,9 +1093,25 @@ class SystemUpdateService {
                 }
             }
 
+            // Phase I (Lot 3): Activate temporary Maintenance Mode (write lock) during backup + update + migration
+            if (!$maintWasActive) {
+                MaintenanceAndMigrationService::enableMaintenance(
+                    $root,
+                    'system_update',
+                    'System update in progress — writes are temporarily locked.',
+                    600,
+                    'system_updater'
+                );
+                $maintActivatedHere = true;
+            }
+
             // Mandatory automatic pre-update instance backup snapshot (DB + config, excluding heavy media)
             $backup = InstanceBackupService::createBackup($root, false, 'pre-update');
             if (empty($backup['success'])) {
+                MaintenanceAndMigrationService::notifyOps($root, 'update_failed', [
+                    'step'  => 'pre_update_backup',
+                    'error' => (string)($backup['error'] ?? 'unknown error')
+                ]);
                 return [
                     'success' => false,
                     'status'  => 500,
@@ -1038,6 +1133,7 @@ class SystemUpdateService {
                 if ($fetchRes['exit_code'] !== 0) {
                     $err = trim($fetchRes['stderr'] !== '' ? $fetchRes['stderr'] : $fetchRes['stdout']);
                     AuditLogger::log($root, 'system_update_apply', $branch, 'error', ['step' => 'fetch', 'error' => substr($err, 0, 300)]);
+                    MaintenanceAndMigrationService::notifyOps($root, 'update_failed', ['mode' => 'git', 'step' => 'fetch', 'error' => substr($err, 0, 240)]);
                     return ['success' => false, 'status' => 502, 'error' => 'git fetch failed: ' . substr($err, 0, 400), 'backup_filename' => $backupFilename];
                 }
 
@@ -1045,6 +1141,7 @@ class SystemUpdateService {
                 if ($pullRes['exit_code'] !== 0) {
                     $err = trim($pullRes['stderr'] !== '' ? $pullRes['stderr'] : $pullRes['stdout']);
                     AuditLogger::log($root, 'system_update_apply', $branch, 'error', ['step' => 'pull', 'error' => substr($err, 0, 300)]);
+                    MaintenanceAndMigrationService::notifyOps($root, 'update_failed', ['mode' => 'git', 'step' => 'pull', 'error' => substr($err, 0, 240)]);
                     return ['success' => false, 'status' => 409, 'error' => 'git pull --ff-only failed: ' . substr($err, 0, 400), 'backup_filename' => $backupFilename];
                 }
 
@@ -1052,6 +1149,9 @@ class SystemUpdateService {
                 $newSha = ($headRes['exit_code'] === 0 && self::isValidSha(trim($headRes['stdout'])))
                     ? strtolower(trim($headRes['stdout']))
                     : $previousSha;
+
+                // Phase I (Lot 3): Automatically execute idempotent storage schema migrations post-pull
+                $migrationRes = MaintenanceAndMigrationService::runMigrations($root, false);
 
                 $settings['last_update'] = [
                     'mode'            => 'git',
@@ -1068,7 +1168,17 @@ class SystemUpdateService {
                 AuditLogger::log($root, 'system_update_apply', $branch, 'ok', [
                     'previous_sha' => $previousSha,
                     'new_sha'      => $newSha,
-                    'backup'       => $backupFilename
+                    'backup'       => $backupFilename,
+                    'migration_ok' => !empty($migrationRes['success'])
+                ]);
+
+                MaintenanceAndMigrationService::notifyOps($root, 'update_completed', [
+                    'mode'            => 'git',
+                    'branch'          => $branch,
+                    'previous_sha'    => $previousSha !== '' ? substr($previousSha, 0, 7) : '',
+                    'new_sha'         => $newSha !== '' ? substr($newSha, 0, 7) : '',
+                    'backup_filename' => $backupFilename,
+                    'migration_ok'    => !empty($migrationRes['success'])
                 ]);
 
                 return [
@@ -1079,6 +1189,7 @@ class SystemUpdateService {
                     'new_sha'            => $newSha,
                     'changed'            => ($previousSha !== '' && $newSha !== '' && !hash_equals($previousSha, $newSha)),
                     'backup_filename'    => $backupFilename,
+                    'migration'          => $migrationRes,
                     'output'             => substr(trim($pullRes['stdout']), 0, 1000),
                     'reload_recommended' => true
                 ];
@@ -1096,6 +1207,11 @@ class SystemUpdateService {
             $resp = self::triggerDockerWebhook($webhookUrl, $allowLan, $token, $httpFetcher);
             if (empty($resp['success'])) {
                 AuditLogger::log($root, 'system_update_webhook', $webhookUrl, 'error', ['status' => (int)($resp['status_code'] ?? 0)]);
+                MaintenanceAndMigrationService::notifyOps($root, 'update_failed', [
+                    'mode'        => 'docker_webhook',
+                    'http_status' => (int)($resp['status_code'] ?? 0),
+                    'error'       => (string)($resp['error'] ?? 'HTTP error')
+                ]);
                 return [
                     'success'         => false,
                     'status'          => !empty($resp['ssrf_blocked']) ? 403 : 502,
@@ -1120,6 +1236,12 @@ class SystemUpdateService {
                 'backup'      => $backupFilename
             ]);
 
+            MaintenanceAndMigrationService::notifyOps($root, 'update_completed', [
+                'mode'            => 'docker_webhook',
+                'http_status'     => (int)($resp['status_code'] ?? 200),
+                'backup_filename' => $backupFilename
+            ]);
+
             return [
                 'success'            => true,
                 'status'             => 200,
@@ -1130,6 +1252,9 @@ class SystemUpdateService {
                 'reload_recommended' => true
             ];
         } finally {
+            if ($maintActivatedHere) {
+                MaintenanceAndMigrationService::disableMaintenance($root, 'system_updater');
+            }
             @flock($lockFp, LOCK_UN);
             @fclose($lockFp);
         }
@@ -1145,6 +1270,9 @@ class SystemUpdateService {
             if ($lockFp) @fclose($lockFp);
             return ['success' => false, 'status' => 409, 'error' => 'Another system update is already in progress.'];
         }
+
+        $maintWasActive = !empty(MaintenanceAndMigrationService::getMaintenanceStatus($root)['active']);
+        $maintActivatedHere = false;
 
         try {
             $settings = self::loadSettings($root);
@@ -1181,6 +1309,17 @@ class SystemUpdateService {
                 return ['success' => false, 'status' => 400, 'error' => 'Recorded rollback commit does not exist in local Git history.'];
             }
 
+            if (!$maintWasActive) {
+                MaintenanceAndMigrationService::enableMaintenance(
+                    $root,
+                    'system_rollback',
+                    'System rollback in progress — writes are temporarily locked.',
+                    300,
+                    'system_updater'
+                );
+                $maintActivatedHere = true;
+            }
+
             $resetRes = self::runCommand("{$gitArg} -C {$rootArg} -c {$safeArg} reset --hard {$shaArg}", $root, $commandRunner);
             if ($resetRes['exit_code'] !== 0) {
                 $err = trim($resetRes['stderr'] !== '' ? $resetRes['stderr'] : $resetRes['stdout']);
@@ -1202,6 +1341,11 @@ class SystemUpdateService {
                 'to_sha'   => $targetSha
             ]);
 
+            MaintenanceAndMigrationService::notifyOps($root, 'rollback_completed', [
+                'from_sha'     => $previousHead !== '' ? substr($previousHead, 0, 7) : '',
+                'restored_sha' => substr($targetSha, 0, 7)
+            ]);
+
             return [
                 'success'            => true,
                 'status'             => 200,
@@ -1210,6 +1354,9 @@ class SystemUpdateService {
                 'reload_recommended' => true
             ];
         } finally {
+            if ($maintActivatedHere) {
+                MaintenanceAndMigrationService::disableMaintenance($root, 'system_updater');
+            }
             @flock($lockFp, LOCK_UN);
             @fclose($lockFp);
         }

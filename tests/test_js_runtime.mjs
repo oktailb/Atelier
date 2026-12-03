@@ -4670,6 +4670,145 @@ try {
     tribAuditFailed.length === 0,
     tribAuditFailed.length > 0 ? 'failed=' + tribAuditFailed.join(',') : ''
   );
+
+  // =========================================================================
+  // Phase I — Lot 3: Maintenance Banner, Prod Health, Schema Migrations & Ops Alerts UI
+  // =========================================================================
+  {
+    const updPanelSrc = fs.readFileSync(path.join(appsDir, 'settings', 'updates-panel.js'), 'utf8');
+    const setFrL3 = JSON.parse(fs.readFileSync(path.join(appsDir, 'settings', 'locales', 'fr.json'), 'utf8'));
+    const setEnL3 = JSON.parse(fs.readFileSync(path.join(appsDir, 'settings', 'locales', 'en.json'), 'utf8'));
+    const setJaL3 = JSON.parse(fs.readFileSync(path.join(appsDir, 'settings', 'locales', 'ja.json'), 'utf8'));
+
+    const setKeysFr = Object.keys(setFrL3).sort();
+    const setKeysEn = Object.keys(setEnL3).sort();
+    const setKeysJa = Object.keys(setJaL3).sort();
+    const lot3SettingsLocaleParity = (
+      JSON.stringify(setKeysFr) === JSON.stringify(setKeysEn) &&
+      JSON.stringify(setKeysFr) === JSON.stringify(setKeysJa) &&
+      Boolean(setFrL3['updates.maint_banner_title'] && setEnL3['updates.maint_banner_title'] && setJaL3['updates.maint_banner_title']) &&
+      Boolean(setFrL3['updates.mig_title'] && setEnL3['updates.mig_title'] && setJaL3['updates.mig_title']) &&
+      Boolean(setFrL3['updates.ops_section_title'] && setEnL3['updates.ops_section_title'] && setJaL3['updates.ops_section_title'])
+    );
+
+    const updNoRawFetch = !/\bfetch\s*\(/.test(updPanelSrc);
+    const updNoHardcodedTFallback = !/t\([^)]*\)\s*\|\|\s*['"`]/.test(updPanelSrc);
+
+    const piDomById = new Map();
+    const piBodyChildren = [];
+    const makePiEl = (tag) => ({
+      tagName: tag.toUpperCase(),
+      id: '',
+      innerHTML: '',
+      style: { cssText: '' },
+      attrs: {},
+      setAttribute(k, v) { this.attrs[k] = v; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      addEventListener() {},
+      remove() {
+        if (this.id) piDomById.delete(this.id);
+        const idx = piBodyChildren.indexOf(this);
+        if (idx >= 0) piBodyChildren.splice(idx, 1);
+      }
+    });
+    const piApiCalls = [];
+    const piMockDoc = {
+      readyState: 'complete',
+      body: {
+        appendChild(el) {
+          piBodyChildren.push(el);
+          if (el.id) piDomById.set(el.id, el);
+        }
+      },
+      createElement: makePiEl,
+      getElementById: (id) => piDomById.get(id) || null,
+      addEventListener() {}
+    };
+    const piWin = {
+      ATELIER_CURRENT_USER: { id: 1, username: 'super', role: 'superadmin' },
+      EventBus: { on() {}, emit() {} },
+      I18nEngine: { t: (k) => setFrL3[k] || k },
+      sys: {
+        api: {
+          get: async (action) => {
+            piApiCalls.push(action);
+            if (action === 'get_prod_health') {
+              return {
+                success: true,
+                overall: 'healthy',
+                php_version: '8.3.0',
+                pending_jobs: 0,
+                backups_count: 1,
+                maintenance: { active: false },
+                migration: { driver: 'sqlite', storage_schema_version: 8, target_schema_version: 8, up_to_date: true },
+                checks: [{ id: 'storage_writable', ok: true }, { id: 'schema_current', ok: true }],
+                recent_backups: [{ filename: 'atelier_backup_20261203.zip', size: 12288 }]
+              };
+            }
+            if (action === 'get_system_update_status') {
+              return {
+                success: true,
+                mode: 'git',
+                status: 'up_to_date',
+                update_available: false,
+                branch: 'main',
+                local_short_sha: 'abc1234',
+                remote_short_sha: 'abc1234',
+                checked_at: '2026-12-03T12:00:00Z',
+                commits: [],
+                environment: { git_available: true, shell_available: true, repo_writable: true, working_tree_clean: true, can_self_update: true },
+                settings: { github_repo: 'oktailb/Atelier', branch: 'main', ops_notify_email: 'ops@example.test', ops_notify_on_release: true, ops_notify_on_update: true, ops_webhook_secret_set: true }
+              };
+            }
+            return { success: true };
+          },
+          post: async () => ({ success: true })
+        }
+      }
+    };
+    new Function('window', 'document', 'setTimeout', updPanelSrc)(piWin, piMockDoc, () => {});
+    const updPanel = piWin.AtelierUpdatesPanel;
+
+    updPanel.renderMaintenanceBanner({ active: true, message: 'Upgrade window' });
+    const bannerSuper = piDomById.get('atelierMaintenanceBanner');
+    const bannerSuperOk = Boolean(bannerSuper && bannerSuper.innerHTML.includes('Upgrade window') && bannerSuper.innerHTML.includes('atelierMaintBannerDisableBtn'));
+
+    piWin.ATELIER_CURRENT_USER = { id: 2, username: 'alice', role: 'user' };
+    updPanel.renderMaintenanceBanner({ active: true, message: 'Upgrade window' });
+    const bannerUser = piDomById.get('atelierMaintenanceBanner');
+    const bannerUserOk = Boolean(bannerUser && bannerUser.innerHTML.includes('Upgrade window') && !bannerUser.innerHTML.includes('atelierMaintBannerDisableBtn'));
+
+    updPanel.renderMaintenanceBanner({ active: false });
+    const bannerRemovedOk = !piDomById.has('atelierMaintenanceBanner');
+
+    piWin.ATELIER_CURRENT_USER = { id: 1, username: 'super', role: 'superadmin' };
+    const updContainer = makePiEl('div');
+    updPanel.render(updContainer, { api: piWin.sys.api, t: (k) => setFrL3[k] || k });
+    await new Promise(r => setTimeout(r, 20));
+    const panelHasLot3Cards = updContainer.innerHTML.includes('updProdHealthCard') &&
+      updContainer.innerHTML.includes('updMigrationsCard') &&
+      updContainer.innerHTML.includes('updOpsAlertsSection') &&
+      updContainer.innerHTML.includes('updRunMigrationsBtn') &&
+      updContainer.innerHTML.includes('updTestOpsBtn') &&
+      updContainer.innerHTML.includes('data-restore-backup="atelier_backup_20261203.zip"');
+
+    const lot3JsChecks = {
+      locales_parity: lot3SettingsLocaleParity,
+      no_raw_fetch: updNoRawFetch,
+      no_hardcoded_t_fallback: updNoHardcodedTFallback,
+      banner_super: bannerSuperOk,
+      banner_user: bannerUserOk,
+      banner_removed: bannerRemovedOk,
+      called_prod_health: piApiCalls.includes('get_prod_health'),
+      panel_cards: panelHasLot3Cards
+    };
+    const lot3JsFailed = Object.entries(lot3JsChecks).filter(([, v]) => !v).map(([k]) => k);
+    assert("Phase I (Lot 3): UI Santé Prod, Mode Maintenance (bannière globale + toggle), Migrations schéma, Restauration snapshot, Alertes Ops & parité FR/EN/JA",
+      lot3JsFailed.length === 0,
+      lot3JsFailed.length > 0 ? 'failed=' + lot3JsFailed.join(',') : ''
+    );
+  }
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
 }

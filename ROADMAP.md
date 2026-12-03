@@ -20,6 +20,7 @@ Les fondations cloud, sécurité, IA et Explorateur sont en production et valid�
 | **Phase D (Lots 1–2)** | Pont natif `?host=parent` + Synthétiseur v2 (`apps/external/`), déploiement admin ZIP/URL anti-SSRF, veille SemVer GitHub avec validation admin, associations par défaut par utilisateur. | ✅ |
 | **Phase E (Lots 1–4)** | Agent IA Universel **Compagnon** (`Ctrl+K`, multi-LLM OpenAI/Anthropic/Gemini/Ollama, Human-in-the-Loop, `WebAppAgentBridge` `craft-web-api` + `webos:agent-*`, contrat `WebOSApp`). | ✅ |
 | **Phase G (Lots 1–6)** | Refonte complète de l'**Explorateur** : architecture modulaire, 3 profils (Pro Liste unifiée dossiers en premier / Vignettes / Multimédia) avec héritage par dossier, onglets, sidebar arborescente, Double Volet `F3`, zéro clic droit navigateur, transferts chunked/dossiers, Inspecteur 3 onglets (EXIF/Tags/Versions), Corbeille inline, Quick Look `Espace`, recherche multi-critères SQLite, flèches 2D, 9 outils IA et page dédiée dans les Paramètres (Simple/Double clic). | ✅ |
+| **Phase I (Lots 0–3)** | Standard *Compagnon-First* sur toutes les apps natives (Lot 0.A–D), veille & mise à jour 1-clic Git/Docker + rollback (Lot 1), gestionnaire de packages unifié + catalogues signés SHA-256/Ed25519 + compatibilité WASM/Pyodide (Lot 2), migrations de schéma versionnées avec rollback snapshot, mode maintenance temporaire HTTP 503, santé prod & alertes Ops Email/Webhook HMAC (Lot 3). | ✅ |
 
 ---
 
@@ -140,10 +141,10 @@ flowchart TB
   - **Canaux de livraison (*Release Channels*)** : choix par instance entre `stable` (tags SemVer `v*.*.*`), `beta` / pré-versions (`-alpha`/`-beta`/`-rc`), ou `main` (suivi continu).
   - **Vérifications d'intégrité & Pré-requis** : contrôle version PHP, extensions PHP, version minimale du noyau Atelier et formats d'archives avant toute installation ou mise à jour.
   - **Compatibilité WASM avancée (`ExternalAppManager` & `StandaloneWebAppManifestSynthesizer` — cas Pyodide)** : détection souple du point d'entrée HTML (`index.html`, `console.html`/`app.html`/`main.html`, ou `.html` unique à la racine) + **purge opt-in sécurisée** sur confirmation Admin explicite (`strip_confirm_token` lié SHA-256) des fichiers scripts/binaires non-web (`.bat`, `.sh`, etc.) sans garantie, tout en maintenant un blocage absolu non-contournable sur `.php`/`.phar`/`.htaccess` dangereux/symlinks/Zip-Slip.
-- [ ] **Lot 3 — Migrations Automatisées, Mode Maintenance & Santé Prod** *(effort `S–M`)* :
-  - **Migrations de schéma versionnées** (`storage_schema_version` sur SQLite/JSON) exécutées de façon idempotente et transactionnelle au redémarrage post-update, avec restauration automatique du snapshot en cas d'échec.
-  - **Bannière / Mode Maintenance léger** : verrouillage temporaire des écritures pendant une mise à jour ou une restauration de sauvegarde.
-  - **Notifications Ops** : envoi optionnel d'un récapitulatif email (`Mailer`) ou webhook à l'administrateur lors de la détection d'une nouvelle release ou de la fin d'une mise à jour.
+- [x] **Lot 3 — Migrations Automatisées, Mode Maintenance & Santé Prod** *(effort `S–M` — livré & testé)* :
+  - **Migrations de schéma versionnées (`MaintenanceAndMigrationService` + `SqliteStoreDriver` v8)** : suivi `storage_schema_version` sur SQLite & JSON, exécution idempotente et transactionnelle post-update (`SystemUpdateService::applyUpdate`) ou à la demande (`run_storage_migrations`), avec instantané pré-migration automatique et restauration automatique (`InstanceBackupService::restoreBackup` vérifié SHA-256 & anti-Zip-Slip) en cas d'échec.
+  - **Bannière / Mode Maintenance léger (`storage/maintenance.json`)** : verrouillage temporaire des écritures API (`HTTP 503 maintenance_mode` dans `ActionRouter::dispatch`) pendant les mises à jour, migrations ou restaurations de sauvegarde (avec expiration TTL automatique et bypass SuperAdmin) + bannière globale légère côté client (`#atelierMaintenanceBanner`).
+  - **Santé Prod (`get_prod_health`) & Notifications Ops (`notifyOps`)** : panneau de santé consolidé (stockage, backups, schéma, SQLite WAL, disque, OPcache, Vault, jobs, restauration d'instantanés) + alertes optionnelles par e-mail (`Mailer`) et/ou webhook sortant anti-SSRF signé `HMAC-SHA256` (`X-Atelier-Signature`) lors de la détection d'une nouvelle release (dédupliquée par `ops_last_notified_sha`), d'une mise à jour, d'un rollback ou d'un échec de migration.
 
 ---
 

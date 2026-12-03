@@ -209,6 +209,169 @@ class InstanceBackupService {
         return ['success' => true, 'status' => 200];
     }
 
+    /**
+     * Safely restores database and core JSON configuration files from a verified backup archive.
+     * Enforces SHA-256 manifest verification, strict path allowlisting, and anti-Zip-Slip checks.
+     */
+    public static function restoreBackup(string $projectRoot, string $filename, bool $createSafetyBackup = false): array {
+        if (!class_exists('\ZipArchive')) {
+            return ['success' => false, 'status' => 500, 'error' => 'PHP ZipArchive extension is required for restore.'];
+        }
+
+        $root = rtrim(str_replace('\\', '/', $projectRoot), '/');
+        $abs = self::resolveBackupFile($root, $filename);
+        if ($abs === null) {
+            return ['success' => false, 'status' => 404, 'error' => 'Backup archive not found.'];
+        }
+
+        $zip = new \ZipArchive();
+        if ($zip->open($abs) !== true) {
+            return ['success' => false, 'status' => 400, 'error' => 'Unable to open backup archive.'];
+        }
+
+        $manifestRaw = $zip->getFromName('backup_manifest.json');
+        $manifest = is_string($manifestRaw) ? @json_decode($manifestRaw, true) : null;
+        if (!is_array($manifest) || ($manifest['format'] ?? '') !== 'atelier-instance-backup-v1' || !is_array($manifest['files'] ?? null)) {
+            $zip->close();
+            return ['success' => false, 'status' => 400, 'error' => 'Invalid or missing backup_manifest.json.'];
+        }
+
+        $expectedHashes = [];
+        foreach ($manifest['files'] as $entry) {
+            if (!is_array($entry) || empty($entry['path'])) continue;
+            $p = ltrim(str_replace('\\', '/', (string)$entry['path']), '/');
+            $expectedHashes[$p] = strtolower(trim((string)($entry['sha256'] ?? '')));
+        }
+
+        // Strict allowlist of restorable system state paths (never overwrites PHP code or arbitrary files)
+        $isAllowedTarget = static function (string $rel): bool {
+            if ($rel === '' || strpos($rel, '..') !== false || strpos($rel, "\0") !== false) {
+                return false;
+            }
+            if ($rel === 'storage/atelier.sqlite') {
+                return true;
+            }
+            if (preg_match('#^storage/atelier_db/[a-zA-Z0-9_.-]+\.json$#', $rel)) {
+                return true;
+            }
+            if (preg_match('#^(?:storage|config)/[a-zA-Z0-9_.-]+\.json$#', $rel)) {
+                return true;
+            }
+            return false;
+        };
+
+        // Pre-validate every candidate entry and verify SHA-256 before writing anything to disk
+        $toRestore = [];
+        for ($i = 0; $i < $zip->numFiles; $i++) {
+            $stat = $zip->statIndex($i);
+            if (!is_array($stat) || empty($stat['name'])) continue;
+            $rawName = str_replace('\\', '/', (string)$stat['name']);
+            if ($rawName === 'backup_manifest.json' || substr($rawName, -1) === '/') {
+                continue;
+            }
+            if (strpos($rawName, '..') !== false || $rawName[0] === '/') {
+                $zip->close();
+                return ['success' => false, 'status' => 400, 'error' => 'Backup archive contains unsafe entry path.'];
+            }
+            // Reject symlinks stored in ZIP external attributes
+            $extAttr = (int)($stat['external_attributes'] ?? 0);
+            $unixMode = ($extAttr >> 16) & 0170000;
+            if ($unixMode === 0120000) {
+                $zip->close();
+                return ['success' => false, 'status' => 400, 'error' => 'Backup archive contains forbidden symlink entry.'];
+            }
+            if (!$isAllowedTarget($rawName)) {
+                continue;
+            }
+            $content = $zip->getFromIndex($i);
+            if ($content === false) {
+                $zip->close();
+                return ['success' => false, 'status' => 500, 'error' => "Failed reading archive entry: {$rawName}"];
+            }
+            if (isset($expectedHashes[$rawName]) && $expectedHashes[$rawName] !== '') {
+                $actual = hash('sha256', $content);
+                if (!hash_equals($expectedHashes[$rawName], $actual)) {
+                    $zip->close();
+                    return ['success' => false, 'status' => 400, 'error' => "SHA-256 integrity mismatch for {$rawName}."];
+                }
+            }
+            $toRestore[$rawName] = $content;
+        }
+        $zip->close();
+
+        if (empty($toRestore)) {
+            return ['success' => false, 'status' => 400, 'error' => 'Backup archive contains no restorable database or config files.'];
+        }
+
+        $safetyBackupName = '';
+        if ($createSafetyBackup) {
+            $sb = self::createBackup($root, false, 'pre-restore');
+            if (!empty($sb['success'])) {
+                $safetyBackupName = (string)($sb['backup']['filename'] ?? '');
+            }
+        }
+
+        // Release any active PDO/SQLite handles before replacing DB files
+        if (class_exists('\Atelier\Kernel\Data\AtelierStore')) {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+        }
+        if (function_exists('gc_collect_cycles')) {
+            @gc_collect_cycles();
+        }
+
+        $storageDir = rtrim(str_replace('\\', '/', ConfigStore::getStorageDir($root)), '/');
+        $configDir = rtrim(str_replace('\\', '/', ConfigStore::getConfigDir($root)), '/');
+
+        $restoredFiles = [];
+        foreach ($toRestore as $rel => $content) {
+            if (strpos($rel, 'storage/') === 0) {
+                $dest = $storageDir . '/' . substr($rel, 8);
+            } elseif (strpos($rel, 'config/') === 0) {
+                $dest = $configDir . '/' . substr($rel, 7);
+            } else {
+                continue;
+            }
+            $parentDir = dirname($dest);
+            if (!is_dir($parentDir)) {
+                @mkdir($parentDir, 0755, true);
+            }
+            if ($rel === 'storage/atelier.sqlite') {
+                // Clean stale WAL/SHM sidecars before replacing the SQLite database file
+                if (file_exists($dest . '-wal')) @unlink($dest . '-wal');
+                if (file_exists($dest . '-shm')) @unlink($dest . '-shm');
+            }
+            $tmp = $dest . '.restore.' . bin2hex(random_bytes(4));
+            if (@file_put_contents($tmp, $content, LOCK_EX) === false) {
+                return ['success' => false, 'status' => 500, 'error' => "Failed writing restored file: {$rel}"];
+            }
+            if (!@rename($tmp, $dest)) {
+                @unlink($tmp);
+                if (@file_put_contents($dest, $content, LOCK_EX) === false) {
+                    return ['success' => false, 'status' => 500, 'error' => "Failed replacing restored file: {$rel}"];
+                }
+            }
+            $restoredFiles[] = $rel;
+        }
+
+        if (class_exists('\Atelier\Kernel\Data\AtelierStore')) {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+        }
+
+        AuditLogger::log($root, 'instance_backup_restore', 'storage/backups/' . basename($abs), 'ok', [
+            'restored_count' => count($restoredFiles),
+            'safety_backup'  => $safetyBackupName
+        ]);
+
+        return [
+            'success'        => true,
+            'status'         => 200,
+            'backup'         => basename($abs),
+            'restored_files' => $restoredFiles,
+            'restored_count' => count($restoredFiles),
+            'safety_backup'  => $safetyBackupName
+        ];
+    }
+
     private static function addDirectoryRecursive(string $dir, string $arcPrefix, array $skipDirs, callable $addFile): void {
         foreach ((@scandir($dir) ?: []) as $item) {
             if ($item === '.' || $item === '..') continue;

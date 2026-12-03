@@ -4837,6 +4837,228 @@ HTACCESS;
             && $schedOk
         );
 
+        // =====================================================================
+        // Phase I — Lot 3: Automated Schema Migrations, Maintenance Mode,
+        // SHA-256 Backup Restore, Prod Health & Signed Anti-SSRF Ops Alerts
+        // =====================================================================
+        $lot3Root = $this->temp_test_dir . '/phase_i_lot3';
+        $lot3Media = $lot3Root . '/storage/media';
+        @mkdir($lot3Media, 0755, true);
+        @mkdir($lot3Root . '/config', 0755, true);
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+
+        $uLot3User = \Atelier\Kernel\Auth\UserManager::createUser($lot3Root, $lot3Media, [
+            'username' => 'l3user', 'password' => 'L3User123!', 'email' => 'l3user@example.test', 'role' => 'user'
+        ])['user'] ?? [];
+        $uLot3Admin = \Atelier\Kernel\Auth\UserManager::createUser($lot3Root, $lot3Media, [
+            'username' => 'l3admin', 'password' => 'L3Admin123!', 'email' => 'l3admin@example.test', 'role' => 'admin'
+        ])['user'] ?? [];
+        $uLot3Super = \Atelier\Kernel\Auth\UserManager::createUser($lot3Root, $lot3Media, [
+            'username' => 'l3super', 'password' => 'L3Super123!', 'email' => 'l3super@example.test', 'role' => 'superadmin'
+        ])['user'] ?? [];
+
+        // 1. CSRF MUTATING_ACTIONS & SuperAdmin-only RBAC gates (guest, user, admin -> 403)
+        $lot3MutatingOk = \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('set_maintenance_mode', $lot3Root)
+            && \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('run_storage_migrations', $lot3Root)
+            && \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('restore_instance_backup', $lot3Root)
+            && \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('test_ops_notification', $lot3Root);
+
+        $lot3RestrictedActions = ['get_prod_health', 'set_maintenance_mode', 'run_storage_migrations', 'restore_instance_backup', 'test_ops_notification'];
+        $lot3RbacOk = true;
+        foreach ([null, $uLot3User, $uLot3Admin] as $actorUser) {
+            $_SESSION = [];
+            if ($actorUser !== null) {
+                \Atelier\Kernel\Auth\AuthManager::loginUserSession($actorUser, $lot3Root);
+            }
+            foreach ($lot3RestrictedActions as $act) {
+                $r = \Atelier\Kernel\Actions\ActionRouter::dispatch($act, ['active' => true, 'filename' => 'x.zip'], $lot3Media, [], [], 'Atelier', '.thumbnails', $lot3Root);
+                if (($r['status'] ?? 0) !== 403) {
+                    $lot3RbacOk = false;
+                }
+            }
+        }
+        // Public get_maintenance_status returns 200 without sensitive internal actor/reason for guests
+        $_SESSION = [];
+        $pubMaintRes = \Atelier\Kernel\Actions\ActionRouter::dispatch('get_maintenance_status', [], $lot3Media, [], [], 'Atelier', '.thumbnails', $lot3Root);
+        $pubMaintOk = ($pubMaintRes['status'] ?? 0) === 200
+            && ($pubMaintRes['data']['maintenance']['active'] ?? true) === false
+            && !array_key_exists('actor', $pubMaintRes['data']['maintenance'] ?? ['actor' => 'leak']);
+
+        // 2. Maintenance Mode write lock (503 maintenance_mode), bypass & TTL auto-expiry
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uLot3Super, $lot3Root);
+        $enMaint = \Atelier\Kernel\Actions\ActionRouter::dispatch('set_maintenance_mode', [
+            'active' => true, 'reason' => 'manual', 'message' => 'Fenêtre maintenance', 'ttl_seconds' => 300
+        ], $lot3Media, [], [], 'Atelier', '.thumbnails', $lot3Root);
+        $blockedWrite = \Atelier\Kernel\Actions\ActionRouter::dispatch('create_folder', [
+            'dir' => '', 'name' => 'blocked_during_maint'
+        ], $lot3Media, [], [], 'Atelier', '.thumbnails', $lot3Root);
+        $readDuringMaint = \Atelier\Kernel\Actions\ActionRouter::dispatch('get_prod_health', [], $lot3Media, [], [], 'Atelier', '.thumbnails', $lot3Root);
+        $disMaint = \Atelier\Kernel\Actions\ActionRouter::dispatch('set_maintenance_mode', [
+            'active' => false
+        ], $lot3Media, [], [], 'Atelier', '.thumbnails', $lot3Root);
+
+        // Simulate expired maintenance.json -> auto-expires cleanly
+        $maintPath = \Atelier\Kernel\Ops\MaintenanceAndMigrationService::getMaintenanceFilePath($lot3Root);
+        @file_put_contents($maintPath, json_encode(['active' => true, 'reason' => 'stale', 'expires_at' => time() - 10]));
+        $afterExpire = \Atelier\Kernel\Ops\MaintenanceAndMigrationService::getMaintenanceStatus($lot3Root);
+        $maintLifecycleOk = ($enMaint['status'] ?? 0) === 200
+            && !empty($enMaint['data']['maintenance']['active'])
+            && ($blockedWrite['status'] ?? 0) === 503
+            && ($blockedWrite['data']['code'] ?? '') === 'maintenance_mode'
+            && ($readDuringMaint['status'] ?? 0) === 200
+            && ($readDuringMaint['data']['overall'] ?? '') === 'maintenance'
+            && ($disMaint['status'] ?? 0) === 200
+            && empty($disMaint['data']['maintenance']['active'])
+            && empty($afterExpire['active'])
+            && !is_file($maintPath);
+
+        $this->assert(
+            "Phase I (Lot 3): Mode Maintenance (verrou écriture HTTP 503, bypass SuperAdmin, auto-expiration TTL) + CSRF & RBAC SuperAdmin strict",
+            $lot3MutatingOk && $lot3RbacOk && $pubMaintOk && $maintLifecycleOk
+        );
+
+        // 3. Versioned Schema Migrations (SQLite & JSON idempotency) + Automatic Pre-Migration Snapshot Rollback on Failure
+        $migSqlFirst = \Atelier\Kernel\Ops\MaintenanceAndMigrationService::runMigrations($lot3Root, false);
+        $migSqlSecond = \Atelier\Kernel\Ops\MaintenanceAndMigrationService::runMigrations($lot3Root, false);
+
+        // Force a failing migration step (driver-agnostic: SQLite or JSON) after seeding a sentinel tag, then verify automatic snapshot rollback!
+        $storeL3 = \Atelier\Kernel\Data\AtelierStore::forRoot($lot3Root);
+        $storeL3->insert('tags', ['name' => 'sentinel_intact_l3', 'color' => '#00ff00', 'created_at' => time()]);
+        $storeL3 = null;
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+
+        $failRes = \Atelier\Kernel\Ops\MaintenanceAndMigrationService::runMigrations($lot3Root, true, null, function ($st, $pdoIn) {
+            $st->insert('tags', ['name' => 'corrupted_mid_mig_l3', 'color' => '#ff0000', 'created_at' => time()]);
+            throw new \RuntimeException('simulated_migration_failure');
+        });
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+        $storeAfterRb = \Atelier\Kernel\Data\AtelierStore::forRoot($lot3Root);
+        $tagNamesAfter = array_column($storeAfterRb->select('tags'), 'name');
+        $storeAfterRb = null;
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+        $maintOffAfterRb = empty(\Atelier\Kernel\Ops\MaintenanceAndMigrationService::getMaintenanceStatus($lot3Root)['active']);
+        $rollbackOk = empty($failRes['success'])
+            && !empty($failRes['auto_restored'])
+            && in_array('sentinel_intact_l3', $tagNamesAfter, true)
+            && !in_array('corrupted_mid_mig_l3', $tagNamesAfter, true)
+            && $maintOffAfterRb;
+
+        // JSON driver migration idempotency in separate folder
+        $jsonMigRoot = $this->temp_test_dir . '/phase_i_lot3_json';
+        @mkdir($jsonMigRoot . '/storage', 0755, true);
+        $migJson1 = \Atelier\Kernel\Ops\MaintenanceAndMigrationService::runMigrations($jsonMigRoot, false, 'json');
+        $migJson2 = \Atelier\Kernel\Ops\MaintenanceAndMigrationService::runMigrations($jsonMigRoot, false, 'json');
+
+        // Tampered backup ZIP SHA-256 rejection vs valid snapshot restore (tamper first manifest entry)
+        $validBk = \Atelier\Kernel\Backup\InstanceBackupService::createBackup($lot3Root, false, 'lot3-test');
+        $bkFilename = (string)($validBk['backup']['filename'] ?? '');
+        $bkDir = \Atelier\Kernel\Backup\InstanceBackupService::getBackupsDir($lot3Root);
+        $tamperedName = 'atelier_backup_tampered_test.zip';
+        @copy($bkDir . '/' . $bkFilename, $bkDir . '/' . $tamperedName);
+        if (class_exists('ZipArchive')) {
+            $zTamper = new \ZipArchive();
+            if ($zTamper->open($bkDir . '/' . $tamperedName) === true) {
+                $mRaw = $zTamper->getFromName('backup_manifest.json');
+                $mDec = is_string($mRaw) ? @json_decode($mRaw, true) : null;
+                $targetArc = (string)($mDec['files'][0]['path'] ?? 'storage/atelier_db/schema_migrations.json');
+                $zTamper->addFromString($targetArc, 'CORRUPTED_BYTES_SHA256_MISMATCH');
+                $zTamper->close();
+            }
+        }
+        $tamperRes = \Atelier\Kernel\Backup\InstanceBackupService::restoreBackup($lot3Root, $tamperedName, false);
+        $validRestoreRes = \Atelier\Kernel\Backup\InstanceBackupService::restoreBackup($lot3Root, $bkFilename, false);
+
+        $this->assert(
+            "Phase I (Lot 3): Migrations versionnées (SQLite & JSON v8 idempotentes), rollback snapshot automatique sur échec & intégrité SHA-256 restoreBackup",
+            !empty($migSqlFirst['success'])
+            && ($migSqlFirst['migration']['storage_schema_version'] ?? 0) === \Atelier\Kernel\Ops\MaintenanceAndMigrationService::TARGET_SCHEMA_VERSION
+            && !empty($migSqlSecond['success'])
+            && !empty($migSqlSecond['already_current'])
+            && $rollbackOk
+            && !empty($migJson1['success'])
+            && ($migJson1['migration']['storage_schema_version'] ?? 0) === \Atelier\Kernel\Ops\MaintenanceAndMigrationService::TARGET_SCHEMA_VERSION
+            && !empty($migJson2['already_current'])
+            && empty($tamperRes['success'])
+            && !empty($validRestoreRes['success'])
+        );
+
+        // 4. Production Health & Ops Notifications (Email outbox + anti-SSRF + HMAC-SHA256 + SHA deduplication)
+        $healthOkRes = \Atelier\Kernel\Ops\MaintenanceAndMigrationService::getProductionHealth($lot3Root);
+        $ssrfOpsLocal = \Atelier\Kernel\SystemUpdateService::saveSettings($lot3Root, ['ops_webhook_url' => 'http://127.0.0.1:8080/ops']);
+        $ssrfOpsMeta = \Atelier\Kernel\SystemUpdateService::saveSettings($lot3Root, ['ops_webhook_url' => 'http://169.254.169.254/latest/meta-data']);
+        $opsSecret = 'OPS_HMAC_SECRET_KEY_2026';
+        $saveOpsOk = \Atelier\Kernel\SystemUpdateService::saveSettings($lot3Root, [
+            'ops_notify_email'      => 'ops-admin@example.test',
+            'ops_notify_on_release' => true,
+            'ops_notify_on_update'  => true,
+            'ops_webhook_url'       => 'https://93.184.216.34/ops-hook',
+            'ops_webhook_secret'    => $opsSecret
+        ]);
+        $opsDiskRaw = (string)@file_get_contents(\Atelier\Kernel\SystemUpdateService::getSettingsPath($lot3Root));
+        $opsSecretEncrypted = strpos($opsDiskRaw, $opsSecret) === false
+            && !empty($saveOpsOk['settings']['ops_webhook_secret_set']);
+
+        // Mailer defaults to outbox_log (storage/mail_outbox/) when unconfigured
+        $capturedSig = '';
+        $capturedPayload = '';
+        $mockOpsFetcher = function (string $url, array $headers, string $body) use (&$capturedSig, &$capturedPayload) {
+            $capturedPayload = $body;
+            foreach ($headers as $h) {
+                if (stripos($h, 'X-Atelier-Signature:') === 0) {
+                    $capturedSig = trim(substr($h, strlen('X-Atelier-Signature:')));
+                }
+            }
+            return ['success' => true, 'status_code' => 200, 'error' => ''];
+        };
+        $notifyRes = \Atelier\Kernel\Ops\MaintenanceAndMigrationService::notifyOps($lot3Root, 'ops_test', ['instance' => 'prod-1'], $mockOpsFetcher, true);
+        $expectedSig = 'sha256=' . hash_hmac('sha256', $capturedPayload, $opsSecret);
+
+        // Release detection Ops deduplication: 2 forced checks with same remote SHA must send only 1 release_detected email
+        \Atelier\Kernel\SystemUpdateService::saveSettings($lot3Root, ['ops_webhook_url' => '']);
+        $fakeSha1 = str_repeat('a', 40);
+        $fakeSha2 = str_repeat('b', 40);
+        @mkdir($lot3Root . '/.git/refs/heads', 0755, true);
+        @file_put_contents($lot3Root . '/.git/HEAD', "ref: refs/heads/main\n");
+        @file_put_contents($lot3Root . '/.git/refs/heads/main', $fakeSha1 . "\n");
+        $mockGhFetcher = function (string $url) use ($fakeSha2) {
+            return [
+                'success'     => true,
+                'status_code' => 200,
+                'body'        => json_encode([
+                    'status'    => 'ahead',
+                    'ahead_by'  => 1,
+                    'behind_by' => 0,
+                    'html_url'  => 'https://github.com/oktailb/Atelier/compare/aaa...main',
+                    'commits'   => [[
+                        'sha'      => $fakeSha2,
+                        'html_url' => 'https://github.com/oktailb/Atelier/commit/' . $fakeSha2,
+                        'commit'   => ['message' => 'feat: Phase I Lot 3', 'author' => ['name' => 'Dev', 'date' => '2026-12-03T12:00:00Z']]
+                    ]]
+                ])
+            ];
+        };
+        \Atelier\Kernel\SystemUpdateService::checkForUpdates($lot3Root, true, $mockGhFetcher);
+        \Atelier\Kernel\SystemUpdateService::checkForUpdates($lot3Root, true, $mockGhFetcher);
+        $outboxEntries = \Atelier\Kernel\Mail\Mailer::listOutbox($lot3Root, 50);
+        $releaseEmails = array_filter($outboxEntries, fn($e) => is_array($e) && strpos((string)($e['subject'] ?? ''), 'Nouvelle mise à jour') !== false);
+
+        $this->assert(
+            "Phase I (Lot 3): Santé Prod (healthy/v8) & Notifications Ops (anti-SSRF, secret HMAC chiffré, signature X-Atelier-Signature & déduplication release_detected)",
+            !empty($healthOkRes['success'])
+            && ($healthOkRes['overall'] ?? '') === 'healthy'
+            && ($healthOkRes['migration']['storage_schema_version'] ?? 0) === \Atelier\Kernel\Ops\MaintenanceAndMigrationService::TARGET_SCHEMA_VERSION
+            && empty($ssrfOpsLocal['success']) && ($ssrfOpsLocal['status'] ?? 0) === 400
+            && empty($ssrfOpsMeta['success']) && ($ssrfOpsMeta['status'] ?? 0) === 400
+            && !empty($saveOpsOk['success'])
+            && $opsSecretEncrypted
+            && !empty($notifyRes['success'])
+            && !empty($notifyRes['email']['success'])
+            && !empty($notifyRes['webhook']['success'])
+            && $capturedPayload !== ''
+            && hash_equals($expectedSig, $capturedSig)
+            && count($releaseEmails) === 1
+        );
+
         $_SESSION = $saved_sess;
         \Atelier\Kernel\Data\AtelierStore::resetCache();
     }

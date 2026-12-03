@@ -1,6 +1,6 @@
 /**
- * Atelier by GallusTech - System Updates & Deployment Watch Panel (Phase I, Lot 1)
- * SuperAdmin-only Control Panel tab + discreet boot/login update notification banner.
+ * Atelier by GallusTech - System Updates, Maintenance Mode, Migrations & Prod Health Panel (Phase I, Lots 1 & 3)
+ * SuperAdmin-only Control Panel tab + discreet boot update banner + global Maintenance Mode top banner.
  */
 (function (window, document) {
   'use strict';
@@ -10,7 +10,12 @@
     applying: false,
     rollingBack: false,
     saving: false,
+    togglingMaint: false,
+    runningMigrations: false,
+    restoringBackup: null,
+    testingOps: false,
     statusData: null,
+    healthData: null,
     error: null,
     bannerDismissedSession: false,
     bootCheckScheduled: false
@@ -94,6 +99,97 @@
   function removeBootBanner() {
     const existing = document.getElementById('atelierSystemUpdateBanner');
     if (existing) existing.remove();
+  }
+
+  function removeMaintenanceBanner() {
+    const existing = document.getElementById('atelierMaintenanceBanner');
+    if (existing) existing.remove();
+  }
+
+  function renderMaintenanceBanner(maint) {
+    if (!maint || !maint.active) {
+      removeMaintenanceBanner();
+      return;
+    }
+    if (!document || !document.body) return;
+    removeMaintenanceBanner();
+
+    const banner = document.createElement('div');
+    banner.id = 'atelierMaintenanceBanner';
+    banner.setAttribute('role', 'alert');
+    banner.style.cssText = [
+      'position:fixed',
+      'top:8px',
+      'left:50%',
+      'transform:translateX(-50%)',
+      'z-index:9950',
+      'max-width:720px',
+      'width:calc(100vw - 28px)',
+      'padding:10px 16px',
+      'border-radius:12px',
+      'background:rgba(120,53,15,0.95)',
+      'backdrop-filter:blur(12px)',
+      '-webkit-backdrop-filter:blur(12px)',
+      'border:1px solid rgba(251,191,36,0.65)',
+      'box-shadow:0 12px 32px rgba(0,0,0,0.42)',
+      'color:#fef3c7',
+      'font-size:0.83rem',
+      'display:flex',
+      'align-items:center',
+      'justify-content:space-between',
+      'gap:12px',
+      'flex-wrap:wrap'
+    ].join(';');
+
+    const titleText = t(null, 'updates.maint_banner_title');
+    const detailText = maint.message ? ` — ${maint.message}` : '';
+    const expiresText = maint.expires_at
+      ? ` (${t(null, 'updates.maint_expires_label', { date: formatDate(new Date(Number(maint.expires_at) * 1000).toISOString()) })})`
+      : '';
+
+    const disableBtnHtml = isSuperAdminClient()
+      ? `<button type="button" id="atelierMaintBannerDisableBtn" style="padding:4px 10px; border-radius:7px; border:1px solid rgba(254,243,199,0.45); background:rgba(0,0,0,0.28); color:#fef3c7; font-size:0.76rem; font-weight:600; cursor:pointer;">${esc(t(null, 'updates.maint_disable_btn'))}</button>`
+      : '';
+
+    banner.innerHTML = `
+      <div style="display:flex; align-items:center; gap:8px; min-width:0; flex:1;">
+        <span style="font-size:1rem;">🛠️</span>
+        <span style="word-break:break-word;"><strong>${esc(titleText)}</strong>${esc(detailText)}${esc(expiresText)}</span>
+      </div>
+      ${disableBtnHtml}
+    `;
+
+    document.body.appendChild(banner);
+
+    const disableBtn = banner.querySelector('#atelierMaintBannerDisableBtn');
+    if (disableBtn) {
+      disableBtn.addEventListener('click', async () => {
+        const api = getApi(null);
+        if (!api) return;
+        try {
+          const res = await api.post('set_maintenance_mode', { active: false });
+          if (res && res.success) {
+            removeMaintenanceBanner();
+            if (window.EventBus && typeof window.EventBus.emit === 'function') {
+              window.EventBus.emit('maintenance:changed', { active: false });
+            }
+          }
+        } catch (e) { /* silent */ }
+      });
+    }
+  }
+
+  async function checkMaintenanceBanner() {
+    const api = getApi(null);
+    if (!api || typeof api.get !== 'function') return;
+    try {
+      const res = await api.get('get_maintenance_status');
+      if (res && res.success && res.maintenance) {
+        renderMaintenanceBanner(res.maintenance);
+      }
+    } catch (e) {
+      // Non-blocking check at boot
+    }
   }
 
   function openUpdatesTab() {
@@ -225,7 +321,12 @@
     renderPanel(container, settingsApp);
 
     try {
-      const res = await api.get('get_system_update_status', force ? { force: 1 } : {});
+      const [updSettled, healthSettled] = await Promise.allSettled([
+        api.get('get_system_update_status', force ? { force: 1 } : {}),
+        api.get('get_prod_health')
+      ]);
+
+      const res = updSettled.status === 'fulfilled' ? updSettled.value : null;
       if (res && res.success) {
         state.statusData = res;
         state.error = null;
@@ -235,10 +336,156 @@
       } else {
         state.error = (res && res.error) || t(settingsApp, 'updates.err_check_failed');
       }
+
+      if (healthSettled.status === 'fulfilled' && healthSettled.value && healthSettled.value.success) {
+        state.healthData = healthSettled.value;
+        if (healthSettled.value.maintenance) {
+          renderMaintenanceBanner(healthSettled.value.maintenance);
+        }
+      }
     } catch (e) {
       state.error = (e && e.message) || t(settingsApp, 'updates.err_check_failed');
     } finally {
       state.loading = false;
+      renderPanel(container, settingsApp);
+    }
+  }
+
+  async function handleToggleMaintenance(container, settingsApp, active) {
+    const api = getApi(settingsApp);
+    if (!api || state.togglingMaint) return;
+
+    const payload = { active: Boolean(active) };
+    if (active) {
+      const msgInput = container.querySelector('#updMaintMsgInput');
+      const ttlSelect = container.querySelector('#updMaintTtlSelect');
+      payload.reason = 'manual';
+      payload.message = msgInput ? msgInput.value.trim() : '';
+      payload.ttl_seconds = ttlSelect ? Number(ttlSelect.value) || 600 : 600;
+    }
+
+    state.togglingMaint = true;
+    renderPanel(container, settingsApp);
+    try {
+      const res = await api.post('set_maintenance_mode', payload);
+      if (res && res.success) {
+        renderMaintenanceBanner(res.maintenance || { active: Boolean(active) });
+        if (window.EventBus && typeof window.EventBus.emit === 'function') {
+          window.EventBus.emit('maintenance:changed', res.maintenance || { active: Boolean(active) });
+        }
+        if (settingsApp && settingsApp.toast) {
+          settingsApp.toast.success(t(settingsApp, active ? 'updates.maint_enabled_toast' : 'updates.maint_disabled_toast'));
+        }
+        await loadStatus(container, settingsApp, false);
+      } else if (settingsApp && settingsApp.toast) {
+        settingsApp.toast.error((res && res.error) || t(settingsApp, 'updates.err_save_failed'));
+      }
+    } catch (e) {
+      if (settingsApp && settingsApp.toast) {
+        settingsApp.toast.error((e && e.message) || t(settingsApp, 'updates.err_save_failed'));
+      }
+    } finally {
+      state.togglingMaint = false;
+      renderPanel(container, settingsApp);
+    }
+  }
+
+  async function handleRunMigrations(container, settingsApp) {
+    const api = getApi(settingsApp);
+    if (!api || state.runningMigrations) return;
+
+    state.runningMigrations = true;
+    renderPanel(container, settingsApp);
+    try {
+      const res = await api.post('run_storage_migrations', {});
+      if (res && res.success) {
+        const appliedCount = Array.isArray(res.applied) ? res.applied.length : 0;
+        if (settingsApp && settingsApp.toast) {
+          settingsApp.toast.success(
+            appliedCount > 0
+              ? t(settingsApp, 'updates.mig_ran_toast', { count: appliedCount })
+              : t(settingsApp, 'updates.mig_already_current_toast')
+          );
+        }
+        await loadStatus(container, settingsApp, false);
+      } else {
+        const err = (res && res.error) || t(settingsApp, 'updates.mig_failed_toast');
+        if (settingsApp && settingsApp.toast) settingsApp.toast.error(err);
+        await loadStatus(container, settingsApp, false);
+      }
+    } catch (e) {
+      if (settingsApp && settingsApp.toast) {
+        settingsApp.toast.error((e && e.message) || t(settingsApp, 'updates.mig_failed_toast'));
+      }
+    } finally {
+      state.runningMigrations = false;
+      renderPanel(container, settingsApp);
+    }
+  }
+
+  async function handleRestoreBackup(container, settingsApp, filename) {
+    const api = getApi(settingsApp);
+    if (!api || !filename || state.restoringBackup) return;
+
+    const confirmMsg = t(settingsApp, 'updates.restore_backup_confirm', { filename });
+    const confirmed = settingsApp && settingsApp.dialog
+      ? await settingsApp.dialog.confirm({
+          title: t(settingsApp, 'updates.restore_backup_btn'),
+          message: confirmMsg,
+          confirmText: t(settingsApp, 'updates.restore_backup_btn'),
+          danger: true
+        })
+      : window.confirm(confirmMsg);
+
+    if (!confirmed) return;
+
+    state.restoringBackup = filename;
+    renderPanel(container, settingsApp);
+    try {
+      const res = await api.post('restore_instance_backup', { filename });
+      if (res && res.success) {
+        if (settingsApp && settingsApp.toast) {
+          settingsApp.toast.success(t(settingsApp, 'updates.restore_backup_success_toast', { filename }));
+        }
+        await loadStatus(container, settingsApp, false);
+      } else if (settingsApp && settingsApp.toast) {
+        settingsApp.toast.error((res && res.error) || t(settingsApp, 'updates.restore_backup_failed_toast'));
+      }
+    } catch (e) {
+      if (settingsApp && settingsApp.toast) {
+        settingsApp.toast.error((e && e.message) || t(settingsApp, 'updates.restore_backup_failed_toast'));
+      }
+    } finally {
+      state.restoringBackup = null;
+      renderPanel(container, settingsApp);
+    }
+  }
+
+  async function handleTestOpsNotification(container, settingsApp) {
+    const api = getApi(settingsApp);
+    if (!api || state.testingOps) return;
+
+    state.testingOps = true;
+    renderPanel(container, settingsApp);
+    try {
+      const res = await api.post('test_ops_notification', {});
+      if (res && res.success && !res.skipped) {
+        if (settingsApp && settingsApp.toast) {
+          settingsApp.toast.success(t(settingsApp, 'updates.ops_test_ok_toast'));
+        }
+      } else if (res && res.skipped) {
+        if (settingsApp && settingsApp.toast) {
+          settingsApp.toast.warning(t(settingsApp, 'updates.ops_test_no_channel_toast'));
+        }
+      } else if (settingsApp && settingsApp.toast) {
+        settingsApp.toast.error((res && res.error) || t(settingsApp, 'updates.ops_test_fail_toast'));
+      }
+    } catch (e) {
+      if (settingsApp && settingsApp.toast) {
+        settingsApp.toast.error((e && e.message) || t(settingsApp, 'updates.ops_test_fail_toast'));
+      }
+    } finally {
+      state.testingOps = false;
       renderPanel(container, settingsApp);
     }
   }
@@ -379,6 +626,12 @@
     const webhookLanChk = container.querySelector('#updWebhookLanChk');
     const webhookTokenInput = container.querySelector('#updWebhookTokenInput');
     const clearTokenChk = container.querySelector('#updClearWebhookTokenChk');
+    const opsEmailInput = container.querySelector('#updOpsEmailInput');
+    const opsOnReleaseChk = container.querySelector('#updOpsOnReleaseChk');
+    const opsOnUpdateChk = container.querySelector('#updOpsOnUpdateChk');
+    const opsWebhookUrlInput = container.querySelector('#updOpsWebhookUrlInput');
+    const opsWebhookSecretInput = container.querySelector('#updOpsWebhookSecretInput');
+    const clearOpsSecretChk = container.querySelector('#updClearOpsSecretChk');
 
     const payload = {
       github_repo: repoInput ? repoInput.value.trim() : '',
@@ -386,10 +639,18 @@
       allow_self_update: allowSelfChk ? allowSelfChk.checked : false,
       docker_webhook_url: webhookUrlInput ? webhookUrlInput.value.trim() : '',
       docker_webhook_allow_lan: webhookLanChk ? webhookLanChk.checked : false,
-      clear_docker_webhook_token: clearTokenChk ? clearTokenChk.checked : false
+      clear_docker_webhook_token: clearTokenChk ? clearTokenChk.checked : false,
+      ops_notify_email: opsEmailInput ? opsEmailInput.value.trim() : '',
+      ops_notify_on_release: opsOnReleaseChk ? opsOnReleaseChk.checked : false,
+      ops_notify_on_update: opsOnUpdateChk ? opsOnUpdateChk.checked : false,
+      ops_webhook_url: opsWebhookUrlInput ? opsWebhookUrlInput.value.trim() : '',
+      clear_ops_webhook_secret: clearOpsSecretChk ? clearOpsSecretChk.checked : false
     };
     if (webhookTokenInput && webhookTokenInput.value.trim() !== '') {
       payload.docker_webhook_token = webhookTokenInput.value.trim();
+    }
+    if (opsWebhookSecretInput && opsWebhookSecretInput.value.trim() !== '') {
+      payload.ops_webhook_secret = opsWebhookSecretInput.value.trim();
     }
 
     state.saving = true;
@@ -562,6 +823,114 @@
         </div>`
       : '';
 
+    const health = state.healthData || null;
+    const maint = (health && health.maintenance) || { active: false };
+    const mig = (health && health.migration) || null;
+    const recentBackups = Array.isArray(health && health.recent_backups) ? health.recent_backups : [];
+
+    let healthBadgeHtml = '';
+    if (health) {
+      if (health.overall === 'healthy') {
+        healthBadgeHtml = `<span style="padding:3px 10px; border-radius:999px; background:rgba(34,197,94,0.16); color:#22c55e; border:1px solid rgba(34,197,94,0.35); font-size:0.76rem; font-weight:700;">✅ ${esc(t(settingsApp, 'updates.health_healthy'))}</span>`;
+      } else if (health.overall === 'maintenance') {
+        healthBadgeHtml = `<span style="padding:3px 10px; border-radius:999px; background:rgba(245,158,11,0.18); color:#fbbf24; border:1px solid rgba(245,158,11,0.4); font-size:0.76rem; font-weight:700;">🛠️ ${esc(t(settingsApp, 'updates.health_maintenance'))}</span>`;
+      } else {
+        healthBadgeHtml = `<span style="padding:3px 10px; border-radius:999px; background:rgba(239,68,68,0.16); color:#f87171; border:1px solid rgba(239,68,68,0.4); font-size:0.76rem; font-weight:700;">⚠️ ${esc(t(settingsApp, 'updates.health_degraded'))}</span>`;
+      }
+    }
+
+    const healthChecksHtml = (health && Array.isArray(health.checks))
+      ? `<div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:10px;">
+          ${health.checks.map(chk => {
+            const labelKey = 'updates.health_chk_' + chk.id;
+            return renderDiagnosticChip(Boolean(chk.ok), t(settingsApp, labelKey));
+          }).join('')}
+        </div>`
+      : '';
+
+    const recentBackupsHtml = recentBackups.length > 0
+      ? `<div style="margin-top:12px; padding-top:10px; border-top:1px solid rgba(255,255,255,0.08);">
+          <div style="font-size:0.8rem; font-weight:600; margin-bottom:6px;">📦 ${esc(t(settingsApp, 'updates.backups_restore_title'))}</div>
+          <div style="display:flex; flex-direction:column; gap:6px; max-height:170px; overflow-y:auto;">
+            ${recentBackups.slice(0, 5).map(bk => {
+              const isRestoringThis = state.restoringBackup === bk.filename;
+              const sizeKb = Math.max(1, Math.round((Number(bk.size) || 0) / 1024));
+              return `
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 10px; border-radius:8px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.07); font-size:0.78rem;">
+                  <span style="font-family:monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(bk.filename)} <span style="color:var(--text-muted);">(${sizeKb} KB)</span></span>
+                  <button type="button" class="sysmon-action-btn" data-restore-backup="${esc(bk.filename)}" ${state.restoringBackup ? 'disabled' : ''} style="padding:4px 10px; font-size:0.74rem; flex-shrink:0;">
+                    ↩️ ${esc(isRestoringThis ? t(settingsApp, 'updates.restoring_backup') : t(settingsApp, 'updates.restore_backup_btn'))}
+                  </button>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>`
+      : '';
+
+    const maintenanceCardHtml = `
+      <div class="settings-card" id="updProdHealthCard" style="padding:16px;">
+        <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+          <h4 style="margin:0; font-size:0.92rem; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span>🏥 ${esc(t(settingsApp, 'updates.health_title'))}</span>
+            ${healthBadgeHtml}
+          </h4>
+          ${health ? `<div style="font-size:0.75rem; color:var(--text-muted);">${esc(t(settingsApp, 'updates.health_meta', { php: health.php_version || '—', jobs: health.pending_jobs || 0, backups: health.backups_count || 0 }))}</div>` : ''}
+        </div>
+        ${healthChecksHtml}
+        <div style="margin-top:14px; padding-top:12px; border-top:1px solid rgba(255,255,255,0.08);">
+          <div style="font-size:0.84rem; font-weight:700; margin-bottom:4px;">🛠️ ${esc(t(settingsApp, 'updates.maint_title'))}</div>
+          <div style="font-size:0.78rem; color:var(--text-muted); margin-bottom:10px;">${esc(t(settingsApp, 'updates.maint_desc'))}</div>
+          ${maint.active ? `
+            <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; padding:10px 12px; border-radius:8px; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.4);">
+              <div style="font-size:0.8rem; color:#fde68a;">
+                <strong>${esc(t(settingsApp, 'updates.maint_active_status'))}</strong>
+                ${maint.message ? ` · ${esc(maint.message)}` : ''}
+              </div>
+              <button type="button" id="updMaintDisableBtn" class="sysmon-action-btn" ${state.togglingMaint ? 'disabled' : ''} style="padding:6px 12px; font-size:0.78rem; background:rgba(34,197,94,0.2); color:#4ade80; border:1px solid rgba(34,197,94,0.45);">
+                ✅ ${esc(t(settingsApp, 'updates.maint_disable_btn'))}
+              </button>
+            </div>
+          ` : `
+            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+              <input type="text" id="updMaintMsgInput" placeholder="${esc(t(settingsApp, 'updates.maint_msg_placeholder'))}" style="flex:1; min-width:200px; padding:7px 10px; border-radius:8px; border:1px solid rgba(255,255,255,0.15); background:rgba(0,0,0,0.25); color:inherit; font-size:0.8rem;">
+              <select id="updMaintTtlSelect" style="padding:7px 10px; border-radius:8px; border:1px solid rgba(255,255,255,0.15); background:rgba(0,0,0,0.35); color:inherit; font-size:0.8rem;">
+                <option value="300">${esc(t(settingsApp, 'updates.maint_ttl_5m'))}</option>
+                <option value="600" selected>${esc(t(settingsApp, 'updates.maint_ttl_10m'))}</option>
+                <option value="1800">${esc(t(settingsApp, 'updates.maint_ttl_30m'))}</option>
+                <option value="3600">${esc(t(settingsApp, 'updates.maint_ttl_1h'))}</option>
+              </select>
+              <button type="button" id="updMaintEnableBtn" class="sysmon-action-btn" ${state.togglingMaint ? 'disabled' : ''} style="padding:7px 12px; font-size:0.8rem; background:rgba(245,158,11,0.18); color:#fbbf24; border:1px solid rgba(245,158,11,0.45);">
+                🛠️ ${esc(t(settingsApp, 'updates.maint_enable_btn'))}
+              </button>
+            </div>
+          `}
+        </div>
+        ${recentBackupsHtml}
+      </div>
+    `;
+
+    const migrationsCardHtml = `
+      <div class="settings-card" id="updMigrationsCard" style="padding:16px;">
+        <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px;">
+          <div>
+            <h4 style="margin:0 0 4px 0; font-size:0.92rem; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span>🧬 ${esc(t(settingsApp, 'updates.mig_title'))}</span>
+              ${mig ? (mig.up_to_date
+                ? `<span style="padding:3px 9px; border-radius:999px; background:rgba(34,197,94,0.15); color:#22c55e; font-size:0.74rem; font-weight:700;">✅ ${esc(t(settingsApp, 'updates.mig_up_to_date'))}</span>`
+                : `<span style="padding:3px 9px; border-radius:999px; background:rgba(245,158,11,0.18); color:#fbbf24; font-size:0.74rem; font-weight:700;">⚠️ ${esc(t(settingsApp, 'updates.mig_pending'))}</span>`)
+              : ''}
+            </h4>
+            <div style="font-size:0.78rem; color:var(--text-muted);">${esc(t(settingsApp, 'updates.mig_desc'))}</div>
+            ${mig ? `<div style="font-size:0.78rem; margin-top:6px;">${esc(t(settingsApp, 'updates.mig_version_meta', { driver: String(mig.driver || 'sqlite').toUpperCase(), current: mig.storage_schema_version || 0, target: mig.target_schema_version || 0 }))}</div>` : ''}
+          </div>
+          <button type="button" id="updRunMigrationsBtn" class="sysmon-action-btn" ${state.runningMigrations ? 'disabled' : ''} style="padding:7px 14px; font-size:0.8rem;">
+            ⚙️ ${esc(state.runningMigrations ? t(settingsApp, 'updates.mig_running') : t(settingsApp, 'updates.mig_run_btn'))}
+          </button>
+        </div>
+      </div>
+    `;
+
     container.innerHTML = `
       <div style="display:flex; flex-direction:column; gap:14px;">
         <div class="settings-card" style="padding:18px;">
@@ -592,6 +961,10 @@
           </div>
           ${errorBannerHtml}
         </div>
+
+        ${maintenanceCardHtml}
+
+        ${migrationsCardHtml}
 
         <div class="settings-card" style="padding:16px;">
           <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
@@ -659,7 +1032,44 @@
             </div>
           </div>
 
-          <div style="margin-top:14px; display:flex; justify-content:flex-end;">
+          <div style="margin-top:14px; padding-top:12px; border-top:1px solid rgba(255,255,255,0.08);" id="updOpsAlertsSection">
+            <div style="font-size:0.82rem; font-weight:600; margin-bottom:8px;">🔔 ${esc(t(settingsApp, 'updates.ops_section_title'))}</div>
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:12px;">
+              <label style="display:flex; flex-direction:column; gap:4px; font-size:0.8rem;">
+                <span>${esc(t(settingsApp, 'updates.ops_email_label'))}</span>
+                <input type="email" id="updOpsEmailInput" value="${esc(cfg.ops_notify_email || '')}" placeholder="${esc(t(settingsApp, 'updates.ops_email_placeholder'))}" style="padding:7px 10px; border-radius:8px; border:1px solid rgba(255,255,255,0.15); background:rgba(0,0,0,0.25); color:inherit;">
+              </label>
+              <label style="display:flex; flex-direction:column; gap:4px; font-size:0.8rem;">
+                <span>${esc(t(settingsApp, 'updates.ops_webhook_url_label'))}</span>
+                <input type="url" id="updOpsWebhookUrlInput" value="${esc(cfg.ops_webhook_url || '')}" placeholder="https://hooks.example.org/atelier-ops" style="padding:7px 10px; border-radius:8px; border:1px solid rgba(255,255,255,0.15); background:rgba(0,0,0,0.25); color:inherit;">
+              </label>
+              <label style="display:flex; flex-direction:column; gap:4px; font-size:0.8rem;">
+                <span>${esc(t(settingsApp, 'updates.ops_webhook_secret_label'))}</span>
+                <input type="password" id="updOpsWebhookSecretInput" value="" placeholder="${esc(cfg.ops_webhook_secret_set ? t(settingsApp, 'updates.ops_webhook_secret_saved') : t(settingsApp, 'updates.ops_webhook_secret_placeholder'))}" autocomplete="new-password" style="padding:7px 10px; border-radius:8px; border:1px solid rgba(255,255,255,0.15); background:rgba(0,0,0,0.25); color:inherit;">
+              </label>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:16px; margin-top:8px;">
+              <label style="display:flex; align-items:center; gap:8px; font-size:0.8rem; cursor:pointer;">
+                <input type="checkbox" id="updOpsOnReleaseChk" ${cfg.ops_notify_on_release !== false ? 'checked' : ''}>
+                <span>${esc(t(settingsApp, 'updates.ops_on_release_label'))}</span>
+              </label>
+              <label style="display:flex; align-items:center; gap:8px; font-size:0.8rem; cursor:pointer;">
+                <input type="checkbox" id="updOpsOnUpdateChk" ${cfg.ops_notify_on_update !== false ? 'checked' : ''}>
+                <span>${esc(t(settingsApp, 'updates.ops_on_update_label'))}</span>
+              </label>
+              ${cfg.ops_webhook_secret_set ? `
+                <label style="display:flex; align-items:center; gap:8px; font-size:0.8rem; color:#f87171; cursor:pointer;">
+                  <input type="checkbox" id="updClearOpsSecretChk">
+                  <span>${esc(t(settingsApp, 'updates.ops_clear_secret_label'))}</span>
+                </label>
+              ` : ''}
+            </div>
+          </div>
+
+          <div style="margin-top:14px; display:flex; justify-content:flex-end; gap:8px; flex-wrap:wrap;">
+            <button type="button" id="updTestOpsBtn" class="sysmon-action-btn" ${state.testingOps ? 'disabled' : ''} style="padding:7px 14px; font-size:0.82rem;">
+              🔔 ${esc(state.testingOps ? t(settingsApp, 'updates.ops_testing') : t(settingsApp, 'updates.ops_test_btn'))}
+            </button>
             <button type="button" id="updSaveSettingsBtn" class="sysmon-action-btn" ${state.saving ? 'disabled' : ''} style="padding:7px 16px; font-size:0.82rem;">
               💾 ${esc(t(settingsApp, 'updates.save_settings_btn'))}
             </button>
@@ -679,6 +1089,25 @@
 
     const saveBtn = container.querySelector('#updSaveSettingsBtn');
     if (saveBtn) saveBtn.addEventListener('click', () => handleSaveSettings(container, settingsApp));
+
+    const testOpsBtn = container.querySelector('#updTestOpsBtn');
+    if (testOpsBtn) testOpsBtn.addEventListener('click', () => handleTestOpsNotification(container, settingsApp));
+
+    const maintEnableBtn = container.querySelector('#updMaintEnableBtn');
+    if (maintEnableBtn) maintEnableBtn.addEventListener('click', () => handleToggleMaintenance(container, settingsApp, true));
+
+    const maintDisableBtn = container.querySelector('#updMaintDisableBtn');
+    if (maintDisableBtn) maintDisableBtn.addEventListener('click', () => handleToggleMaintenance(container, settingsApp, false));
+
+    const runMigBtn = container.querySelector('#updRunMigrationsBtn');
+    if (runMigBtn) runMigBtn.addEventListener('click', () => handleRunMigrations(container, settingsApp));
+
+    container.querySelectorAll('[data-restore-backup]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const fname = btn.dataset.restoreBackup;
+        if (fname) handleRestoreBackup(container, settingsApp, fname);
+      });
+    });
 
     const dockerCopyBtn = container.querySelector('#updCopyDockerCmdBtn');
     if (dockerCopyBtn) {
@@ -706,6 +1135,7 @@
     state.bootCheckScheduled = true;
 
     const scheduleCheck = () => {
+      setTimeout(() => checkMaintenanceBanner(), 500);
       setTimeout(() => checkBootNotification(), 1800);
     };
 
@@ -720,11 +1150,20 @@
     if (window.EventBus && typeof window.EventBus.on === 'function') {
       window.EventBus.on('auth:changed', () => {
         state.statusData = null;
+        state.healthData = null;
         state.bannerDismissedSession = false;
+        setTimeout(() => checkMaintenanceBanner(), 400);
         if (isSuperAdminClient()) {
           setTimeout(() => checkBootNotification(), 600);
         } else {
           removeBootBanner();
+        }
+      });
+      window.EventBus.on('maintenance:changed', (maint) => {
+        if (maint && typeof maint === 'object') {
+          renderMaintenanceBanner(maint);
+        } else {
+          checkMaintenanceBanner();
         }
       });
     }
@@ -733,6 +1172,8 @@
   window.AtelierUpdatesPanel = {
     render,
     checkBootNotification,
+    checkMaintenanceBanner,
+    renderMaintenanceBanner,
     openUpdatesTab,
     isSuperAdminClient
   };

@@ -127,6 +127,11 @@ class ActionRouter {
         'pkg_install_theme_archive',
         'pkg_uninstall_theme',
         'pkg_batch_update',
+        // Phase I (Lot 3): Automated Migrations, Maintenance Mode & Prod Health (SuperAdmin Only)
+        'set_maintenance_mode',
+        'run_storage_migrations',
+        'restore_instance_backup',
+        'test_ops_notification',
         // Phase H (Lot 2): Automations (« Workflow Studio »)
         'automation_save_rule',
         'automation_toggle_rule',
@@ -315,6 +320,13 @@ class ActionRouter {
         'pkg_install_theme_archive'   => SystemActions::class,
         'pkg_uninstall_theme'         => SystemActions::class,
         'pkg_batch_update'            => SystemActions::class,
+        // Phase I (Lot 3): Automated Migrations, Maintenance Mode & Prod Health
+        'get_maintenance_status'      => SystemActions::class,
+        'get_prod_health'             => SystemActions::class,
+        'set_maintenance_mode'        => SystemActions::class,
+        'run_storage_migrations'      => SystemActions::class,
+        'restore_instance_backup'     => SystemActions::class,
+        'test_ops_notification'       => SystemActions::class,
 
         // Media & Search
         'search'                  => MediaActions::class,
@@ -384,6 +396,24 @@ class ActionRouter {
 
         // Immediately revoke disabled/deleted user sessions & sync role changes on every API request
         \Atelier\Kernel\Auth\AuthManager::revalidateActiveUser($resolved_project_root);
+
+        // Phase I (Lot 3): Enforce lightweight Maintenance Mode temporary write lock (HTTP 503)
+        if (\Atelier\Kernel\Ops\MaintenanceAndMigrationService::isActionBlockedByMaintenance($action, $resolved_project_root)) {
+            $maint = \Atelier\Kernel\Ops\MaintenanceAndMigrationService::getMaintenanceStatus($resolved_project_root);
+            return [
+                'status' => 503,
+                'data'   => [
+                    'success'     => false,
+                    'code'        => 'maintenance_mode',
+                    'error'       => 'System is currently in maintenance mode (writes temporarily locked).',
+                    'maintenance' => [
+                        'active'     => true,
+                        'message'    => (string)($maint['message'] ?? ''),
+                        'expires_at' => $maint['expires_at'] ?? null
+                    ]
+                ]
+            ];
+        }
 
         $params = array_merge($_GET, $_POST, $raw_body);
         $context = [

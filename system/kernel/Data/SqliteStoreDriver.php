@@ -498,6 +498,28 @@ class SqliteStoreDriver implements AtelierStoreInterface {
                 throw $e;
             }
         }
+
+        if ($currentVersion < 8) {
+            $this->pdo->beginTransaction();
+            try {
+                $this->pdo->exec("
+                    CREATE TABLE IF NOT EXISTS storage_meta (
+                        meta_key TEXT PRIMARY KEY,
+                        meta_value TEXT NOT NULL DEFAULT '',
+                        updated_at INTEGER NOT NULL
+                    );
+                ");
+                $metaIns = $this->pdo->prepare("INSERT OR REPLACE INTO storage_meta (meta_key, meta_value, updated_at) VALUES (?, ?, ?)");
+                $metaIns->execute(['storage_schema_version', '8', time()]);
+
+                $ins = $this->pdo->prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)");
+                $ins->execute([8, 'atelier_phase_i_lot3_storage_schema_tracking', time()]);
+                $this->pdo->commit();
+            } catch (\Throwable $e) {
+                $this->pdo->rollBack();
+                throw $e;
+            }
+        }
     }
 
     private function buildWhere(array $where): array {

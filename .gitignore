@@ -36,6 +36,8 @@
 /storage/external_apps_registry.json
 /storage/external_apps_policy.json
 /storage/update_settings.json
+/storage/maintenance.json
+/storage/schema_state.json
 /storage/outbox.log.json
 /BUILD_INFO.json
 scratch/

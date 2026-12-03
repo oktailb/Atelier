@@ -579,6 +579,110 @@ class SystemActions {
             return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
         }
 
+        // -----------------------------------------------------------------
+        // Phase I (Lot 3): Automated Migrations, Maintenance Mode & Prod Health
+        // -----------------------------------------------------------------
+        if ($action === 'get_maintenance_status') {
+            $maint = \Atelier\Kernel\Ops\MaintenanceAndMigrationService::getMaintenanceStatus($project_root);
+            $publicMaint = [
+                'active'     => !empty($maint['active']),
+                'message'    => (string)($maint['message'] ?? ''),
+                'expires_at' => $maint['expires_at'] ?? null
+            ];
+            if (AuthManager::isSuperAdminLoggedIn()) {
+                $publicMaint['reason'] = (string)($maint['reason'] ?? '');
+                $publicMaint['started_at'] = $maint['started_at'] ?? null;
+                $publicMaint['actor'] = (string)($maint['actor'] ?? '');
+            }
+            return ['status' => 200, 'data' => ['success' => true, 'maintenance' => $publicMaint]];
+        }
+
+        if ($action === 'get_prod_health') {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $res = \Atelier\Kernel\Ops\MaintenanceAndMigrationService::getProductionHealth($project_root);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'set_maintenance_mode') {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $active = !empty($raw_body['active']) || !empty($_POST['active']);
+            $actor = (string)((AuthManager::getCurrentUser()['username'] ?? '') ?: 'superadmin');
+            if ($active) {
+                $reason = trim((string)($raw_body['reason'] ?? $_POST['reason'] ?? 'manual'));
+                $message = trim((string)($raw_body['message'] ?? $_POST['message'] ?? ''));
+                $ttl = (int)($raw_body['ttl_seconds'] ?? $_POST['ttl_seconds'] ?? \Atelier\Kernel\Ops\MaintenanceAndMigrationService::DEFAULT_MAINTENANCE_TTL);
+                $res = \Atelier\Kernel\Ops\MaintenanceAndMigrationService::enableMaintenance($project_root, $reason, $message, $ttl, $actor);
+            } else {
+                $res = \Atelier\Kernel\Ops\MaintenanceAndMigrationService::disableMaintenance($project_root, $actor);
+            }
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'run_storage_migrations') {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            if (!\Atelier\Kernel\Security\RateLimiter::check('schema_migrations', 10, 300)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => 'Too many migration requests. Please wait.']];
+            }
+            \Atelier\Kernel\Security\RateLimiter::increment('schema_migrations');
+            $res = \Atelier\Kernel\Ops\MaintenanceAndMigrationService::runMigrations($project_root, true);
+            return ['status' => (int)($res['status'] ?? (!empty($res['success']) ? 200 : 500)), 'data' => $res];
+        }
+
+        if ($action === 'restore_instance_backup') {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            if (!\Atelier\Kernel\Security\RateLimiter::check('restore_instance_backup', 5, 300)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => 'Too many backup restore attempts. Please wait.']];
+            }
+            \Atelier\Kernel\Security\RateLimiter::increment('restore_instance_backup');
+
+            $filename = trim((string)($raw_body['filename'] ?? $_POST['filename'] ?? ''));
+            if ($filename === '') {
+                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Missing backup filename.']];
+            }
+            $actor = (string)((AuthManager::getCurrentUser()['username'] ?? '') ?: 'superadmin');
+            $maintWasActive = !empty(\Atelier\Kernel\Ops\MaintenanceAndMigrationService::getMaintenanceStatus($project_root)['active']);
+            if (!$maintWasActive) {
+                \Atelier\Kernel\Ops\MaintenanceAndMigrationService::enableMaintenance(
+                    $project_root,
+                    'backup_restore',
+                    'Restoring instance backup snapshot...',
+                    300,
+                    $actor
+                );
+            }
+            try {
+                $res = \Atelier\Kernel\Backup\InstanceBackupService::restoreBackup($project_root, $filename, true);
+            } finally {
+                if (!$maintWasActive) {
+                    \Atelier\Kernel\Ops\MaintenanceAndMigrationService::disableMaintenance($project_root, $actor);
+                }
+            }
+            return ['status' => (int)($res['status'] ?? (!empty($res['success']) ? 200 : 400)), 'data' => $res];
+        }
+
+        if ($action === 'test_ops_notification') {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            if (!\Atelier\Kernel\Security\RateLimiter::check('ops_test_notification', 10, 300)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => 'Too many test notifications sent. Please wait.']];
+            }
+            \Atelier\Kernel\Security\RateLimiter::increment('ops_test_notification');
+            $actor = (string)((AuthManager::getCurrentUser()['username'] ?? '') ?: 'superadmin');
+            $res = \Atelier\Kernel\Ops\MaintenanceAndMigrationService::notifyOps($project_root, 'ops_test', [
+                'triggered_by' => $actor
+            ], null, true);
+            return ['status' => !empty($res['success']) ? 200 : 502, 'data' => $res];
+        }
+
         return null;
     }
 }
