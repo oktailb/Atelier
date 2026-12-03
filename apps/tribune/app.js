@@ -50,13 +50,17 @@
         window.EventBus.on('auth:changed', () => this.reloadUserScopedState());
       }
 
-      // Track in-flight OAuth2 renewal promises keyed by board_id
+      // Track in-flight OAuth2 renewal promises & opened popup/iframe sources (TRIB-SEC-06)
       this._pendingOAuthRequests = new Map();
+      this._oauthSources = new Set();
 
-      // Listen for OAuth2 callback postMessage (strictly same-origin, zero intrusive alert())
+      // Listen for OAuth2 callback postMessage (strictly same-origin + source check, zero raw token storage)
       if (!window._tribuneOauthListenerBound) {
         window.addEventListener('message', (event) => {
-          if (event.origin && window.location && window.location.origin && event.origin !== window.location.origin) {
+          if (!event.origin || !window.location || !window.location.origin || event.origin !== window.location.origin) {
+            return;
+          }
+          if (this._oauthSources && this._oauthSources.size > 0 && event.source && !this._oauthSources.has(event.source)) {
             return;
           }
           let data = event.data;
@@ -82,22 +86,20 @@
           }
 
           if (data.type === 'tribune_oauth_success' && data.board_id) {
-            const targetBoard = data.board_id;
+            const targetBoard = String(data.board_id);
             const prevAuth = this.boardAuth[targetBoard] || {};
-            this.boardAuth[targetBoard] = { ...prevAuth };
-            if (data.access_token) {
-              this.boardAuth[targetBoard].cookie = data.access_token;
-            }
-            if (data.refresh_token) {
-              this.boardAuth[targetBoard].refresh_token = data.refresh_token;
-            }
+            this.boardAuth[targetBoard] = {
+              user_agent: prevAuth.user_agent || '',
+              oauth_connected: Boolean(data.connected || data.access_token)
+            };
             if (data.expires_in && Number(data.expires_in) > 0) {
               this.boardAuth[targetBoard].expires_at = Date.now() + (Number(data.expires_in) * 1000);
             }
             if (data.login) {
-              this.userLogin = data.login;
+              this.userLogin = String(data.login);
+              this.boardAuth[targetBoard].login = String(data.login);
               if (this.getStorageScope() !== 'guest') {
-                this.lsSet('user_login', data.login);
+                this.lsSet('user_login', String(data.login));
               }
             }
             this.saveBoardAuth();
@@ -111,7 +113,7 @@
             if (pending) {
               this._pendingOAuthRequests.delete(targetBoard);
               clearTimeout(pending.timer);
-              pending.resolve(!!data.access_token);
+              pending.resolve(Boolean(data.connected || data.access_token));
             } else if (this.toast && typeof this.toast.success === 'function') {
               this.toast.success(this.t('tribune.oauth_success') + (this.boards[targetBoard]?.name || targetBoard));
             }
@@ -211,6 +213,48 @@
         this.bindEvents();
         this.renderPosts(false);
       }
+      if (this.getStorageScope() !== 'guest') {
+        this.syncServerOAuthStatus();
+      }
+    }
+
+    async syncServerOAuthStatus() {
+      if (!this.api || typeof this.api.get !== 'function' || this.getStorageScope() === 'guest') {
+        return;
+      }
+      try {
+        const res = await this.api.get('tribune_oauth_status', { _t: Date.now() });
+        if (!res || !res.success || !res.authenticated || !res.boards || typeof res.boards !== 'object') {
+          return;
+        }
+        let changed = false;
+        const serverBoards = res.boards;
+        Object.keys(this.boards || {}).forEach((bKey) => {
+          const srv = serverBoards[bKey];
+          const prev = this.boardAuth[bKey] || {};
+          if (srv && srv.connected) {
+            const next = {
+              user_agent: prev.user_agent || '',
+              oauth_connected: true,
+              expires_at: srv.expires_at ? Number(srv.expires_at) * 1000 : (prev.expires_at || 0),
+              login: srv.login || prev.login || ''
+            };
+            // Drop any legacy plaintext OAuth token from localStorage once server vault holds it
+            this.boardAuth[bKey] = next;
+            changed = true;
+          } else if (prev.oauth_connected) {
+            delete prev.oauth_connected;
+            changed = true;
+          }
+        });
+        if (changed) {
+          this.saveBoardAuth();
+          if (this.container) {
+            this.renderUI();
+            this.bindEvents();
+          }
+        }
+      } catch (e) {}
     }
 
     detectUserIdentity() {
@@ -335,6 +379,10 @@
       if (!this.boardsLoaded) {
         await this.loadBoardsAsync();
         this.boardsLoaded = true;
+      }
+
+      if (this.getStorageScope() !== 'guest') {
+        await this.syncServerOAuthStatus();
       }
 
       this.renderUI();
@@ -484,7 +532,7 @@
                       <strong>[${this.escapeHtml(item.board || 'local')}]</strong> ${this.escapeHtml(item.message)}
                       <div style="font-size:0.7rem; color:#c084fc;">⏰ ${timeStr}</div>
                     </div>
-                    <button type="button" class="scheduled-cancel-btn" data-id="${item.id}" title="${this.t('tribune.cancel')}">✖</button>
+                    <button type="button" class="scheduled-cancel-btn" data-id="${this.escapeHtml(item.id)}" title="${this.escapeHtml(this.t('tribune.cancel'))}">✖</button>
                   </div>
                 `;
               }).join('');
@@ -690,10 +738,22 @@
         try { localStorage.removeItem('tribune_guest_board_auth'); } catch (e) {}
         return;
       }
-      this.lsSet('board_auth', JSON.stringify(this.boardAuth));
+      // Strip OAuth refresh_token before writing to localStorage (tokens live in server AES-256-GCM vault)
+      const sanitized = {};
+      Object.keys(this.boardAuth || {}).forEach((k) => {
+        const entry = this.boardAuth[k];
+        if (!entry || typeof entry !== 'object') return;
+        const copy = { ...entry };
+        delete copy.refresh_token;
+        if (copy.oauth_connected) {
+          delete copy.cookie;
+        }
+        sanitized[k] = copy;
+      });
+      this.lsSet('board_auth', JSON.stringify(sanitized));
     }
 
-    disconnectBoardAuth(boardKey = null) {
+    async disconnectBoardAuth(boardKey = null) {
       const target = boardKey || this.currentBoard;
       if (!target) return;
       if (this.boardAuth && this.boardAuth[target]) {
@@ -704,6 +764,11 @@
       if (this.container) {
         this.renderUI();
         this.bindEvents();
+      }
+      if (this.getStorageScope() !== 'guest' && this.api && typeof this.api.post === 'function') {
+        try {
+          await this.api.post('tribune_oauth_disconnect', { board_id: target });
+        } catch (e) {}
       }
       if (this.toast && typeof this.toast.info === 'function') {
         this.toast.info(this.t('tribune.oauth_disconnected_toast'));
@@ -719,6 +784,7 @@
       const auth = this.boardAuth[this.currentBoard] || {};
       const currentUa = auth.user_agent || navigator.userAgent || 'Mozilla/5.0 (Atelier Tribune)';
       const currentCookie = auth.cookie || '';
+      const isOAuthConnected = Boolean(auth.oauth_connected || currentCookie);
       const currentBoardConfig = this.boards[this.currentBoard] || {};
       const cookieHelpText = currentBoardConfig.cookie_help || (this.currentBoard === 'local' ? this.t('tribune.session_local') : this.t('tribune.cookie_help'));
 
@@ -729,7 +795,7 @@
           const icon = board.icon || (key === 'local' ? '🏠' : '🌐');
           const displayName = (key === 'local' ? this.t('tribune.board_local') : (key === 'linuxfr' ? this.t('tribune.board_linuxfr') : '')) || board.name;
 
-          return `<button class="tribune-tab-btn ${isActive ? 'active' : ''}" data-board="${this.escapeHtml(key)}">${icon} ${this.escapeHtml(displayName)}</button>`;
+          return `<button class="tribune-tab-btn ${isActive ? 'active' : ''}" data-board="${this.escapeHtml(key)}">${this.escapeHtml(icon)} ${this.escapeHtml(displayName)}</button>`;
         }).join('');
       };
 
@@ -792,29 +858,26 @@
                       <span class="identity-field-label">${this.t('tribune.cookie')} :</span>
                       <input type="text" class="identity-input-field" id="identityCookieInput" value="${this.escapeHtml(currentCookie)}" placeholder="remember_account_token=xyz..." />
                       <span style="font-size:0.7rem; color:#64748b; margin-top:2px;">
-                        ${cookieHelpText}
+                        ${this.escapeHtml(cookieHelpText)}
                       </span>
                     </div>
-                    <button class="identity-auto-cookie-btn" id="identityAutoCookieBtn" title="Détecter automatiquement le cookie WebOS local (127.0.0.1)">
-                      ⚡ ${this.t('tribune.load_local_cookie')}
-                    </button>
                   ` : ''}
                   ${(currentBoardConfig.oauth || currentBoardConfig.auth_type === 'oauth2') ? `
                     <div class="identity-oauth-box" style="margin-top:8px; padding-top:8px; border-top:1px solid rgba(255,255,255,0.1);">
                       <button class="identity-oauth-btn" id="identityOAuthBtn" style="width:100%; padding:8px 12px; font-weight:600; border-radius:6px; background:linear-gradient(135deg, #3b82f6, #2563eb); color:#ffffff; border:none; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:8px; transition:all 0.2s ease;">
                         🔑 <span>${this.t('tribune.oauth_login_btn')}</span>
                       </button>
-                      <div id="identityOAuthStatus" style="font-size:0.75rem; margin-top:4px; text-align:center; color:${currentCookie ? '#34d399' : '#94a3b8'}; font-weight:600;">
-                        ${currentCookie ? '✓ ' + this.t('tribune.oauth_connected') : '❌ ' + this.t('tribune.oauth_disconnected')}
+                      <div id="identityOAuthStatus" style="font-size:0.75rem; margin-top:4px; text-align:center; color:${isOAuthConnected ? '#34d399' : '#94a3b8'}; font-weight:600;">
+                        ${isOAuthConnected ? '✓ ' + this.t('tribune.oauth_connected') : '❌ ' + this.t('tribune.oauth_disconnected')}
                       </div>
-                      ${currentCookie ? `
+                      ${isOAuthConnected ? `
                         <button type="button" class="identity-auto-cookie-btn" id="identityOAuthDisconnectBtn" style="width:100%; margin-top:6px; color:#f87171;">
                           🚪 <span>${this.t('tribune.oauth_disconnect_btn')}</span>
                         </button>
                       ` : ''}
                       <div class="identity-field-group" style="margin-top:8px;">
                         <span class="identity-field-label">Jeton d'accès API (Bearer token) :</span>
-                        <input type="text" class="identity-input-field" id="identityCookieInput" value="${this.escapeHtml(currentCookie)}" placeholder="Coller un token API ou Bearer..." />
+                        <input type="password" class="identity-input-field" id="identityCookieInput" value="${this.escapeHtml(currentCookie)}" placeholder="Coller un token API ou Bearer..." autocomplete="off" />
                       </div>
                     </div>
                   ` : ''}
@@ -934,7 +997,6 @@
       const pseudoInput = this.container.querySelector('#identityPseudoInput');
       const uaInput = this.container.querySelector('#identityUaInput');
       const cookieInput = this.container.querySelector('#identityCookieInput');
-      const autoCookieBtn = this.container.querySelector('#identityAutoCookieBtn');
 
       if (tabs) {
         tabs.addEventListener('click', (e) => {
@@ -990,20 +1052,6 @@
         });
       }
 
-      if (autoCookieBtn) {
-        autoCookieBtn.addEventListener('click', () => {
-          const cookies = document.cookie || '';
-          if (cookies) {
-            this.boardAuth[this.currentBoard] = this.boardAuth[this.currentBoard] || {};
-            this.boardAuth[this.currentBoard].cookie = cookies;
-            this.saveBoardAuth();
-            if (cookieInput) cookieInput.value = cookies;
-          } else {
-            alert(this.t('tribune.no_cookie_found'));
-          }
-        });
-      }
-
       const oauthBtn = this.container.querySelector('#identityOAuthBtn');
       if (oauthBtn) {
         oauthBtn.addEventListener('click', () => {
@@ -1011,7 +1059,10 @@
           const left = (window.innerWidth - popupW) / 2 + window.screenX;
           const top = (window.innerHeight - popupH) / 2 + window.screenY;
           const authUrl = this.api.url('tribune_oauth_authorize', { board_id: this.currentBoard });
-          window.open(authUrl, `oauth_${this.currentBoard}`, `width=${popupW},height=${popupH},top=${top},left=${left},scrollbars=yes,status=yes`);
+          const popup = window.open(authUrl, `oauth_${this.currentBoard}`, `width=${popupW},height=${popupH},top=${top},left=${left},scrollbars=yes,status=yes`);
+          if (popup && this._oauthSources) {
+            this._oauthSources.add(popup);
+          }
         });
       }
 
@@ -1826,13 +1877,22 @@
 
         return `
               <div class="totoz-item-preview" data-totoz="${this.escapeHtml(name)}" title="[:${this.escapeHtml(name)}]">
-                <img class="${blurClass}" src="${imgUrl}" alt="[:${this.escapeHtml(name)}]" loading="lazy" onerror="this.src='data:image/svg+xml;utf8,<svg xmlns=\'http://www.w3.org/2000/svg\' width=\'32\' height=\'32\' viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'%2394a3b8\' stroke-width=\'2\'><circle cx=\'12\' cy=\'12\' r=\'10\'/><path d=\'M8 14s1.5 2 4 2 4-2 4-2\'/><line x1=\'9\' y1=\'9\' x2=\'9.01\' y2=\'9\'/><line x1=\'15\' y1=\'9\' x2=\'15.01\' y2=\'9\'/></svg>'" />
+                <img class="${blurClass}" src="${this.escapeHtml(imgUrl)}" alt="[:${this.escapeHtml(name)}]" loading="lazy" />
                 <span>${this.escapeHtml(name)}</span>
               </div>
             `;
       }).join('')}
         </div>
       `;
+
+      const fallbackTotozSvg = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2'><circle cx='12' cy='12' r='10'/><path d='M8 14s1.5 2 4 2 4-2 4-2'/><line x1='9' y1='9' x2='9.01' y2='9'/><line x1='15' y1='9' x2='15.01' y2='9'/></svg>";
+      popover.querySelectorAll('.totoz-item-preview img').forEach(imgEl => {
+        imgEl.addEventListener('error', () => {
+          if (imgEl.dataset.fallbackApplied) return;
+          imgEl.dataset.fallbackApplied = '1';
+          imgEl.src = fallbackTotozSvg;
+        });
+      });
 
       popover.style.display = 'flex';
 
@@ -2122,34 +2182,29 @@
      * 3. Optional discreet popup fallback (only when `allowPopupFallback === true`)
      */
     async refreshOAuthTokenSilently(boardId, allowPopupFallback = false) {
-      if (!boardId || !this.isOAuthBoard(boardId)) return false;
+      if (!boardId || !this.isOAuthBoard(boardId) || this.getStorageScope() === 'guest') return false;
       const auth = this.boardAuth[boardId] || {};
 
-      // Layer 1: Silent server-side refresh_token exchange
-      if (auth.refresh_token) {
+      // Layer 1: Silent server-side refresh_token exchange via encrypted TribuneTokenVault
+      if (auth.oauth_connected || auth.refresh_token) {
         try {
-          const res = await this.api.post('tribune_oauth_refresh', {
-            board_id: boardId,
-            refresh_token: auth.refresh_token
-          });
-          if (res && res.success && res.access_token) {
+          const payload = { board_id: boardId };
+          if (auth.refresh_token) payload.refresh_token = auth.refresh_token;
+          const res = await this.api.post('tribune_oauth_refresh', payload);
+          if (res && res.success && (res.connected || res.access_token)) {
             this.boardAuth[boardId] = {
-              ...auth,
-              cookie: res.access_token,
-              refresh_token: res.refresh_token || auth.refresh_token,
+              user_agent: auth.user_agent || '',
+              oauth_connected: true,
               expires_at: (res.expires_in && Number(res.expires_in) > 0)
                 ? (Date.now() + Number(res.expires_in) * 1000)
-                : auth.expires_at
+                : (auth.expires_at || 0),
+              login: res.login || auth.login || ''
             };
             if (res.login) {
               this.userLogin = res.login;
               this.lsSet('user_login', res.login);
             }
             this.saveBoardAuth();
-            if (this.currentBoard === boardId && this.container) {
-              const cookieInput = this.container.querySelector('#identityCookieInput');
-              if (cookieInput) cookieInput.value = res.access_token;
-            }
             return true;
           }
         } catch (e) {}
@@ -2167,6 +2222,7 @@
 
         const cleanup = (result) => {
           if (this._pendingOAuthRequests) this._pendingOAuthRequests.delete(boardId);
+          if (iframe.contentWindow && this._oauthSources) this._oauthSources.delete(iframe.contentWindow);
           if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
           resolve(result);
         };
@@ -2177,6 +2233,7 @@
           timer,
           resolve: (ok) => {
             clearTimeout(timer);
+            if (iframe.contentWindow && this._oauthSources) this._oauthSources.delete(iframe.contentWindow);
             if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
             resolve(!!ok);
           }
@@ -2184,6 +2241,9 @@
 
         iframe.src = this.api.url('tribune_oauth_authorize', { board_id: boardId });
         document.body.appendChild(iframe);
+        if (iframe.contentWindow && this._oauthSources) {
+          this._oauthSources.add(iframe.contentWindow);
+        }
       });
 
       if (silentIframeOk) return true;
@@ -2212,6 +2272,9 @@
         });
 
         const popup = window.open(authUrl, `oauth_${boardId}`, `width=${popupW},height=${popupH},top=${top},left=${left},scrollbars=yes,status=yes`);
+        if (popup && this._oauthSources) {
+          this._oauthSources.add(popup);
+        }
         if (!popup) {
           clearTimeout(timer);
           this._pendingOAuthRequests.delete(boardId);
@@ -2451,10 +2514,16 @@
           isBakVisible ? 'bak-filtered-visible' : ''
         ].filter(Boolean).join(' ');
 
+        const safeId = this.escapeHtml(p.id);
+        const safeClockDisplay = this.escapeHtml(p.clockDisplay);
+        const safeCleanClock = this.escapeHtml(p.cleanClock);
+        const safeSubIndex = this.escapeHtml(p.subIndex);
+        const safeTime = this.escapeHtml(p.time);
+
         return `
-          <div class="${rowClasses}" data-id="${p.id}" data-clock="${p.clockDisplay}" data-clean-clock="${p.cleanClock}" data-clock-index="${p.subIndex}" data-time-id="${p.time}">
-            <span class="tribune-clock" data-clock="${p.clockDisplay}" data-clean-clock="${p.cleanClock}" data-clock-index="${p.subIndex}">${p.clockDisplay}</span>
-            <span class="tribune-login-container" title="${this.t('tribune.login_tooltip')}">
+          <div class="${rowClasses}" data-id="${safeId}" data-clock="${safeClockDisplay}" data-clean-clock="${safeCleanClock}" data-clock-index="${safeSubIndex}" data-time-id="${safeTime}">
+            <span class="tribune-clock" data-clock="${safeClockDisplay}" data-clean-clock="${safeCleanClock}" data-clock-index="${safeSubIndex}">${safeClockDisplay}</span>
+            <span class="tribune-login-container" title="${this.escapeHtml(this.t('tribune.login_tooltip'))}">
               <span class="tribune-login ${p.is_admin ? 'is-admin' : ''} ${isMe ? 'my-pseudo' : ''}">${this.escapeHtml(p.login)}</span>
               <span class="tribune-login-colon">:</span>
             </span>

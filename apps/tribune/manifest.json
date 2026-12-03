@@ -32,6 +32,8 @@
       "tribune_oauth_authorize",
       "tribune_oauth_callback",
       "tribune_oauth_refresh",
+      "tribune_oauth_status",
+      "tribune_oauth_disconnect",
       "tribune_schedule_post",
       "tribune_scheduled_list",
       "tribune_schedule_cancel",
@@ -55,7 +57,8 @@
       "tribune_schedule_cancel",
       "tribune_post",
       "tribune_proxy_post",
-      "tribune_oauth_refresh"
+      "tribune_oauth_refresh",
+      "tribune_oauth_disconnect"
     ]
   }
 }

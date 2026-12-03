@@ -7,6 +7,22 @@ $project_root = dirname(dirname(__DIR__));
 require_once $project_root . '/system/boot/bootstrap.php';
 require_once $project_root . '/system/kernel/functions.php';
 
+if (!headers_sent()) {
+    header('X-Content-Type-Options: nosniff');
+    header('X-Frame-Options: SAMEORIGIN');
+    header('Referrer-Policy: no-referrer');
+    header("Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; connect-src 'self'; frame-src 'self' https:; frame-ancestors 'self'; base-uri 'self'; object-src 'none';");
+}
+
+$standaloneUser = \Atelier\Kernel\Auth\AuthManager::getCurrentUser();
+$standaloneIsAdmin = \Atelier\Kernel\Auth\AuthManager::isAdminLoggedIn();
+$standaloneUserPublic = is_array($standaloneUser) ? [
+    'id'           => (int)($standaloneUser['id'] ?? 0),
+    'username'     => (string)($standaloneUser['username'] ?? ''),
+    'display_name' => (string)($standaloneUser['display_name'] ?? ''),
+    'role'         => (string)($standaloneUser['role'] ?? 'user')
+] : null;
+
 $rawTheme = isset($_COOKIE['atelier_theme']) ? trim((string)$_COOKIE['atelier_theme']) : 'light-minimal';
 $theme = (preg_match('/^[a-zA-Z0-9_-]{1,64}$/', $rawTheme) && is_file($project_root . '/themes/' . $rawTheme . '/theme.css'))
     ? $rawTheme
@@ -32,7 +48,7 @@ foreach (['fr', 'en', 'ja'] as $l) {
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="Tribune Libre">
-    <meta name="csrf-token" content="<?php echo get_csrf_token(); ?>">
+    <meta name="csrf-token" content="<?php echo htmlspecialchars(get_csrf_token(), ENT_QUOTES, 'UTF-8'); ?>">
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🦆</text></svg>">
     <title>Tribune Libre — Bouchot & Chat Multi-Salons</title>
     
@@ -81,6 +97,8 @@ foreach (['fr', 'en', 'ja'] as $l) {
     <script src="../../system/userland/core/SyscallClient.js"></script>
     <script>
         window.sys = window.sys || {};
+        window.IS_ADMIN = <?php echo $standaloneIsAdmin ? 'true' : 'false'; ?>;
+        window.ATELIER_CURRENT_USER = <?php echo json_encode($standaloneUserPublic, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
         (function() {
             var locales = <?php echo json_encode($locales, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP); ?>;
             var curLang = localStorage.getItem('atelier_locale') || <?php echo json_encode($lang, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?> || 'fr';
@@ -111,7 +129,8 @@ foreach (['fr', 'en', 'ja'] as $l) {
                         this.translations = locales[code];
                         try {
                             localStorage.setItem('atelier_locale', code);
-                            document.cookie = 'atelier_locale=' + encodeURIComponent(code) + '; path=/; max-age=31536000';
+                            var secureAttr = (window.location && window.location.protocol === 'https:') ? '; Secure' : '';
+                            document.cookie = 'atelier_locale=' + encodeURIComponent(code) + '; path=/; max-age=31536000; SameSite=Lax' + secureAttr;
                             document.documentElement.lang = code;
                         } catch (e) {}
                         if (window.tribuneApp && typeof window.tribuneApp.onLocaleChanged === 'function') {

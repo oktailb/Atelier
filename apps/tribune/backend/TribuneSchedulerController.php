@@ -20,7 +20,7 @@ class TribuneSchedulerController {
     }
 
     public static function sanitizeItemForOutput(array $item): array {
-        unset($item['cookie'], $item['owner_session_hash']);
+        unset($item['cookie'], $item['owner_session_hash'], $item['owner_user_key']);
         return $item;
     }
 
@@ -97,7 +97,7 @@ class TribuneSchedulerController {
                         @file_put_contents($storage_file, json_encode($messages, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT), LOCK_EX);
                         @touch($storage_file);
                     } else {
-                        if (!empty($post['target_url'])) {
+                        if (!empty($post['target_url']) && TribuneActions::isSafePublicUrl((string)$post['target_url'])) {
                             $safeUa = preg_replace('/[\r\n\0]+/', '', (string)($post['user_agent'] ?? 'Atelier-Scheduled/1.0'));
                             if ($safeUa === '') $safeUa = 'Atelier-Scheduled/1.0';
                             $headers = [
@@ -109,9 +109,24 @@ class TribuneSchedulerController {
                                 $dec = \Atelier\Kernel\Storage\CredentialVault::decryptJson($base_dir, substr($rawCookie, 4));
                                 $rawCookie = is_array($dec) && isset($dec['v']) ? (string)$dec['v'] : '';
                             }
+                            // Fallback to encrypted server-side OAuth2 vault for the owning user
+                            if ($rawCookie === '' && !empty($post['owner_user_key']) && TribuneTokenVault::isValidBoardId((string)$board)) {
+                                $vaultTok = TribuneTokenVault::getBoardToken($base_dir, (string)$post['owner_user_key'], (string)$board);
+                                if (is_array($vaultTok) && !empty($vaultTok['access_token'])) {
+                                    $rawCookie = 'Bearer ' . (string)$vaultTok['access_token'];
+                                }
+                            }
                             $safeCookie = preg_replace('/[\r\n\0]+/', '', $rawCookie);
                             if ($safeCookie !== '') {
-                                $headers[] = "Cookie: " . $safeCookie;
+                                if (stripos($safeCookie, 'Bearer ') === 0 || strpos($safeCookie, '=') === false) {
+                                    $tokVal = preg_replace('/^Bearer\s+/i', '', trim($safeCookie));
+                                    $headers[] = "Authorization: Bearer " . $tokVal;
+                                } else {
+                                    $headers[] = "Cookie: " . $safeCookie;
+                                    if (preg_match('/(?:access_token|bearer|token)=([^;]+)/i', $safeCookie, $m_bearer)) {
+                                        $headers[] = "Authorization: Bearer " . $m_bearer[1];
+                                    }
+                                }
                             }
 
                             $post_fields = [];
@@ -132,6 +147,11 @@ class TribuneSchedulerController {
     }
 
     public static function handleSchedulePost(array $raw_body, string $base_dir, string $storage_dir): array {
+        $ownerKey = TribuneTokenVault::getCurrentOwnerKey();
+        if ($ownerKey === null) {
+            return ['status' => 403, 'data' => ['success' => false, 'error' => 'Authentification Atelier requise pour programmer un message.']];
+        }
+
         global $rate_limits;
         $sched_max = (int)($rate_limits['tribune_schedule']['max_attempts'] ?? 20);
         $sched_decay = (int)($rate_limits['tribune_schedule']['decay_seconds'] ?? 60);
@@ -145,6 +165,9 @@ class TribuneSchedulerController {
         $login       = trim($_POST['login'] ?? $raw_body['login'] ?? 'Anonyme');
         $info        = trim($_POST['info'] ?? $raw_body['info'] ?? 'Atelier Client');
         $board       = trim($_POST['board'] ?? $raw_body['board'] ?? 'local');
+        if (!TribuneTokenVault::isValidBoardId($board)) {
+            $board = 'local';
+        }
         $sched_ts    = (int)($_POST['scheduled_at'] ?? $raw_body['scheduled_at'] ?? 0);
         $target_url  = trim($_POST['target_url'] ?? $raw_body['target_url'] ?? '');
         $post_field  = trim($_POST['post_field'] ?? $raw_body['post_field'] ?? 'message');
@@ -168,20 +191,37 @@ class TribuneSchedulerController {
         }
 
         $sched_file = $storage_dir . '/tribune_scheduled_posts.json';
-        $scheduled = [];
-        if (file_exists($sched_file)) {
-            $scheduled = @json_decode(@file_get_contents($sched_file), true) ?: [];
+        $owner_hash = self::getCurrentOwnerSessionHash();
+        $is_admin = AuthManager::isAdminLoggedIn();
+
+        $fp = @fopen($sched_file, 'c+');
+        if (!$fp || !@flock($fp, LOCK_EX)) {
+            if ($fp) @fclose($fp);
+            return ['status' => 500, 'data' => ['success' => false, 'error' => 'Impossible de verrouiller la file des messages programmés.']];
         }
 
-        // Bound queue size to prevent unbounded disk bloat (SEC-AUD-18)
-        $owner_hash = self::getCurrentOwnerSessionHash();
+        $content = '';
+        rewind($fp);
+        while (!feof($fp)) {
+            $chunk = fread($fp, 8192);
+            if ($chunk === false) break;
+            $content .= $chunk;
+        }
+        $scheduled = @json_decode($content, true) ?: [];
+
+        // Bound queue size per owner and globally to prevent unbounded disk bloat (SEC-AUD-18 / TRIB-SEC-04)
         $owner_count = 0;
         foreach ($scheduled as $ex) {
-            if (is_array($ex) && (string)($ex['owner_session_hash'] ?? '') === $owner_hash) {
+            if (!is_array($ex)) continue;
+            $exUser = (string)($ex['owner_user_key'] ?? '');
+            $exSess = (string)($ex['owner_session_hash'] ?? '');
+            if (($exUser !== '' && hash_equals($exUser, $ownerKey)) || ($exUser === '' && $exSess === $owner_hash)) {
                 $owner_count++;
             }
         }
-        if (count($scheduled) >= 100 || (!AuthManager::isAdminLoggedIn() && $owner_count >= 20)) {
+        if (count($scheduled) >= 100 || (!$is_admin && $owner_count >= 20)) {
+            @flock($fp, LOCK_UN);
+            @fclose($fp);
             return ['status' => 429, 'data' => ['success' => false, 'error' => 'Limite de messages programmés atteinte.']];
         }
 
@@ -201,13 +241,19 @@ class TribuneSchedulerController {
             'post_field'         => $post_field,
             'cookie'             => $storedCookie,
             'user_agent'         => $user_agent,
-            'is_admin'           => AuthManager::isAdminLoggedIn(),
+            'is_admin'           => $is_admin,
+            'owner_user_key'     => $ownerKey,
             'owner_session_hash' => $owner_hash,
             'created_at'         => time()
         ];
 
         $scheduled[] = $scheduled_item;
-        @file_put_contents($sched_file, json_encode(array_values($scheduled), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT), LOCK_EX);
+        ftruncate($fp, 0);
+        rewind($fp);
+        fwrite($fp, json_encode(array_values($scheduled), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+        fflush($fp);
+        @flock($fp, LOCK_UN);
+        @fclose($fp);
 
         return ['status' => 200, 'data' => [
             'success'   => true,
@@ -219,6 +265,16 @@ class TribuneSchedulerController {
 
     public static function handleScheduledList(string $base_dir, string $storage_dir): array {
         self::processScheduledPosts($base_dir);
+        $ownerKey = TribuneTokenVault::getCurrentOwnerKey();
+        if ($ownerKey === null) {
+            return ['status' => 200, 'data' => [
+                'success'   => true,
+                'scheduled' => [],
+                'count'     => 0,
+                'server_ts' => time()
+            ]];
+        }
+
         $sched_file = $storage_dir . '/tribune_scheduled_posts.json';
         $scheduled = [];
         if (file_exists($sched_file)) {
@@ -230,8 +286,11 @@ class TribuneSchedulerController {
         $visible = [];
         foreach ($scheduled as $item) {
             if (!is_array($item)) continue;
+            $item_user = (string)($item['owner_user_key'] ?? '');
             $item_owner = (string)($item['owner_session_hash'] ?? '');
-            if ($is_admin || ($item_owner !== '' && hash_equals($item_owner, $owner_hash))) {
+            $isOwner = ($item_user !== '' && hash_equals($item_user, $ownerKey))
+                || ($item_user === '' && $item_owner !== '' && hash_equals($item_owner, $owner_hash));
+            if ($is_admin || $isOwner) {
                 $visible[] = self::sanitizeItemForOutput($item);
             }
         }
@@ -245,16 +304,31 @@ class TribuneSchedulerController {
     }
 
     public static function handleScheduleCancel(array $raw_body, string $storage_dir): array {
+        $ownerKey = TribuneTokenVault::getCurrentOwnerKey();
+        if ($ownerKey === null) {
+            return ['status' => 403, 'data' => ['success' => false, 'error' => 'Authentification Atelier requise.']];
+        }
+
         $id = trim($_POST['id'] ?? $raw_body['id'] ?? '');
         if (empty($id)) {
             return ['status' => 400, 'data' => ['success' => false, 'error' => 'ID de message programmé manquant.']];
         }
 
         $sched_file = $storage_dir . '/tribune_scheduled_posts.json';
-        $scheduled = [];
-        if (file_exists($sched_file)) {
-            $scheduled = @json_decode(@file_get_contents($sched_file), true) ?: [];
+        $fp = @fopen($sched_file, 'c+');
+        if (!$fp || !@flock($fp, LOCK_EX)) {
+            if ($fp) @fclose($fp);
+            return ['status' => 500, 'data' => ['success' => false, 'error' => 'Impossible de verrouiller la file des messages programmés.']];
         }
+
+        $content = '';
+        rewind($fp);
+        while (!feof($fp)) {
+            $chunk = fread($fp, 8192);
+            if ($chunk === false) break;
+            $content .= $chunk;
+        }
+        $scheduled = @json_decode($content, true) ?: [];
 
         $is_admin = AuthManager::isAdminLoggedIn();
         $owner_hash = self::getCurrentOwnerSessionHash();
@@ -265,8 +339,11 @@ class TribuneSchedulerController {
         foreach ($scheduled as $item) {
             if (($item['id'] ?? '') === $id) {
                 $found = true;
+                $item_user = (string)($item['owner_user_key'] ?? '');
                 $item_owner = (string)($item['owner_session_hash'] ?? '');
-                if ($is_admin || ($item_owner !== '' && hash_equals($item_owner, $owner_hash))) {
+                $isOwner = ($item_user !== '' && hash_equals($item_user, $ownerKey))
+                    || ($item_user === '' && $item_owner !== '' && hash_equals($item_owner, $owner_hash));
+                if ($is_admin || $isOwner) {
                     $authorized = true;
                     continue;
                 }
@@ -275,10 +352,17 @@ class TribuneSchedulerController {
         }
 
         if ($found && !$authorized) {
+            @flock($fp, LOCK_UN);
+            @fclose($fp);
             return ['status' => 403, 'data' => ['success' => false, 'error' => 'Accès refusé : vous ne pouvez annuler que vos propres messages programmés.']];
         }
 
-        @file_put_contents($sched_file, json_encode(array_values($filtered), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT), LOCK_EX);
+        ftruncate($fp, 0);
+        rewind($fp);
+        fwrite($fp, json_encode(array_values($filtered), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+        fflush($fp);
+        @flock($fp, LOCK_UN);
+        @fclose($fp);
 
         return ['status' => 200, 'data' => [
             'success' => true,

@@ -4620,7 +4620,7 @@ try {
   tribIsoWin.IS_ADMIN = true;
   tribInst.reloadUserScopedState();
   const adminMigrated = tribInst.boardAuth && tribInst.boardAuth.linuxfr && tribInst.boardAuth.linuxfr.cookie === 'LEGACY_SECRET_TOKEN' && !mockLsStore.has('tribune_board_auth') && mockLsStore.has('tribune_admin_board_auth');
-  tribInst.disconnectBoardAuth('linuxfr');
+  await tribInst.disconnectBoardAuth('linuxfr');
   const disconnectCleared = !tribInst.boardAuth.linuxfr || !tribInst.boardAuth.linuxfr.cookie;
 
   const tribIsoChecks = {
@@ -4640,6 +4640,35 @@ try {
   assert("Tribune (Fix): Isolation OAuth2/LinuxFr (zéro fuite invité/déconnexion, migration legacy admin, bouton déconnexion & parité FR/EN/JA)",
     tribIsoFailed.length === 0,
     tribIsoFailed.length > 0 ? 'failed=' + tribIsoFailed.join(',') : ''
+  );
+
+  // =========================================================================
+  // Tribune Security Audit (TRIB-SEC-01, 02, 06, 09): XSS DOM, postMessage strict,
+  // zéro refresh_token en localStorage, zéro onerror inline & zéro document.cookie
+  // =========================================================================
+  const tribManifestSec = JSON.parse(fs.readFileSync(path.join(appsDir, 'tribune', 'manifest.json'), 'utf8'));
+  const tribAuditChecks = {
+    escapes_post_attrs: tribSrcIso.includes('const safeId = this.escapeHtml(p.id);') &&
+      tribSrcIso.includes('const safeClockDisplay = this.escapeHtml(p.clockDisplay);') &&
+      tribSrcIso.includes('data-time-id="${safeTime}"'),
+    escapes_board_icon_and_help: tribSrcIso.includes('${this.escapeHtml(icon)} ${this.escapeHtml(displayName)}') &&
+      tribSrcIso.includes('${this.escapeHtml(cookieHelpText)}'),
+    escapes_scheduled_id: tribSrcIso.includes('data-id="${this.escapeHtml(item.id)}"'),
+    no_inline_totoz_onerror: !tribSrcIso.includes('onerror="this.src='),
+    strict_postmessage_origin: tribSrcIso.includes('if (!event.origin || !window.location || !window.location.origin || event.origin !== window.location.origin)'),
+    tracks_oauth_sources: tribSrcIso.includes('this._oauthSources = new Set()') && tribSrcIso.includes('!this._oauthSources.has(event.source)'),
+    strips_refresh_token_ls: tribSrcIso.includes('delete copy.refresh_token;'),
+    syncs_server_oauth_vault: tribSrcIso.includes('syncServerOAuthStatus()') && tribSrcIso.includes("'tribune_oauth_status'") && tribSrcIso.includes("'tribune_oauth_disconnect'"),
+    no_document_cookie_button: !tribSrcIso.includes('document.cookie') && !tribSrcIso.includes('identityAutoCookieBtn'),
+    manifest_mutating_disconnect: Array.isArray(tribManifestSec.backend?.mutating_actions) &&
+      tribManifestSec.backend.mutating_actions.includes('tribune_oauth_disconnect') &&
+      Array.isArray(tribManifestSec.backend?.actions) &&
+      tribManifestSec.backend.actions.includes('tribune_oauth_status')
+  };
+  const tribAuditFailed = Object.entries(tribAuditChecks).filter(([, v]) => !v).map(([k]) => k);
+  assert("Tribune (Audit Sécurité): Anti-XSS DOM complet, postMessage origin+source strict, zéro refresh_token localStorage, zéro onerror inline & zéro document.cookie",
+    tribAuditFailed.length === 0,
+    tribAuditFailed.length > 0 ? 'failed=' + tribAuditFailed.join(',') : ''
   );
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);

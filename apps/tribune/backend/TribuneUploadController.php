@@ -13,6 +13,8 @@ use Atelier\Kernel\Security\RateLimiter;
 class TribuneUploadController {
 
     public const MAX_UPLOAD_BYTES = 10485760; // 10 MB
+    public const MAX_TOTAL_UPLOAD_BYTES = 262144000; // 250 MB global cap for temporary Tribune uploads
+    public const UPLOAD_TTL_SECONDS = 86400; // 24h
 
     private const ALLOWED_UPLOAD_MIMES = [
         // Safe raster images (eligible for inline display with strict CSP sandbox)
@@ -184,7 +186,18 @@ class TribuneUploadController {
 
         $upload_dir = $storage_dir . '/tribune_uploads';
         if (!is_dir($upload_dir)) @mkdir($upload_dir, 0755, true);
-        self::pruneExpiredUploads($upload_dir, 86400);
+        self::pruneExpiredUploads($upload_dir, self::UPLOAD_TTL_SECONDS);
+
+        // Enforce global disk quota cap for temporary Tribune uploads (TRIB-SEC-07)
+        $total_bytes = 0;
+        foreach ((@scandir($upload_dir) ?: []) as $entry) {
+            if ($entry[0] === '.' || substr($entry, -4) !== '.bin') continue;
+            $sz = @filesize($upload_dir . '/' . $entry);
+            if ($sz !== false) $total_bytes += (int)$sz;
+        }
+        if (($total_bytes + (int)($file['size'] ?? 0)) > self::MAX_TOTAL_UPLOAD_BYTES) {
+            return ['status' => 507, 'data' => ['success' => false, 'error' => 'Espace temporaire de la tribune saturé. Réessayez ultérieurement.']];
+        }
 
         $token = bin2hex(random_bytes(16));
         $bin_path = $upload_dir . '/' . $token . '.bin';
@@ -218,6 +231,15 @@ class TribuneUploadController {
 
     public static function handleFileGet(array $raw_body, string $storage_dir): void {
         @session_write_close();
+        $rl_key = 'tribune_file_get_' . RateLimiter::getClientIp();
+        if (!RateLimiter::check($rl_key, 120, 60)) {
+            http_response_code(429);
+            header('Content-Type: text/plain; charset=utf-8');
+            echo 'Trop de téléchargements récents.';
+            exit;
+        }
+        RateLimiter::increment($rl_key);
+
         $token = trim($_GET['token'] ?? $raw_body['token'] ?? '');
         $token = preg_replace('/[^a-f0-9]/i', '', $token);
 
@@ -238,6 +260,14 @@ class TribuneUploadController {
         }
 
         $meta = @json_decode(@file_get_contents($meta_path), true) ?: [];
+        $uploaded_at = (int)($meta['uploaded_at'] ?? (@filemtime($meta_path) ?: 0));
+        if ($uploaded_at > 0 && (time() - $uploaded_at) > self::UPLOAD_TTL_SECONDS) {
+            @unlink($bin_path);
+            @unlink($meta_path);
+            http_response_code(404);
+            echo "Fichier temporaire expiré.";
+            exit;
+        }
         $stored_mime = (string)($meta['mime_type'] ?? 'application/octet-stream');
         $orig_name = (string)($meta['original_name'] ?? ('tribune_' . $token . '.bin'));
         $ext = (string)($meta['ext'] ?? pathinfo($orig_name, PATHINFO_EXTENSION));

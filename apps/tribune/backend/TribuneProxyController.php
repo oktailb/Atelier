@@ -22,6 +22,8 @@ class TribuneProxyController {
         }
         $t_host = strtolower(trim($target['host'], '[]'));
         $t_port = isset($target['port']) ? (int)$target['port'] : ($t_scheme === 'https' ? 443 : 80);
+        $t_path = rtrim((string)($target['path'] ?? '/'), '/');
+        if ($t_path === '') $t_path = '/';
 
         $boards = TribuneActions::getBoardsConfig($base_dir);
         foreach ($boards as $cfg) {
@@ -34,8 +36,20 @@ class TribuneProxyController {
                 $b_scheme = strtolower($bp['scheme']);
                 $b_host = strtolower(trim($bp['host'], '[]'));
                 $b_port = isset($bp['port']) ? (int)$bp['port'] : ($b_scheme === 'https' ? 443 : 80);
-                if ($t_scheme === $b_scheme && $t_host === $b_host && $t_port === $b_port) {
+                if ($t_scheme !== $b_scheme || $t_host !== $b_host || $t_port !== $b_port) {
+                    continue;
+                }
+                $b_path = rtrim((string)($bp['path'] ?? '/'), '/');
+                if ($b_path === '') $b_path = '/';
+                if ($t_path === $b_path) {
                     return true;
+                }
+                // Also permit derived post path when a board only declares an /index.xml feed URL
+                if ($field === 'url' && preg_match('/\/index\.xml$/i', $b_path)) {
+                    $derived = rtrim(preg_replace('/\/index\.xml$/i', '', $b_path), '/') ?: '/';
+                    if ($t_path === $derived) {
+                        return true;
+                    }
                 }
             }
         }
@@ -181,9 +195,10 @@ class TribuneProxyController {
     }
 
     public static function handleProxyPost(array $raw_body, string $base_dir): array {
-        $board_id        = trim($_POST['board_id'] ?? $raw_body['board_id'] ?? '');
+        $raw_board_id    = trim($_POST['board_id'] ?? $raw_body['board_id'] ?? '');
+        $board_id        = TribuneTokenVault::isValidBoardId($raw_board_id) ? $raw_board_id : '';
         $remote_url      = trim($_POST['url'] ?? $raw_body['url'] ?? '');
-        $custom_post_url = trim($_POST['post_url'] ?? $raw_body['post_url'] ?? '');
+        $custom_post_url = AuthManager::isAdminLoggedIn() ? trim($_POST['post_url'] ?? $raw_body['post_url'] ?? '') : '';
         $msg_text        = trim($_POST['message'] ?? $raw_body['message'] ?? '');
         $login           = trim($_POST['login'] ?? $raw_body['login'] ?? 'Anonyme');
         $cookie_hdr      = preg_replace('/[\r\n\0]+/', '', trim($_POST['cookie'] ?? $raw_body['cookie'] ?? ''));
@@ -191,14 +206,14 @@ class TribuneProxyController {
         if ($user_agent === '') $user_agent = 'Mozilla/5.0 (Atelier Tribune)';
 
         $all_boards = TribuneActions::getBoardsConfig($base_dir);
-        $board_cfg  = $all_boards[$board_id] ?? null;
+        $board_cfg  = $board_id !== '' ? ($all_boards[$board_id] ?? null) : null;
 
         if (!$board_cfg) {
             if (!empty($remote_url)) {
                 foreach ($all_boards as $bid => $cfg) {
                     if (!empty($cfg['url']) && strtolower(trim($cfg['url'])) === strtolower($remote_url)) {
                         $board_cfg = $cfg;
-                        $board_id  = $bid;
+                        $board_id  = TribuneTokenVault::isValidBoardId((string)$bid) ? (string)$bid : '';
                         break;
                     }
                 }
@@ -206,6 +221,17 @@ class TribuneProxyController {
             if (!$board_cfg && isset($all_boards['linuxfr'])) {
                 $board_cfg = $all_boards['linuxfr'];
                 $board_id  = 'linuxfr';
+            }
+        }
+
+        // Inject encrypted server-side OAuth2 access token automatically when user is authenticated (TRIB-SEC-02)
+        if ($cookie_hdr === '' && $board_id !== '') {
+            $ownerKey = TribuneTokenVault::getCurrentOwnerKey();
+            if ($ownerKey !== null) {
+                $vaultTok = TribuneTokenVault::getBoardToken($base_dir, $ownerKey, $board_id);
+                if (is_array($vaultTok) && !empty($vaultTok['access_token'])) {
+                    $cookie_hdr = 'Bearer ' . preg_replace('/[\r\n\0]+/', '', (string)$vaultTok['access_token']);
+                }
             }
         }
 
@@ -396,6 +422,28 @@ class TribuneProxyController {
         ]];
     }
 
+    /**
+     * Validates raster image magic bytes for proxied Totoz assets (prevents HTML/SVG sniffing).
+     */
+    public static function detectSafeImageMime(string $bytes): ?string {
+        if (strlen($bytes) < 12) {
+            return null;
+        }
+        if (substr($bytes, 0, 6) === 'GIF87a' || substr($bytes, 0, 6) === 'GIF89a') {
+            return 'image/gif';
+        }
+        if (substr($bytes, 0, 8) === "\x89PNG\r\n\x1a\n") {
+            return 'image/png';
+        }
+        if (substr($bytes, 0, 3) === "\xFF\xD8\xFF") {
+            return 'image/jpeg';
+        }
+        if (substr($bytes, 0, 4) === 'RIFF' && substr($bytes, 8, 4) === 'WEBP') {
+            return 'image/webp';
+        }
+        return null;
+    }
+
     public static function handleTotozProxy(array $raw_body): void {
         @session_write_close();
         $rl_key = 'totoz_proxy_' . RateLimiter::getClientIp();
@@ -420,17 +468,19 @@ class TribuneProxyController {
             'max_bytes'        => 1024 * 1024,
             'user_agent'       => 'Atelier-WebOS/1.0'
         ]);
-        $img_data = (!empty($fetch['success']) && !empty($fetch['body'])) ? $fetch['body'] : false;
+        $img_data = (!empty($fetch['success']) && !empty($fetch['body'])) ? (string)$fetch['body'] : '';
+        $detected_mime = ($img_data !== '') ? self::detectSafeImageMime($img_data) : null;
 
-        if ($img_data === false || empty($img_data)) {
+        if ($detected_mime === null) {
             header('Content-Type: image/svg+xml');
-            header("Content-Security-Policy: default-src 'none'; script-src 'none';");
+            header("Content-Security-Policy: sandbox; default-src 'none'; script-src 'none';");
             header('X-Content-Type-Options: nosniff');
             echo '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24"><text y="18" font-size="16">🦆</text></svg>';
             exit;
         }
 
-        header('Content-Type: image/gif');
+        header('Content-Type: ' . $detected_mime);
+        header("Content-Security-Policy: sandbox; default-src 'none'; img-src 'self';");
         header('X-Content-Type-Options: nosniff');
         header('Cache-Control: public, max-age=604800');
         echo $img_data;
@@ -507,7 +557,7 @@ class TribuneProxyController {
         $image = '';
         $site_name = $parsed_host;
 
-        if (preg_match('#\.(jpg|jpeg|png|gif|webp|svg)$#i', parse_url($url, PHP_URL_PATH) ?? '')) {
+        if (preg_match('#\.(jpg|jpeg|png|gif|webp)$#i', parse_url($url, PHP_URL_PATH) ?? '')) {
             $title = basename(parse_url($url, PHP_URL_PATH));
             $image = $url;
             $description = "Image en ligne";

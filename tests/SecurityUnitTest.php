@@ -4747,6 +4747,96 @@ HTACCESS;
             !isset($_SESSION['tribune_csrf_linuxfr']) && !isset($_SESSION['tribune_oauth_state_linuxfr'])
         );
 
+        // TRIB-SEC-02..08: Server-side encrypted TribuneTokenVault, strict path proxy whitelist,
+        // scheduler auth gate + owner_user_key, Totoz magic bytes, standalone CSP headers & SSE rate-limit
+        require_once __DIR__ . '/../apps/tribune/backend/TribuneActions.php';
+        $tribSecRoot = $this->temp_test_dir . '/tribune_sec_audit';
+        @mkdir($tribSecRoot . '/storage', 0755, true);
+
+        // 1. Guest blocked on OAuth authorize/refresh/disconnect & scheduler post/cancel (403), status returns authenticated=false
+        $_SESSION = [];
+        $gAuth = \Atelier\Apps\Tribune\Backend\TribuneActions::handle('tribune_oauth_authorize', ['board_id' => 'linuxfr', 'raw_url' => 1], $tribSecRoot);
+        $gRef  = \Atelier\Apps\Tribune\Backend\TribuneActions::handle('tribune_oauth_refresh', ['board_id' => 'linuxfr', 'refresh_token' => 'fake'], $tribSecRoot);
+        $gDisc = \Atelier\Apps\Tribune\Backend\TribuneActions::handle('tribune_oauth_disconnect', ['board_id' => 'linuxfr'], $tribSecRoot);
+        $gStat = \Atelier\Apps\Tribune\Backend\TribuneActions::handle('tribune_oauth_status', [], $tribSecRoot);
+        $gSched = \Atelier\Apps\Tribune\Backend\TribuneActions::handle('tribune_schedule_post', ['message' => 'hi', 'scheduled_at' => time() + 600], $tribSecRoot);
+        $gCancel = \Atelier\Apps\Tribune\Backend\TribuneActions::handle('tribune_schedule_cancel', ['id' => 'abc'], $tribSecRoot);
+
+        // 2. Encrypted TribuneTokenVault isolates users & never leaks raw tokens via status
+        \Atelier\Apps\Tribune\Backend\TribuneTokenVault::saveBoardToken($tribSecRoot, 'u_10', 'linuxfr', [
+            'access_token'  => 'SECRET_ACCESS_U10',
+            'refresh_token' => 'SECRET_REFRESH_U10',
+            'expires_in'    => 3600,
+            'login'         => 'alice_lfr'
+        ]);
+        $rawVaultDisk = (string)@file_get_contents($tribSecRoot . '/storage/tribune_tokens.json');
+        $u10Status = \Atelier\Apps\Tribune\Backend\TribuneTokenVault::getStatusMap($tribSecRoot, 'u_10');
+        $u20Status = \Atelier\Apps\Tribune\Backend\TribuneTokenVault::getStatusMap($tribSecRoot, 'u_20');
+        $u10Dec = \Atelier\Apps\Tribune\Backend\TribuneTokenVault::getBoardToken($tribSecRoot, 'u_10', 'linuxfr');
+        $u10StatusJson = json_encode($u10Status);
+        $vaultOk = strpos($rawVaultDisk, 'SECRET_ACCESS_U10') === false
+            && strpos($rawVaultDisk, 'SECRET_REFRESH_U10') === false
+            && !empty($u10Status['linuxfr']['connected'])
+            && ($u10Status['linuxfr']['login'] ?? '') === 'alice_lfr'
+            && strpos((string)$u10StatusJson, 'SECRET_ACCESS_U10') === false
+            && strpos((string)$u10StatusJson, 'SECRET_REFRESH_U10') === false
+            && empty($u20Status)
+            && ($u10Dec['access_token'] ?? '') === 'SECRET_ACCESS_U10';
+
+        // 3. Strict path proxy whitelist (TRIB-SEC-03): /board/index.xml & /board allowed; /api/v1/me & /admin blocked!
+        $pathAllowFeed = \Atelier\Apps\Tribune\Backend\TribuneProxyController::isAllowedBoardRemoteUrl('https://linuxfr.org/board/index.xml', $tribSecRoot);
+        $pathAllowPost = \Atelier\Apps\Tribune\Backend\TribuneProxyController::isAllowedBoardRemoteUrl('https://linuxfr.org/board', $tribSecRoot);
+        $pathBlockMe   = !\Atelier\Apps\Tribune\Backend\TribuneProxyController::isAllowedBoardRemoteUrl('https://linuxfr.org/api/v1/me', $tribSecRoot);
+        $pathBlockAdm  = !\Atelier\Apps\Tribune\Backend\TribuneProxyController::isAllowedBoardRemoteUrl('https://linuxfr.org/admin/users', $tribSecRoot);
+
+        // 4. Totoz magic bytes check (TRIB-SEC-07) & URL preview rejects .svg (TRIB-SEC-09)
+        $magicGif  = \Atelier\Apps\Tribune\Backend\TribuneProxyController::detectSafeImageMime("GIF89a\x01\x00\x01\x00\x00\x00\x00") === 'image/gif';
+        $magicHtml = \Atelier\Apps\Tribune\Backend\TribuneProxyController::detectSafeImageMime("<html><script>alert(1)</script></html>") === null;
+        $magicSvg  = \Atelier\Apps\Tribune\Backend\TribuneProxyController::detectSafeImageMime("<svg xmlns='http://www.w3.org/2000/svg'></svg>") === null;
+        $prevSvg   = \Atelier\Apps\Tribune\Backend\TribuneProxyController::handleUrlPreview(['url' => 'https://linuxfr.org/logo.svg'], $tribSecRoot . '/storage');
+        $prevSvgNoImg = empty($prevSvg['data']['preview']['image']);
+
+        // 5. Standalone index.php emits CSP, X-Frame-Options, nosniff & Referrer-Policy (TRIB-SEC-05)
+        $standaloneSrc = (string)@file_get_contents(__DIR__ . '/../apps/tribune/index.php');
+        $standaloneHdrOk = strpos($standaloneSrc, 'Content-Security-Policy:') !== false
+            && strpos($standaloneSrc, 'X-Frame-Options: SAMEORIGIN') !== false
+            && strpos($standaloneSrc, 'X-Content-Type-Options: nosniff') !== false
+            && strpos($standaloneSrc, 'Referrer-Policy: no-referrer') !== false
+            && strpos($standaloneSrc, 'ATELIER_CURRENT_USER') !== false
+            && strpos($standaloneSrc, 'SameSite=Lax') !== false;
+
+        // 6. Scheduler owner_user_key persists across session_id change & blocks cross-user cancel
+        $_SESSION['atelier_user'] = ['id' => 10, 'username' => 'alice', 'role' => 'user'];
+        $sCreate = \Atelier\Apps\Tribune\Backend\TribuneActions::handle('tribune_schedule_post', [
+            'message'      => 'Test scheduled',
+            'board'        => 'local',
+            'scheduled_at' => time() + 3600
+        ], $tribSecRoot);
+        $sId = (string)($sCreate['data']['item']['id'] ?? '');
+        $_SESSION['atelier_user'] = ['id' => 20, 'username' => 'bob', 'role' => 'user'];
+        $bobCancel = \Atelier\Apps\Tribune\Backend\TribuneActions::handle('tribune_schedule_cancel', ['id' => $sId], $tribSecRoot);
+        $_SESSION['atelier_user'] = ['id' => 10, 'username' => 'alice', 'role' => 'user'];
+        $aliceCancel = \Atelier\Apps\Tribune\Backend\TribuneActions::handle('tribune_schedule_cancel', ['id' => $sId], $tribSecRoot);
+        $schedOk = ($sCreate['status'] ?? 0) === 200
+            && !isset($sCreate['data']['item']['owner_user_key'])
+            && ($bobCancel['status'] ?? 0) === 403
+            && ($aliceCancel['status'] ?? 0) === 200;
+
+        $this->assert(
+            "Tribune Security Audit (TRIB-SEC-02..09): Vault AES-256-GCM serveur, OAuth/Scheduler 403 invité, whitelist path strict, Totoz magic bytes, URL preview sans SVG & Standalone CSP",
+            ($gAuth['status'] ?? 0) === 403
+            && ($gRef['status'] ?? 0) === 403
+            && ($gDisc['status'] ?? 0) === 403
+            && ($gStat['data']['authenticated'] ?? true) === false
+            && ($gSched['status'] ?? 0) === 403
+            && ($gCancel['status'] ?? 0) === 403
+            && $vaultOk
+            && $pathAllowFeed && $pathAllowPost && $pathBlockMe && $pathBlockAdm
+            && $magicGif && $magicHtml && $magicSvg && $prevSvgNoImg
+            && $standaloneHdrOk
+            && $schedOk
+        );
+
         $_SESSION = $saved_sess;
         \Atelier\Kernel\Data\AtelierStore::resetCache();
     }

@@ -10,6 +10,7 @@
 /storage/tribune_boards.json
 /storage/tribune_messages.json
 /storage/tribune_scheduled_posts.json
+/storage/tribune_tokens.json
 /storage/url_preview_cache.json
 /storage/autostart.json
 /storage/permissions.json

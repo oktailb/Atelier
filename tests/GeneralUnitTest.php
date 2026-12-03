@@ -1297,7 +1297,10 @@ class GeneralUnitTestSuite {
         $this->assert("ARCH-03: ActionRouter::isMutatingAction protège tribune_oauth_refresh via manifeste", \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('tribune_oauth_refresh', $this->base_dir) === true);
         $this->assert("ARCH-03: ActionRouter::resolvePluginAction résout dynamiquement browser_proxy", (\Atelier\Kernel\Actions\ActionRouter::resolvePluginAction('browser_proxy', $this->base_dir)['app_id'] ?? '') === 'browser');
 
+        $prev_trib_sess = $_SESSION['atelier_user'] ?? null;
+        $_SESSION['atelier_user'] = ['id' => 999, 'username' => 'test_ref', 'role' => 'user'];
         $refresh_missing = \Atelier\Apps\Tribune\Backend\TribuneActions::handle('tribune_oauth_refresh', ['board_id' => 'linuxfr', 'refresh_token' => ''], $this->test_dir);
+        if ($prev_trib_sess === null) unset($_SESSION['atelier_user']); else $_SESSION['atelier_user'] = $prev_trib_sess;
         $this->assert("Tribune OAuth2: tribune_oauth_refresh valide les paramètres requis (400)", ($refresh_missing['status'] ?? 0) === 400);
         $tribune_backend_src = @file_get_contents($this->base_dir . '/apps/tribune/backend/TribuneActions.php') ?: '';
         $this->assert("Tribune OAuth2: tribune_oauth_callback ne contient plus d'alert() bloquant", strpos($tribune_backend_src, 'alert(') === false);

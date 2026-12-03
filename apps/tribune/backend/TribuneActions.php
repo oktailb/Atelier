@@ -1,6 +1,7 @@
 <?php
 namespace Atelier\Apps\Tribune\Backend;
 
+require_once __DIR__ . '/TribuneTokenVault.php';
 require_once __DIR__ . '/TribuneUploadController.php';
 require_once __DIR__ . '/TribuneSchedulerController.php';
 require_once __DIR__ . '/TribuneProxyController.php';
@@ -89,11 +90,32 @@ class TribuneActions {
     }
 
     public static function verifyOauthState(string $board_id, string $state): bool {
+        if (!TribuneTokenVault::isValidBoardId($board_id)) {
+            return false;
+        }
         AuthManager::ensureSessionStarted();
         $key = 'tribune_oauth_state_' . $board_id;
-        $expected = (string)($_SESSION[$key] ?? '');
+        $stored = $_SESSION[$key] ?? null;
         unset($_SESSION[$key]);
-        if ($expected === '' || $state === '') {
+        if ($state === '' || $stored === null) {
+            return false;
+        }
+        if (is_array($stored)) {
+            $expected = (string)($stored['state'] ?? '');
+            $expectedOwner = (string)($stored['owner_key'] ?? '');
+            if ($expected === '' || !hash_equals($expected, $state)) {
+                return false;
+            }
+            if ($expectedOwner !== '') {
+                $curOwner = TribuneTokenVault::getCurrentOwnerKey();
+                if ($curOwner === null || !hash_equals($expectedOwner, $curOwner)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        $expected = (string)$stored;
+        if ($expected === '') {
             return false;
         }
         return hash_equals($expected, $state);
@@ -251,15 +273,55 @@ class TribuneActions {
             return ['status' => 200, 'data' => ['success' => true, 'message' => 'Configuration des tribunes sauvegardée.']];
         }
 
-        // OAuth2 Authorization, Callback & Silent Refresh
+        // OAuth2 Status, Disconnect, Authorization, Callback & Silent Refresh (Server-Side Encrypted Vault)
+        if ($action === 'tribune_oauth_status') {
+            $ownerKey = TribuneTokenVault::getCurrentOwnerKey();
+            if ($ownerKey === null) {
+                return ['status' => 200, 'data' => ['success' => true, 'authenticated' => false, 'boards' => []]];
+            }
+            return ['status' => 200, 'data' => [
+                'success'       => true,
+                'authenticated' => true,
+                'boards'        => TribuneTokenVault::getStatusMap($base_dir, $ownerKey)
+            ]];
+        }
+
+        if ($action === 'tribune_oauth_disconnect') {
+            $ownerKey = TribuneTokenVault::getCurrentOwnerKey();
+            if ($ownerKey === null) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => 'Authentification requise.']];
+            }
+            $board_id = trim($_POST['board_id'] ?? $raw_body['board_id'] ?? '');
+            if (!TribuneTokenVault::isValidBoardId($board_id)) {
+                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Identifiant de tribune invalide.']];
+            }
+            TribuneTokenVault::deleteBoardToken($base_dir, $ownerKey, $board_id);
+            AuthManager::ensureSessionStarted();
+            unset($_SESSION['tribune_csrf_' . $board_id], $_SESSION['tribune_oauth_state_' . $board_id]);
+            return ['status' => 200, 'data' => ['success' => true, 'board_id' => $board_id, 'connected' => false]];
+        }
+
         if ($action === 'tribune_oauth_authorize') {
+            $ownerKey = TribuneTokenVault::getCurrentOwnerKey();
+            if ($ownerKey === null) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => 'Connexion Atelier requise pour lier un compte OAuth2.']];
+            }
+            $oa_rl_key = 'tribune_oauth_auth_' . \Atelier\Kernel\Security\RateLimiter::getClientIp();
+            if (!\Atelier\Kernel\Security\RateLimiter::check($oa_rl_key, 20, 60)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => 'Trop de tentatives OAuth2. Veuillez patienter.']];
+            }
+            \Atelier\Kernel\Security\RateLimiter::increment($oa_rl_key);
+
             $board_id = trim($_GET['board_id'] ?? $_POST['board_id'] ?? $raw_body['board_id'] ?? '');
+            if (!TribuneTokenVault::isValidBoardId($board_id)) {
+                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Identifiant de tribune invalide.']];
+            }
             $all_boards = self::getBoardsConfig($base_dir);
             $board_cfg = $all_boards[$board_id] ?? null;
             $oauth_cfg = $board_cfg['oauth'] ?? null;
 
-            if (!$oauth_cfg || empty($oauth_cfg['authorize_url'])) {
-                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Configuration OAuth2 manquante pour cette tribune.']];
+            if (!$oauth_cfg || empty($oauth_cfg['authorize_url']) || !self::isSafePublicUrl((string)$oauth_cfg['authorize_url'])) {
+                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Configuration OAuth2 manquante ou URL non autorisée pour cette tribune.']];
             }
 
             $client_id = !empty($oauth_cfg['client_id']) ? $oauth_cfg['client_id'] : self::getOauthSecret($board_id, 'client_id', $base_dir);
@@ -267,7 +329,10 @@ class TribuneActions {
 
             AuthManager::ensureSessionStarted();
             $state = bin2hex(random_bytes(16));
-            $_SESSION['tribune_oauth_state_' . $board_id] = $state;
+            $_SESSION['tribune_oauth_state_' . $board_id] = [
+                'state'     => $state,
+                'owner_key' => $ownerKey
+            ];
 
             $auth_cfg = \Atelier\Kernel\Auth\AuthSettings::load($base_dir);
             $base_uri = rtrim(\Atelier\Kernel\Auth\AuthSettings::resolvePublicBaseUrl($auth_cfg), '/') . '/api.php';
@@ -287,6 +352,7 @@ class TribuneActions {
                 return ['status' => 200, 'data' => ['success' => true, 'authorize_url' => $authorize_url]];
             }
 
+            header('Referrer-Policy: no-referrer');
             header('Location: ' . $authorize_url, true, 302);
             exit;
         }
@@ -299,6 +365,9 @@ class TribuneActions {
             $send_oauth_error_html = static function (int $status, string $board, string $message): void {
                 http_response_code($status);
                 header('Content-Type: text/html; charset=utf-8');
+                header('X-Content-Type-Options: nosniff');
+                header('Referrer-Policy: no-referrer');
+                header('Cache-Control: no-store, private');
                 $err_payload = json_encode([
                     'success'  => false,
                     'type'     => 'tribune_oauth_error',
@@ -310,11 +379,12 @@ class TribuneActions {
                 exit;
             };
 
-            if ($board_id === '' || !self::verifyOauthState($board_id, $state)) {
+            $ownerKey = TribuneTokenVault::getCurrentOwnerKey();
+            if ($ownerKey === null || !TribuneTokenVault::isValidBoardId($board_id) || !self::verifyOauthState($board_id, $state)) {
                 if (PHP_SAPI === 'cli') {
-                    return ['status' => 403, 'data' => ['success' => false, 'error' => 'Paramètre OAuth2 state invalide ou expiré.']];
+                    return ['status' => 403, 'data' => ['success' => false, 'error' => 'Session Atelier requise ou paramètre OAuth2 state invalide/expiré.']];
                 }
-                $send_oauth_error_html(403, $board_id, 'Erreur de sécurité OAuth2 : jeton state invalide ou expiré.');
+                $send_oauth_error_html(403, $board_id, 'Erreur de sécurité OAuth2 : session requise ou jeton state invalide/expiré.');
             }
 
             $all_boards = self::getBoardsConfig($base_dir);
@@ -345,43 +415,81 @@ class TribuneActions {
 
             $res = self::httpRequestProxy($oauth_cfg['token_url'], 'POST', ["Content-Type: application/x-www-form-urlencoded", "User-Agent: Atelier-WebOS/1.0"], http_build_query($post_fields), 10);
             $data = @json_decode($res['body'], true) ?: [];
-            $token = $data['access_token'] ?? '';
-            $login = $data['login'] ?? '';
+            $token = (string)($data['access_token'] ?? '');
+            $refresh_tok = (string)($data['refresh_token'] ?? '');
+            $expires_in = (int)($data['expires_in'] ?? 0);
+            $login = (string)($data['login'] ?? '');
+
+            if ($token === '') {
+                if (PHP_SAPI === 'cli') {
+                    return ['status' => 401, 'data' => ['success' => false, 'error' => 'Échec de l\'échange du code OAuth2.']];
+                }
+                $send_oauth_error_html(401, $board_id, 'Échec de l\'échange du code OAuth2 auprès du serveur distant.');
+            }
 
             // Only query LinuxFr's /api/v1/me when token_url belongs to linuxfr.org, and pass token in Authorization header (SEC-AUD-18)
             $tokenHost = strtolower((string)(parse_url((string)$oauth_cfg['token_url'], PHP_URL_HOST) ?? ''));
             if (empty($login) && !empty($token) && ($tokenHost === 'linuxfr.org' || substr($tokenHost, -12) === '.linuxfr.org')) {
-                $cleanTok = preg_replace('/[\r\n\0]+/', '', (string)$token);
+                $cleanTok = preg_replace('/[\r\n\0]+/', '', $token);
                 $me_res = self::httpRequestProxy("https://linuxfr.org/api/v1/me", 'GET', [
                     "User-Agent: Atelier-WebOS/1.0",
                     "Authorization: Bearer {$cleanTok}"
                 ], null, 5);
                 $me_data = @json_decode($me_res['body'], true) ?: [];
-                $login = $me_data['login'] ?? $me_data['account']['login'] ?? '';
+                $login = (string)($me_data['login'] ?? $me_data['account']['login'] ?? '');
             }
 
+            // Store tokens strictly server-side in AES-256-GCM encrypted vault (TRIB-SEC-02)
+            TribuneTokenVault::saveBoardToken($base_dir, $ownerKey, $board_id, [
+                'access_token'  => $token,
+                'refresh_token' => $refresh_tok,
+                'expires_in'    => $expires_in,
+                'login'         => $login
+            ]);
+
+            // Never expose raw access_token or refresh_token to browser DOM/localStorage
             $payload_assoc = [
-                'success'      => true,
-                'type'         => 'tribune_oauth_success',
-                'board_id'     => $board_id,
-                'access_token' => $token,
-                'refresh_token'=> $data['refresh_token'] ?? '',
-                'expires_in'   => $data['expires_in'] ?? 0,
-                'login'        => $login
+                'success'    => true,
+                'type'       => 'tribune_oauth_success',
+                'board_id'   => $board_id,
+                'connected'  => true,
+                'expires_in' => $expires_in,
+                'login'      => $login
             ];
 
             $json_payload = json_encode($payload_assoc, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
             header('Content-Type: text/html; charset=utf-8');
+            header('X-Content-Type-Options: nosniff');
+            header('Referrer-Policy: no-referrer');
+            header('Cache-Control: no-store, private');
             echo '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Authentification Réussie</title></head><body style="font-family:sans-serif; background:#0f172a; color:#f8fafc; display:flex; flex-direction:column; align-items:center; justify-content:center; height:100vh; margin:0;"><div style="font-size:3rem; margin-bottom:12px;">🔑</div><h2 style="margin:0 0 8px 0; color:#34d399;">Connexion OAuth2 Réussie !</h2><p style="color:#94a3b8; margin:0;">Fermeture de la fenêtre...</p><script>(function() { var payload = ' . $json_payload . '; var target = (window.opener && !window.opener.closed) ? window.opener : (window.parent && window.parent !== window ? window.parent : null); if (target) { try { target.postMessage(payload, window.location.origin); } catch (e) {} } setTimeout(function() { try { window.close(); } catch (e) {} }, 400); })();</script></body></html>';
             exit;
         }
 
         if ($action === 'tribune_oauth_refresh') {
-            $board_id = trim($_POST['board_id'] ?? $raw_body['board_id'] ?? '');
-            $refresh_token = trim($_POST['refresh_token'] ?? $raw_body['refresh_token'] ?? '');
+            $ownerKey = TribuneTokenVault::getCurrentOwnerKey();
+            if ($ownerKey === null) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => 'Authentification Atelier requise.']];
+            }
+            $rf_rl_key = 'tribune_oauth_refresh_' . \Atelier\Kernel\Security\RateLimiter::getClientIp();
+            if (!\Atelier\Kernel\Security\RateLimiter::check($rf_rl_key, 20, 60)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => 'Trop de rafraîchissements OAuth2. Veuillez patienter.']];
+            }
+            \Atelier\Kernel\Security\RateLimiter::increment($rf_rl_key);
 
-            if ($board_id === '' || $refresh_token === '') {
-                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Paramètres board_id et refresh_token requis.']];
+            $board_id = trim($_POST['board_id'] ?? $raw_body['board_id'] ?? '');
+            if (!TribuneTokenVault::isValidBoardId($board_id)) {
+                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Identifiant de tribune invalide.']];
+            }
+
+            $vaultEntry = TribuneTokenVault::getBoardToken($base_dir, $ownerKey, $board_id);
+            $refresh_token = (string)($vaultEntry['refresh_token'] ?? '');
+            if ($refresh_token === '') {
+                $refresh_token = trim($_POST['refresh_token'] ?? $raw_body['refresh_token'] ?? '');
+            }
+
+            if ($refresh_token === '') {
+                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Jeton refresh_token indisponible pour cette tribune.']];
             }
 
             $all_boards = self::getBoardsConfig($base_dir);
@@ -416,13 +524,23 @@ class TribuneActions {
                 ]];
             }
 
-            return ['status' => 200, 'data' => [
-                'success'       => true,
-                'board_id'      => $board_id,
+            $next_refresh = (string)($data['refresh_token'] ?? $refresh_token);
+            $next_expires = (int)($data['expires_in'] ?? 0);
+            $next_login = (string)($data['login'] ?? ($vaultEntry['login'] ?? ''));
+
+            TribuneTokenVault::saveBoardToken($base_dir, $ownerKey, $board_id, [
                 'access_token'  => $new_token,
-                'refresh_token' => (string)($data['refresh_token'] ?? $refresh_token),
-                'expires_in'    => (int)($data['expires_in'] ?? 0),
-                'login'         => (string)($data['login'] ?? '')
+                'refresh_token' => $next_refresh,
+                'expires_in'    => $next_expires,
+                'login'         => $next_login
+            ]);
+
+            return ['status' => 200, 'data' => [
+                'success'    => true,
+                'board_id'   => $board_id,
+                'connected'  => true,
+                'expires_in' => $next_expires,
+                'login'      => $next_login
             ]];
         }
 
@@ -459,6 +577,12 @@ class TribuneActions {
         }
 
         if ($action === 'tribune_stream') {
+            $sse_rl_key = 'tribune_stream_' . \Atelier\Kernel\Security\RateLimiter::getClientIp();
+            if (!\Atelier\Kernel\Security\RateLimiter::check($sse_rl_key, 12, 60)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => 'Trop de connexions SSE simultanées. Veuillez patienter.']];
+            }
+            \Atelier\Kernel\Security\RateLimiter::increment($sse_rl_key);
+
             @session_write_close();
             if (function_exists('apache_setenv')) @apache_setenv('no-gzip', '1');
             @ini_set('zlib.output_compression', '0');
@@ -468,11 +592,12 @@ class TribuneActions {
             header('Cache-Control: no-cache, no-transform');
             header('Connection: keep-alive');
             header('X-Accel-Buffering: no');
+            header('X-Content-Type-Options: nosniff');
 
             $storage_file = $storage_dir . '/tribune_messages.json';
             $last_mtime = 0;
             $start_time = time();
-            $max_duration = 30;
+            $max_duration = 15;
 
             while ((time() - $start_time) < $max_duration) {
                 if (connection_aborted()) break;
@@ -527,34 +652,51 @@ class TribuneActions {
 
             $storage_file = $storage_dir . '/tribune_messages.json';
             $messages = [];
-            if (file_exists($storage_file)) {
-                $content = @file_get_contents($storage_file);
-                $messages = @json_decode($content, true) ?: [];
-            }
-
-            $last_id = 0;
-            foreach ($messages as $m) {
-                if (isset($m['id']) && $m['id'] > $last_id) $last_id = $m['id'];
-            }
-
             $now_ts   = time();
-            $new_post = [
-                'id'       => $last_id + 1,
-                'time'     => date('YmdHis', $now_ts),
-                'clock'    => date('H:i:s', $now_ts),
-                'login'    => htmlspecialchars($login, ENT_QUOTES, 'UTF-8'),
-                'info'     => htmlspecialchars($info, ENT_QUOTES, 'UTF-8'),
-                'message'  => htmlspecialchars($msg_text, ENT_QUOTES, 'UTF-8'),
-                'is_admin' => AuthManager::isAdminLoggedIn(),
-                'board'    => 'local'
-            ];
+            $new_post = null;
 
-            $messages[] = $new_post;
-            if (count($messages) > 300) {
-                $messages = array_slice($messages, -300);
+            $fp = @fopen($storage_file, 'c+');
+            if ($fp && @flock($fp, LOCK_EX)) {
+                $content = '';
+                rewind($fp);
+                while (!feof($fp)) {
+                    $chunk = fread($fp, 8192);
+                    if ($chunk === false) break;
+                    $content .= $chunk;
+                }
+                $messages = @json_decode($content, true) ?: [];
+
+                $last_id = 0;
+                foreach ($messages as $m) {
+                    if (isset($m['id']) && $m['id'] > $last_id) $last_id = (int)$m['id'];
+                }
+
+                $new_post = [
+                    'id'       => $last_id + 1,
+                    'time'     => date('YmdHis', $now_ts),
+                    'clock'    => date('H:i:s', $now_ts),
+                    'login'    => htmlspecialchars($login, ENT_QUOTES, 'UTF-8'),
+                    'info'     => htmlspecialchars($info, ENT_QUOTES, 'UTF-8'),
+                    'message'  => htmlspecialchars($msg_text, ENT_QUOTES, 'UTF-8'),
+                    'is_admin' => AuthManager::isAdminLoggedIn(),
+                    'board'    => 'local'
+                ];
+
+                $messages[] = $new_post;
+                if (count($messages) > 300) {
+                    $messages = array_slice($messages, -300);
+                }
+
+                ftruncate($fp, 0);
+                rewind($fp);
+                fwrite($fp, json_encode(array_values($messages), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+                fflush($fp);
+                @flock($fp, LOCK_UN);
+                @fclose($fp);
+            } else {
+                if ($fp) @fclose($fp);
+                return ['status' => 500, 'data' => ['success' => false, 'error' => 'Erreur d\'écriture de la tribune locale.']];
             }
-
-            @file_put_contents($storage_file, json_encode($messages, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT), LOCK_EX);
 
             return ['status' => 200, 'data' => [
                 'success'  => true,
