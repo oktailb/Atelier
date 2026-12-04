@@ -5585,6 +5585,48 @@ HTACCESS;
             && $resetIsoOk
         );
 
+        // =========================================================================
+        // ADMIN PERSONAL HOME DIRECTORY (users/admin) & .templates/ DISCOVERY
+        // =========================================================================
+        $admHomeRoot = sys_get_temp_dir() . '/atelier_admin_home_' . uniqid();
+        @mkdir($admHomeRoot . '/storage/media', 0755, true);
+        $admMediaDir = $admHomeRoot . '/storage/media';
+
+        $_SESSION = [];
+        $guestHomeDir = \Atelier\Kernel\Auth\AuthManager::getEffectiveHomeDir();
+
+        $_SESSION = ['atelier_admin_logged' => true, 'is_admin' => true];
+        $adminHomeDir = \Atelier\Kernel\Auth\AuthManager::getEffectiveHomeDir();
+        $admGalRes = \Atelier\Kernel\Actions\GalleryActions::getGallery(
+            ['dir' => 'users/admin'],
+            $admMediaDir,
+            ['image' => ['jpg'], 'video' => ['mp4']],
+            ['.thumbnails'],
+            'Atelier',
+            '.thumbnails'
+        );
+        $admDirNames = array_map(fn($d) => (string)($d['name'] ?? ''), (array)($admGalRes['data']['directories'] ?? []));
+        $admDefaultsOk = in_array('Documents', $admDirNames, true)
+            && in_array('Music', $admDirNames, true)
+            && in_array('Pictures', $admDirNames, true)
+            && in_array('Videos', $admDirNames, true);
+
+        // Create custom template inside users/admin/.templates/ and confirm DocumentTemplateManager discovers it
+        $admUsersRoot = \Atelier\Kernel\Security\PathValidator::getUsersRoot($admMediaDir);
+        @mkdir($admUsersRoot . '/admin/.templates', 0755, true);
+        file_put_contents($admUsersRoot . '/admin/.templates/brief_creatif.md', "# Brief Créatif\n");
+        $admTemplates = \Atelier\Kernel\FS\DocumentTemplateManager::listTemplates($admMediaDir, 'users/admin', 'fr');
+        $admCustomTplFound = !empty(array_filter($admTemplates, fn($t) => ($t['id'] ?? '') === 'custom:users/admin/.templates/brief_creatif.md'));
+
+        $this->assert(
+            "Admin Home Directory (users/admin): getEffectiveHomeDir ('' invité / 'users/admin' admin), auto-provisioning Documents/Music/Pictures/Videos & découverte .templates/",
+            $guestHomeDir === ''
+            && $adminHomeDir === 'users/admin'
+            && ($admGalRes['status'] ?? 0) === 200
+            && $admDefaultsOk
+            && $admCustomTplFound
+        );
+
         $_SESSION = $saved_sess;
         \Atelier\Kernel\Data\AtelierStore::resetCache();
     }

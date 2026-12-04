@@ -118,7 +118,8 @@
       const user = (window.sys && window.sys.shares && typeof window.sys.shares.getCurrentUser === 'function')
         ? window.sys.shares.getCurrentUser()
         : window.ATELIER_CURRENT_USER;
-      const homePath = user && (user.home_dir || (user.username ? `users/${user.username}` : ''));
+      const homePath = (user && (user.home_dir || (user.username ? `users/${user.username}` : '')))
+        || (window.IS_ADMIN ? (window.ATELIER_USER_HOME || 'users/admin') : '');
       const favCount = (this.inst.state.favorites || []).length;
       const recents = this.inst.stateManager ? this.inst.stateManager.getRecentFolders().slice(0, 4) : [];
 

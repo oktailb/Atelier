@@ -103,6 +103,7 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
   <script src="system/userland/services/CommandPaletteService.js?v=<?php echo filemtime(__DIR__ . '/system/userland/services/CommandPaletteService.js'); ?>" defer></script>
   <script src="system/userland/services/FocusPomodoroService.js?v=<?php echo filemtime(__DIR__ . '/system/userland/services/FocusPomodoroService.js'); ?>" defer></script>
   <script src="system/userland/services/FilePresenceService.js?v=<?php echo filemtime(__DIR__ . '/system/userland/services/FilePresenceService.js'); ?>" defer></script>
+  <script src="system/userland/services/OnboardingTourService.js?v=<?php echo filemtime(__DIR__ . '/system/userland/services/OnboardingTourService.js'); ?>" defer></script>
 
 
   <script src="system/userland/ui/MetadataInspector.js" defer></script>
@@ -193,6 +194,10 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
   <?php
   \Atelier\Kernel\Auth\AuthManager::revalidateActiveUser(__DIR__);
   $atelier_boot_user = \Atelier\Kernel\Auth\AuthManager::getCurrentUser();
+  if (!$atelier_boot_user && is_admin_logged_in()) {
+      \Atelier\Kernel\Auth\UserManager::ensureUserHomeDir($real_base_dir, 'admin', 'Admin');
+  }
+  $atelier_boot_home = \Atelier\Kernel\Auth\AuthManager::getEffectiveHomeDir();
   $atelier_boot_quota = $atelier_boot_user ? \Atelier\Kernel\Auth\UserManager::getUserQuotaInfo(__DIR__, $real_base_dir, $atelier_boot_user) : null;
   $atelier_boot_prefs = $atelier_boot_user ? \Atelier\Kernel\Auth\UserManager::getUserPreferences(__DIR__, (int)$atelier_boot_user['id']) : [];
   $desktop_config = \Atelier\Kernel\Auth\UserManager::getEffectiveDesktopConfig(__DIR__, $atelier_boot_user, is_admin_logged_in());
@@ -210,6 +215,7 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
     window.ATELIER_CSRF_TOKEN = window.CSRF_TOKEN;
     window.IS_ADMIN = <?php echo is_admin_logged_in() ? 'true' : 'false'; ?>;
     window.ATELIER_CURRENT_USER = <?php echo json_encode($atelier_boot_user, JSON_HEX_TAG | JSON_HEX_AMP); ?>;
+    window.ATELIER_USER_HOME = <?php echo json_encode($atelier_boot_home, JSON_HEX_TAG | JSON_HEX_AMP); ?>;
     window.ATELIER_USER_QUOTA = <?php echo json_encode($atelier_boot_quota, JSON_HEX_TAG | JSON_HEX_AMP); ?>;
     window.ATELIER_USER_PREFERENCES = <?php echo json_encode($atelier_boot_prefs, JSON_HEX_TAG | JSON_HEX_AMP); ?>;
     window.ATELIER_MOUNTED_VOLUMES = <?php echo json_encode(\Atelier\Kernel\Auth\ShareManager::getMountedVolumesForCurrentUser($real_base_dir), JSON_HEX_TAG | JSON_HEX_AMP); ?>;
@@ -240,6 +246,12 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
             <span class="app-launcher-title" data-i18n="nav.apps_menu">Applications</span>
           </div>
           <div id="appLauncherList" class="app-launcher-list"></div>
+          <div class="app-launcher-footer" style="padding:6px 8px;border-top:1px solid var(--border-color, rgba(255,255,255,0.1));">
+            <button type="button" id="appLauncherGuideBtn" class="app-launcher-item" style="width:100%;justify-content:flex-start;gap:8px;font-size:0.78rem;">
+              <span>🧭</span>
+              <span data-i18n="onb.launcher_guide_btn">Guide & Mode Créatif</span>
+            </button>
+          </div>
         </div>
       </div>
 

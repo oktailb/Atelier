@@ -195,14 +195,16 @@ class AuthActions {
                 unset($_SESSION['atelier_user'], $_SESSION['atelier_2fa_pending']);
                 $_SESSION['atelier_admin_logged'] = true;
                 $_SESSION['is_admin'] = true;
+                $adminHome = UserManager::ensureUserHomeDir($base_dir, 'admin', 'Admin');
                 SessionRegistry::registerCurrentSession($project_root, null, 'admin');
-                AuditLogger::log($project_root, 'admin_login', '', 'ok');
+                AuditLogger::log($project_root, 'admin_login', $adminHome, 'ok');
 
                 return ['status' => 200, 'data' => [
                     'success'    => true,
                     'message'    => __t('api.msg_auth_success'),
                     'user'       => null,
                     'is_admin'   => true,
+                    'home_dir'   => $adminHome,
                     'csrf_token' => get_csrf_token()
                 ]];
             }

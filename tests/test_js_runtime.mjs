@@ -5299,6 +5299,156 @@ try {
       qFailed.length === 0,
       qFailed.length > 0 ? 'failed=' + qFailed.join(',') : ''
     );
+
+    // Admin Home Dir in Compagnon + VFS Path Normalization + Anti-Hallucination Prompt + Onboarding Tour & Creative Mode
+    const onbSrc = fs.readFileSync(path.join(rootDir, 'system/userland/services/OnboardingTourService.js'), 'utf8');
+    const regSrc2 = fs.readFileSync(path.join(rootDir, 'system/userland/services/AgentToolRegistry.js'), 'utf8');
+    const sidebarSrc = fs.readFileSync(path.join(rootDir, 'apps/explorer/scripts/explorer-sidebar.js'), 'utf8');
+    const paletteSrc2 = fs.readFileSync(path.join(rootDir, 'system/userland/services/CommandPaletteService.js'), 'utf8');
+    const overlaysCssSrc = fs.readFileSync(path.join(rootDir, 'css/gallery-overlays.css'), 'utf8');
+
+    const onbKeys = Object.keys(locFr).filter(k => k.startsWith('onb.') || k.startsWith('palette.act_onboarding') || k.startsWith('palette.act_creative'));
+    const onbLocaleParity = onbKeys.length >= 45 && onbKeys.every(k => typeof locEn[k] === 'string' && typeof locJa[k] === 'string');
+
+    // Test 1: AgentToolRegistry legacy admin home_dir & VFS path normalization (~, users/<me>, path alias)
+    const listedDirs = [];
+    const admRegWin = {
+      IS_ADMIN: true,
+      ATELIER_CURRENT_USER: null,
+      ATELIER_USER_HOME: 'users/admin',
+      I18nEngine: { currentLocale: 'fr', t: (k) => locFr[k] || k },
+      sys: {
+        api: {
+          get: async (act, p) => {
+            if (act === 'get_gallery') listedDirs.push(p.dir);
+            return { success: true, current_dir: p.dir, directories: [{ name: 'Documents', path: 'users/admin/Documents' }], files: [] };
+          },
+          post: async () => ({ success: true })
+        }
+      }
+    };
+    new Function('window', regSrc2)(admRegWin);
+    const admReg = admRegWin.sys.agentTools;
+    const admCtx = admReg.collectContext([]);
+    await admReg.executeTool('vfs_list_dir', { dir: '~' }, { autonomyLevel: 'assisted', api: admRegWin.sys.api });
+    await admReg.executeTool('vfs_list_dir', { path: 'users/<me>' }, { autonomyLevel: 'assisted', api: admRegWin.sys.api });
+    await admReg.executeTool('vfs_list_dir', { dir: '/users/admin/' }, { autonomyLevel: 'assisted', api: admRegWin.sys.api });
+    const vfsNormOk = admCtx.user && admCtx.user.username === 'admin' && admCtx.user.home_dir === 'users/admin'
+      && listedDirs.length === 3 && listedDirs.every(d => d === 'users/admin');
+
+    // Verify anti-hallucination system prompt rules
+    const sysPromptText = copInst._buildSystemPrompt();
+    const promptHardenedOk = sysPromptText.includes('INSPECT BEFORE DESCRIBING')
+      && sysPromptText.includes('.templates/')
+      && sysPromptText.includes('Workflow Studio')
+      && sysPromptText.includes('users/admin');
+
+    // Test 2: OnboardingTourService runtime (guest guard, admin auto-launch, 4-step tour, Creative Mode preset & mini-challenges)
+    const onbPosted = [];
+    const onbStore = {};
+    const makeDomNode = (tag) => {
+      const node = {
+        tagName: tag,
+        id: '',
+        className: '',
+        innerHTML: '',
+        style: {},
+        dataset: {},
+        parentNode: null,
+        attributes: {},
+        setAttribute(k, v) { this.attributes[k] = v; },
+        getAttribute(k) { return this.attributes[k] || null; },
+        appendChild(ch) { ch.parentNode = this; return ch; },
+        removeChild(ch) { ch.parentNode = null; return ch; },
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+        addEventListener() {}
+      };
+      return node;
+    };
+    const onbBody = makeDomNode('BODY');
+    const onbDoc = {
+      readyState: 'complete',
+      body: onbBody,
+      documentElement: makeDomNode('HTML'),
+      createElement: (t) => makeDomNode(t),
+      getElementById: () => null,
+      querySelector: () => null,
+      addEventListener() {},
+      removeEventListener() {}
+    };
+    const onbWin = {
+      document: onbDoc,
+      innerWidth: 1280,
+      innerHeight: 800,
+      IS_ADMIN: false,
+      ATELIER_CURRENT_USER: null,
+      ATELIER_USER_HOME: '',
+      I18nEngine: { currentLocale: 'fr', t: (k, p) => { let s = locFr[k] || k; if (p) Object.entries(p).forEach(([a, b]) => { s = s.replace(new RegExp('\\{' + a + '\\}', 'g'), String(b)); }); return s; } },
+      addEventListener() {},
+      removeEventListener() {},
+      sys: {
+        storage: {
+          getAppData: (app, key) => onbStore[app + ':' + key],
+          setAppData: (app, key, val) => { onbStore[app + ':' + key] = val; }
+        },
+        api: {
+          post: async (action, body) => {
+            onbPosted.push({ action, body });
+            return { success: true };
+          }
+        }
+      }
+    };
+    new Function('window', 'document', onbSrc)(onbWin, onbDoc);
+    const onb = onbWin.sys.onboarding;
+    onb.maybeAutoLaunch();
+    const guestBlockedOk = onb.mode === null;
+
+    // Now simulate admin sign-in -> auto-launch welcome -> 4-step tour -> creative preset -> challenge -> close
+    onbWin.IS_ADMIN = true;
+    onbWin.ATELIER_USER_HOME = 'users/admin';
+    onb.maybeAutoLaunch();
+    const adminAutoOpened = onb.mode === 'welcome';
+    onb.startTour(0);
+    onb.nextTourStep(); // 1
+    onb.nextTourStep(); // 2
+    onb.nextTourStep(); // 3
+    onb.nextTourStep(); // transitions to 'creative'
+    const tourToCreativeOk = onb.mode === 'creative' && onb.isCompleted() === true;
+    const presetRes = await onb.applyWorkspacePreset('creative', true);
+    const presetCallsOk = presetRes.success
+      && onbPosted.some(c => c.action === 'create_folder' && c.body.dir === 'users/admin' && c.body.name === 'Inbox')
+      && onbPosted.some(c => c.action === 'create_folder' && c.body.dir === 'users/admin' && c.body.name === 'Projects')
+      && onbPosted.some(c => c.action === 'create_folder' && c.body.dir === 'users/admin' && c.body.name === '.templates')
+      && onbPosted.some(c => c.action === 'save_text_file' && c.body.path === 'users/admin/.templates/brief_creatif.md')
+      && onbPosted.some(c => c.action === 'automation_save_rule' && c.body.rule && c.body.rule.trigger_config.dir === 'users/admin/Inbox');
+    onb.runMiniChallenge('compagnon_tour');
+    const challengeDoneOk = onb.getCompletedChallenges().includes('compagnon_tour') && onb.mode === null;
+    onb.maybeAutoLaunch();
+    const noRepeatAfterDoneOk = onb.mode === null;
+
+    const onbFailed = Object.entries({
+      onb_locale_parity: onbLocaleParity,
+      no_raw_fetch: !/\bfetch\s*\(/.test(onbSrc),
+      no_hardcoded_t_fallback: !/this\.t\([^)]*\)\s*\|\|\s*['"`]/.test(onbSrc),
+      index_and_palette_wired: idxHtml.includes('OnboardingTourService.js') && idxHtml.includes('appLauncherGuideBtn') && paletteSrc2.includes('act:onboarding-tour') && paletteSrc2.includes('act:creative-hub'),
+      explorer_sidebar_admin_home: sidebarSrc.includes('ATELIER_USER_HOME') && sidebarSrc.includes('users/admin'),
+      css_present: overlaysCssSrc.includes('.atelier-onb-modal') && overlaysCssSrc.includes('.atelier-onb-spotlight'),
+      vfs_norm_ok: vfsNormOk,
+      prompt_hardened_ok: promptHardenedOk,
+      guest_blocked_ok: guestBlockedOk,
+      admin_auto_opened: adminAutoOpened,
+      tour_to_creative_ok: tourToCreativeOk,
+      preset_calls_ok: presetCallsOk,
+      challenge_done_ok: challengeDoneOk,
+      no_repeat_after_done_ok: noRepeatAfterDoneOk
+    }).filter(([, v]) => !v).map(([k]) => k);
+
+    assert("Admin Home, Compagnon Anti-Hallucination & First Launch / Mode Créatif: home_dir admin, normalisation VFS (~/users/<me>), prompt durci, Tour 4 étapes, preset Créatif 1-clic & parité FR/EN/JA",
+      onbFailed.length === 0,
+      onbFailed.length > 0 ? 'failed=' + onbFailed.join(',') : ''
+    );
   }
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);

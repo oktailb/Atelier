@@ -55,19 +55,19 @@ class GalleryActions {
         $target_dir = PathValidator::sanitizePath($requested_dir, $base_dir);
 
         if (!$target_dir || !is_dir($target_dir)) {
-            // Self-heal missing personal home directory when requested by its authenticated owner
+            // Self-heal missing personal home directory when requested by its authenticated owner (user or legacy admin)
             $curUser = AuthManager::getCurrentUser();
-            if ($curUser && !empty($curUser['username'])) {
-                $ownHome = trim(str_replace('\\', '/', (string)($curUser['home_dir'] ?? ('users/' . $curUser['username']))), '/');
-                $reqNorm = trim(str_replace('\\', '/', (string)$requested_dir), '/');
-                if ($ownHome !== '' && strcasecmp($reqNorm, $ownHome) === 0) {
-                    \Atelier\Kernel\Auth\UserManager::ensureUserHomeDir(
-                        $base_dir,
-                        (string)$curUser['username'],
-                        (string)($curUser['display_name'] ?? '')
-                    );
-                    $target_dir = PathValidator::sanitizePath($requested_dir, $base_dir);
-                }
+            $ownHome = AuthManager::getEffectiveHomeDir();
+            $reqNorm = trim(str_replace('\\', '/', (string)$requested_dir), '/');
+            if ($ownHome !== '' && strcasecmp($reqNorm, $ownHome) === 0) {
+                $ownerUsername = ($curUser && !empty($curUser['username'])) ? (string)$curUser['username'] : 'admin';
+                $ownerDisplay = ($curUser && !empty($curUser['display_name'])) ? (string)$curUser['display_name'] : 'Admin';
+                \Atelier\Kernel\Auth\UserManager::ensureUserHomeDir(
+                    $base_dir,
+                    $ownerUsername,
+                    $ownerDisplay
+                );
+                $target_dir = PathValidator::sanitizePath($requested_dir, $base_dir);
             }
         }
 

@@ -83,6 +83,21 @@ class AuthManager {
     }
 
     /**
+     * Returns the effective personal home VFS path (`users/<username>` or `users/admin` for legacy admin),
+     * or empty string for anonymous guests.
+     */
+    public static function getEffectiveHomeDir(): string {
+        $user = self::getCurrentUser();
+        if ($user && !empty($user['username'])) {
+            return trim(str_replace('\\', '/', (string)($user['home_dir'] ?? ('users/' . $user['username']))), '/');
+        }
+        if (self::isAdminLoggedIn()) {
+            return 'users/admin';
+        }
+        return '';
+    }
+
+    /**
      * Stores an authenticated multi-user session (and sets admin flags when role is admin/superadmin).
      */
     public static function loginUserSession(array $sanitizedUser, ?string $projectRoot = null): void {

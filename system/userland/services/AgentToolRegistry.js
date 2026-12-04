@@ -166,11 +166,7 @@
       }
 
       return {
-        user: window.ATELIER_CURRENT_USER ? {
-          username: window.ATELIER_CURRENT_USER.username,
-          display_name: window.ATELIER_CURRENT_USER.display_name,
-          home_dir: window.ATELIER_CURRENT_USER.home_dir
-        } : null,
+        user: this._getEffectiveUserInfo(),
         local_time: this._getLocalClockInfo(),
         active_window: activeWindow,
         open_windows: windows,
@@ -178,6 +174,51 @@
         selected_paths: selectedPaths.slice(0, 20),
         app_contexts: appContexts
       };
+    }
+
+    _getEffectiveUserInfo() {
+      const u = window.ATELIER_CURRENT_USER;
+      if (u && u.username) {
+        return {
+          username: String(u.username),
+          display_name: String(u.display_name || u.username),
+          role: String(u.role || 'user'),
+          home_dir: String(u.home_dir || ('users/' + u.username)).replace(/^\/+|\/+$/g, '')
+        };
+      }
+      if (window.IS_ADMIN) {
+        return {
+          username: 'admin',
+          display_name: 'Admin',
+          role: 'superadmin',
+          home_dir: String(window.ATELIER_USER_HOME || 'users/admin').replace(/^\/+|\/+$/g, '')
+        };
+      }
+      return null;
+    }
+
+    _normalizeVfsPath(rawPath, { defaultToHome = false } = {}) {
+      const raw = String(rawPath == null ? '' : rawPath).trim().replace(/\\/g, '/');
+      if (/^ext:\/\//i.test(raw)) return raw;
+      const user = this._getEffectiveUserInfo();
+      const home = (user && user.home_dir) ? user.home_dir : '';
+      if (raw === '' || raw === '.') {
+        return defaultToHome ? home : '';
+      }
+      if (raw === '~' || raw === '~/' || raw === '/home' || raw === 'home' || raw === 'home/') {
+        return home;
+      }
+      if (raw.startsWith('~/')) {
+        const sub = raw.slice(2).replace(/^\/+|\/+$/g, '');
+        return home ? (sub ? `${home}/${sub}` : home) : sub;
+      }
+      const cleaned = raw.replace(/^\/+|\/+$/g, '');
+      if (cleaned === '') return '';
+      if (/^users\/(<me>|<username>|me|current_user)(\/.*)?$/i.test(cleaned)) {
+        const rest = cleaned.replace(/^users\/(?:<me>|<username>|me|current_user)\/?/i, '');
+        return home ? (rest ? `${home}/${rest}` : home) : rest;
+      }
+      return cleaned;
     }
 
     _getLocalClockInfo(dateObj = null) {
@@ -490,17 +531,20 @@
     _registerCoreVfsTools() {
       this.registerTool({
         name: 'vfs_list_dir',
-        description: 'Lists folders and files inside a VFS directory (public gallery "", personal home "users/<username>", shared folder, or external cloud mount "ext://<id>").',
+        description: 'Lists folders and files inside a VFS directory (public gallery "", personal home from liveCtx.user.home_dir such as "users/admin" or "users/<username>", shared folder, or external cloud mount "ext://<id>"). Accepts "~" as shortcut for personal home.',
         risk: 'read',
         parameters: {
           type: 'object',
           properties: {
-            dir: { type: 'string', description: 'Relative VFS path (empty string for gallery root, or users/<me>, or ext://<id>)' }
+            dir: { type: 'string', description: 'Relative VFS path ("" for public gallery root, "~" or liveCtx.user.home_dir for personal home, or ext://<id>)' }
           }
         },
         handler: async (args, ctx) => {
           if (!ctx.api) return { success: false, error: 'Syscall API unavailable.' };
-          const dir = String(args.dir || '');
+          const rawDir = (args && args.dir !== undefined && args.dir !== null)
+            ? args.dir
+            : ((args && args.path !== undefined && args.path !== null) ? args.path : '');
+          const dir = this._normalizeVfsPath(rawDir);
           const res = await ctx.api.get('get_gallery', { dir });
           if (!res || !res.success) {
             return { success: false, error: (res && res.error) || 'Unable to list directory.' };
@@ -564,7 +608,7 @@
         },
         handler: async (args, ctx) => {
           if (!ctx.api || typeof ctx.api.getText !== 'function') return { success: false, error: 'Syscall API unavailable.' };
-          const path = String(args.path || '').trim();
+          const path = this._normalizeVfsPath(args && (args.path || args.file || ''));
           if (!path) return { success: false, error: 'File path required.' };
           try {
             const rawUrl = 'system/endpoints/thumb.php?file=' + encodeURIComponent(path) + '&raw=1';
@@ -631,12 +675,14 @@
         },
         handler: async (args, ctx) => {
           if (!ctx.api) return { success: false, error: 'Syscall API unavailable.' };
-          const res = await ctx.api.post('create_folder', {
-            dir: String(args.dir || ''),
-            name: String(args.name || '')
-          });
+          const parentRaw = (args && args.dir !== undefined && args.dir !== null)
+            ? args.dir
+            : ((args && args.parent_dir !== undefined) ? args.parent_dir : '');
+          const dir = this._normalizeVfsPath(parentRaw, { defaultToHome: true });
+          const name = String((args && args.name) || '').trim();
+          const res = await ctx.api.post('create_folder', { dir, name });
           if (res && res.success && window.EventBus) {
-            window.EventBus.emit('vfs:changed', { dir: String(args.dir || '') });
+            window.EventBus.emit('vfs:changed', { dir });
           }
           return res || { success: false, error: 'Create folder failed.' };
         }

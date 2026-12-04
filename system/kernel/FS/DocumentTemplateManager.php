@@ -101,19 +101,16 @@ class DocumentTemplateManager {
         }
 
         $scanDirs = [];
-        // 1. User personal .templates/ (lives in PathValidator::getUsersRoot($mediaDir), separate from public mediaDir!)
-        $user = AuthManager::getCurrentUser();
-        if ($user && !empty($user['username'])) {
-            $uHome = trim(str_replace('\\', '/', (string)($user['home_dir'] ?? ('users/' . $user['username']))), '/');
-            if ($uHome !== '') {
-                $absHome = PathValidator::sanitizePath($uHome, $mediaDir, true);
-                if ($absHome) {
-                    $scanDirs['user'] = [
-                        'dir'        => rtrim(str_replace('\\', '/', $absHome), '/') . '/.templates',
-                        'rel_prefix' => $uHome . '/.templates',
-                        'root_guard' => rtrim(str_replace('\\', '/', (string)(realpath(PathValidator::getUsersRoot($mediaDir)) ?: PathValidator::getUsersRoot($mediaDir))), '/')
-                    ];
-                }
+        // 1. User or legacy-admin personal .templates/ (lives in PathValidator::getUsersRoot($mediaDir), separate from public mediaDir!)
+        $uHome = AuthManager::getEffectiveHomeDir();
+        if ($uHome !== '') {
+            $absHome = PathValidator::sanitizePath($uHome, $mediaDir, true);
+            if ($absHome) {
+                $scanDirs['user'] = [
+                    'dir'        => rtrim(str_replace('\\', '/', $absHome), '/') . '/.templates',
+                    'rel_prefix' => $uHome . '/.templates',
+                    'root_guard' => rtrim(str_replace('\\', '/', (string)(realpath(PathValidator::getUsersRoot($mediaDir)) ?: PathValidator::getUsersRoot($mediaDir))), '/')
+                ];
             }
         }
         // 2. Current folder .templates/ (if distinct & accessible)

@@ -236,6 +236,34 @@
       });
 
       cmds.push({
+        id: 'act:onboarding-tour',
+        category: catActions,
+        icon: '🧭',
+        title: t('palette.act_onboarding_tour'),
+        subtitle: t('palette.act_onboarding_tour_desc'),
+        keywords: 'onboarding tour bienvenue guide aide tutoriel first launch',
+        run: () => {
+          if (window.sys && window.sys.onboarding && typeof window.sys.onboarding.startFirstLaunch === 'function') {
+            window.sys.onboarding.startFirstLaunch();
+          }
+        }
+      });
+
+      cmds.push({
+        id: 'act:creative-hub',
+        category: catActions,
+        icon: '🎨',
+        title: t('palette.act_creative_hub'),
+        subtitle: t('palette.act_creative_hub_desc'),
+        keywords: 'creatif creative para inbox projects templates tuto tutoriel workflow',
+        run: () => {
+          if (window.sys && window.sys.onboarding && typeof window.sys.onboarding.openCreativeHub === 'function') {
+            window.sys.onboarding.openCreativeHub();
+          }
+        }
+      });
+
+      cmds.push({
         id: 'act:fullscreen',
         category: catActions,
         icon: '⛶',
