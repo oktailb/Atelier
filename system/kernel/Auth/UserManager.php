@@ -367,7 +367,11 @@ class UserManager {
             $patch['email'] = $newEmail;
         }
         if (array_key_exists('email_verified', $input)) {
-            $patch['email_verified_at'] = !empty($input['email_verified']) ? ($existing['email_verified_at'] ?: $now) : null;
+            $wantVerified = !empty($input['email_verified']);
+            $wasVerified = !empty($existing['email_verified_at']);
+            if ($wantVerified !== $wasVerified) {
+                $patch['email_verified_at'] = $wantVerified ? $now : null;
+            }
         }
 
         // Guard against demoting or disabling the last active superadmin

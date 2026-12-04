@@ -5609,13 +5609,20 @@ try {
       'profile.upload_avatar_btn', 'profile.remove_avatar_btn', 'profile.avatar_saved_toast',
       'profile.avatar_removed_toast', 'profile.login_locked_label', 'profile.save_btn', 'profile.saved_toast'
     ];
+    const toolkitCssSrc = fs.readFileSync(path.join(rootDir, 'system/userland/ui/styles/toolkit.css'), 'utf8');
+    const toastZMatch = toolkitCssSrc.match(/\.webos-toast-container\s*\{[^}]*z-index:\s*(\d+)/);
+    const toastZIndex = toastZMatch ? parseInt(toastZMatch[1], 10) : 0;
+    const commonEditOk = Boolean(locFr['common.edit'] && locEn['common.edit'] && locJa['common.edit']);
+
     const umLocaleParity = umKeys.every(k => typeof setFr2[k] === 'string' && typeof setEn2[k] === 'string' && typeof setJa2[k] === 'string');
     const umFailed = Object.entries({
       um_locale_parity: umLocaleParity,
+      common_edit_locale_parity: commonEditOk,
+      toast_above_modals: toastZIndex > 2147483000,
       no_raw_fetch: !/\bfetch\s*\(/.test(usersPanelSrc),
       no_hardcoded_t_fallback: !/\bt\([^)]*\)\s*\|\|\s*['"`]/.test(usersPanelSrc),
       no_undefined_bg_panel: !usersPanelSrc.includes('var(--bg-panel'),
-      admin_edit_modal_wired: usersPanelSrc.includes('openEditUserModal') && usersPanelSrc.includes('editUserFullForm') && usersPanelSrc.includes('editUserUsername') && usersPanelSrc.includes('users-edit-btn'),
+      admin_edit_modal_wired: usersPanelSrc.includes('openEditUserModal') && usersPanelSrc.includes('editUserFullForm') && usersPanelSrc.includes('novalidate') && usersPanelSrc.includes('editUserErrorBox') && usersPanelSrc.includes('editUserSaveBtn') && usersPanelSrc.includes('editUserUsername') && usersPanelSrc.includes('users-edit-btn'),
       self_profile_card_wired: usersPanelSrc.includes('renderSelfProfileCard') && usersPanelSrc.includes('update_own_profile') && usersPanelSrc.includes('upload_own_avatar') && usersPanelSrc.includes('readonly disabled') && settingsJsSrc.includes('settingsSelfProfileHost'),
       scoped_perms_ui_wired: usersPanelSrc.includes('perm-scope-selector') && usersPanelSrc.includes('scoped_permissions') && usersPanelSrc.includes('list_external_mounts'),
       topbar_avatar_wired: idxHtml.includes('avatar_url') && usersPanelSrc.includes('syncTopbarUserBadge')

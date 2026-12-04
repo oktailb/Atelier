@@ -25,7 +25,7 @@ use Atelier\Kernel\SystemUpdateService;
 
 class MaintenanceAndMigrationService {
 
-    public const TARGET_SCHEMA_VERSION = 11;
+    public const TARGET_SCHEMA_VERSION = 12;
     public const DEFAULT_MAINTENANCE_TTL = 600; // 10 minutes safety auto-expiry
     public const MAX_MAINTENANCE_TTL = 86400;   // 24 hours max
 
@@ -66,7 +66,8 @@ class MaintenanceAndMigrationService {
         8 => 'atelier_phase_i_lot3_storage_schema_tracking',
         9 => 'atelier_feat12_calendar',
         10 => 'atelier_feat12_calendar_enhancements',
-        11 => 'atelier_feat12_calendar_polish'
+        11 => 'atelier_feat12_calendar_polish',
+        12 => 'atelier_user_avatar_path'
     ];
 
     private static function normalizeRoot(string $projectRoot): string {
@@ -414,6 +415,8 @@ class MaintenanceAndMigrationService {
             ];
         } catch (\Throwable $e) {
             $errMsg = $e->getMessage();
+            // Drop exception reference immediately so any stack-trace args ($store/$pdo) release SQLite locks
+            $e = null;
             $autoRestored = false;
             $restoreError = '';
 

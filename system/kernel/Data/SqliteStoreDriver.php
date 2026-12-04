@@ -75,6 +75,10 @@ class SqliteStoreDriver implements AtelierStoreInterface {
         return $this->pdo;
     }
 
+    public function close(): void {
+        $this->pdo = null;
+    }
+
     private function assertIdentifier(string $name, bool $isTable = false): string {
         if ($isTable && !in_array($name, self::ALLOWED_TABLES, true)) {
             throw new \InvalidArgumentException("Unknown table: {$name}");
@@ -660,6 +664,32 @@ class SqliteStoreDriver implements AtelierStoreInterface {
 
                 $ins = $this->pdo->prepare("INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)");
                 $ins->execute([11, 'atelier_feat12_calendar_polish', time()]);
+                $this->pdo->commit();
+            } catch (\Throwable $e) {
+                $this->pdo->rollBack();
+                throw $e;
+            }
+        }
+
+        if (empty($applied[12])) {
+            $this->pdo->beginTransaction();
+            try {
+                $uCols = [];
+                $stU = $this->pdo->query("PRAGMA table_info(users)");
+                if ($stU) {
+                    foreach ($stU->fetchAll(PDO::FETCH_ASSOC) as $c) {
+                        $uCols[(string)$c['name']] = true;
+                    }
+                }
+                if (empty($uCols['avatar_path'])) {
+                    $this->pdo->exec("ALTER TABLE users ADD COLUMN avatar_path TEXT DEFAULT NULL");
+                }
+
+                $metaIns = $this->pdo->prepare("INSERT OR REPLACE INTO storage_meta (meta_key, meta_value, updated_at) VALUES (?, ?, ?)");
+                $metaIns->execute(['storage_schema_version', '12', time()]);
+
+                $ins = $this->pdo->prepare("INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)");
+                $ins->execute([12, 'atelier_user_avatar_path', time()]);
                 $this->pdo->commit();
             } catch (\Throwable $e) {
                 $this->pdo->rollBack();

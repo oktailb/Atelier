@@ -285,15 +285,15 @@
           </div>
         </div>
 
-        <form id="editUserFullForm" style="display:flex;flex-direction:column;gap:10px;">
+        <form id="editUserFullForm" novalidate style="display:flex;flex-direction:column;gap:10px;">
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;">
             <label style="${labelStyle}">
               <span>${esc(t('users.field_username'))}</span>
-              <input type="text" id="editUserUsername" value="${esc(user.username)}" required pattern="[a-zA-Z0-9._-]{2,32}" style="${inputStyle}" />
+              <input type="text" id="editUserUsername" value="${esc(user.username)}" autocomplete="off" style="${inputStyle}" />
             </label>
             <label style="${labelStyle}">
               <span>${esc(t('users.display_name_placeholder'))}</span>
-              <input type="text" id="editUserDisplayName" value="${esc(user.display_name || '')}" required maxlength="80" style="${inputStyle}" />
+              <input type="text" id="editUserDisplayName" value="${esc(user.display_name || '')}" maxlength="80" style="${inputStyle}" />
             </label>
             <label style="${labelStyle}">
               <span>${esc(t('users.email_placeholder'))}</span>
@@ -314,7 +314,7 @@
             </label>
             <label style="${labelStyle}">
               <span>${esc(t('users.field_new_password'))}</span>
-              <input type="password" id="editUserPassword" minlength="6" autocomplete="new-password" placeholder="${esc(t('users.field_new_password_ph'))}" style="${inputStyle}" />
+              <input type="password" id="editUserPassword" autocomplete="new-password" placeholder="${esc(t('users.field_new_password_ph'))}" style="${inputStyle}" />
             </label>
           </div>
 
@@ -343,9 +343,11 @@
             </div>
           ` : ''}
 
+          <div id="editUserErrorBox" class="atelier-onb-status error" style="display:none;"></div>
+
           <div class="atelier-onb-footer">
             <button type="button" id="editUserCancelBtn" class="atelier-onb-btn-ghost">${esc(t('common.cancel'))}</button>
-            <button type="submit" class="atelier-onb-btn-primary">💾 ${esc(t('common.save'))}</button>
+            <button type="submit" id="editUserSaveBtn" class="atelier-onb-btn-primary">💾 ${esc(t('common.save'))}</button>
           </div>
         </form>
       </div>
@@ -394,33 +396,63 @@
       }
     });
 
+    const errBox = backdrop.querySelector('#editUserErrorBox');
+    const saveBtn = backdrop.querySelector('#editUserSaveBtn');
+    const showErr = (msg) => {
+      if (errBox) {
+        errBox.textContent = String(msg || t('users.action_error'));
+        errBox.style.display = 'block';
+      }
+      if (settingsApp.toast && typeof settingsApp.toast.error === 'function') {
+        settingsApp.toast.error(String(msg || t('users.action_error')));
+      }
+    };
+
     backdrop.querySelector('#editUserFullForm')?.addEventListener('submit', async (e) => {
       e.preventDefault();
-      const groupIds = Array.from(backdrop.querySelectorAll('.edit-user-group-chk:checked')).map(c => parseInt(c.value, 10));
+      if (errBox) errBox.style.display = 'none';
+      const usernameVal = (backdrop.querySelector('#editUserUsername')?.value || '').trim();
+      const displayVal = (backdrop.querySelector('#editUserDisplayName')?.value || '').trim();
+      const emailVal = (backdrop.querySelector('#editUserEmail')?.value || '').trim();
+      const pwdVal = backdrop.querySelector('#editUserPassword')?.value || '';
+
+      if (!/^[a-zA-Z0-9._-]{2,32}$/.test(usernameVal)) {
+        showErr(t('users.username_placeholder'));
+        return;
+      }
+
       const payload = {
         user_id: user.id,
-        username: backdrop.querySelector('#editUserUsername')?.value.trim() || user.username,
-        display_name: backdrop.querySelector('#editUserDisplayName')?.value.trim() || user.display_name,
-        email: backdrop.querySelector('#editUserEmail')?.value.trim() || '',
+        username: usernameVal,
+        display_name: displayVal || usernameVal,
+        email: emailVal,
         role: backdrop.querySelector('#editUserRole')?.value || user.role,
-        quota_mb: parseInt(backdrop.querySelector('#editUserQuotaMb')?.value || '0', 10) || 0,
+        quota_mb: Math.max(0, parseInt(backdrop.querySelector('#editUserQuotaMb')?.value || '0', 10) || 0),
         is_active: Boolean(backdrop.querySelector('#editUserActive')?.checked),
-        email_verified: Boolean(backdrop.querySelector('#editUserEmailVerified')?.checked),
-        group_ids: groupIds
+        email_verified: Boolean(backdrop.querySelector('#editUserEmailVerified')?.checked)
       };
-      const pwd = backdrop.querySelector('#editUserPassword')?.value || '';
-      if (pwd) payload.password = pwd;
+      if (groups.length > 0) {
+        payload.group_ids = Array.from(backdrop.querySelectorAll('.edit-user-group-chk:checked')).map(c => parseInt(c.value, 10));
+      }
+      if (pwdVal) payload.password = pwdVal;
 
-      const res = await settingsApp.api.post('update_user', payload);
-      if (res && res.success) {
-        settingsApp.toast.success(t('users.user_updated_toast'));
-        if (res.user && window.ATELIER_CURRENT_USER && Number(window.ATELIER_CURRENT_USER.id) === Number(res.user.id)) {
-          syncTopbarUserBadge(res.user);
+      if (saveBtn) saveBtn.disabled = true;
+      try {
+        const res = await settingsApp.api.post('update_user', payload);
+        if (res && res.success) {
+          settingsApp.toast.success(t('users.user_updated_toast'));
+          if (res.user && window.ATELIER_CURRENT_USER && Number(window.ATELIER_CURRENT_USER.id) === Number(res.user.id)) {
+            syncTopbarUserBadge(res.user);
+          }
+          close();
+          onSaved();
+        } else {
+          showErr((res && res.error) || t('users.action_error'));
         }
-        close();
-        onSaved();
-      } else {
-        settingsApp.toast.error((res && res.error) || t('users.action_error'));
+      } catch (err) {
+        showErr((err && err.message) || t('users.action_error'));
+      } finally {
+        if (saveBtn) saveBtn.disabled = false;
       }
     });
   }
