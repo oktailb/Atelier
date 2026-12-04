@@ -1321,3 +1321,67 @@ body.no-taskbar #webosDesktop {
 .copilot-quotas-tip-btn:hover {
   background: rgba(99, 102, 241, 0.28);
 }
+
+/* Lot D1 & D4: Workspaces Switcher, Exposé Button & Floating Dock Style */
+.taskbar-workspaces {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 4px;
+  border-radius: 8px;
+  background: rgba(148, 163, 184, 0.1);
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+}
+.taskbar-ws-pill {
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted, #94a3b8);
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.taskbar-ws-pill:hover {
+  background: rgba(99, 102, 241, 0.18);
+  color: var(--text-main, #f8fafc);
+}
+.taskbar-ws-pill.active {
+  background: var(--accent-primary, #6366f1);
+  color: #fff;
+}
+.taskbar-ws-pill.has-windows::after {
+  content: '';
+  position: absolute;
+  bottom: 2px;
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  background: #22c55e;
+}
+.taskbar-expose-btn {
+  margin-left: 2px;
+  border-left: 1px solid var(--border-color, rgba(255, 255, 255, 0.12));
+  border-radius: 0 6px 6px 0;
+  padding-left: 6px;
+}
+
+/* Lot D4: Optional Floating Dock Taskbar Style */
+body[data-taskbar-style="dock"] #webosTaskbar.webos-taskbar {
+  left: 14px;
+  right: 14px;
+  bottom: 8px;
+  width: auto;
+  border-radius: 16px;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.18));
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.35);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+}

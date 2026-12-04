@@ -114,6 +114,183 @@
   pointer-events: none;
 }
 
+/* Lot D1: Snap Ghost, Snapped Window & Exposé Overview */
+.webos-window.is-snapped {
+  border-radius: 6px;
+}
+.wm-snap-ghost {
+  position: fixed;
+  display: none;
+  z-index: 2147482000;
+  border-radius: 12px;
+  border: 2px solid var(--accent-primary, #6366f1);
+  background: rgba(99, 102, 241, 0.18);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  pointer-events: none;
+  transition: left 0.12s ease, top 0.12s ease, width 0.12s ease, height 0.12s ease;
+}
+.wm-expose-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2147482500;
+  background: rgba(15, 23, 42, 0.72);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  display: flex;
+  flex-direction: column;
+  padding: 28px 32px;
+  overflow-y: auto;
+}
+.wm-expose-inner {
+  width: min(1120px, 100%);
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.wm-expose-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.wm-expose-title {
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: #f8fafc;
+}
+.wm-expose-ws-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wm-expose-ws-btn {
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.wm-expose-ws-btn.active {
+  background: var(--accent-primary, #6366f1);
+  border-color: transparent;
+  color: #fff;
+}
+.wm-expose-ws-cnt {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.25);
+  font-size: 0.68rem;
+}
+.wm-expose-close {
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f8fafc;
+  border-radius: 8px;
+  padding: 5px 10px;
+  cursor: pointer;
+}
+.wm-expose-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 16px;
+}
+.wm-expose-empty {
+  grid-column: 1 / -1;
+  text-align: center;
+  padding: 48px 16px;
+  color: #cbd5e1;
+  font-size: 0.9rem;
+}
+.wm-expose-card {
+  border-radius: 13px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(30, 41, 59, 0.82);
+  color: #f8fafc;
+  overflow: hidden;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  transition: transform 0.14s ease, border-color 0.14s ease;
+}
+.wm-expose-card:hover {
+  transform: translateY(-2px);
+  border-color: rgba(99, 102, 241, 0.65);
+}
+.wm-expose-card.active {
+  border-color: #6366f1;
+  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.35);
+}
+.wm-expose-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 11px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.wm-expose-card-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+.wm-expose-card-preview {
+  height: 92px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.12), rgba(15, 23, 42, 0.45));
+}
+.wm-expose-card-badge {
+  font-size: 0.72rem;
+  color: #cbd5e1;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.5);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+.wm-expose-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.wm-expose-snap-group,
+.wm-expose-move-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.wm-expose-mini-btn {
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e2e8f0;
+  font-size: 0.7rem;
+  cursor: pointer;
+}
+.wm-expose-mini-btn:hover {
+  background: rgba(99, 102, 241, 0.35);
+}
+.wm-expose-mini-btn.danger:hover {
+  background: rgba(239, 68, 68, 0.45);
+}
+
 .webos-app-icon-img {
   width: 1.15em;
   height: 1.15em;

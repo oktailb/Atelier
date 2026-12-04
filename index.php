@@ -94,6 +94,7 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
   <script src="system/userland/desktop/WallpaperManager.js?v=<?php echo filemtime(__DIR__ . '/system/userland/desktop/WallpaperManager.js'); ?>" defer></script>
   <script src="system/userland/desktop/TaskbarClock.js" defer></script>
   <script src="system/userland/desktop/DesktopShortcuts.js?v=<?php echo filemtime(__DIR__ . '/system/userland/desktop/DesktopShortcuts.js'); ?>" defer></script>
+  <script src="system/userland/desktop/DesktopWidgets.js?v=<?php echo filemtime(__DIR__ . '/system/userland/desktop/DesktopWidgets.js'); ?>" defer></script>
   <script src="system/userland/core/WebOSApp.js?v=<?php echo filemtime(__DIR__ . '/system/userland/core/WebOSApp.js'); ?>" defer></script>
   <script src="system/userland/core/WebAppVfsBridge.js?v=<?php echo filemtime(__DIR__ . '/system/userland/core/WebAppVfsBridge.js'); ?>" defer></script>
   <script src="system/userland/core/WebAppHost.js?v=<?php echo filemtime(__DIR__ . '/system/userland/core/WebAppHost.js'); ?>" defer></script>
@@ -103,6 +104,7 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
   <script src="system/userland/services/CommandPaletteService.js?v=<?php echo filemtime(__DIR__ . '/system/userland/services/CommandPaletteService.js'); ?>" defer></script>
   <script src="system/userland/services/FocusPomodoroService.js?v=<?php echo filemtime(__DIR__ . '/system/userland/services/FocusPomodoroService.js'); ?>" defer></script>
   <script src="system/userland/services/FilePresenceService.js?v=<?php echo filemtime(__DIR__ . '/system/userland/services/FilePresenceService.js'); ?>" defer></script>
+  <script src="system/userland/services/NotificationCenterService.js?v=<?php echo filemtime(__DIR__ . '/system/userland/services/NotificationCenterService.js'); ?>" defer></script>
   <script src="system/userland/services/OnboardingTourService.js?v=<?php echo filemtime(__DIR__ . '/system/userland/services/OnboardingTourService.js'); ?>" defer></script>
 
 
@@ -262,6 +264,10 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
       <div class="system-tray-section">
         <button type="button" id="commandPaletteHeaderBtn" class="btn-toggle" title="<?php echo htmlspecialchars(__t('palette.trigger_title'), ENT_QUOTES, 'UTF-8'); ?>" data-i18n-title="palette.trigger_title">
           <span aria-hidden="true">⌘</span>
+        </button>
+        <button type="button" id="notificationCenterBtn" class="btn-toggle notif-bell-btn" title="<?php echo htmlspecialchars(__t('notif.title'), ENT_QUOTES, 'UTF-8'); ?>" data-i18n-title="notif.title">
+          <span aria-hidden="true">🔔</span>
+          <span id="notificationUnreadBadge" class="notif-unread-badge" style="display:none;"></span>
         </button>
         <!-- Language Selector Dropdown -->
         <div class="lang-selector-container" id="langSelectorContainer">

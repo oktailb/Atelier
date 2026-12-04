@@ -17,6 +17,11 @@
       this.taskbarProvider = null;
       this.stylesCache = [];
       this.currentWindowStyle = this.readSavedWindowStyle();
+      this.workspaceCount = 4;
+      this.currentWorkspace = 1;
+      this.exposeOpen = false;
+      this._snapGhostEl = null;
+      this._exposeEl = null;
     }
 
     readSavedWindowStyle() {
@@ -115,15 +120,61 @@
 
       this.applyWindowStyle(this.currentWindowStyle);
 
-      // Close on Escape or click outside handlers
+      // Close on Escape, window snapping & Exposé/Workspace keyboard shortcuts
       window.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
+          if (this.exposeOpen) {
+            this.closeExpose();
+            return;
+          }
           this.hidePreview();
           this.hideCalendar();
           if (this.activeWindowId) {
             const win = this.windows.get(this.activeWindowId);
             if (win && win.isModal) {
               this.closeWindow(win.id);
+            }
+          }
+          return;
+        }
+
+        const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
+        const inEditable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable);
+
+        // Ctrl+Alt+1..4 -> switch virtual workspace
+        if (e.ctrlKey && e.altKey && !e.shiftKey && ['1', '2', '3', '4'].includes(e.key)) {
+          e.preventDefault();
+          this.switchWorkspace(Number(e.key));
+          return;
+        }
+
+        // Alt+W or Alt+` -> toggle Exposé overview
+        if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === '`' || e.key === '²' || e.key === 'Tab')) {
+          e.preventDefault();
+          this.toggleExpose();
+          return;
+        }
+
+        if (inEditable || !this.activeWindowId) return;
+
+        // Alt+ArrowLeft / ArrowRight / ArrowUp / ArrowDown -> snap active window
+        if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+          if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            this.snapWindow(this.activeWindowId, 'left');
+          } else if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            this.snapWindow(this.activeWindowId, 'right');
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            this.snapWindow(this.activeWindowId, 'maximize');
+          } else if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            const cur = this.windows.get(this.activeWindowId);
+            if (cur && (cur.state === 'maximized' || cur.snapZone)) {
+              this.unsnapWindow(cur.id);
+            } else if (cur) {
+              this.minimizeWindow(cur.id);
             }
           }
         }
@@ -528,6 +579,8 @@
         isDraggable: config.isDraggable !== false,
         isResizable: config.isResizable !== false,
         zIndex: ++this.topZIndex,
+        workspace: Math.max(1, Math.min(this.workspaceCount, Number(config.workspace) || this.currentWorkspace)),
+        snapZone: null,
         element: null,
         headerEl: null,
         bodyEl: null,
@@ -646,7 +699,7 @@
     }
 
     /**
-     * Snappy 60fps Hardware-Accelerated Dragging
+     * Snappy 60fps Hardware-Accelerated Dragging with Edge/Corner Window Snapping
      */
     bindWindowDragging(win) {
       let isDragging = false;
@@ -656,13 +709,29 @@
       let initialWinY = 0;
       let currentTransformX = 0;
       let currentTransformY = 0;
+      let pendingSnapZone = null;
       let rafId = null;
 
       const header = win.headerEl;
 
       const onPointerDown = (e) => {
-        if (win.state === 'maximized' || win.state === 'fullscreen') return;
+        if (win.state === 'fullscreen') return;
         if (e.target.closest('button, input, a, select, textarea, .window-header-actions')) return;
+
+        // Allow dragging out of maximized or snapped state seamlessly
+        if (win.state === 'maximized' || win.snapZone) {
+          const prevW = (win.prevBounds && win.prevBounds.width > 240) ? win.prevBounds.width : Math.min(860, Math.round(window.innerWidth * 0.65));
+          const prevH = (win.prevBounds && win.prevBounds.height > 180) ? win.prevBounds.height : Math.min(560, Math.round(window.innerHeight * 0.65));
+          const ratioX = Math.max(0.15, Math.min(0.85, e.clientX / Math.max(1, window.innerWidth)));
+          win.state = 'floating';
+          win.snapZone = null;
+          win.element.classList.remove('is-maximized', 'is-snapped');
+          win.width = prevW;
+          win.height = prevH;
+          win.x = Math.round(e.clientX - prevW * ratioX);
+          win.y = Math.max(52, Math.round(e.clientY - 18));
+          this.applyBounds(win);
+        }
 
         isDragging = true;
         startX = e.clientX;
@@ -671,6 +740,7 @@
         initialWinY = win.y;
         currentTransformX = 0;
         currentTransformY = 0;
+        pendingSnapZone = null;
 
         win.element.classList.add('is-dragging');
         header.setPointerCapture?.(e.pointerId);
@@ -684,6 +754,16 @@
 
         currentTransformX = dx;
         currentTransformY = dy;
+
+        const zone = win.isResizable ? this.detectSnapZone(e.clientX, e.clientY) : null;
+        if (zone !== pendingSnapZone) {
+          pendingSnapZone = zone;
+          if (zone) {
+            this.showSnapGhost(zone);
+          } else {
+            this.hideSnapGhost();
+          }
+        }
 
         if (!rafId) {
           rafId = requestAnimationFrame(() => {
@@ -706,10 +786,19 @@
 
         win.element.classList.remove('is-dragging');
         header.releasePointerCapture?.(e.pointerId);
+        this.hideSnapGhost();
+
+        if (pendingSnapZone) {
+          const z = pendingSnapZone;
+          pendingSnapZone = null;
+          win.element.style.transform = 'none';
+          this.snapWindow(win.id, z);
+          return;
+        }
 
         // Commit final coordinates
         const newX = Math.max(-win.width + 100, Math.min(window.innerWidth - 100, initialWinX + currentTransformX));
-        const newY = Math.max(40, Math.min(window.innerHeight - 80, initialWinY + currentTransformY));
+        const newY = Math.max(52, Math.min(window.innerHeight - 80, initialWinY + currentTransformY));
 
         win.x = newX;
         win.y = newY;
@@ -722,6 +811,336 @@
       window.addEventListener('pointermove', onPointerMove);
       window.addEventListener('pointerup', onPointerUp);
       window.addEventListener('pointercancel', onPointerUp);
+    }
+
+    // -------------------------------------------------------------------------
+    // LOT D1: WINDOW SNAPPING, VIRTUAL WORKSPACES & EXPOSÉ OVERVIEW
+    // -------------------------------------------------------------------------
+    getWorkAreaBounds() {
+      const topBarH = 52;
+      const taskbarH = 42;
+      const vw = Math.max(320, window.innerWidth || 1280);
+      const vh = Math.max(320, window.innerHeight || 720);
+      return { x: 0, y: topBarH, width: vw, height: Math.max(240, vh - topBarH - taskbarH) };
+    }
+
+    getSnapBounds(zone) {
+      const area = this.getWorkAreaBounds();
+      const halfW = Math.floor(area.width / 2);
+      const halfH = Math.floor(area.height / 2);
+      switch (zone) {
+        case 'left':
+          return { x: area.x, y: area.y, width: halfW, height: area.height };
+        case 'right':
+          return { x: area.x + halfW, y: area.y, width: area.width - halfW, height: area.height };
+        case 'top-left':
+          return { x: area.x, y: area.y, width: halfW, height: halfH };
+        case 'top-right':
+          return { x: area.x + halfW, y: area.y, width: area.width - halfW, height: halfH };
+        case 'bottom-left':
+          return { x: area.x, y: area.y + halfH, width: halfW, height: area.height - halfH };
+        case 'bottom-right':
+          return { x: area.x + halfW, y: area.y + halfH, width: area.width - halfW, height: area.height - halfH };
+        case 'maximize':
+        case 'top':
+          return { x: area.x, y: area.y, width: area.width, height: area.height };
+        default:
+          return null;
+      }
+    }
+
+    detectSnapZone(clientX, clientY) {
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 720;
+      const edge = 20;
+      const corner = 110;
+      const nearLeft = clientX <= edge;
+      const nearRight = clientX >= vw - edge;
+      const nearTop = clientY <= 60;
+      const nearBottom = clientY >= vh - 64;
+
+      if (nearLeft) {
+        if (clientY <= corner + 40) return 'top-left';
+        if (clientY >= vh - corner - 40) return 'bottom-left';
+        return 'left';
+      }
+      if (nearRight) {
+        if (clientY <= corner + 40) return 'top-right';
+        if (clientY >= vh - corner - 40) return 'bottom-right';
+        return 'right';
+      }
+      if (nearTop && !nearBottom) {
+        return 'maximize';
+      }
+      return null;
+    }
+
+    showSnapGhost(zone) {
+      const bounds = this.getSnapBounds(zone);
+      if (!bounds || typeof document === 'undefined' || !document.body) return;
+      if (!this._snapGhostEl) {
+        const g = document.createElement('div');
+        g.id = 'wmSnapGhost';
+        g.className = 'wm-snap-ghost';
+        document.body.appendChild(g);
+        this._snapGhostEl = g;
+      }
+      const g = this._snapGhostEl;
+      g.style.display = 'block';
+      g.style.left = (bounds.x + 6) + 'px';
+      g.style.top = (bounds.y + 6) + 'px';
+      g.style.width = Math.max(40, bounds.width - 12) + 'px';
+      g.style.height = Math.max(40, bounds.height - 12) + 'px';
+    }
+
+    hideSnapGhost() {
+      if (this._snapGhostEl) {
+        this._snapGhostEl.style.display = 'none';
+      }
+    }
+
+    snapWindow(id, zone) {
+      const win = this.windows.get(id);
+      if (!win || !win.element) return false;
+      if (zone === 'maximize' || zone === 'top') {
+        if (win.state !== 'maximized') {
+          win.prevBounds = { x: win.x, y: win.y, width: win.width, height: win.height };
+        }
+        win.state = 'maximized';
+        win.snapZone = null;
+        win.element.classList.remove('is-snapped');
+        this.applyMaximized(win);
+        this.updateTaskbar();
+        return true;
+      }
+      const bounds = this.getSnapBounds(zone);
+      if (!bounds) return false;
+      if (!win.snapZone && win.state !== 'maximized') {
+        win.prevBounds = { x: win.x, y: win.y, width: win.width, height: win.height };
+      }
+      win.state = 'floating';
+      win.snapZone = zone;
+      win.x = bounds.x;
+      win.y = bounds.y;
+      win.width = bounds.width;
+      win.height = bounds.height;
+      win.element.classList.remove('is-maximized');
+      win.element.classList.add('is-snapped');
+      this.applyBounds(win);
+      this.focusWindow(id);
+      if (typeof win.onResize === 'function') {
+        try { win.onResize(win); } catch (e) {}
+      }
+      if (window.EventBus) {
+        window.EventBus.emit('window:snap', { windowId: id, zone, bounds });
+      }
+      return true;
+    }
+
+    unsnapWindow(id) {
+      const win = this.windows.get(id);
+      if (!win || !win.element) return false;
+      win.snapZone = null;
+      win.element.classList.remove('is-snapped', 'is-maximized');
+      win.state = 'floating';
+      if (win.prevBounds && win.prevBounds.width > 200) {
+        win.x = win.prevBounds.x;
+        win.y = win.prevBounds.y;
+        win.width = win.prevBounds.width;
+        win.height = win.prevBounds.height;
+      }
+      this.applyBounds(win);
+      this.updateTaskbar();
+      return true;
+    }
+
+    switchWorkspace(targetWs) {
+      const next = Math.max(1, Math.min(this.workspaceCount, Number(targetWs) || 1));
+      if (next === this.currentWorkspace) return this.currentWorkspace;
+      this.currentWorkspace = next;
+      let topWin = null;
+      this.windows.forEach((w) => {
+        if (!w || !w.element) return;
+        const ws = Number(w.workspace) || 1;
+        const onCur = (ws === this.currentWorkspace);
+        w.element.classList.toggle('is-other-workspace', !onCur);
+        if (!onCur) {
+          w.element.style.display = 'none';
+        } else if (w.state !== 'minimized') {
+          w.element.style.display = 'flex';
+          if (!topWin || w.zIndex > topWin.zIndex) topWin = w;
+        }
+      });
+      if (topWin) {
+        this.focusWindow(topWin.id);
+      } else {
+        this.activeWindowId = null;
+        if (window.MenuBarManager && typeof window.MenuBarManager.restoreDefaultMenu === 'function') {
+          window.MenuBarManager.restoreDefaultMenu();
+        }
+      }
+      this.updateTaskbar();
+      if (this.exposeOpen) this.renderExpose();
+      if (window.EventBus) {
+        window.EventBus.emit('wm:workspace:changed', { workspace: this.currentWorkspace });
+      }
+      return this.currentWorkspace;
+    }
+
+    moveWindowToWorkspace(winId, targetWs) {
+      const win = this.windows.get(winId);
+      const next = Math.max(1, Math.min(this.workspaceCount, Number(targetWs) || 1));
+      if (!win) return false;
+      win.workspace = next;
+      const onCur = (next === this.currentWorkspace);
+      if (win.element) {
+        win.element.classList.toggle('is-other-workspace', !onCur);
+        win.element.style.display = (onCur && win.state !== 'minimized') ? 'flex' : 'none';
+      }
+      if (!onCur && this.activeWindowId === winId) {
+        this.activeWindowId = null;
+      }
+      this.updateTaskbar();
+      if (this.exposeOpen) this.renderExpose();
+      if (window.EventBus) {
+        window.EventBus.emit('wm:workspace:changed', { workspace: this.currentWorkspace, movedWindowId: winId, targetWorkspace: next });
+      }
+      return true;
+    }
+
+    getWorkspaceWindows(ws = this.currentWorkspace) {
+      return Array.from(this.windows.values()).filter(w => (Number(w.workspace) || 1) === ws);
+    }
+
+    toggleExpose() {
+      if (this.exposeOpen) {
+        this.closeExpose();
+      } else {
+        this.openExpose();
+      }
+    }
+
+    openExpose() {
+      if (typeof document === 'undefined' || !document.body) return;
+      this.exposeOpen = true;
+      if (!this._exposeEl) {
+        const el = document.createElement('div');
+        el.id = 'wmExposeOverlay';
+        el.className = 'wm-expose-overlay';
+        el.setAttribute('role', 'dialog');
+        el.setAttribute('aria-modal', 'true');
+        document.body.appendChild(el);
+        this._exposeEl = el;
+      }
+      this.renderExpose();
+    }
+
+    closeExpose() {
+      this.exposeOpen = false;
+      if (this._exposeEl && this._exposeEl.parentNode) {
+        this._exposeEl.parentNode.removeChild(this._exposeEl);
+      }
+      this._exposeEl = null;
+    }
+
+    _t(key, params) {
+      if (window.I18nEngine && typeof window.I18nEngine.t === 'function') {
+        return window.I18nEngine.t(key, params);
+      }
+      return key;
+    }
+
+    renderExpose() {
+      if (!this._exposeEl || !this.exposeOpen) return;
+      const wsNums = [1, 2, 3, 4];
+      const curWins = this.getWorkspaceWindows(this.currentWorkspace).sort((a, b) => b.zIndex - a.zIndex);
+
+      const wsBarHtml = wsNums.map((n) => {
+        const cnt = this.getWorkspaceWindows(n).length;
+        const active = n === this.currentWorkspace ? 'active' : '';
+        return `<button type="button" class="wm-expose-ws-btn ${active}" data-ws="${n}">${this.escapeHtml(this._t('wm.workspace_n', { n }))}${cnt > 0 ? ` <span class="wm-expose-ws-cnt">${cnt}</span>` : ''}</button>`;
+      }).join('');
+
+      const cardsHtml = curWins.length === 0
+        ? `<div class="wm-expose-empty">${this.escapeHtml(this._t('wm.expose_empty'))}</div>`
+        : curWins.map((w) => {
+            const isAct = w.id === this.activeWindowId && w.state !== 'minimized';
+            const moveBtns = wsNums.filter(n => n !== (Number(w.workspace) || 1))
+              .map(n => `<button type="button" class="wm-expose-mini-btn" data-move-win="${this.escapeHtml(w.id)}" data-move-ws="${n}" title="${this.escapeHtml(this._t('wm.move_to_ws', { n }))}">→${n}</button>`).join('');
+            return `
+              <div class="wm-expose-card ${isAct ? 'active' : ''}" data-focus-win="${this.escapeHtml(w.id)}">
+                <div class="wm-expose-card-head">
+                  <span class="wm-expose-card-icon">${w.icon || '📱'}</span>
+                  <span class="wm-expose-card-title">${this.escapeHtml(w.title || w.appId || '')}</span>
+                  <button type="button" class="wm-expose-mini-btn danger" data-close-win="${this.escapeHtml(w.id)}" title="${this.escapeHtml(this._t('common.close'))}">✕</button>
+                </div>
+                <div class="wm-expose-card-preview">
+                  <div class="wm-expose-card-badge">${this.escapeHtml(w.appId || 'app')} · ${this.escapeHtml(w.snapZone || w.state || 'floating')}</div>
+                </div>
+                <div class="wm-expose-card-foot">
+                  <div class="wm-expose-snap-group">
+                    <button type="button" class="wm-expose-mini-btn" data-snap-win="${this.escapeHtml(w.id)}" data-snap-zone="left" title="${this.escapeHtml(this._t('wm.snap_left'))}">◧</button>
+                    <button type="button" class="wm-expose-mini-btn" data-snap-win="${this.escapeHtml(w.id)}" data-snap-zone="right" title="${this.escapeHtml(this._t('wm.snap_right'))}">◨</button>
+                    <button type="button" class="wm-expose-mini-btn" data-snap-win="${this.escapeHtml(w.id)}" data-snap-zone="maximize" title="${this.escapeHtml(this._t('wm.snap_max'))}">⬜</button>
+                  </div>
+                  <div class="wm-expose-move-group">${moveBtns}</div>
+                </div>
+              </div>`;
+          }).join('');
+
+      this._exposeEl.innerHTML = `
+        <div class="wm-expose-inner">
+          <div class="wm-expose-header">
+            <div class="wm-expose-title">⊞ ${this.escapeHtml(this._t('wm.expose_title'))}</div>
+            <div class="wm-expose-ws-bar">${wsBarHtml}</div>
+            <button type="button" id="wmExposeCloseBtn" class="wm-expose-close">✕</button>
+          </div>
+          <div class="wm-expose-grid">${cardsHtml}</div>
+        </div>
+      `;
+
+      this._exposeEl.onclick = (e) => {
+        if (e.target === this._exposeEl) this.closeExpose();
+      };
+      const closeBtn = this._exposeEl.querySelector('#wmExposeCloseBtn');
+      if (closeBtn) closeBtn.onclick = () => this.closeExpose();
+
+      this._exposeEl.querySelectorAll('[data-ws]').forEach((b) => {
+        b.onclick = (e) => {
+          e.stopPropagation();
+          this.switchWorkspace(Number(b.dataset.ws));
+        };
+      });
+      this._exposeEl.querySelectorAll('[data-close-win]').forEach((b) => {
+        b.onclick = (e) => {
+          e.stopPropagation();
+          this.closeWindow(b.dataset.closeWin);
+          this.renderExpose();
+        };
+      });
+      this._exposeEl.querySelectorAll('[data-snap-win]').forEach((b) => {
+        b.onclick = (e) => {
+          e.stopPropagation();
+          const wid = b.dataset.snapWin;
+          this.restoreWindow(wid);
+          this.snapWindow(wid, b.dataset.snapZone);
+          this.closeExpose();
+        };
+      });
+      this._exposeEl.querySelectorAll('[data-move-win]').forEach((b) => {
+        b.onclick = (e) => {
+          e.stopPropagation();
+          this.moveWindowToWorkspace(b.dataset.moveWin, Number(b.dataset.moveWs));
+        };
+      });
+      this._exposeEl.querySelectorAll('[data-focus-win]').forEach((card) => {
+        card.onclick = (e) => {
+          if (e.target.closest('button')) return;
+          const wid = card.dataset.focusWin;
+          this.restoreWindow(wid);
+          this.closeExpose();
+        };
+      });
     }
 
     /**

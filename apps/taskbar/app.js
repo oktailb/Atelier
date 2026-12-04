@@ -173,11 +173,51 @@
         showDesktopBtn.onclick = () => this.toggleShowDesktop();
       }
 
+      const exposeBtn = this.taskbarEl.querySelector('#taskbarExposeBtn');
+      if (exposeBtn && !exposeBtn._bound) {
+        exposeBtn._bound = true;
+        exposeBtn.onclick = () => {
+          if (window.WindowManager && typeof window.WindowManager.toggleExpose === 'function') {
+            window.WindowManager.toggleExpose();
+          }
+        };
+      }
+
+      const wsContainer = this.taskbarEl.querySelector('#taskbarWorkspaces');
+      if (wsContainer && !wsContainer._bound) {
+        wsContainer._bound = true;
+        wsContainer.querySelectorAll('[data-ws]').forEach((btn) => {
+          btn.onclick = () => {
+            if (window.WindowManager && typeof window.WindowManager.switchWorkspace === 'function') {
+              window.WindowManager.switchWorkspace(Number(btn.dataset.ws));
+            }
+          };
+        });
+        if (window.EventBus && typeof window.EventBus.on === 'function') {
+          window.EventBus.on('wm:workspace:changed', () => this.syncWorkspacePills());
+        }
+      }
+      this.syncWorkspacePills();
+
       // Document click to close popovers
       document.addEventListener('click', (e) => {
         if (!e.target.closest('#taskbarCalendarBtn') && !e.target.closest('#taskbarCalendarPopover')) {
           this.hideCalendar();
         }
+      });
+    }
+
+    syncWorkspacePills() {
+      const wsContainer = document.getElementById('taskbarWorkspaces');
+      if (!wsContainer || !window.WindowManager) return;
+      const curWs = Number(window.WindowManager.currentWorkspace) || 1;
+      wsContainer.querySelectorAll('[data-ws]').forEach((btn) => {
+        const n = Number(btn.dataset.ws);
+        const cnt = typeof window.WindowManager.getWorkspaceWindows === 'function'
+          ? window.WindowManager.getWorkspaceWindows(n).length
+          : 0;
+        btn.classList.toggle('active', n === curWs);
+        btn.classList.toggle('has-windows', cnt > 0 && n !== curWs);
       });
     }
 
@@ -217,8 +257,10 @@
       if (!windows) return;
 
       const winList = (windows instanceof Map) ? Array.from(windows.values()) : Array.from(windows);
+      const curWs = (window.WindowManager && Number(window.WindowManager.currentWorkspace)) || 1;
+      this.syncWorkspacePills();
 
-      winList.forEach(win => {
+      winList.filter(w => (Number(w.workspace) || 1) === curWs).forEach(win => {
         const item = document.createElement('button');
         item.type = 'button';
         const isActive = (activeWindowId === win.id && win.state !== 'minimized');

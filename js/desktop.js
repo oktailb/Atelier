@@ -389,7 +389,7 @@
         return;
       }
 
-      // Add search input if not present
+      // Add search input + Launchpad category/view bar if not present
       let searchBox = menuEl.querySelector('.app-launcher-search-box');
       if (!searchBox) {
         searchBox = document.createElement('div');
@@ -397,18 +397,64 @@
         searchBox.innerHTML = `
           <span class="app-launcher-search-icon">🔍</span>
           <input type="text" class="app-launcher-search-input" placeholder="${this.escapeHtml(this.t('nav.search_apps'))}" />
+          <button type="button" id="appLauncherViewToggleBtn" class="app-launcher-view-toggle" title="${this.escapeHtml(this.t('desktop.launchpad_toggle_view'))}">⊞</button>
         `;
         menuEl.insertBefore(searchBox, listEl);
 
         const input = searchBox.querySelector('.app-launcher-search-input');
         input.oninput = (e) => {
-          this.filterAppLauncher(e.target.value.trim().toLowerCase());
+          this._launcherQuery = e.target.value.trim().toLowerCase();
+          this.filterAppLauncher(this._launcherQuery);
         };
         input.onclick = (e) => e.stopPropagation();
+
+        const viewBtn = searchBox.querySelector('#appLauncherViewToggleBtn');
+        if (viewBtn) {
+          viewBtn.onclick = (e) => {
+            e.stopPropagation();
+            this._launcherViewMode = (this._launcherViewMode === 'list') ? 'grid' : 'list';
+            viewBtn.textContent = this._launcherViewMode === 'grid' ? '☰' : '⊞';
+            this.filterAppLauncher(this._launcherQuery || '');
+          };
+        }
       }
 
+      if (!this._launcherViewMode) this._launcherViewMode = 'grid';
+      if (!this._launcherCategory) this._launcherCategory = 'all';
       this._allLauncherApps = allApps;
-      this.populateAppLauncherCategories(allApps, listEl, appMgr, false);
+      this.renderLauncherCategoryBar(menuEl, listEl, allApps);
+      this.filterAppLauncher(this._launcherQuery || '');
+    }
+
+    renderLauncherCategoryBar(menuEl, listEl, apps) {
+      let bar = menuEl.querySelector('.app-launcher-cat-chips');
+      if (!bar) {
+        bar = document.createElement('div');
+        bar.className = 'app-launcher-cat-chips';
+        menuEl.insertBefore(bar, listEl);
+      }
+      const canonicalCatMap = { game: 'games', utility: 'utilities', tool: 'utilities', tools: 'utilities' };
+      const cats = new Set();
+      apps.forEach((a) => {
+        const raw = (a.category || '').trim().toLowerCase();
+        if (raw) cats.add(canonicalCatMap[raw] || raw);
+      });
+      const chips = [
+        `<button type="button" class="app-launcher-chip ${this._launcherCategory === 'all' ? 'active' : ''}" data-lcat="all">${this.escapeHtml(this.t('notif.filter_all'))}</button>`
+      ];
+      Array.from(cats).sort().forEach((c) => {
+        const info = this.getCategoryDisplayInfo(c);
+        chips.push(`<button type="button" class="app-launcher-chip ${this._launcherCategory === c ? 'active' : ''}" data-lcat="${this.escapeHtml(c)}">${info.icon} ${this.escapeHtml(info.label)}</button>`);
+      });
+      bar.innerHTML = chips.join('');
+      bar.querySelectorAll('[data-lcat]').forEach((btn) => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          this._launcherCategory = btn.dataset.lcat;
+          this.renderLauncherCategoryBar(menuEl, listEl, this._allLauncherApps || apps);
+          this.filterAppLauncher(this._launcherQuery || '');
+        };
+      });
     }
 
     filterAppLauncher(query) {
@@ -418,19 +464,42 @@
 
       this.closeFlyoutSubmenu();
 
-      if (!query) {
-        this.populateAppLauncherCategories(this._allLauncherApps, listEl, appMgr, false);
+      const canonicalCatMap = { game: 'games', utility: 'utilities', tool: 'utilities', tools: 'utilities' };
+      const catFilter = this._launcherCategory || 'all';
+      const byCat = catFilter === 'all'
+        ? this._allLauncherApps
+        : this._allLauncherApps.filter((a) => {
+            const raw = (a.category || '').trim().toLowerCase();
+            return (canonicalCatMap[raw] || raw) === catFilter;
+          });
+
+      const filtered = query
+        ? byCat.filter(a =>
+            (a.name || '').toLowerCase().includes(query) ||
+            (a.description || '').toLowerCase().includes(query) ||
+            (a.id || '').toLowerCase().includes(query) ||
+            (a.category || '').toLowerCase().includes(query)
+          )
+        : byCat;
+
+      if (this._launcherViewMode === 'grid') {
+        listEl.classList.add('is-launchpad-grid');
+        if (!filtered.length) {
+          listEl.innerHTML = `<div style="padding: 1rem; font-size: 0.8rem; color: var(--text-muted); text-align: center; grid-column: 1 / -1;">${this.escapeHtml(this.t('palette.empty'))}</div>`;
+          return;
+        }
+        listEl.innerHTML = filtered.map(app => `
+          <button type="button" class="app-launcher-item app-launchpad-tile" data-app-id="${this.escapeHtml(app.id)}" draggable="true" title="${this.escapeHtml(app.description || app.name)}">
+            <span class="app-launchpad-tile-icon">${app.icon || '🗔'}</span>
+            <span class="app-launchpad-tile-name">${this.escapeHtml(app.name)}</span>
+          </button>
+        `).join('');
+        this.bindAppLauncherItemEvents(listEl, filtered, appMgr);
         return;
       }
 
-      const filtered = this._allLauncherApps.filter(a => 
-        (a.name || '').toLowerCase().includes(query) || 
-        (a.description || '').toLowerCase().includes(query) || 
-        (a.id || '').toLowerCase().includes(query) || 
-        (a.category || '').toLowerCase().includes(query)
-      );
-
-      this.populateAppLauncherCategories(filtered, listEl, appMgr, true);
+      listEl.classList.remove('is-launchpad-grid');
+      this.populateAppLauncherCategories(filtered, listEl, appMgr, Boolean(query || catFilter !== 'all'));
     }
 
     getCategoryDisplayInfo(catKey) {

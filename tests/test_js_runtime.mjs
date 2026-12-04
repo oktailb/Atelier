@@ -5411,11 +5411,10 @@ try {
     onb.maybeAutoLaunch();
     const adminAutoOpened = onb.mode === 'welcome';
     onb.startTour(0);
-    onb.nextTourStep(); // 1
-    onb.nextTourStep(); // 2
-    onb.nextTourStep(); // 3
-    onb.nextTourStep(); // transitions to 'creative'
-    const tourToCreativeOk = onb.mode === 'creative' && onb.isCompleted() === true;
+    for (let ti = 0; ti < onb.getTourSteps().length; ti++) {
+      onb.nextTourStep();
+    }
+    const tourToCreativeOk = onb.mode === 'creative' && onb.isCompleted() === true && onb.getTourSteps().length === 5;
     const presetRes = await onb.applyWorkspacePreset('creative', true);
     const presetCallsOk = presetRes.success
       && onbPosted.some(c => c.action === 'create_folder' && c.body.dir === 'users/admin' && c.body.name === 'Inbox')
@@ -5445,9 +5444,154 @@ try {
       no_repeat_after_done_ok: noRepeatAfterDoneOk
     }).filter(([, v]) => !v).map(([k]) => k);
 
-    assert("Admin Home, Compagnon Anti-Hallucination & First Launch / Mode Créatif: home_dir admin, normalisation VFS (~/users/<me>), prompt durci, Tour 4 étapes, preset Créatif 1-clic & parité FR/EN/JA",
+    assert("Admin Home, Compagnon Anti-Hallucination & First Launch / Mode Créatif: home_dir admin, normalisation VFS (~/users/<me>), prompt durci, Tour 5 étapes, preset Créatif 1-clic & parité FR/EN/JA",
       onbFailed.length === 0,
       onbFailed.length > 0 ? 'failed=' + onbFailed.join(',') : ''
+    );
+
+    // Desktop Modernization (Lots D1 -> D4): Snapping/Workspaces/Exposé, Magnetic Grid & Desktop Context Menu (blocks browser menu), Widgets, Launchpad, Notification Center & Dynamic Wallpapers/Dock
+    const wmSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/WindowManager.js'), 'utf8');
+    const dsSrc = fs.readFileSync(path.join(rootDir, 'system/userland/desktop/DesktopShortcuts.js'), 'utf8');
+    const dwSrc = fs.readFileSync(path.join(rootDir, 'system/userland/desktop/DesktopWidgets.js'), 'utf8');
+    const wpSrc = fs.readFileSync(path.join(rootDir, 'system/userland/desktop/WallpaperManager.js'), 'utf8');
+    const notifSrc = fs.readFileSync(path.join(rootDir, 'system/userland/services/NotificationCenterService.js'), 'utf8');
+    const deskSrc = fs.readFileSync(path.join(rootDir, 'js/desktop.js'), 'utf8');
+    const tbTplSrc = fs.readFileSync(path.join(rootDir, 'apps/taskbar/template.php'), 'utf8');
+
+    const dKeys = Object.keys(locFr).filter(k => k.startsWith('wm.') || k.startsWith('desktop.') || k.startsWith('notif.'));
+    const dLocaleParity = dKeys.length >= 30 && dKeys.every(k => typeof locEn[k] === 'string' && typeof locJa[k] === 'string');
+
+    // D1 runtime test: WindowManager snapping, virtual workspaces & Exposé
+    const wmNodes = [];
+    const makeWmEl = (tag = 'DIV') => ({
+      tagName: tag, id: '', className: '', innerHTML: '', style: {}, dataset: {},
+      parentNode: null,
+      classList: { _s: new Set(), add(...a){a.forEach(x=>this._s.add(x));}, remove(...a){a.forEach(x=>this._s.delete(x));}, toggle(x,f){ if(f===undefined){if(this._s.has(x))this._s.delete(x);else this._s.add(x);}else if(f)this._s.add(x);else this._s.delete(x);} },
+      setAttribute() {}, getAttribute() { return null; },
+      appendChild(c) { c.parentNode = this; wmNodes.push(c); return c; },
+      removeChild(c) { c.parentNode = null; return c; },
+      querySelector() { return null; }, querySelectorAll() { return []; },
+      addEventListener() {}
+    });
+    const wmBody = makeWmEl('BODY');
+    const wmDoc = { body: wmBody, head: makeWmEl('HEAD'), documentElement: makeWmEl('HTML'), createElement: makeWmEl, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {} };
+    const wmWin = { innerWidth: 1400, innerHeight: 900, document: wmDoc, addEventListener() {}, I18nEngine: { t: (k) => locFr[k] || k } };
+    new Function('window', 'document', wmSrc)(wmWin, wmDoc);
+    const wmInst = wmWin.WindowManager;
+    const snapLeft = wmInst.getSnapBounds('left');
+    const snapTR = wmInst.getSnapBounds('top-right');
+    const detLeft = wmInst.detectSnapZone(5, 450);
+    const detCorner = wmInst.detectSnapZone(1395, 70);
+    const fakeW = { id: 'w1', appId: 'explorer', title: 'Files', icon: '📁', x: 100, y: 100, width: 600, height: 400, state: 'floating', workspace: 1, zIndex: 101, element: makeWmEl('DIV') };
+    wmInst.windows.set('w1', fakeW);
+    wmInst.snapWindow('w1', 'left');
+    const snappedOk = fakeW.snapZone === 'left' && fakeW.width === 700 && fakeW.x === 0;
+    wmInst.switchWorkspace(2);
+    const wsSwitchedOk = wmInst.currentWorkspace === 2 && fakeW.element.style.display === 'none';
+    wmInst.moveWindowToWorkspace('w1', 2);
+    const wsMovedOk = fakeW.workspace === 2 && fakeW.element.style.display === 'flex';
+    wmInst.openExpose();
+    const exposeOk = wmInst.exposeOpen === true && Boolean(wmInst._exposeEl && wmInst._exposeEl.innerHTML.includes('Files'));
+    wmInst.closeExpose();
+
+    // D2 runtime test: Desktop background contextmenu suppresses native browser menu + DesktopWidgets toggle
+    const bgListeners = {};
+    const bgBody = makeWmEl('BODY');
+    const bgSurface = Object.assign(makeWmEl('DIV'), {
+      id: 'desktopSurface',
+      addEventListener(ev, fn) { (bgListeners[ev] = bgListeners[ev] || []).push(fn); }
+    });
+    const bgShortcuts = Object.assign(makeWmEl('DIV'), { id: 'desktopShortcuts' });
+    const bgDoc = {
+      readyState: 'complete',
+      body: bgBody,
+      documentElement: makeWmEl('HTML'),
+      createElement: makeWmEl,
+      getElementById: (id) => (id === 'desktopSurface' || id === 'webosDesktop') ? bgSurface : (id === 'desktopShortcuts' ? bgShortcuts : null),
+      querySelector: () => null,
+      addEventListener() {},
+      removeEventListener() {}
+    };
+    const dwStore = {};
+    const d2Win = {
+      document: bgDoc,
+      innerWidth: 1280,
+      innerHeight: 800,
+      IS_ADMIN: true,
+      ATELIER_USER_HOME: 'users/admin',
+      ATELIER_DESKTOP_CONFIG: { shortcuts: [] },
+      I18nEngine: { currentLocale: 'fr', t: (k) => locFr[k] || k },
+      addEventListener() {},
+      sys: {
+        storage: {
+          getAppData: (a, k) => dwStore[a + ':' + k],
+          setAppData: (a, k, v) => { dwStore[a + ':' + k] = v; },
+          getPref: (_k, def) => def,
+          setPref: () => {}
+        }
+      }
+    };
+    new Function('window', 'document', dwSrc)(d2Win, bgDoc);
+    new Function('window', 'document', dsSrc)(d2Win, bgDoc);
+    let ctxPrevented = false;
+    (bgListeners.contextmenu || []).forEach(fn => fn({
+      clientX: 300, clientY: 250,
+      target: { closest: () => null },
+      preventDefault() { ctxPrevented = true; },
+      stopPropagation() {}
+    }));
+    const dwToggled = d2Win.sys.desktopWidgets.toggleWidget('notes', true) === true && d2Win.sys.desktopWidgets.isEnabled('notes') === true;
+
+    // D3 runtime test: NotificationCenterService push, toast wrap, unread badge & clear
+    const notifBadge = { textContent: '', style: { display: 'none' } };
+    const notifDoc = {
+      readyState: 'complete',
+      body: makeWmEl('BODY'),
+      createElement: makeWmEl,
+      getElementById: (id) => (id === 'notificationUnreadBadge' ? notifBadge : null),
+      addEventListener() {}
+    };
+    let origToastCalled = 0;
+    const notifWin = {
+      document: notifDoc,
+      IS_ADMIN: true,
+      I18nEngine: { t: (k) => locFr[k] || k },
+      sys: {
+        toast: { info: () => { origToastCalled++; }, success: () => { origToastCalled++; }, warning: () => {}, error: () => {} },
+        storage: { getAppData: () => null, setAppData: () => {} }
+      }
+    };
+    new Function('window', 'document', notifSrc)(notifWin, notifDoc);
+    notifWin.sys.toast.success('Sauvegarde OK');
+    const notifOk = origToastCalled === 1 && notifWin.sys.notifications.getUnreadCount() === 1 && notifBadge.textContent === '1';
+    notifWin.sys.notifications.open();
+    const notifOpenedReadOk = notifWin.sys.notifications.isOpen === true && notifWin.sys.notifications.getUnreadCount() === 0;
+    notifWin.sys.notifications.clearAll();
+
+    // D4 runtime test: WallpaperManager dynamic sky & Floating Dock toggle
+    const wpBody = { style: {}, attrs: {}, setAttribute(k, v){ this.attrs[k] = v; }, getAttribute(k){ return this.attrs[k]; }, appendChild() {} };
+    const wpDoc = { readyState: 'complete', body: wpBody, getElementById: () => wpBody, createElement: makeWmEl };
+    const wpWin = { document: wpDoc, I18nEngine: { t: (k) => locFr[k] || k }, sys: { storage: { getPref: (_k, d) => d, setPref: () => {} } } };
+    new Function('window', 'document', wpSrc)(wpWin, wpDoc);
+    const wpMgr = wpWin.sys.wallpaper;
+    wpMgr.setWallpaper('dynamic:sky', false);
+    wpMgr.setTaskbarStyle('dock', false);
+    const wpDynamicOk = typeof wpBody.style.backgroundImage === 'string' && wpBody.style.backgroundImage.includes('gradient') && wpBody.attrs['data-taskbar-style'] === 'dock';
+
+    const dFailed = Object.entries({
+      d_locale_parity: dLocaleParity,
+      no_raw_fetch: ![dwSrc, notifSrc, wpSrc].some(s => /\bfetch\s*\(/.test(s)),
+      no_hardcoded_t_fallback: ![dwSrc, notifSrc, wpSrc].some(s => /this\.t\([^)]*\)\s*\|\|\s*['"`]/.test(s)),
+      d1_snapping_ws_expose: Boolean(snapLeft.width === 700 && snapTR.width === 700 && detLeft === 'left' && detCorner === 'top-right' && snappedOk && wsSwitchedOk && wsMovedOk && exposeOk && tbTplSrc.includes('taskbarWorkspaces') && tbTplSrc.includes('taskbarExposeBtn')),
+      d2_ctx_blocks_browser_and_widgets: Boolean(ctxPrevented && dwToggled && dsSrc.includes('openDesktopBackgroundMenu') && dsSrc.includes('desktop-lasso-rect')),
+      d3_launchpad_and_notifications: Boolean(deskSrc.includes('is-launchpad-grid') && deskSrc.includes('app-launcher-cat-chips') && notifOk && notifOpenedReadOk && idxHtml.includes('notificationCenterBtn')),
+      d4_dynamic_wallpaper_and_dock: Boolean(wpDynamicOk && wpSrc.includes('openQuickPicker') && idxHtml.includes('DesktopWidgets.js') && idxHtml.includes('NotificationCenterService.js')),
+      tour_synced_with_d1_d4: onbSrc.includes('onb.tour_workspaces_title') && onbSrc.includes('onb.tour_desktop_title')
+    }).filter(([, v]) => !v).map(([k]) => k);
+
+    assert("Modernisation Desktop (Lots D1-D4): Snapping/Bureaux/Exposé, Grille magnétique/Lasso/Clic droit bureau bloquant menu navigateur/Widgets, Launchpad/Notifications, Fonds dynamiques/Dock & Tour synchronisé",
+      dFailed.length === 0,
+      dFailed.length > 0 ? 'failed=' + dFailed.join(',') : ''
     );
   }
 } catch (e) {

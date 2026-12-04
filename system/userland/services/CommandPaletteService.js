@@ -236,6 +236,48 @@
       });
 
       cmds.push({
+        id: 'act:expose-overview',
+        category: catActions,
+        icon: '⊞',
+        title: t('wm.expose_title'),
+        subtitle: 'Alt+`',
+        keywords: 'expose overview fenetres bureaux virtuels workspaces snap',
+        run: () => {
+          if (window.WindowManager && typeof window.WindowManager.toggleExpose === 'function') {
+            window.WindowManager.toggleExpose();
+          }
+        }
+      });
+
+      cmds.push({
+        id: 'act:wallpaper-picker',
+        category: catActions,
+        icon: '🖼️',
+        title: t('desktop.ctx_wallpaper'),
+        subtitle: t('desktop.wp_picker_title'),
+        keywords: 'fond ecran wallpaper dock barre taches apparence bureau',
+        run: () => {
+          if (window.sys && window.sys.wallpaper && typeof window.sys.wallpaper.openQuickPicker === 'function') {
+            window.sys.wallpaper.openQuickPicker();
+          }
+        }
+      });
+
+      cmds.push({
+        id: 'act:notifications',
+        category: catActions,
+        icon: '🔔',
+        title: t('notif.title'),
+        subtitle: t('notif.subtitle'),
+        keywords: 'notifications alertes rappels cloche historique',
+        run: () => {
+          if (window.sys && window.sys.notifications && typeof window.sys.notifications.toggle === 'function') {
+            window.sys.notifications.toggle();
+          }
+        }
+      });
+
+      cmds.push({
         id: 'act:onboarding-tour',
         category: catActions,
         icon: '🧭',

@@ -151,12 +151,20 @@
           placement: 'bottom-start'
         },
         {
-          id: 'palette_templates',
-          selector: '#commandPaletteHeaderBtn',
+          id: 'palette_notif',
+          selector: '#commandPaletteHeaderBtn, #notificationCenterBtn',
           icon: '⌘',
           titleKey: 'onb.tour_palette_title',
           bodyKey: 'onb.tour_palette_body',
           placement: 'bottom-end'
+        },
+        {
+          id: 'workspaces_snap',
+          selector: '#taskbarWorkspaces, #taskbarExposeBtn',
+          icon: '⊞',
+          titleKey: 'onb.tour_workspaces_title',
+          bodyKey: 'onb.tour_workspaces_body',
+          placement: 'top-start'
         },
         {
           id: 'compagnon_quotas',
@@ -167,12 +175,12 @@
           placement: 'top-start'
         },
         {
-          id: 'timemachine_workflow',
-          selector: '#adminBtn',
-          icon: '🛡️',
-          titleKey: 'onb.tour_system_title',
-          bodyKey: 'onb.tour_system_body',
-          placement: 'bottom-end'
+          id: 'desktop_widgets',
+          selector: '#desktopSurface',
+          icon: '🖥️',
+          titleKey: 'onb.tour_desktop_title',
+          bodyKey: 'onb.tour_desktop_body',
+          placement: 'center'
         }
       ];
     }
@@ -627,7 +635,7 @@
       const cardW = 340;
       const cardH = 210;
 
-      if (target && typeof target.getBoundingClientRect === 'function') {
+      if (step.placement !== 'center' && target && typeof target.getBoundingClientRect === 'function') {
         const rect = target.getBoundingClientRect();
         if (rect && rect.width > 0 && rect.height > 0) {
           const pad = 6;

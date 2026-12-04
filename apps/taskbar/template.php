@@ -11,6 +11,12 @@
       </button>
       <input type="text" id="taskbarCopilotQuickInput" class="taskbar-copilot-quick-input" placeholder="Demander au Compagnon… (Ctrl+K)" autocomplete="off" spellcheck="false" />
     </div>
+    <div id="taskbarWorkspaces" class="taskbar-workspaces" aria-label="Workspaces">
+      <button type="button" class="taskbar-ws-pill active" data-ws="1" title="Bureau 1 (Ctrl+Alt+1)">1</button>
+      <button type="button" class="taskbar-ws-pill" data-ws="2" title="Bureau 2 (Ctrl+Alt+2)">2</button>
+      <button type="button" class="taskbar-ws-pill" data-ws="3" title="Bureau 3 (Ctrl+Alt+3)">3</button>
+      <button type="button" class="taskbar-ws-pill taskbar-expose-btn" id="taskbarExposeBtn" title="Vue Exposé (Alt+`)" data-i18n-title="wm.expose_title">⊞</button>
+    </div>
     <span class="taskbar-separator">•</span>
     <button type="button" id="openCookieSettingsBtn" class="taskbar-cookie-btn" title="Gérer vos préférences de confidentialité et cookies" data-i18n-title="cookie.footer_link" data-i18n="cookie.footer_link">
       🍪 Cookies
