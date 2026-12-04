@@ -389,7 +389,25 @@
         return;
       }
 
-      // Add search input + Launchpad category/view bar if not present
+      // Add view toggle cleanly inside .app-launcher-header (keeps search box single-row & aligned)
+      const headerEl = menuEl.querySelector('.app-launcher-header');
+      if (headerEl && !headerEl.querySelector('#appLauncherViewToggleBtn')) {
+        const viewBtn = document.createElement('button');
+        viewBtn.type = 'button';
+        viewBtn.id = 'appLauncherViewToggleBtn';
+        viewBtn.className = 'app-launcher-view-toggle';
+        viewBtn.title = this.t('desktop.launchpad_toggle_view');
+        viewBtn.textContent = (this._launcherViewMode === 'list') ? '⊞' : '☰';
+        viewBtn.onclick = (e) => {
+          e.stopPropagation();
+          this._launcherViewMode = (this._launcherViewMode === 'list') ? 'grid' : 'list';
+          viewBtn.textContent = this._launcherViewMode === 'grid' ? '☰' : '⊞';
+          this.filterAppLauncher(this._launcherQuery || '');
+        };
+        headerEl.appendChild(viewBtn);
+      }
+
+      // Add search input if not present
       let searchBox = menuEl.querySelector('.app-launcher-search-box');
       if (!searchBox) {
         searchBox = document.createElement('div');
@@ -397,7 +415,6 @@
         searchBox.innerHTML = `
           <span class="app-launcher-search-icon">🔍</span>
           <input type="text" class="app-launcher-search-input" placeholder="${this.escapeHtml(this.t('nav.search_apps'))}" />
-          <button type="button" id="appLauncherViewToggleBtn" class="app-launcher-view-toggle" title="${this.escapeHtml(this.t('desktop.launchpad_toggle_view'))}">⊞</button>
         `;
         menuEl.insertBefore(searchBox, listEl);
 
@@ -407,16 +424,6 @@
           this.filterAppLauncher(this._launcherQuery);
         };
         input.onclick = (e) => e.stopPropagation();
-
-        const viewBtn = searchBox.querySelector('#appLauncherViewToggleBtn');
-        if (viewBtn) {
-          viewBtn.onclick = (e) => {
-            e.stopPropagation();
-            this._launcherViewMode = (this._launcherViewMode === 'list') ? 'grid' : 'list';
-            viewBtn.textContent = this._launcherViewMode === 'grid' ? '☰' : '⊞';
-            this.filterAppLauncher(this._launcherQuery || '');
-          };
-        }
       }
 
       if (!this._launcherViewMode) this._launcherViewMode = 'grid';

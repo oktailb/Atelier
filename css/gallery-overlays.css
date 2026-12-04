@@ -1881,27 +1881,37 @@
   font-family: inherit;
 }
 
-/* Lot D3: Launchpad Grid + Category Filter Chips */
+/* Lot D3: Launchpad Grid + Wrapped Category Filter Chips (zero horizontal scroll) */
+.app-launcher-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 .app-launcher-view-toggle {
   border: 1px solid var(--border-color);
   background: var(--bg-card);
   color: var(--text-main);
-  border-radius: 6px;
-  padding: 2px 7px;
+  border-radius: 7px;
+  padding: 2px 8px;
   font-size: 0.78rem;
   cursor: pointer;
   flex-shrink: 0;
 }
+.app-launcher-view-toggle:hover {
+  border-color: var(--accent-primary, #4f46e5);
+}
 .app-launcher-cat-chips {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 5px;
-  padding: 5px 8px;
-  overflow-x: auto;
+  padding: 2px 0 8px;
+  overflow: visible;
   border-bottom: 1px solid var(--border-color);
 }
 .app-launcher-chip {
-  padding: 3px 8px;
+  padding: 3px 9px;
   border-radius: 999px;
   border: 1px solid var(--border-color);
   background: var(--bg-card);
@@ -1910,6 +1920,11 @@
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+.app-launcher-chip:hover {
+  border-color: var(--accent-primary, #4f46e5);
+  color: var(--text-main);
 }
 .app-launcher-chip.active {
   background: var(--accent-primary, #4f46e5);
@@ -1920,10 +1935,12 @@
   display: grid !important;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
-  padding: 8px;
+  padding: 6px 2px;
   max-height: 360px;
   overflow-y: auto;
-  min-width: 310px;
+  overflow-x: hidden;
+  width: 100%;
+  min-width: 0;
 }
 .app-launchpad-tile {
   display: flex !important;
