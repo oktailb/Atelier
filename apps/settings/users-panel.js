@@ -48,50 +48,479 @@
   const labelStyle = 'display:flex;flex-direction:column;gap:4px;font-size:0.78rem;color:var(--text-muted);';
 
   const PERM_OVERRIDE_KEYS = [
-    { key: 'can_upload', labelKey: 'admin.perm_upload' },
-    { key: 'can_delete', labelKey: 'admin.perm_delete' },
-    { key: 'can_move', labelKey: 'admin.perm_move' },
-    { key: 'can_comment', labelKey: 'admin.perm_comment' },
-    { key: 'can_create_folder', labelKey: 'admin.perm_create_folder' },
-    { key: 'can_download_archive', labelKey: 'admin.perm_download_archive' },
-    { key: 'can_download_item', labelKey: 'admin.perm_download_item' },
-    { key: 'can_use_browser_proxy', labelKey: 'settings.perm_browser_proxy' },
-    { key: 'can_use_ai_agent', labelKey: 'settings.perm_ai_agent' }
+    { key: 'can_upload', labelKey: 'admin.perm_upload', storage: true },
+    { key: 'can_delete', labelKey: 'admin.perm_delete', storage: true },
+    { key: 'can_move', labelKey: 'admin.perm_move', storage: true },
+    { key: 'can_comment', labelKey: 'admin.perm_comment', storage: true },
+    { key: 'can_create_folder', labelKey: 'admin.perm_create_folder', storage: true },
+    { key: 'can_download_archive', labelKey: 'admin.perm_download_archive', storage: true },
+    { key: 'can_download_item', labelKey: 'admin.perm_download_item', storage: true },
+    { key: 'can_use_browser_proxy', labelKey: 'settings.perm_browser_proxy', storage: false },
+    { key: 'can_use_ai_agent', labelKey: 'settings.perm_ai_agent', storage: false }
   ];
 
-  function renderOverridesEditor(targetType, targetId, overrides, t) {
+  function renderAvatarCircle(user, size = 32) {
+    const u = user || {};
+    const name = String(u.display_name || u.username || '?').trim();
+    const initials = name.split(/\s+/).slice(0, 2).map(w => w.charAt(0).toUpperCase()).join('') || '?';
+    if (u.avatar_url) {
+      return `<img src="${esc(u.avatar_url)}" alt="${esc(name)}" style="width:${size}px;height:${size}px;border-radius:50%;object-fit:cover;border:1px solid var(--border-color);flex-shrink:0;" />`;
+    }
+    return `<span style="width:${size}px;height:${size}px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:${Math.max(10, Math.round(size * 0.38))}px;font-weight:700;background:color-mix(in srgb,var(--accent-primary,#6366f1) 18%,var(--bg-main));color:var(--text-main);border:1px solid var(--border-color);flex-shrink:0;">${esc(initials)}</span>`;
+  }
+
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      if (!file) { reject(new Error('No file')); return; }
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Read failed'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function syncTopbarUserBadge(user) {
+    if (!user) return;
+    window.ATELIER_CURRENT_USER = user;
+    const iconEl = document.getElementById('adminBtnIcon');
+    const textEl = document.getElementById('adminBtnText');
+    if (iconEl) {
+      if (user.avatar_url) {
+        iconEl.innerHTML = `<img src="${esc(user.avatar_url)}" alt="" style="width:18px;height:18px;border-radius:50%;object-fit:cover;vertical-align:middle;" />`;
+      } else {
+        iconEl.textContent = (user.role === 'admin' || user.role === 'superadmin') ? '🛡️' : '👤';
+      }
+    }
+    if (textEl) {
+      textEl.textContent = user.display_name || user.username || '';
+    }
+  }
+
+  function buildStorageUnitOptions(storageUnits, t) {
+    const units = [
+      { id: 'global', icon: '🌍', label: t('users.scope_global') },
+      { id: 'public', icon: '🌐', label: t('users.scope_public') },
+      { id: 'home', icon: '🏠', label: t('users.scope_home') },
+      { id: 'mounts', icon: '💽', label: t('users.scope_mounts') }
+    ];
+    if (Array.isArray(storageUnits)) {
+      storageUnits.forEach((su) => {
+        if (su && su.id && su.label) units.push(su);
+      });
+    }
+    return units;
+  }
+
+  function countTotalOverrides(flatOv, scopedOv) {
+    let total = (flatOv && typeof flatOv === 'object') ? Object.keys(flatOv).length : 0;
+    if (scopedOv && typeof scopedOv === 'object') {
+      Object.values(scopedOv).forEach((m) => {
+        if (m && typeof m === 'object') total += Object.keys(m).length;
+      });
+    }
+    return total;
+  }
+
+  function renderOverridesEditor(targetType, targetId, overrides, scopedOverrides, storageUnits, t) {
     const ov = (overrides && typeof overrides === 'object') ? overrides : {};
-    const count = Object.keys(ov).length;
+    const scoped = (scopedOverrides && typeof scopedOverrides === 'object') ? scopedOverrides : {};
+    const count = countTotalOverrides(ov, scoped);
+    const units = buildStorageUnitOptions(storageUnits, t);
     const badge = count > 0
-      ? `<span style="margin-left:6px;padding:1px 7px;border-radius:99px;font-size:0.68rem;background:rgba(99,102,241,0.18);color:var(--accent-primary,#6366f1);font-weight:700;">${esc(t('users.perm_overrides_count', { count }))}</span>`
+      ? `<span style="margin-left:6px;padding:1px 7px;border-radius:99px;font-size:0.68rem;background:color-mix(in srgb,var(--accent-primary,#6366f1) 16%,transparent);color:var(--accent-primary,#6366f1);font-weight:700;">${esc(t('users.perm_overrides_count', { count }))}</span>`
       : '';
+    const stateJson = esc(JSON.stringify({ global: ov, scopes: scoped }));
+
     return `
       <details class="perm-overrides-details" style="width:100%;margin-top:6px;border-top:1px dashed var(--border-color);padding-top:6px;">
         <summary style="cursor:pointer;font-size:0.76rem;color:var(--text-muted);user-select:none;">
           🔑 ${esc(t('users.perm_overrides_btn'))}${badge}
         </summary>
-        <div class="perm-overrides-grid" data-ov-type="${targetType}" data-ov-id="${targetId}" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:6px;margin-top:8px;">
-          ${PERM_OVERRIDE_KEYS.map(p => {
+        <div class="perm-overrides-box" data-ov-type="${targetType}" data-ov-id="${targetId}" data-ov-state="${stateJson}" style="margin-top:8px;display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span style="font-size:0.75rem;font-weight:600;color:var(--text-muted);">${esc(t('users.scope_selector_label'))}</span>
+            <select class="perm-scope-selector" style="padding:4px 8px;border-radius:6px;border:1px solid var(--border-color);background:var(--bg-main);color:var(--text-main);font-size:0.76rem;min-width:210px;">
+              ${units.map(u => {
+      const cnt = u.id === 'global'
+        ? Object.keys(ov).length
+        : ((scoped[u.id] && typeof scoped[u.id] === 'object') ? Object.keys(scoped[u.id]).length : 0);
+      const suffix = cnt > 0 ? ` (${cnt})` : '';
+      return `<option value="${esc(u.id)}">${u.icon || '💽'} ${esc(u.label)}${suffix}</option>`;
+    }).join('')}
+            </select>
+          </div>
+          <div class="perm-overrides-grid" data-ov-type="${targetType}" data-ov-id="${targetId}" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:6px;">
+            ${PERM_OVERRIDE_KEYS.map(p => {
       const cur = ov[p.key] === 'allow' || ov[p.key] === 'deny' ? ov[p.key] : 'inherit';
       return `
-              <label style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:0.76rem;padding:4px 8px;border-radius:6px;background:var(--bg-main);border:1px solid var(--border-color);">
-                <span style="color:var(--text-main);">${esc(t(p.labelKey))}</span>
-                <select class="perm-ov-select" data-perm-key="${p.key}" style="padding:3px 6px;border-radius:5px;border:1px solid var(--border-color);background:var(--bg-card);color:var(--text-main);font-size:0.74rem;">
-                  <option value="inherit" ${cur === 'inherit' ? 'selected' : ''}>${esc(t('settings.perm_inherit'))}</option>
-                  <option value="allow" ${cur === 'allow' ? 'selected' : ''}>${esc(t('settings.perm_allow'))}</option>
-                  <option value="deny" ${cur === 'deny' ? 'selected' : ''}>${esc(t('settings.perm_deny'))}</option>
-                </select>
-              </label>
-            `;
+                <label class="perm-ov-row" data-storage-only="${p.storage ? '1' : '0'}" style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:0.76rem;padding:4px 8px;border-radius:6px;background:var(--bg-main);border:1px solid var(--border-color);">
+                  <span style="color:var(--text-main);">${esc(t(p.labelKey))}</span>
+                  <select class="perm-ov-select" data-perm-key="${p.key}" style="padding:3px 6px;border-radius:5px;border:1px solid var(--border-color);background:var(--bg-card);color:var(--text-main);font-size:0.74rem;">
+                    <option value="inherit" ${cur === 'inherit' ? 'selected' : ''}>${esc(t('settings.perm_inherit'))}</option>
+                    <option value="allow" ${cur === 'allow' ? 'selected' : ''}>${esc(t('settings.perm_allow'))}</option>
+                    <option value="deny" ${cur === 'deny' ? 'selected' : ''}>${esc(t('settings.perm_deny'))}</option>
+                  </select>
+                </label>
+              `;
     }).join('')}
-        </div>
-        <div style="display:flex;justify-content:flex-end;margin-top:8px;">
-          <button type="button" class="perm-ov-save-btn" data-ov-type="${targetType}" data-ov-id="${targetId}" style="padding:4px 12px;border-radius:6px;border:none;background:var(--accent-primary,#6366f1);color:#fff;cursor:pointer;font-size:0.75rem;font-weight:600;">
-            💾 ${esc(t('users.save_perms_btn'))}
-          </button>
+          </div>
+          <div style="display:flex;justify-content:flex-end;">
+            <button type="button" class="perm-ov-save-btn" data-ov-type="${targetType}" data-ov-id="${targetId}" style="padding:4px 12px;border-radius:6px;border:none;background:var(--accent-primary,#6366f1);color:#fff;cursor:pointer;font-size:0.75rem;font-weight:600;">
+              💾 ${esc(t('users.save_perms_btn'))}
+            </button>
+          </div>
         </div>
       </details>
     `;
+  }
+
+  function bindOverridesEditors(container, settingsApp, rerender) {
+    const t = (k, p) => settingsApp.t(k, p);
+
+    container.querySelectorAll('.perm-overrides-box').forEach(box => {
+      let state = { global: {}, scopes: {} };
+      try {
+        const parsed = JSON.parse(box.dataset.ovState || '{}');
+        state = {
+          global: (parsed.global && typeof parsed.global === 'object') ? parsed.global : {},
+          scopes: (parsed.scopes && typeof parsed.scopes === 'object') ? parsed.scopes : {}
+        };
+      } catch (e) {}
+
+      let activeScope = 'global';
+      const scopeSel = box.querySelector('.perm-scope-selector');
+
+      const readCurrentFromDom = () => {
+        const map = {};
+        box.querySelectorAll('.perm-ov-select').forEach(sel => {
+          const row = sel.closest('.perm-ov-row');
+          if (activeScope !== 'global' && row && row.dataset.storageOnly === '0') return;
+          if (sel.value === 'allow' || sel.value === 'deny') {
+            map[sel.dataset.permKey] = sel.value;
+          }
+        });
+        if (activeScope === 'global') {
+          state.global = map;
+        } else if (Object.keys(map).length > 0) {
+          state.scopes[activeScope] = map;
+        } else {
+          delete state.scopes[activeScope];
+        }
+      };
+
+      const paintScope = (nextScope) => {
+        activeScope = nextScope || 'global';
+        const curMap = activeScope === 'global' ? state.global : (state.scopes[activeScope] || {});
+        box.querySelectorAll('.perm-ov-row').forEach(row => {
+          const isStorage = row.dataset.storageOnly === '1';
+          row.style.display = (activeScope === 'global' || isStorage) ? 'flex' : 'none';
+          const sel = row.querySelector('.perm-ov-select');
+          if (sel) {
+            const val = curMap[sel.dataset.permKey];
+            sel.value = (val === 'allow' || val === 'deny') ? val : 'inherit';
+          }
+        });
+      };
+
+      if (scopeSel) {
+        scopeSel.addEventListener('change', () => {
+          readCurrentFromDom();
+          paintScope(scopeSel.value);
+        });
+      }
+
+      const saveBtn = box.querySelector('.perm-ov-save-btn');
+      if (saveBtn) {
+        saveBtn.addEventListener('click', async () => {
+          readCurrentFromDom();
+          const targetType = box.dataset.ovType;
+          const targetId = parseInt(box.dataset.ovId, 10);
+          const action = targetType === 'group' ? 'set_group_permissions' : 'set_user_permissions';
+          const payload = targetType === 'group'
+            ? { group_id: targetId, permission_overrides: state.global, scoped_permissions: state.scopes }
+            : { user_id: targetId, permission_overrides: state.global, scoped_permissions: state.scopes };
+          const res = await settingsApp.api.post(action, payload);
+          if (res && res.success) {
+            settingsApp.toast.success(t('users.perms_saved_toast'));
+            rerender();
+          } else {
+            settingsApp.toast.error((res && res.error) || t('users.action_error'));
+          }
+        });
+      }
+    });
+  }
+
+  function openEditUserModal(user, groups, isSuperAdmin, settingsApp, onSaved) {
+    const t = (k, p) => settingsApp.t(k, p);
+    const old = document.getElementById('atelierEditUserModal');
+    if (old) old.remove();
+
+    const userGroupIds = groups
+      .filter(g => Array.isArray(g.member_ids) && g.member_ids.map(Number).includes(Number(user.id)))
+      .map(g => Number(g.id));
+    const quotaMb = user.quota_bytes > 0 ? Math.round(Number(user.quota_bytes) / (1024 * 1024)) : 0;
+
+    const backdrop = document.createElement('div');
+    backdrop.id = 'atelierEditUserModal';
+    backdrop.className = 'atelier-onb-root atelier-onb-backdrop';
+    backdrop.innerHTML = `
+      <div class="atelier-onb-modal atelier-onb-modal-wide" style="max-width:560px;">
+        <div class="atelier-onb-header">
+          <div class="atelier-onb-badge">✏️ ${esc(t('users.edit_modal_title', { username: user.username }))}</div>
+          <button type="button" id="editUserCloseBtn" class="atelier-onb-close-btn">✕</button>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:12px;padding:10px;border-radius:10px;border:1px solid var(--border-color);background:var(--bg-card);flex-wrap:wrap;">
+          <div id="editUserAvatarPreview">${renderAvatarCircle(user, 52)}</div>
+          <div style="display:flex;flex-direction:column;gap:6px;flex:1;min-width:180px;">
+            <div style="font-size:0.8rem;font-weight:600;color:var(--text-main);">${esc(t('profile.avatar_label'))}</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <label style="padding:5px 10px;border-radius:7px;border:1px solid var(--border-color);background:var(--bg-main);color:var(--text-main);cursor:pointer;font-size:0.75rem;font-weight:600;">
+                📷 ${esc(t('profile.upload_avatar_btn'))}
+                <input type="file" id="editUserAvatarFile" accept="image/png,image/jpeg,image/webp" style="display:none;" />
+              </label>
+              ${user.avatar_url ? `<button type="button" id="editUserDeleteAvatarBtn" style="padding:5px 10px;border-radius:7px;border:1px solid rgba(239,68,68,0.4);background:transparent;color:#ef4444;cursor:pointer;font-size:0.75rem;font-weight:600;">🗑️ ${esc(t('profile.remove_avatar_btn'))}</button>` : ''}
+            </div>
+          </div>
+        </div>
+
+        <form id="editUserFullForm" style="display:flex;flex-direction:column;gap:10px;">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;">
+            <label style="${labelStyle}">
+              <span>${esc(t('users.field_username'))}</span>
+              <input type="text" id="editUserUsername" value="${esc(user.username)}" required pattern="[a-zA-Z0-9._-]{2,32}" style="${inputStyle}" />
+            </label>
+            <label style="${labelStyle}">
+              <span>${esc(t('users.display_name_placeholder'))}</span>
+              <input type="text" id="editUserDisplayName" value="${esc(user.display_name || '')}" required maxlength="80" style="${inputStyle}" />
+            </label>
+            <label style="${labelStyle}">
+              <span>${esc(t('users.email_placeholder'))}</span>
+              <input type="email" id="editUserEmail" value="${esc(user.email || '')}" style="${inputStyle}" />
+            </label>
+            <label style="${labelStyle}">
+              <span>${esc(t('users.field_role'))}</span>
+              <select id="editUserRole" style="${inputStyle}">
+                <option value="user" ${user.role === 'user' ? 'selected' : ''}>${esc(t('users.role_user'))}</option>
+                <option value="guest" ${user.role === 'guest' ? 'selected' : ''}>${esc(t('users.role_guest'))}</option>
+                <option value="admin" ${user.role === 'admin' ? 'selected' : ''}>${esc(t('users.role_admin'))}</option>
+                ${(isSuperAdmin || user.role === 'superadmin') ? `<option value="superadmin" ${user.role === 'superadmin' ? 'selected' : ''}>SuperAdmin</option>` : ''}
+              </select>
+            </label>
+            <label style="${labelStyle}">
+              <span>${esc(t('users.quota_mb_placeholder'))}</span>
+              <input type="number" id="editUserQuotaMb" min="0" value="${quotaMb}" style="${inputStyle}" />
+            </label>
+            <label style="${labelStyle}">
+              <span>${esc(t('users.field_new_password'))}</span>
+              <input type="password" id="editUserPassword" minlength="6" autocomplete="new-password" placeholder="${esc(t('users.field_new_password_ph'))}" style="${inputStyle}" />
+            </label>
+          </div>
+
+          <div style="display:flex;gap:16px;flex-wrap:wrap;padding:4px 0;">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.8rem;color:var(--text-main);cursor:pointer;">
+              <input type="checkbox" id="editUserActive" ${user.is_active ? 'checked' : ''} />
+              <span>${esc(t('users.status_active'))}</span>
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.8rem;color:var(--text-main);cursor:pointer;">
+              <input type="checkbox" id="editUserEmailVerified" ${user.email_verified ? 'checked' : ''} />
+              <span>${esc(t('users.email_verified_badge'))}</span>
+            </label>
+          </div>
+
+          ${groups.length > 0 ? `
+            <div style="display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-radius:8px;border:1px solid var(--border-color);background:var(--bg-card);">
+              <span style="font-size:0.76rem;font-weight:700;color:var(--text-muted);">👥 ${esc(t('users.section_groups'))}</span>
+              <div style="display:flex;flex-wrap:wrap;gap:10px;">
+                ${groups.map(g => `
+                  <label style="display:inline-flex;align-items:center;gap:5px;font-size:0.8rem;color:var(--text-main);cursor:pointer;">
+                    <input type="checkbox" class="edit-user-group-chk" value="${g.id}" ${userGroupIds.includes(Number(g.id)) ? 'checked' : ''} />
+                    <span>${esc(g.display_name || g.name)}</span>
+                  </label>
+                `).join('')}
+              </div>
+            </div>
+          ` : ''}
+
+          <div class="atelier-onb-footer">
+            <button type="button" id="editUserCancelBtn" class="atelier-onb-btn-ghost">${esc(t('common.cancel'))}</button>
+            <button type="submit" class="atelier-onb-btn-primary">💾 ${esc(t('common.save'))}</button>
+          </div>
+        </form>
+      </div>
+    `;
+
+    document.body.appendChild(backdrop);
+    const close = () => backdrop.remove();
+    backdrop.addEventListener('click', (e) => { if (e.target === backdrop) close(); });
+    backdrop.querySelector('#editUserCloseBtn')?.addEventListener('click', close);
+    backdrop.querySelector('#editUserCancelBtn')?.addEventListener('click', close);
+
+    backdrop.querySelector('#editUserAvatarFile')?.addEventListener('change', async (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (!f) return;
+      try {
+        const dataUrl = await readFileAsDataUrl(f);
+        const r = await settingsApp.api.post('upload_own_avatar', { user_id: user.id, avatar_data: dataUrl });
+        if (r && r.success && r.user) {
+          user.avatar_url = r.user.avatar_url;
+          const prev = backdrop.querySelector('#editUserAvatarPreview');
+          if (prev) prev.innerHTML = renderAvatarCircle(r.user, 52);
+          settingsApp.toast.success(t('profile.avatar_saved_toast'));
+          if (window.ATELIER_CURRENT_USER && Number(window.ATELIER_CURRENT_USER.id) === Number(user.id)) {
+            syncTopbarUserBadge(r.user);
+          }
+          onSaved();
+        } else {
+          settingsApp.toast.error((r && r.error) || t('users.action_error'));
+        }
+      } catch (err) {
+        settingsApp.toast.error(t('users.action_error'));
+      }
+    });
+
+    backdrop.querySelector('#editUserDeleteAvatarBtn')?.addEventListener('click', async () => {
+      const r = await settingsApp.api.post('delete_own_avatar', { user_id: user.id });
+      if (r && r.success && r.user) {
+        user.avatar_url = null;
+        const prev = backdrop.querySelector('#editUserAvatarPreview');
+        if (prev) prev.innerHTML = renderAvatarCircle(r.user, 52);
+        settingsApp.toast.info(t('profile.avatar_removed_toast'));
+        if (window.ATELIER_CURRENT_USER && Number(window.ATELIER_CURRENT_USER.id) === Number(user.id)) {
+          syncTopbarUserBadge(r.user);
+        }
+        onSaved();
+      }
+    });
+
+    backdrop.querySelector('#editUserFullForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const groupIds = Array.from(backdrop.querySelectorAll('.edit-user-group-chk:checked')).map(c => parseInt(c.value, 10));
+      const payload = {
+        user_id: user.id,
+        username: backdrop.querySelector('#editUserUsername')?.value.trim() || user.username,
+        display_name: backdrop.querySelector('#editUserDisplayName')?.value.trim() || user.display_name,
+        email: backdrop.querySelector('#editUserEmail')?.value.trim() || '',
+        role: backdrop.querySelector('#editUserRole')?.value || user.role,
+        quota_mb: parseInt(backdrop.querySelector('#editUserQuotaMb')?.value || '0', 10) || 0,
+        is_active: Boolean(backdrop.querySelector('#editUserActive')?.checked),
+        email_verified: Boolean(backdrop.querySelector('#editUserEmailVerified')?.checked),
+        group_ids: groupIds
+      };
+      const pwd = backdrop.querySelector('#editUserPassword')?.value || '';
+      if (pwd) payload.password = pwd;
+
+      const res = await settingsApp.api.post('update_user', payload);
+      if (res && res.success) {
+        settingsApp.toast.success(t('users.user_updated_toast'));
+        if (res.user && window.ATELIER_CURRENT_USER && Number(window.ATELIER_CURRENT_USER.id) === Number(res.user.id)) {
+          syncTopbarUserBadge(res.user);
+        }
+        close();
+        onSaved();
+      } else {
+        settingsApp.toast.error((res && res.error) || t('users.action_error'));
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // SELF-SERVICE PROFILE CARD ("Mon Profil" — Photo, Nom, Email; Login locked)
+  // ---------------------------------------------------------------------------
+  async function renderSelfProfileCard(container, settingsApp) {
+    if (!container || !settingsApp) return;
+    const t = (k, p) => settingsApp.t(k, p);
+    const meRes = await settingsApp.api.get('get_current_user');
+    const u = (meRes && meRes.user) || window.ATELIER_CURRENT_USER || null;
+    if (!u || !u.id) {
+      container.innerHTML = '';
+      return;
+    }
+
+    container.innerHTML = window.sys.ui.card({
+      title: 'profile.section_title',
+      icon: '🪪',
+      content: `
+        <div style="display:flex;align-items:center;gap:14px;margin-bottom:12px;flex-wrap:wrap;">
+          <div id="selfProfileAvatarWrap">${renderAvatarCircle(u, 56)}</div>
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            <div style="font-size:0.86rem;font-weight:700;color:var(--text-main);">${esc(u.display_name || u.username)}</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <label style="padding:5px 11px;border-radius:7px;border:1px solid var(--border-color);background:var(--bg-main);color:var(--text-main);cursor:pointer;font-size:0.76rem;font-weight:600;">
+                📷 ${esc(t('profile.upload_avatar_btn'))}
+                <input type="file" id="selfProfileAvatarInput" accept="image/png,image/jpeg,image/webp" style="display:none;" />
+              </label>
+              ${u.avatar_url ? `<button type="button" id="selfProfileRemoveAvatarBtn" style="padding:5px 10px;border-radius:7px;border:1px solid rgba(239,68,68,0.4);background:transparent;color:#ef4444;cursor:pointer;font-size:0.76rem;font-weight:600;">🗑️ ${esc(t('profile.remove_avatar_btn'))}</button>` : ''}
+            </div>
+          </div>
+        </div>
+        <form id="selfProfileForm" style="display:flex;flex-direction:column;gap:10px;">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;">
+            <label style="${labelStyle}">
+              <span>🔒 ${esc(t('profile.login_locked_label'))}</span>
+              <input type="text" value="@${esc(u.username)}" readonly disabled style="${inputStyle};opacity:0.65;cursor:not-allowed;" />
+            </label>
+            <label style="${labelStyle}">
+              <span>${esc(t('users.display_name_placeholder'))}</span>
+              <input type="text" id="selfProfileDisplayName" value="${esc(u.display_name || '')}" required maxlength="80" style="${inputStyle}" />
+            </label>
+            <label style="${labelStyle}">
+              <span>${esc(t('users.email_placeholder'))}</span>
+              <input type="email" id="selfProfileEmail" value="${esc(u.email || '')}" style="${inputStyle}" />
+            </label>
+          </div>
+          <div style="display:flex;justify-content:flex-end;">
+            <button type="submit" class="sysmon-action-btn" style="padding:7px 16px;background:var(--accent-primary,#6366f1);color:#fff;font-weight:600;">
+              💾 ${esc(t('profile.save_btn'))}
+            </button>
+          </div>
+        </form>
+      `
+    });
+
+    container.querySelector('#selfProfileAvatarInput')?.addEventListener('change', async (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (!f) return;
+      try {
+        const dataUrl = await readFileAsDataUrl(f);
+        const r = await settingsApp.api.post('upload_own_avatar', { avatar_data: dataUrl });
+        if (r && r.success && r.user) {
+          syncTopbarUserBadge(r.user);
+          settingsApp.toast.success(t('profile.avatar_saved_toast'));
+          renderSelfProfileCard(container, settingsApp);
+        } else {
+          settingsApp.toast.error((r && r.error) || t('users.action_error'));
+        }
+      } catch (err) {
+        settingsApp.toast.error(t('users.action_error'));
+      }
+    });
+
+    container.querySelector('#selfProfileRemoveAvatarBtn')?.addEventListener('click', async () => {
+      const r = await settingsApp.api.post('delete_own_avatar', {});
+      if (r && r.success && r.user) {
+        syncTopbarUserBadge(r.user);
+        settingsApp.toast.info(t('profile.avatar_removed_toast'));
+        renderSelfProfileCard(container, settingsApp);
+      } else {
+        settingsApp.toast.error((r && r.error) || t('users.action_error'));
+      }
+    });
+
+    container.querySelector('#selfProfileForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const display_name = container.querySelector('#selfProfileDisplayName')?.value.trim() || '';
+      const email = container.querySelector('#selfProfileEmail')?.value.trim() || '';
+      const r = await settingsApp.api.post('update_own_profile', { display_name, email });
+      if (r && r.success && r.user) {
+        syncTopbarUserBadge(r.user);
+        settingsApp.toast.success(t('profile.saved_toast'));
+        renderSelfProfileCard(container, settingsApp);
+      } else {
+        settingsApp.toast.error((r && r.error) || t('users.action_error'));
+      }
+    });
   }
 
   function renderAdminRequired(container, settingsApp, titleKey, icon) {
@@ -181,17 +610,31 @@
 
     container.innerHTML = `<div style="padding:18px;color:var(--text-muted);font-size:0.9rem;">${esc(t('common.loading'))}</div>`;
 
-    const [meRes, usersRes, groupsRes, authCfgRes] = await Promise.all([
+    const [meRes, usersRes, groupsRes, authCfgRes, extMountsRes, sharesRes] = await Promise.all([
       settingsApp.api.get('get_current_user'),
       settingsApp.api.get('list_users'),
       settingsApp.api.get('list_groups'),
-      settingsApp.api.get('get_auth_settings')
+      settingsApp.api.get('get_auth_settings'),
+      settingsApp.api.get('list_external_mounts').catch(() => null),
+      settingsApp.api.get('list_shares').catch(() => null)
     ]);
 
     const driver = (meRes && meRes.store_driver) ? String(meRes.store_driver) : 'json';
+    const isSuperAdmin = !meRes || !meRes.user || String(meRes.user.role || '').toLowerCase() === 'superadmin';
     const users = (usersRes && usersRes.success && Array.isArray(usersRes.users)) ? usersRes.users : [];
     const groups = (groupsRes && groupsRes.success && Array.isArray(groupsRes.groups)) ? groupsRes.groups : [];
     const pendingUsers = (authCfgRes && authCfgRes.success && Array.isArray(authCfgRes.pending_users)) ? authCfgRes.pending_users : [];
+    const storageUnits = [];
+    if (extMountsRes && extMountsRes.success && Array.isArray(extMountsRes.mounts)) {
+      extMountsRes.mounts.forEach(m => {
+        if (m && m.id) storageUnits.push({ id: `ext:${m.id}`, icon: '☁️', label: `${m.mount_name || m.name || ('Mount #' + m.id)}` });
+      });
+    }
+    if (sharesRes && sharesRes.success && Array.isArray(sharesRes.shares)) {
+      sharesRes.shares.forEach(s => {
+        if (s && s.id) storageUnits.push({ id: `share:${s.id}`, icon: '🔗', label: `${s.mount_name || s.source_path || ('Share #' + s.id)}` });
+      });
+    }
 
     const pendingCardHtml = pendingUsers.length > 0 ? window.sys.ui.card({
       title: 'users.section_pending',
@@ -230,22 +673,28 @@
         const roleColor = (u.role === 'admin' || u.role === 'superadmin') ? '#f59e0b' : '#38bdf8';
         return `
               <div style="${rowStyle}">
-                <div style="display:flex;flex-direction:column;gap:3px;">
-                  <div style="font-weight:600;font-size:0.88rem;color:var(--text-main);display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                    <span>👤 ${esc(u.display_name || u.username)}</span>
-                    <span style="font-weight:400;color:var(--text-muted);">(@${esc(u.username)})</span>
-                    <span style="padding:1px 7px;border-radius:99px;font-size:0.7rem;background:rgba(56,189,248,0.14);color:${roleColor};font-weight:700;">${esc(u.role)}</span>
-                    ${u.has_2fa ? `<span style="padding:1px 7px;border-radius:99px;font-size:0.7rem;background:rgba(34,197,94,0.16);color:#22c55e;font-weight:700;">🛡️ 2FA</span>` : ''}
-                    <span style="padding:1px 7px;border-radius:99px;font-size:0.7rem;background:rgba(148,163,184,0.16);color:var(--text-muted);">💾 ${esc(formatQuotaMb(u.quota_bytes))}</span>
-                  </div>
-                  <div style="font-size:0.75rem;color:var(--text-muted);display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                    <button type="button" class="users-open-home-btn" data-home="${esc(u.home_dir)}" style="padding:2px 7px;border-radius:6px;border:1px solid var(--border-color);background:transparent;color:var(--accent-primary, #6366f1);cursor:pointer;font-size:0.75rem;font-family:monospace;">
-                      📂 /${esc(u.home_dir)}
-                    </button>
-                    ${u.email ? `<span>✉️ ${esc(u.email)}</span>` : ''}
+                <div style="display:flex;align-items:center;gap:10px;">
+                  ${renderAvatarCircle(u, 34)}
+                  <div style="display:flex;flex-direction:column;gap:3px;">
+                    <div style="font-weight:600;font-size:0.88rem;color:var(--text-main);display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                      <span>${esc(u.display_name || u.username)}</span>
+                      <span style="font-weight:400;color:var(--text-muted);">(@${esc(u.username)})</span>
+                      <span style="padding:1px 7px;border-radius:99px;font-size:0.7rem;background:rgba(56,189,248,0.14);color:${roleColor};font-weight:700;">${esc(u.role)}</span>
+                      ${u.has_2fa ? `<span style="padding:1px 7px;border-radius:99px;font-size:0.7rem;background:rgba(34,197,94,0.16);color:#22c55e;font-weight:700;">🛡️ 2FA</span>` : ''}
+                      <span style="padding:1px 7px;border-radius:99px;font-size:0.7rem;background:rgba(148,163,184,0.16);color:var(--text-muted);">💾 ${esc(formatQuotaMb(u.quota_bytes))}</span>
+                    </div>
+                    <div style="font-size:0.75rem;color:var(--text-muted);display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                      <button type="button" class="users-open-home-btn" data-home="${esc(u.home_dir)}" style="padding:2px 7px;border-radius:6px;border:1px solid var(--border-color);background:transparent;color:var(--accent-primary, #6366f1);cursor:pointer;font-size:0.75rem;font-family:monospace;">
+                        📂 /${esc(u.home_dir)}
+                      </button>
+                      ${u.email ? `<span>✉️ ${esc(u.email)}</span>` : ''}
+                    </div>
                   </div>
                 </div>
                 <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                  <button type="button" class="users-edit-btn" data-id="${u.id}" style="padding:4px 10px;border-radius:6px;border:1px solid var(--border-color);background:var(--bg-main);color:var(--text-main);cursor:pointer;font-size:0.76rem;font-weight:600;">
+                    ✏️ ${esc(t('common.edit'))}
+                  </button>
                   ${u.has_2fa ? `
                     <button type="button" class="users-reset-2fa-btn" data-id="${u.id}" data-username="${esc(u.username)}" style="padding:4px 9px;border-radius:6px;border:1px solid var(--border-color);background:transparent;color:#f59e0b;cursor:pointer;font-size:0.74rem;font-weight:600;">
                       🔓 ${esc(t('users.reset_2fa_btn'))}
@@ -258,7 +707,7 @@
                     🗑️ ${esc(t('common.delete'))}
                   </button>
                 </div>
-                ${(u.role !== 'admin' && u.role !== 'superadmin') ? renderOverridesEditor('user', u.id, u.permission_overrides, t) : ''}
+                ${(u.role !== 'admin' && u.role !== 'superadmin') ? renderOverridesEditor('user', u.id, u.permission_overrides, u.scoped_permissions, storageUnits, t) : ''}
               </div>
             `;
       }).join('')}
@@ -321,7 +770,7 @@
                     `).join('')}
                   </div>
                 ` : ''}
-                ${renderOverridesEditor('group', g.id, g.permission_overrides, t)}
+                ${renderOverridesEditor('group', g.id, g.permission_overrides, g.scoped_permissions, storageUnits, t)}
               </div>
             `;
       }).join('')}
@@ -464,31 +913,17 @@
       });
     });
 
-    container.querySelectorAll('.perm-ov-save-btn').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const targetType = btn.dataset.ovType;
-        const targetId = parseInt(btn.dataset.ovId, 10);
-        const grid = container.querySelector(`.perm-overrides-grid[data-ov-type="${targetType}"][data-ov-id="${targetId}"]`);
-        if (!grid) return;
-        const overrides = {};
-        grid.querySelectorAll('.perm-ov-select').forEach(sel => {
-          if (sel.value === 'allow' || sel.value === 'deny') {
-            overrides[sel.dataset.permKey] = sel.value;
-          }
-        });
-        const action = targetType === 'group' ? 'set_group_permissions' : 'set_user_permissions';
-        const payload = targetType === 'group'
-          ? { group_id: targetId, permission_overrides: overrides }
-          : { user_id: targetId, permission_overrides: overrides };
-        const res = await settingsApp.api.post(action, payload);
-        if (res && res.success) {
-          settingsApp.toast.success(t('users.perms_saved_toast'));
-          rerender();
-        } else {
-          settingsApp.toast.error((res && res.error) || t('users.action_error'));
+    container.querySelectorAll('.users-edit-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const uid = parseInt(btn.dataset.id, 10);
+        const target = users.find(x => Number(x.id) === uid);
+        if (target) {
+          openEditUserModal(target, groups, isSuperAdmin, settingsApp, rerender);
         }
       });
     });
+
+    bindOverridesEditors(container, settingsApp, rerender);
   }
 
   // ---------------------------------------------------------------------------
@@ -2887,6 +3322,7 @@
   window.AtelierUsersPanel = {
     render: (c, s) => renderSection('users', c, s),
     renderSection,
+    renderSelfProfileCard,
     renderSessionsCard,
     renderAccountDangerZoneCard,
     renderExternalAppsSection,

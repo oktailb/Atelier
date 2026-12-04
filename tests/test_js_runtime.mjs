@@ -5594,6 +5594,37 @@ try {
       dFailed.length === 0,
       dFailed.length > 0 ? 'failed=' + dFailed.join(',') : ''
     );
+
+    // User Management Overhaul: Admin full edit modal, Self-Service Profile/Avatar (login locked), Storage-Unit Scoped Permissions UI & FR/EN/JA parity
+    const usersPanelSrc = fs.readFileSync(path.join(rootDir, 'apps/settings/users-panel.js'), 'utf8');
+    const settingsJsSrc = fs.readFileSync(path.join(rootDir, 'apps/settings/settings.js'), 'utf8');
+    const setFr2 = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/locales/fr.json'), 'utf8'));
+    const setEn2 = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/locales/en.json'), 'utf8'));
+    const setJa2 = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/locales/ja.json'), 'utf8'));
+
+    const umKeys = [
+      'users.scope_global', 'users.scope_public', 'users.scope_home', 'users.scope_mounts',
+      'users.scope_selector_label', 'users.edit_modal_title', 'users.field_username', 'users.field_role',
+      'users.field_new_password', 'users.field_new_password_ph', 'profile.section_title', 'profile.avatar_label',
+      'profile.upload_avatar_btn', 'profile.remove_avatar_btn', 'profile.avatar_saved_toast',
+      'profile.avatar_removed_toast', 'profile.login_locked_label', 'profile.save_btn', 'profile.saved_toast'
+    ];
+    const umLocaleParity = umKeys.every(k => typeof setFr2[k] === 'string' && typeof setEn2[k] === 'string' && typeof setJa2[k] === 'string');
+    const umFailed = Object.entries({
+      um_locale_parity: umLocaleParity,
+      no_raw_fetch: !/\bfetch\s*\(/.test(usersPanelSrc),
+      no_hardcoded_t_fallback: !/\bt\([^)]*\)\s*\|\|\s*['"`]/.test(usersPanelSrc),
+      no_undefined_bg_panel: !usersPanelSrc.includes('var(--bg-panel'),
+      admin_edit_modal_wired: usersPanelSrc.includes('openEditUserModal') && usersPanelSrc.includes('editUserFullForm') && usersPanelSrc.includes('editUserUsername') && usersPanelSrc.includes('users-edit-btn'),
+      self_profile_card_wired: usersPanelSrc.includes('renderSelfProfileCard') && usersPanelSrc.includes('update_own_profile') && usersPanelSrc.includes('upload_own_avatar') && usersPanelSrc.includes('readonly disabled') && settingsJsSrc.includes('settingsSelfProfileHost'),
+      scoped_perms_ui_wired: usersPanelSrc.includes('perm-scope-selector') && usersPanelSrc.includes('scoped_permissions') && usersPanelSrc.includes('list_external_mounts'),
+      topbar_avatar_wired: idxHtml.includes('avatar_url') && usersPanelSrc.includes('syncTopbarUserBadge')
+    }).filter(([, v]) => !v).map(([k]) => k);
+
+    assert("Gestion Utilisateurs (UI Admin Edit, Mon Profil/Avatar & Droits par Unité de Stockage): Modale édition complète, auto-édition login verrouillé, sélecteur d'unité (public/perso/montages), parité FR/EN/JA & zéro fetch brut",
+      umFailed.length === 0,
+      umFailed.length > 0 ? 'failed=' + umFailed.join(',') : ''
+    );
   }
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);

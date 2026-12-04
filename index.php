@@ -290,7 +290,10 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
         <?php
           $hdr_user = \Atelier\Kernel\Auth\AuthManager::getCurrentUser();
           $hdr_is_admin = is_admin_logged_in();
-          $hdr_icon = $hdr_user ? ($hdr_is_admin ? '🛡️' : '👤') : '🔑';
+          $hdr_avatar = ($hdr_user && !empty($hdr_user['avatar_url']))
+            ? '<img src="' . htmlspecialchars($hdr_user['avatar_url'], ENT_QUOTES, 'UTF-8') . '" alt="" style="width:18px;height:18px;border-radius:50%;object-fit:cover;vertical-align:middle;" />'
+            : null;
+          $hdr_icon = $hdr_avatar !== null ? $hdr_avatar : ($hdr_user ? ($hdr_is_admin ? '🛡️' : '👤') : '🔑');
           $hdr_label = $hdr_user
             ? ($hdr_user['display_name'] ?: $hdr_user['username'])
             : ($hdr_is_admin ? __t('nav.admin') : __t('auth.sign_in_short'));

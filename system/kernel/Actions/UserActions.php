@@ -116,6 +116,68 @@ class UserActions {
             return ['status' => $res['status'], 'data' => $res];
         }
 
+        // 1c. Self-Service Profile Edition (display_name, email — NEVER username/role/permissions) & Secure Avatar
+        if ($action === 'update_own_profile') {
+            $user = AuthManager::getCurrentUser();
+            if (!$user) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $res = UserManager::updateOwnProfile($project_root, (int)$user['id'], $in);
+            return ['status' => $res['status'], 'data' => $res];
+        }
+
+        if ($action === 'upload_own_avatar') {
+            $cur = AuthManager::getCurrentUser();
+            $isAdmin = AuthManager::isAdminLoggedIn();
+            if (!$cur && !$isAdmin) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $targetUid = (isset($in['user_id']) && (int)$in['user_id'] > 0 && $isAdmin)
+                ? (int)$in['user_id']
+                : ($cur ? (int)$cur['id'] : 0);
+            if ($targetUid <= 0) {
+                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Target user required.']];
+            }
+            if ($cur && $targetUid !== (int)$cur['id'] && !$isAdmin) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+
+            $binary = '';
+            if (!empty($_FILES['avatar']['tmp_name']) && is_uploaded_file($_FILES['avatar']['tmp_name'])) {
+                $binary = (string)@file_get_contents($_FILES['avatar']['tmp_name']);
+            } elseif (!empty($in['avatar_data']) && is_string($in['avatar_data'])) {
+                $rawB64 = trim($in['avatar_data']);
+                if (preg_match('/^data:image\/(?:png|jpeg|jpg|webp);base64,(.+)$/i', $rawB64, $m)) {
+                    $rawB64 = $m[1];
+                }
+                $decoded = base64_decode($rawB64, true);
+                if (is_string($decoded)) {
+                    $binary = $decoded;
+                }
+            }
+            $res = UserManager::saveUserAvatar($project_root, $targetUid, $binary);
+            return ['status' => $res['status'], 'data' => $res];
+        }
+
+        if ($action === 'delete_own_avatar') {
+            $cur = AuthManager::getCurrentUser();
+            $isAdmin = AuthManager::isAdminLoggedIn();
+            if (!$cur && !$isAdmin) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $targetUid = (isset($in['user_id']) && (int)$in['user_id'] > 0 && $isAdmin)
+                ? (int)$in['user_id']
+                : ($cur ? (int)$cur['id'] : 0);
+            if ($targetUid <= 0) {
+                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Target user required.']];
+            }
+            if ($cur && $targetUid !== (int)$cur['id'] && !$isAdmin) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $res = UserManager::deleteUserAvatar($project_root, $targetUid);
+            return ['status' => $res['status'], 'data' => $res];
+        }
+
         if ($action === 'get_mounted_volumes') {
             return ['status' => 200, 'data' => [
                 'success' => true,
@@ -137,7 +199,8 @@ class UserActions {
                     $directory[] = [
                         'id'           => $u['id'],
                         'username'     => $u['username'],
-                        'display_name' => $u['display_name']
+                        'display_name' => $u['display_name'],
+                        'avatar_url'   => $u['avatar_url'] ?? null
                     ];
                 }
                 return ['status' => 200, 'data' => ['success' => true, 'users' => $directory]];
@@ -167,7 +230,7 @@ class UserActions {
             if (!AuthManager::isSuperAdminLoggedIn() && (($targetUser && strtolower((string)($targetUser['role'] ?? '')) === 'superadmin') || $reqRole === 'superadmin')) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => 'Only a superadmin may modify or assign the superadmin role.']];
             }
-            $res = UserManager::updateUser($project_root, $uid, $in);
+            $res = UserManager::updateUser($project_root, $uid, $in, $base_dir);
             if (!empty($res['success']) && !empty($res['user']['is_active']) && !empty($res['user']['username'])) {
                 UserManager::ensureUserHomeDir(
                     $base_dir,
@@ -242,7 +305,8 @@ class UserActions {
             }
             $gid = (int)($in['group_id'] ?? $in['id'] ?? 0);
             $overrides = $in['permission_overrides'] ?? $in['permissions'] ?? [];
-            $res = UserManager::setGroupPermissions($project_root, $gid, $overrides);
+            $scoped = array_key_exists('scoped_permissions', $in) ? $in['scoped_permissions'] : null;
+            $res = UserManager::setGroupPermissions($project_root, $gid, $overrides, $scoped);
             return ['status' => $res['status'], 'data' => $res];
         }
 
@@ -252,7 +316,8 @@ class UserActions {
             }
             $uid = (int)($in['user_id'] ?? $in['id'] ?? 0);
             $overrides = $in['permission_overrides'] ?? $in['permissions'] ?? [];
-            $res = UserManager::setUserPermissions($project_root, $uid, $overrides);
+            $scoped = array_key_exists('scoped_permissions', $in) ? $in['scoped_permissions'] : null;
+            $res = UserManager::setUserPermissions($project_root, $uid, $overrides, $scoped);
             return ['status' => $res['status'], 'data' => $res];
         }
 

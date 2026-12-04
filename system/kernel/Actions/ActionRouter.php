@@ -72,6 +72,9 @@ class ActionRouter {
         'create_account_export',
         'confirm_account_export_receipt',
         'delete_own_account',
+        'update_own_profile',
+        'upload_own_avatar',
+        'delete_own_avatar',
         // Phase B: External Mounts, Chunked Uploads, Trash, File Versioning & Index
         'create_external_mount',
         'delete_external_mount',
@@ -205,6 +208,9 @@ class ActionRouter {
         'list_account_exports'    => UserActions::class,
         'confirm_account_export_receipt' => UserActions::class,
         'delete_own_account'      => UserActions::class,
+        'update_own_profile'      => UserActions::class,
+        'upload_own_avatar'       => UserActions::class,
+        'delete_own_avatar'       => UserActions::class,
 
         // Phase B: External Mounts, Chunked Uploads, Trash, File Versioning & Index
         'list_external_mounts'    => StorageActions::class,

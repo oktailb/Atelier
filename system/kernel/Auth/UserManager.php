@@ -32,8 +32,19 @@ class UserManager {
     public static function sanitizeUserForOutput(?array $user): ?array {
         if (!$user) return null;
         $hasConfirmed2fa = !empty($user['totp_secret']) && !empty($user['totp_confirmed_at']);
+        $prefs = [];
+        if (!empty($user['preferences_json']) && is_string($user['preferences_json'])) {
+            $dec = @json_decode($user['preferences_json'], true);
+            if (is_array($dec)) $prefs = $dec;
+        }
+        $avatarFile = !empty($prefs['avatar_file']) ? basename((string)$prefs['avatar_file']) : '';
+        $avatarVer = (int)($prefs['avatar_v'] ?? 0);
+        $uid = (int)$user['id'];
+        $avatarUrl = ($avatarFile !== '' && $uid > 0)
+            ? ('system/endpoints/avatar.php?u=' . $uid . ($avatarVer > 0 ? '&v=' . $avatarVer : ''))
+            : null;
         return [
-            'id'                => (int)$user['id'],
+            'id'                => $uid,
             'username'          => (string)$user['username'],
             'display_name'      => (string)($user['display_name'] ?? $user['username']),
             'email'             => (string)($user['email'] ?? ''),
@@ -44,10 +55,12 @@ class UserManager {
             'home_dir'          => (string)($user['home_dir'] ?? ('users/' . $user['username'])),
             'quota_bytes'       => (int)($user['quota_bytes'] ?? 0),
             'is_active'         => !empty($user['is_active']),
+            'avatar_url'        => $avatarUrl,
             'has_2fa'              => $hasConfirmed2fa,
             'totp_pending'         => !empty($user['totp_secret']) && empty($user['totp_confirmed_at']),
             'has_e2ee_key'         => !empty($user['public_key']),
             'permission_overrides' => \Atelier\Kernel\FS\PermissionsManager::decodeOverrides($user['permissions_json'] ?? null),
+            'scoped_permissions'   => \Atelier\Kernel\FS\PermissionsManager::decodeScopedOverrides($user['permissions_json'] ?? null),
             'created_at'           => (int)($user['created_at'] ?? 0),
             'last_login_at'        => isset($user['last_login_at']) ? (int)$user['last_login_at'] : null
         ];
@@ -286,22 +299,66 @@ class UserManager {
         ];
     }
 
-    public static function updateUser(string $projectRoot, int $userId, array $input): array {
+    public static function updateUser(string $projectRoot, int $userId, array $input, ?string $mediaDir = null): array {
         $store = AtelierStore::forRoot($projectRoot);
         $existing = $store->selectOne('users', ['id' => $userId]);
         if (!$existing) {
             return ['success' => false, 'status' => 404, 'error' => 'User not found.'];
         }
 
-        $patch = ['updated_at' => time()];
+        $now = time();
+        $patch = ['updated_at' => $now];
+        $revokeSessions = false;
+
+        // Admin-only username rename with collision check & safe home directory rename
+        $oldUsername = (string)($existing['username'] ?? '');
+        $oldHome = trim(str_replace('\\', '/', (string)($existing['home_dir'] ?? ('users/' . $oldUsername))), '/');
+        if (isset($input['username'])) {
+            $newUsername = self::sanitizeUsername((string)$input['username']);
+            if ($newUsername === '' || strlen($newUsername) < 2 || strlen($newUsername) > 32) {
+                return ['success' => false, 'status' => 400, 'error' => 'Username must be 2–32 alphanumeric characters.'];
+            }
+            if (strcasecmp($newUsername, $oldUsername) !== 0) {
+                $collision = self::findByUsername($projectRoot, $newUsername);
+                if ($collision && (int)($collision['id'] ?? 0) !== $userId) {
+                    return ['success' => false, 'status' => 409, 'error' => 'Username is already taken.'];
+                }
+                $newHome = 'users/' . $newUsername;
+                if ($mediaDir !== null && $mediaDir !== '') {
+                    $usersRoot = PathValidator::getUsersRoot($mediaDir);
+                    $oldAbs = $usersRoot . '/' . $oldUsername;
+                    $newAbs = $usersRoot . '/' . $newUsername;
+                    if (is_dir($oldAbs) && !file_exists($newAbs)) {
+                        @rename($oldAbs, $newAbs);
+                    }
+                }
+                $patch['username'] = $newUsername;
+                $patch['home_dir'] = $newHome;
+                $revokeSessions = true;
+
+                // Update user_shares source_path prefix owned by this user
+                if ($oldHome !== '') {
+                    foreach ($store->select('user_shares', ['owner_user_id' => $userId]) as $sh) {
+                        $src = trim(str_replace('\\', '/', (string)($sh['source_path'] ?? '')), '/');
+                        if (strcasecmp($src, $oldHome) === 0 || stripos($src, $oldHome . '/') === 0) {
+                            $updatedSrc = $newHome . substr($src, strlen($oldHome));
+                            $store->update('user_shares', ['source_path' => $updatedSrc], ['id' => (int)$sh['id']]);
+                        }
+                    }
+                }
+            }
+        }
+
         if (isset($input['display_name'])) {
             $dn = trim((string)$input['display_name']);
-            if ($dn !== '') $patch['display_name'] = $dn;
+            if ($dn !== '') $patch['display_name'] = substr($dn, 0, 80);
         }
-        $revokeSessions = false;
         if (isset($input['email'])) {
             $newEmail = strtolower(trim((string)$input['email']));
             if ($newEmail !== '') {
+                if (!filter_var($newEmail, FILTER_VALIDATE_EMAIL)) {
+                    return ['success' => false, 'status' => 400, 'error' => 'Invalid email address.'];
+                }
                 $existingEmailOwner = self::findByEmail($projectRoot, $newEmail);
                 if ($existingEmailOwner && (int)($existingEmailOwner['id'] ?? 0) !== $userId) {
                     return ['success' => false, 'status' => 409, 'error' => 'Email address is already in use.'];
@@ -309,28 +366,55 @@ class UserManager {
             }
             $patch['email'] = $newEmail;
         }
+        if (array_key_exists('email_verified', $input)) {
+            $patch['email_verified_at'] = !empty($input['email_verified']) ? ($existing['email_verified_at'] ?: $now) : null;
+        }
+
+        // Guard against demoting or disabling the last active superadmin
+        $curRole = strtolower((string)($existing['role'] ?? 'user'));
+        $nextRole = isset($input['role']) ? strtolower(trim((string)$input['role'])) : $curRole;
+        $nextActive = array_key_exists('is_active', $input) ? (!empty($input['is_active']) ? 1 : 0) : (!empty($existing['is_active']) ? 1 : 0);
+        if ($curRole === 'superadmin' && ($nextRole !== 'superadmin' || $nextActive === 0)) {
+            $otherSuperAdmins = 0;
+            foreach ($store->select('users') as $uRow) {
+                if ((int)($uRow['id'] ?? 0) !== $userId && !empty($uRow['is_active']) && strtolower((string)($uRow['role'] ?? '')) === 'superadmin') {
+                    $otherSuperAdmins++;
+                }
+            }
+            if ($otherSuperAdmins === 0) {
+                return ['success' => false, 'status' => 400, 'error' => 'Cannot demote or disable the last active superadmin.'];
+            }
+        }
+
         if (isset($input['role'])) {
-            $role = strtolower(trim((string)$input['role']));
-            if (in_array($role, self::VALID_ROLES, true)) {
-                if ($role !== strtolower((string)($existing['role'] ?? 'user'))) {
+            if (in_array($nextRole, self::VALID_ROLES, true)) {
+                if ($nextRole !== $curRole) {
                     $revokeSessions = true;
                 }
-                $patch['role'] = $role;
+                $patch['role'] = $nextRole;
             }
         }
         if (isset($input['quota_bytes'])) {
             $patch['quota_bytes'] = max(0, (int)$input['quota_bytes']);
+        } elseif (isset($input['quota_mb']) && $input['quota_mb'] !== '') {
+            $patch['quota_bytes'] = max(0, (int)$input['quota_mb']) * 1024 * 1024;
         }
-        if (isset($input['is_active'])) {
-            $nextActive = !empty($input['is_active']) ? 1 : 0;
+        if (array_key_exists('is_active', $input)) {
             if ($nextActive === 0) {
                 $revokeSessions = true;
             }
             $patch['is_active'] = $nextActive;
         }
-        if (array_key_exists('permission_overrides', $input)) {
-            $cleanOv = \Atelier\Kernel\FS\PermissionsManager::sanitizeOverrides($input['permission_overrides']);
-            $patch['permissions_json'] = json_encode($cleanOv, JSON_UNESCAPED_SLASHES);
+        if (array_key_exists('permission_overrides', $input) || array_key_exists('scoped_permissions', $input)) {
+            $curFlat = \Atelier\Kernel\FS\PermissionsManager::decodeOverrides($existing['permissions_json'] ?? null);
+            $curScoped = \Atelier\Kernel\FS\PermissionsManager::decodeScopedOverrides($existing['permissions_json'] ?? null);
+            $nextFlat = array_key_exists('permission_overrides', $input)
+                ? \Atelier\Kernel\FS\PermissionsManager::sanitizeOverrides($input['permission_overrides'])
+                : $curFlat;
+            $nextScoped = array_key_exists('scoped_permissions', $input)
+                ? \Atelier\Kernel\FS\PermissionsManager::sanitizeScopedOverrides($input['scoped_permissions'])
+                : $curScoped;
+            $patch['permissions_json'] = \Atelier\Kernel\FS\PermissionsManager::encodePermissionPayload($nextFlat, $nextScoped);
         }
         if (!empty($input['password'])) {
             $pwd = (string)$input['password'];
@@ -344,16 +428,242 @@ class UserManager {
         }
 
         $store->update('users', $patch, ['id' => $userId]);
+
+        if (!empty($input['clear_avatar'])) {
+            self::deleteUserAvatar($projectRoot, $userId);
+        }
+
+        if (array_key_exists('group_ids', $input) && is_array($input['group_ids'])) {
+            $store->delete('group_members', ['user_id' => $userId]);
+            $cleanGids = array_values(array_unique(array_filter(array_map('intval', $input['group_ids']), fn($v) => $v > 0)));
+            foreach ($cleanGids as $gid) {
+                if ($store->selectOne('groups', ['id' => $gid]) !== null) {
+                    $store->insert('group_members', [
+                        'group_id' => $gid,
+                        'user_id'  => $userId,
+                        'role'     => 'member',
+                        'added_at' => $now
+                    ]);
+                }
+            }
+        }
+
         if ($revokeSessions) {
             SessionRegistry::revokeAllForUser($projectRoot, $userId);
         }
-        AuditLogger::log($projectRoot, 'user_update', (string)$existing['home_dir'], 'ok', ['user_id' => $userId]);
+
+        $fresh = self::sanitizeUserForOutput(self::findById($projectRoot, $userId));
+        // Keep active session in sync if admin edited themselves
+        $curSessionUser = AuthManager::getCurrentUser();
+        if ($curSessionUser && (int)$curSessionUser['id'] === $userId && !$revokeSessions && $fresh) {
+            $_SESSION['atelier_user'] = $fresh;
+        }
+
+        AuditLogger::log($projectRoot, 'user_update', (string)($fresh['home_dir'] ?? $existing['home_dir']), 'ok', ['user_id' => $userId]);
 
         return [
             'success' => true,
             'status'  => 200,
-            'user'    => self::sanitizeUserForOutput(self::findById($projectRoot, $userId))
+            'user'    => $fresh
         ];
+    }
+
+    /**
+     * Self-service profile update: strictly allows ONLY display_name & email.
+     * Login (`username`), role, quota, active status, and permissions are strictly immutable here.
+     */
+    public static function updateOwnProfile(string $projectRoot, int $userId, array $input): array {
+        $store = AtelierStore::forRoot($projectRoot);
+        $existing = $store->selectOne('users', ['id' => $userId]);
+        if (!$existing || empty($existing['is_active'])) {
+            return ['success' => false, 'status' => 404, 'error' => 'User not found.'];
+        }
+
+        $patch = ['updated_at' => time()];
+        if (array_key_exists('display_name', $input)) {
+            $dn = trim((string)$input['display_name']);
+            if ($dn === '' || strlen($dn) > 80) {
+                return ['success' => false, 'status' => 400, 'error' => 'Display name must be 1–80 characters.'];
+            }
+            $patch['display_name'] = $dn;
+        }
+        if (array_key_exists('email', $input)) {
+            $newEmail = strtolower(trim((string)$input['email']));
+            if ($newEmail !== '') {
+                if (!filter_var($newEmail, FILTER_VALIDATE_EMAIL)) {
+                    return ['success' => false, 'status' => 400, 'error' => 'Invalid email address.'];
+                }
+                $owner = self::findByEmail($projectRoot, $newEmail);
+                if ($owner && (int)($owner['id'] ?? 0) !== $userId) {
+                    return ['success' => false, 'status' => 409, 'error' => 'Email address is already in use.'];
+                }
+            }
+            $patch['email'] = $newEmail;
+        }
+
+        $store->update('users', $patch, ['id' => $userId]);
+        $fresh = self::sanitizeUserForOutput(self::findById($projectRoot, $userId));
+        AuthManager::ensureSessionStarted();
+        if ($fresh && isset($_SESSION['atelier_user']) && (int)($_SESSION['atelier_user']['id'] ?? 0) === $userId) {
+            $_SESSION['atelier_user'] = $fresh;
+        }
+        AuditLogger::log($projectRoot, 'profile_update', (string)$existing['home_dir'], 'ok', ['user_id' => $userId]);
+
+        return [
+            'success' => true,
+            'status'  => 200,
+            'user'    => $fresh
+        ];
+    }
+
+    public static function getAvatarsDir(string $projectRoot): string {
+        $dir = rtrim(str_replace('\\', '/', ConfigStore::getStorageDir($projectRoot)), '/') . '/avatars';
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0755, true);
+        }
+        if (is_dir($dir) && !file_exists($dir . '/.htaccess')) {
+            @file_put_contents($dir . '/.htaccess', "Deny from all\n", LOCK_EX);
+        }
+        return $dir;
+    }
+
+    /**
+     * Validates and stores a raster user avatar (PNG/JPEG/WebP only, max 2 MB, anti-SVG/XSS/polyglot).
+     */
+    public static function saveUserAvatar(string $projectRoot, int $userId, string $binaryData): array {
+        $store = AtelierStore::forRoot($projectRoot);
+        $existing = $store->selectOne('users', ['id' => $userId]);
+        if (!$existing) {
+            return ['success' => false, 'status' => 404, 'error' => 'User not found.'];
+        }
+        if ($binaryData === '' || strlen($binaryData) > 2 * 1024 * 1024) {
+            return ['success' => false, 'status' => 400, 'error' => 'Avatar image must be non-empty and under 2 MB.'];
+        }
+        $info = @getimagesizefromstring($binaryData);
+        if (!is_array($info) || empty($info['mime'])) {
+            return ['success' => false, 'status' => 400, 'error' => 'Invalid raster image file (PNG, JPEG, or WebP required).'];
+        }
+        $mime = strtolower((string)$info['mime']);
+        $mimeToExt = [
+            'image/png'  => 'png',
+            'image/jpeg' => 'jpg',
+            'image/webp' => 'webp'
+        ];
+        if (!isset($mimeToExt[$mime])) {
+            return ['success' => false, 'status' => 400, 'error' => 'Only PNG, JPEG, and WebP avatars are allowed.'];
+        }
+        $w = (int)($info[0] ?? 0);
+        $h = (int)($info[1] ?? 0);
+        if ($w < 1 || $h < 1 || $w > 4096 || $h > 4096) {
+            return ['success' => false, 'status' => 400, 'error' => 'Avatar dimensions out of allowed range.'];
+        }
+
+        $dir = self::getAvatarsDir($projectRoot);
+        $ext = $mimeToExt[$mime];
+        $outBytes = $binaryData;
+
+        // Re-encode & center-crop to clean 256x256 square if GD is available (destroys EXIF/polyglot payloads)
+        if (function_exists('imagecreatefromstring') && function_exists('imagecreatetruecolor')) {
+            $src = @imagecreatefromstring($binaryData);
+            if ($src) {
+                $side = min($w, $h);
+                $srcX = (int)floor(($w - $side) / 2);
+                $srcY = (int)floor(($h - $side) / 2);
+                $dstSize = min(256, max(64, $side));
+                $dst = imagecreatetruecolor($dstSize, $dstSize);
+                imagealphablending($dst, false);
+                imagesavealpha($dst, true);
+                imagecopyresampled($dst, $src, 0, 0, $srcX, $srcY, $dstSize, $dstSize, $side, $side);
+                ob_start();
+                if ($ext === 'webp' && function_exists('imagewebp')) {
+                    imagewebp($dst, null, 86);
+                } elseif ($ext === 'jpg' && function_exists('imagejpeg')) {
+                    imagejpeg($dst, null, 88);
+                } else {
+                    $ext = 'png';
+                    imagepng($dst, null, 6);
+                }
+                $reencoded = ob_get_clean();
+                unset($src, $dst);
+                if (is_string($reencoded) && $reencoded !== '') {
+                    $outBytes = $reencoded;
+                }
+            }
+        }
+
+        // Remove any previous avatar file for this user
+        foreach (['png', 'jpg', 'webp'] as $oldExt) {
+            $oldPath = $dir . '/u_' . $userId . '.' . $oldExt;
+            if (is_file($oldPath)) @unlink($oldPath);
+        }
+
+        $filename = 'u_' . $userId . '.' . $ext;
+        $targetPath = $dir . '/' . $filename;
+        if (@file_put_contents($targetPath, $outBytes, LOCK_EX) === false) {
+            return ['success' => false, 'status' => 500, 'error' => 'Failed to save avatar file.'];
+        }
+
+        $prefs = self::getUserPreferences($projectRoot, $userId);
+        $prefs['avatar_file'] = $filename;
+        $prefs['avatar_v'] = time();
+        $store->update('users', [
+            'preferences_json' => json_encode($prefs, JSON_UNESCAPED_SLASHES),
+            'updated_at'       => time()
+        ], ['id' => $userId]);
+
+        $fresh = self::sanitizeUserForOutput(self::findById($projectRoot, $userId));
+        AuthManager::ensureSessionStarted();
+        if ($fresh && isset($_SESSION['atelier_user']) && (int)($_SESSION['atelier_user']['id'] ?? 0) === $userId) {
+            $_SESSION['atelier_user'] = $fresh;
+        }
+        AuditLogger::log($projectRoot, 'avatar_update', (string)$existing['home_dir'], 'ok', ['user_id' => $userId]);
+
+        return [
+            'success'    => true,
+            'status'     => 200,
+            'avatar_url' => $fresh['avatar_url'] ?? null,
+            'user'       => $fresh
+        ];
+    }
+
+    public static function deleteUserAvatar(string $projectRoot, int $userId): array {
+        $store = AtelierStore::forRoot($projectRoot);
+        $existing = $store->selectOne('users', ['id' => $userId]);
+        if (!$existing) {
+            return ['success' => false, 'status' => 404, 'error' => 'User not found.'];
+        }
+        $dir = self::getAvatarsDir($projectRoot);
+        foreach (['png', 'jpg', 'webp'] as $ext) {
+            $p = $dir . '/u_' . $userId . '.' . $ext;
+            if (is_file($p)) @unlink($p);
+        }
+        $prefs = self::getUserPreferences($projectRoot, $userId);
+        unset($prefs['avatar_file'], $prefs['avatar_v']);
+        $store->update('users', [
+            'preferences_json' => json_encode($prefs, JSON_UNESCAPED_SLASHES),
+            'updated_at'       => time()
+        ], ['id' => $userId]);
+
+        $fresh = self::sanitizeUserForOutput(self::findById($projectRoot, $userId));
+        AuthManager::ensureSessionStarted();
+        if ($fresh && isset($_SESSION['atelier_user']) && (int)($_SESSION['atelier_user']['id'] ?? 0) === $userId) {
+            $_SESSION['atelier_user'] = $fresh;
+        }
+        return ['success' => true, 'status' => 200, 'user' => $fresh];
+    }
+
+    public static function resolveUserAvatarFile(string $projectRoot, int $userId): ?array {
+        if ($userId <= 0) return null;
+        $user = self::findById($projectRoot, $userId);
+        if (!$user || empty($user['preferences_json'])) return null;
+        $prefs = @json_decode((string)$user['preferences_json'], true);
+        if (!is_array($prefs) || empty($prefs['avatar_file'])) return null;
+        $base = basename((string)$prefs['avatar_file']);
+        if (!preg_match('/^u_' . $userId . '\.(png|jpg|webp)$/', $base, $m)) return null;
+        $abs = self::getAvatarsDir($projectRoot) . '/' . $base;
+        if (!is_file($abs)) return null;
+        $mimeMap = ['png' => 'image/png', 'jpg' => 'image/jpeg', 'webp' => 'image/webp'];
+        return ['path' => $abs, 'mime' => $mimeMap[$m[1]]];
     }
 
     public static function deleteUser(string $projectRoot, int $userId): array {
@@ -447,6 +757,7 @@ class UserManager {
             $g['id'] = $gid;
             $g['member_ids'] = $byGroup[$gid] ?? [];
             $g['permission_overrides'] = \Atelier\Kernel\FS\PermissionsManager::decodeOverrides($g['permissions_json'] ?? null);
+            $g['scoped_permissions'] = \Atelier\Kernel\FS\PermissionsManager::decodeScopedOverrides($g['permissions_json'] ?? null);
         }
         return $groups;
     }
@@ -498,42 +809,50 @@ class UserManager {
         ];
     }
 
-    public static function setGroupPermissions(string $projectRoot, int $groupId, $overrides): array {
+    public static function setGroupPermissions(string $projectRoot, int $groupId, $overrides, $scopedOverrides = null): array {
         $store = AtelierStore::forRoot($projectRoot);
         $group = $store->selectOne('groups', ['id' => $groupId]);
         if (!$group) {
             return ['success' => false, 'status' => 404, 'error' => 'Group not found.'];
         }
         $clean = \Atelier\Kernel\FS\PermissionsManager::sanitizeOverrides($overrides);
+        $cleanScoped = ($scopedOverrides !== null)
+            ? \Atelier\Kernel\FS\PermissionsManager::sanitizeScopedOverrides($scopedOverrides)
+            : \Atelier\Kernel\FS\PermissionsManager::decodeScopedOverrides($group['permissions_json'] ?? null);
         $store->update('groups', [
-            'permissions_json' => json_encode($clean, JSON_UNESCAPED_SLASHES)
+            'permissions_json' => \Atelier\Kernel\FS\PermissionsManager::encodePermissionPayload($clean, $cleanScoped)
         ], ['id' => $groupId]);
-        AuditLogger::log($projectRoot, 'group_permissions_update', 'group:' . $group['name'], 'ok', ['overrides' => $clean]);
+        AuditLogger::log($projectRoot, 'group_permissions_update', 'group:' . $group['name'], 'ok', ['overrides' => $clean, 'scoped' => $cleanScoped]);
         return [
             'success'              => true,
             'status'               => 200,
             'group_id'             => $groupId,
-            'permission_overrides' => $clean
+            'permission_overrides' => $clean,
+            'scoped_permissions'   => $cleanScoped
         ];
     }
 
-    public static function setUserPermissions(string $projectRoot, int $userId, $overrides): array {
+    public static function setUserPermissions(string $projectRoot, int $userId, $overrides, $scopedOverrides = null): array {
         $store = AtelierStore::forRoot($projectRoot);
         $user = $store->selectOne('users', ['id' => $userId]);
         if (!$user) {
             return ['success' => false, 'status' => 404, 'error' => 'User not found.'];
         }
         $clean = \Atelier\Kernel\FS\PermissionsManager::sanitizeOverrides($overrides);
+        $cleanScoped = ($scopedOverrides !== null)
+            ? \Atelier\Kernel\FS\PermissionsManager::sanitizeScopedOverrides($scopedOverrides)
+            : \Atelier\Kernel\FS\PermissionsManager::decodeScopedOverrides($user['permissions_json'] ?? null);
         $store->update('users', [
-            'permissions_json' => json_encode($clean, JSON_UNESCAPED_SLASHES),
+            'permissions_json' => \Atelier\Kernel\FS\PermissionsManager::encodePermissionPayload($clean, $cleanScoped),
             'updated_at'       => time()
         ], ['id' => $userId]);
-        AuditLogger::log($projectRoot, 'user_permissions_update', (string)($user['home_dir'] ?? $user['username']), 'ok', ['user_id' => $userId, 'overrides' => $clean]);
+        AuditLogger::log($projectRoot, 'user_permissions_update', (string)($user['home_dir'] ?? $user['username']), 'ok', ['user_id' => $userId, 'overrides' => $clean, 'scoped' => $cleanScoped]);
         return [
             'success'              => true,
             'status'               => 200,
             'user_id'              => $userId,
-            'permission_overrides' => $clean
+            'permission_overrides' => $clean,
+            'scoped_permissions'   => $cleanScoped
         ];
     }
 

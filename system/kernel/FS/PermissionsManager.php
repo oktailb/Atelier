@@ -31,6 +31,94 @@ class PermissionsManager {
     public const MATRIX_ROLES = ['anonymous', 'guest', 'user'];
 
     /**
+     * Storage-unit scoped permission keys (in addition to global capabilities).
+     */
+    public const STORAGE_SCOPED_PERMISSIONS = [
+        'can_upload',
+        'can_delete',
+        'can_move',
+        'can_comment',
+        'can_create_folder',
+        'can_download_archive',
+        'can_download_item'
+    ];
+
+    /**
+     * Sanitizes a storage-unit scope key (`public`, `home`, `mounts`, `ext:<id>`, `share:<id>`).
+     */
+    public static function sanitizeScopeKey(string $raw): string {
+        $k = strtolower(trim($raw));
+        if (in_array($k, ['public', 'home', 'mounts'], true)) {
+            return $k;
+        }
+        if (preg_match('/^(ext|share):([1-9][0-9]*)$/', $k, $m)) {
+            return $m[1] . ':' . $m[2];
+        }
+        return '';
+    }
+
+    /**
+     * Sanitizes per-storage-unit permission overrides map:
+     *   [ 'public' => ['can_upload' => 'allow'], 'home' => [...], 'mounts' => [...], 'ext:3' => [...] ]
+     */
+    public static function sanitizeScopedOverrides($raw): array {
+        if (is_string($raw)) {
+            $decoded = @json_decode($raw, true);
+            $raw = is_array($decoded) ? $decoded : [];
+        }
+        if (!is_array($raw)) {
+            return [];
+        }
+        $source = (isset($raw['_scopes']) && is_array($raw['_scopes'])) ? $raw['_scopes'] : $raw;
+        $clean = [];
+        foreach ($source as $scopeRaw => $perms) {
+            if (!is_string($scopeRaw) || !is_array($perms)) continue;
+            $scopeKey = self::sanitizeScopeKey($scopeRaw);
+            if ($scopeKey === '') continue;
+            $cleanPerms = [];
+            foreach (self::STORAGE_SCOPED_PERMISSIONS as $pk) {
+                if (!array_key_exists($pk, $perms)) continue;
+                $v = $perms[$pk];
+                if ($v === true || $v === 'allow' || $v === '1' || $v === 1) {
+                    $cleanPerms[$pk] = 'allow';
+                } elseif ($v === false || $v === 'deny' || $v === '0' || $v === 0) {
+                    $cleanPerms[$pk] = 'deny';
+                }
+            }
+            if (!empty($cleanPerms)) {
+                $clean[$scopeKey] = $cleanPerms;
+            }
+        }
+        return $clean;
+    }
+
+    /**
+     * Extracts `_scopes` from a stored `permissions_json` blob (backwards-compatible with flat JSON).
+     */
+    public static function decodeScopedOverrides($raw): array {
+        if (is_string($raw)) {
+            $decoded = @json_decode($raw, true);
+            $raw = is_array($decoded) ? $decoded : [];
+        }
+        if (!is_array($raw) || !isset($raw['_scopes']) || !is_array($raw['_scopes'])) {
+            return [];
+        }
+        return self::sanitizeScopedOverrides($raw['_scopes']);
+    }
+
+    /**
+     * Encodes flat permission overrides + per-storage-unit `_scopes` into a single backwards-compatible JSON string.
+     */
+    public static function encodePermissionPayload(array $flatOverrides, array $scopedOverrides): string {
+        $payload = self::sanitizeOverrides($flatOverrides);
+        $cleanScopes = self::sanitizeScopedOverrides($scopedOverrides);
+        if (!empty($cleanScopes)) {
+            $payload['_scopes'] = $cleanScopes;
+        }
+        return json_encode($payload, JSON_UNESCAPED_SLASHES) ?: '{}';
+    }
+
+    /**
      * Get path to runtime permissions matrix JSON file (`storage/permissions.json` under resolved root)
      */
     public static function getPermissionsFilePath(string $base_dir): string {
@@ -280,44 +368,180 @@ class PermissionsManager {
     }
 
     /**
+     * Resolves an explicit scoped override (`allow` | `deny` | null) for the given user & storage unit scope(s).
+     * Evaluates candidate scopes in order of specificity (e.g. `['ext:5', 'mounts']`),
+     * and within each scope cascades Group overrides (deny beats allow) -> User override (highest precedence).
+     */
+    public static function resolveScopedOverride(string $base_dir, ?array $user, array $scopeChain, string $permission_key): ?string {
+        if (!$user || empty($user['id']) || empty($scopeChain)) {
+            return null;
+        }
+        $root = ConfigStore::resolveRoot($base_dir);
+        $userId = (int)$user['id'];
+
+        try {
+            $store = AtelierStore::forRoot($root);
+            $dbUser = $store->selectOne('users', ['id' => $userId]);
+            $userScopes = ($dbUser && !empty($dbUser['permissions_json']))
+                ? self::decodeScopedOverrides($dbUser['permissions_json'])
+                : self::sanitizeScopedOverrides($user['scoped_permissions'] ?? []);
+
+            $memberships = $store->select('group_members', ['user_id' => $userId]);
+            $groupScopesList = [];
+            foreach ($memberships as $m) {
+                $gid = (int)($m['group_id'] ?? 0);
+                if ($gid <= 0) continue;
+                $grp = $store->selectOne('groups', ['id' => $gid]);
+                if ($grp && !empty($grp['permissions_json'])) {
+                    $gs = self::decodeScopedOverrides($grp['permissions_json']);
+                    if (!empty($gs)) $groupScopesList[] = $gs;
+                }
+            }
+
+            foreach ($scopeChain as $rawScope) {
+                $scopeKey = self::sanitizeScopeKey((string)$rawScope);
+                if ($scopeKey === '') continue;
+
+                // User explicit override for this scope has highest precedence
+                if (isset($userScopes[$scopeKey][$permission_key])) {
+                    return $userScopes[$scopeKey][$permission_key];
+                }
+
+                // Group overrides for this scope (deny beats allow across groups)
+                $grpDecision = null;
+                foreach ($groupScopesList as $gs) {
+                    $d = $gs[$scopeKey][$permission_key] ?? null;
+                    if ($d === 'deny') {
+                        $grpDecision = 'deny';
+                        break;
+                    } elseif ($d === 'allow') {
+                        $grpDecision = 'allow';
+                    }
+                }
+                if ($grpDecision !== null) {
+                    return $grpDecision;
+                }
+            }
+        } catch (\Throwable $e) {
+            return null;
+        }
+
+        return null;
+    }
+
+    /**
      * Check if a given permission is granted to the current user (Admin always returns true).
-     * When $target_rel_path is provided, also honors multi-user home ownership & user/group shares.
+     * When $target_rel_path is provided, honors storage-unit scoped overrides (`public`, `home`, `mounts`,
+     * `ext:<id>`, `share:<id>`) alongside multi-user home ownership, user/group shares, and external mounts.
      */
     public static function hasPermission(string $permission_key, string $base_dir, ?string $target_rel_path = null): bool {
         if (AuthManager::isAdminLoggedIn()) {
             return true;
         }
 
+        $curUser = AuthManager::getCurrentUser();
+
         if ($target_rel_path !== null) {
             $norm = trim(str_replace('\\', '/', $target_rel_path), '/');
+
+            // 1. External Cloud/NAS Mount (`ext://<mount_id>/...`)
+            $extParsed = \Atelier\Kernel\Storage\ExternalMountManager::parseExternalPath($norm);
+            if ($extParsed !== null) {
+                $mountId = (int)($extParsed['mount_id'] ?? 0);
+                $projectRoot = ConfigStore::resolveRoot($base_dir);
+                $resolvedMount = ($mountId > 0)
+                    ? \Atelier\Kernel\Storage\ExternalMountManager::resolveMountForCurrentUser($projectRoot, $mountId)
+                    : null;
+                if (!$resolvedMount) {
+                    return false;
+                }
+                $scoped = self::resolveScopedOverride($base_dir, $curUser, ['ext:' . $mountId, 'mounts'], $permission_key);
+                if ($scoped === 'deny') {
+                    return false;
+                }
+                if (in_array($permission_key, ['can_download_item', 'can_download_archive'], true)) {
+                    return true;
+                }
+                if ($scoped === 'allow') {
+                    return true;
+                }
+                return !empty($resolvedMount['can_write']);
+            }
+
+            // 2. Personal Home Directory (`users/<self>/...`)
+            $isOwnHome = false;
+            if ($curUser && !empty($curUser['username'])) {
+                $ownHome = trim(str_replace('\\', '/', (string)($curUser['home_dir'] ?? ('users/' . $curUser['username']))), '/');
+                if ($ownHome !== '' && (strcasecmp($norm, $ownHome) === 0 || stripos($norm, $ownHome . '/') === 0)) {
+                    $isOwnHome = true;
+                }
+            }
+            if ($isOwnHome) {
+                $homeScoped = self::resolveScopedOverride($base_dir, $curUser, ['home'], $permission_key);
+                if ($homeScoped === 'deny') {
+                    return false;
+                }
+                if ($homeScoped === 'allow') {
+                    return true;
+                }
+                // Default owner rights on personal space remain full read/write
+                if (in_array($permission_key, self::STORAGE_SCOPED_PERMISSIONS, true)) {
+                    return true;
+                }
+            }
+
+            // 3. Shared folders / other users' namespace (`users/<other>/...` or mounted `user_shares`)
             $is_users_ns = (strcasecmp($norm, 'users') === 0 || stripos($norm, 'users/') === 0);
             $share_perm = \Atelier\Kernel\Auth\ShareManager::resolveEffectivePathPermission($norm, $base_dir);
             $is_acl_governed = $is_users_ns || ($share_perm !== 'none');
 
-            if ($permission_key === 'can_upload') {
-                $can_upload = \Atelier\Kernel\Auth\ShareManager::canUploadPath($norm, $base_dir);
-                if ($is_acl_governed) {
-                    return $can_upload;
+            if ($is_acl_governed) {
+                // Strict isolation: unshared private homes of other users ALWAYS deny
+                if ($share_perm === 'none') {
+                    return false;
                 }
-                if ($can_upload) {
+                $mountScopeChain = ['mounts'];
+                if ($curUser && !empty($curUser['id'])) {
+                    try {
+                        $store = AtelierStore::forRoot(ConfigStore::resolveRoot($base_dir));
+                        $gids = \Atelier\Kernel\Auth\UserManager::getUserGroupIds(ConfigStore::resolveRoot($base_dir), (int)$curUser['id']);
+                        foreach ($store->select('user_shares') as $sh) {
+                            $src = trim(str_replace('\\', '/', (string)($sh['source_path'] ?? '')), '/');
+                            if ($src === '' || (strcasecmp($norm, $src) !== 0 && stripos($norm, $src . '/') !== 0)) continue;
+                            $hit = ($sh['target_type'] === 'user' && (int)$sh['target_id'] === (int)$curUser['id'])
+                                || ($sh['target_type'] === 'group' && in_array((int)$sh['target_id'], $gids, true));
+                            if ($hit && !empty($sh['id'])) {
+                                array_unshift($mountScopeChain, 'share:' . (int)$sh['id']);
+                            }
+                        }
+                    } catch (\Throwable $e) {}
+                }
+                $specificShareScoped = (count($mountScopeChain) > 1)
+                    ? self::resolveScopedOverride($base_dir, $curUser, array_slice($mountScopeChain, 0, -1), $permission_key)
+                    : null;
+                $globalMountScoped = self::resolveScopedOverride($base_dir, $curUser, ['mounts'], $permission_key);
+                if ($specificShareScoped === 'deny' || ($specificShareScoped === null && $globalMountScoped === 'deny')) {
+                    return false;
+                }
+                if ($specificShareScoped === 'allow') {
                     return true;
                 }
-            } elseif (in_array($permission_key, ['can_delete', 'can_move', 'can_comment', 'can_create_folder'], true)) {
-                $can_write = \Atelier\Kernel\Auth\ShareManager::canWritePath($norm, $base_dir);
-                if ($is_acl_governed) {
-                    // Strict isolation: user homes & shared folders NEVER fall back to the public/role matrix
-                    return $can_write;
+                if ($permission_key === 'can_upload') {
+                    return \Atelier\Kernel\Auth\ShareManager::canUploadPath($norm, $base_dir);
                 }
-                if ($can_write) {
-                    return true;
+                if (in_array($permission_key, ['can_delete', 'can_move', 'can_comment', 'can_create_folder'], true)) {
+                    return \Atelier\Kernel\Auth\ShareManager::canWritePath($norm, $base_dir);
                 }
-            } elseif (in_array($permission_key, ['can_download_item', 'can_download_archive'], true)) {
-                $can_read = \Atelier\Kernel\Auth\ShareManager::canReadPath($norm, $base_dir);
-                if ($is_acl_governed) {
-                    return $can_read;
+                if (in_array($permission_key, ['can_download_item', 'can_download_archive'], true)) {
+                    return \Atelier\Kernel\Auth\ShareManager::canReadPath($norm, $base_dir);
                 }
-                if ($can_read) {
-                    return true;
+            }
+
+            // 4. Public Space (`storage/media` — empty path or public folder)
+            if (!$is_acl_governed && !$isOwnHome && in_array($permission_key, self::STORAGE_SCOPED_PERMISSIONS, true)) {
+                $pubScoped = self::resolveScopedOverride($base_dir, $curUser, ['public'], $permission_key);
+                if ($pubScoped !== null) {
+                    return $pubScoped === 'allow';
                 }
             }
         }

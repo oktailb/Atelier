@@ -5627,6 +5627,168 @@ HTACCESS;
             && $admCustomTplFound
         );
 
+        // =========================================================================
+        // USER FULL EDITION, SELF-SERVICE PROFILE/AVATAR & STORAGE-UNIT SCOPED PERMS
+        // =========================================================================
+        $umRoot = sys_get_temp_dir() . '/atelier_user_mgmt_' . uniqid();
+        @mkdir($umRoot . '/storage', 0755, true);
+        $umMedia = $umRoot;
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+
+        $umCsrfOk = \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('update_own_profile') === true
+            && \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('upload_own_avatar') === true
+            && \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('delete_own_avatar') === true;
+
+        $uAlice = \Atelier\Kernel\Auth\UserManager::createUser($umRoot, $umMedia, [
+            'username'     => 'um_alice',
+            'display_name' => 'Alice Initial',
+            'email'        => 'alice@atelier.test',
+            'password'     => 'AlicePass123!',
+            'role'         => 'user'
+        ]);
+        $uBob = \Atelier\Kernel\Auth\UserManager::createUser($umRoot, $umMedia, [
+            'username'     => 'um_bob',
+            'display_name' => 'Bob Private',
+            'email'        => 'bob@atelier.test',
+            'password'     => 'BobPass123!',
+            'role'         => 'user'
+        ]);
+        $uSuper = \Atelier\Kernel\Auth\UserManager::createUser($umRoot, $umMedia, [
+            'username'     => 'um_super',
+            'display_name' => 'Super One',
+            'email'        => 'super@atelier.test',
+            'password'     => 'SuperPass123!',
+            'role'         => 'superadmin'
+        ]);
+        $aliceId = (int)$uAlice['user']['id'];
+        $bobId = (int)$uBob['user']['id'];
+        $superId = (int)$uSuper['user']['id'];
+
+        // 1. Self-service profile update: allows display_name & email, strictly ignores username/role/quota/perms injection
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uAlice['user'], $umRoot);
+        $selfUpd = \Atelier\Kernel\Actions\UserActions::handle('update_own_profile', [], [
+            'base_dir'     => $umMedia,
+            'project_root' => $umRoot,
+            'raw_body'     => [
+                'display_name' => 'Alice Nouvelle',
+                'email'        => 'alice.new@atelier.test',
+                'username'     => 'hacked_login',
+                'role'         => 'superadmin',
+                'quota_bytes'  => 999999999,
+                'is_active'    => 0
+            ]
+        ]);
+        $selfAliceAfter = \Atelier\Kernel\Auth\UserManager::findById($umRoot, $aliceId);
+        $selfProfileOk = ($selfUpd['status'] ?? 0) === 200
+            && ($selfAliceAfter['display_name'] ?? '') === 'Alice Nouvelle'
+            && ($selfAliceAfter['email'] ?? '') === 'alice.new@atelier.test'
+            && ($selfAliceAfter['username'] ?? '') === 'um_alice'
+            && ($selfAliceAfter['role'] ?? '') === 'user'
+            && !empty($selfAliceAfter['is_active']);
+
+        // 2. Secure avatar upload: accepts valid PNG, rejects SVG/XSS (400), deletes cleanly
+        $tinyPngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+        $avOk = \Atelier\Kernel\Actions\UserActions::handle('upload_own_avatar', [], [
+            'base_dir'     => $umMedia,
+            'project_root' => $umRoot,
+            'raw_body'     => ['avatar_data' => 'data:image/png;base64,' . $tinyPngB64]
+        ]);
+        $avSvgRejected = \Atelier\Kernel\Actions\UserActions::handle('upload_own_avatar', [], [
+            'base_dir'     => $umMedia,
+            'project_root' => $umRoot,
+            'raw_body'     => ['avatar_data' => base64_encode('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')]
+        ]);
+        $avResolved = \Atelier\Kernel\Auth\UserManager::resolveUserAvatarFile($umRoot, $aliceId);
+        $avExistedBeforeDel = is_array($avResolved) && is_file($avResolved['path']);
+        $avDel = \Atelier\Kernel\Actions\UserActions::handle('delete_own_avatar', [], [
+            'base_dir'     => $umMedia,
+            'project_root' => $umRoot
+        ]);
+        $avResolvedAfterDel = \Atelier\Kernel\Auth\UserManager::resolveUserAvatarFile($umRoot, $aliceId);
+        $avatarSecOk = ($avOk['status'] ?? 0) === 200
+            && strpos((string)($avOk['data']['avatar_url'] ?? ''), 'system/endpoints/avatar.php?u=' . $aliceId) === 0
+            && ($avSvgRejected['status'] ?? 0) === 400
+            && $avExistedBeforeDel
+            && file_exists(\Atelier\Kernel\Auth\UserManager::getAvatarsDir($umRoot) . '/.htaccess')
+            && ($avDel['status'] ?? 0) === 200
+            && $avResolvedAfterDel === null;
+
+        // 3. Admin full user edit (username rename + physical home move + email_verified + quota + last-superadmin guard)
+        $_SESSION = ['atelier_admin_logged' => true, 'is_admin' => true];
+        $demoteLastSuper = \Atelier\Kernel\Auth\UserManager::updateUser($umRoot, $superId, ['role' => 'user'], $umMedia);
+        $adminEditAlice = \Atelier\Kernel\Auth\UserManager::updateUser($umRoot, $aliceId, [
+            'username'       => 'um_alice2',
+            'display_name'   => 'Alice Renommée',
+            'email_verified' => true,
+            'quota_mb'       => 250
+        ], $umMedia);
+        $umUsersRoot = \Atelier\Kernel\Security\PathValidator::getUsersRoot($umMedia);
+        $adminEditOk = ($demoteLastSuper['status'] ?? 0) === 400
+            && ($adminEditAlice['status'] ?? 0) === 200
+            && ($adminEditAlice['user']['username'] ?? '') === 'um_alice2'
+            && ($adminEditAlice['user']['home_dir'] ?? '') === 'users/um_alice2'
+            && !empty($adminEditAlice['user']['email_verified'])
+            && (int)($adminEditAlice['user']['quota_bytes'] ?? 0) === 250 * 1024 * 1024
+            && is_dir($umUsersRoot . '/um_alice2');
+
+        // 4. Storage-Unit Scoped Permissions (public vs home vs mounts vs Bob's private home isolation)
+        \Atelier\Kernel\FS\PermissionsManager::savePermissions($umMedia, [
+            'roles' => [
+                'anonymous' => ['can_upload' => false, 'can_delete' => false],
+                'guest'     => ['can_upload' => false, 'can_delete' => false],
+                'user'      => ['can_upload' => false, 'can_delete' => false]
+            ]
+        ]);
+        // Share Bob's RW folder to Alice
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uBob['user'], $umRoot);
+        $bobRwShare = \Atelier\Kernel\Auth\ShareManager::createUserShare($umRoot, $umMedia, [
+            'source_path' => 'users/um_bob/Documents',
+            'mount_name'  => 'Bob Docs',
+            'target_type' => 'user',
+            'target_id'   => $aliceId,
+            'permission'  => 'write'
+        ]);
+        $bobShareId = (int)($bobRwShare['share']['id'] ?? 0);
+
+        // Configure different rights per storage unit for Alice:
+        //   public: can_upload=allow, can_delete=deny
+        //   home:   can_upload=allow, can_delete=deny (restricted even on own home!)
+        //   mounts: can_delete=deny (even on Bob's RW share!)
+        \Atelier\Kernel\Auth\UserManager::setUserPermissions($umRoot, $aliceId, [], [
+            'public' => ['can_upload' => 'allow', 'can_delete' => 'deny'],
+            'home'   => ['can_upload' => 'allow', 'can_delete' => 'deny'],
+            'mounts' => ['can_delete' => 'deny']
+        ]);
+
+        $aliceFresh = \Atelier\Kernel\Auth\UserManager::sanitizeUserForOutput(\Atelier\Kernel\Auth\UserManager::findById($umRoot, $aliceId));
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($aliceFresh, $umRoot);
+
+        $pubUploadAllow = \Atelier\Kernel\FS\PermissionsManager::hasPermission('can_upload', $umMedia, '');
+        $pubDeleteDeny = \Atelier\Kernel\FS\PermissionsManager::hasPermission('can_delete', $umMedia, '');
+        $homeUploadAllow = \Atelier\Kernel\FS\PermissionsManager::hasPermission('can_upload', $umMedia, 'users/um_alice2');
+        $homeDeleteDeny = \Atelier\Kernel\FS\PermissionsManager::hasPermission('can_delete', $umMedia, 'users/um_alice2');
+        $mountUploadAllow = \Atelier\Kernel\FS\PermissionsManager::hasPermission('can_upload', $umMedia, 'users/um_bob/Documents');
+        $mountDeleteDeny = \Atelier\Kernel\FS\PermissionsManager::hasPermission('can_delete', $umMedia, 'users/um_bob/Documents');
+        $bobOtherPrivateDeny = \Atelier\Kernel\FS\PermissionsManager::hasPermission('can_upload', $umMedia, 'users/um_bob/Pictures');
+
+        $scopedPermsOk = $bobShareId > 0
+            && $pubUploadAllow === true
+            && $pubDeleteDeny === false
+            && $homeUploadAllow === true
+            && $homeDeleteDeny === false
+            && $mountUploadAllow === true
+            && $mountDeleteDeny === false
+            && $bobOtherPrivateDeny === false;
+
+        $this->assert(
+            "Gestion Utilisateurs (Édition complète, Auto-édition Profil/Avatar & Droits par Unité de Stockage): CSRF, anti-escalade self-profile, avatar PNG/anti-SVG, renommage admin + guard superadmin, droits distincts public/home/mounts sans briser l'isolation",
+            $umCsrfOk
+            && $selfProfileOk
+            && $avatarSecOk
+            && $adminEditOk
+            && $scopedPermsOk
+        );
+
         $_SESSION = $saved_sess;
         \Atelier\Kernel\Data\AtelierStore::resetCache();
     }

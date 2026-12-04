@@ -292,8 +292,12 @@
         }
       }
 
-      // If Security tab is active and user is logged in, populate Active Sessions, WebDAV App Passwords & Account Data/Deletion cards
+      // If Security tab is active and user is logged in, populate Self-Profile, Active Sessions, WebDAV App Passwords & Account Data/Deletion cards
       if (this.currentTab === 'security' && window.AtelierUsersPanel) {
+        const profHost = container.querySelector('#settingsSelfProfileHost');
+        if (profHost && typeof window.AtelierUsersPanel.renderSelfProfileCard === 'function') {
+          window.AtelierUsersPanel.renderSelfProfileCard(profHost, this);
+        }
         const sessHost = container.querySelector('#settingsActiveSessionsHost');
         if (sessHost && typeof window.AtelierUsersPanel.renderSessionsCard === 'function') {
           window.AtelierUsersPanel.renderSessionsCard(sessHost, this);
@@ -427,6 +431,8 @@
         icon: currentUser ? (this.isAdmin ? '🛡️' : '👤') : '🔐',
         content: authContent
       })}
+
+        ${currentUser ? `<div id="settingsSelfProfileHost"></div>` : ''}
 
         ${(!currentUser || this.isAdmin) ? window.sys.ui.card({
         title: 'admin.perms_title',
