@@ -12,3 +12,10 @@
   Tout refactoring architectural, découpage de fichier ou réorganisation de code doit être **100% iso-fonctionnel**.
   Aucune fonctionnalité, raccourci, modalité de sélection, interaction ou feature existante ne doit être supprimée silencieusement ou par oubli.
   Tout test unitaire et fonctionnel existant doit continuer de passer sans régression.
+
+## Thèmes de Couleurs & Lisibilité (Règle Absolue)
+- **Utiliser uniquement les tokens CSS réels définis dans `config/themes.php`** :
+  `--window-bg`, `--bg-main`, `--bg-card`, `--header-bg`, `--menu-bar-bg`, `--sidebar-bg`, `--text-main`, `--text-muted`, `--border-color`, `--border-color-hover`, `--accent-primary`.
+- **Interdiction absolue de variables inexistantes (ex. `--bg-panel`) ou de couleurs de fond/texte codées en dur incompatibles entre thèmes clairs (`light-minimal`) et sombres (`polaroid-classic`, `dark-glass`, `cyberpunk`)** :
+  Tout modal, widget, tiroir, panneau ou carte doit garantir un contraste élevé et une lisibilité parfaite sur l'ensemble des thèmes clairs et sombres.
+

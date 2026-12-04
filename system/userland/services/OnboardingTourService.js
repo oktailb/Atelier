@@ -347,7 +347,7 @@
     _getCurrentTheme() {
       return (document.documentElement && document.documentElement.getAttribute('data-theme'))
         || (document.body && document.body.getAttribute('data-theme'))
-        || 'classic';
+        || 'light-minimal';
     }
 
     async applyWorkspacePreset(preset, withInboxRule = false) {
@@ -469,9 +469,9 @@
         { code: 'ja', label: '🇯🇵 日本語' }
       ];
       const themes = [
-        { id: 'classic', icon: '☀️', labelKey: 'onb.theme_light' },
-        { id: 'dark', icon: '🌙', labelKey: 'onb.theme_dark' },
-        { id: 'glass', icon: '✨', labelKey: 'onb.theme_glass' }
+        { id: 'light-minimal', icon: '☀️', labelKey: 'onb.theme_light' },
+        { id: 'polaroid-classic', icon: '🌙', labelKey: 'onb.theme_dark' },
+        { id: 'dark-glass', icon: '✨', labelKey: 'onb.theme_glass' }
       ];
       const presets = [
         { id: 'standard', icon: '📁', titleKey: 'onb.preset_standard_title', descKey: 'onb.preset_standard_desc' },

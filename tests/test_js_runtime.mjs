@@ -5586,7 +5586,8 @@ try {
       d2_ctx_blocks_browser_and_widgets: Boolean(ctxPrevented && dwToggled && dsSrc.includes('openDesktopBackgroundMenu') && dsSrc.includes('desktop-lasso-rect')),
       d3_launchpad_and_notifications: Boolean(deskSrc.includes('is-launchpad-grid') && deskSrc.includes('app-launcher-cat-chips') && notifOk && notifOpenedReadOk && idxHtml.includes('notificationCenterBtn')),
       d4_dynamic_wallpaper_and_dock: Boolean(wpDynamicOk && wpSrc.includes('openQuickPicker') && idxHtml.includes('DesktopWidgets.js') && idxHtml.includes('NotificationCenterService.js')),
-      tour_synced_with_d1_d4: onbSrc.includes('onb.tour_workspaces_title') && onbSrc.includes('onb.tour_desktop_title')
+      tour_synced_with_d1_d4: onbSrc.includes('onb.tour_workspaces_title') && onbSrc.includes('onb.tour_desktop_title') && onbSrc.includes('light-minimal') && onbSrc.includes('polaroid-classic') && onbSrc.includes('dark-glass'),
+      theme_tokens_strict: ![overlaysCssSrc, fs.readFileSync(path.join(rootDir, 'css/window-manager.css'), 'utf8'), taskbarCssSrc].some(s => s.includes('var(--bg-panel'))
     }).filter(([, v]) => !v).map(([k]) => k);
 
     assert("Modernisation Desktop (Lots D1-D4): Snapping/Bureaux/Exposé, Grille magnétique/Lasso/Clic droit bureau bloquant menu navigateur/Widgets, Launchpad/Notifications, Fonds dynamiques/Dock & Tour synchronisé",
