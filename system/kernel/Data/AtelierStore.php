@@ -41,6 +41,11 @@ class AtelierStore {
      * Clears cached connections (useful in unit tests with temporary directories).
      */
     public static function resetCache(): void {
+        foreach (self::$instances as $inst) {
+            if (is_object($inst) && method_exists($inst, 'close')) {
+                $inst->close();
+            }
+        }
         self::$instances = [];
     }
 }

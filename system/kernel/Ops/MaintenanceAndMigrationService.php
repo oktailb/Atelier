@@ -344,13 +344,17 @@ class MaintenanceAndMigrationService {
                         foreach ($stmt->fetchAll(\PDO::FETCH_COLUMN) as $v) {
                             $applied[(int)$v] = true;
                         }
+                        $stmt->closeCursor();
                     }
+                    $stmt = null;
 
                     // Ensure latest catalog version rows are recorded idempotently
                     foreach (self::MIGRATION_CATALOG as $ver => $name) {
                         if ($ver >= 8 && empty($applied[$ver])) {
                             $ins = $pdo->prepare("INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)");
                             $ins->execute([$ver, $name, time()]);
+                            $ins->closeCursor();
+                            $ins = null;
                             $appliedNow[] = ['version' => $ver, 'name' => $name];
                         }
                     }
@@ -420,7 +424,9 @@ class MaintenanceAndMigrationService {
             $autoRestored = false;
             $restoreError = '';
 
-            // Release local PDO/store references so Windows/SQLite allows replacing atelier.sqlite cleanly
+            // Release local PDO/statement/store references so Windows/SQLite allows replacing atelier.sqlite cleanly
+            $stmt = null;
+            $ins = null;
             $pdo = null;
             $store = null;
             AtelierStore::resetCache();

@@ -4923,17 +4923,17 @@ HTACCESS;
 
         // Force a failing migration step (driver-agnostic: SQLite or JSON) after seeding a sentinel tag, then verify automatic snapshot rollback!
         $storeL3 = \Atelier\Kernel\Data\AtelierStore::forRoot($lot3Root);
-        $storeL3->insert('tags', ['name' => 'sentinel_intact_l3', 'color' => '#00ff00', 'created_at' => time()]);
+        $storeL3->insert('tags', ['slug' => 'sentinel_intact_l3', 'label' => 'sentinel_intact_l3', 'color' => '#00ff00', 'created_at' => time()]);
         $storeL3 = null;
         \Atelier\Kernel\Data\AtelierStore::resetCache();
 
         $failRes = \Atelier\Kernel\Ops\MaintenanceAndMigrationService::runMigrations($lot3Root, true, null, function ($st, $pdoIn) {
-            $st->insert('tags', ['name' => 'corrupted_mid_mig_l3', 'color' => '#ff0000', 'created_at' => time()]);
+            $st->insert('tags', ['slug' => 'corrupted_mid_mig_l3', 'label' => 'corrupted_mid_mig_l3', 'color' => '#ff0000', 'created_at' => time()]);
             throw new \RuntimeException('simulated_migration_failure');
         });
         \Atelier\Kernel\Data\AtelierStore::resetCache();
         $storeAfterRb = \Atelier\Kernel\Data\AtelierStore::forRoot($lot3Root);
-        $tagNamesAfter = array_column($storeAfterRb->select('tags'), 'name');
+        $tagNamesAfter = array_column($storeAfterRb->select('tags'), 'slug');
         $storeAfterRb = null;
         \Atelier\Kernel\Data\AtelierStore::resetCache();
         $maintOffAfterRb = empty(\Atelier\Kernel\Ops\MaintenanceAndMigrationService::getMaintenanceStatus($lot3Root)['active']);
@@ -5245,7 +5245,7 @@ HTACCESS;
 
         // Group share (write) -> Bob can create & partially update on shared calendar
         $calStore = \Atelier\Kernel\Data\AtelierStore::forRoot($calRoot);
-        $grpId = $calStore->insert('groups', ['name' => 'EquipeCal', 'created_at' => time()]);
+        $grpId = $calStore->insert('groups', ['name' => 'EquipeCal', 'display_name' => 'Équipe Calendrier', 'created_at' => time()]);
         $calStore->insert('group_members', ['group_id' => $grpId, 'user_id' => (int)$calBob['id'], 'added_at' => time()]);
         \Atelier\Apps\Calendar\Backend\CalendarService::shareCalendar($calRoot, (int)$calAlice['id'], $aliceCalId, 'group', (int)$grpId, 'write');
         $bobWriteOk = \Atelier\Apps\Calendar\Backend\CalendarService::saveEvent($calRoot, (int)$calBob['id'], [
