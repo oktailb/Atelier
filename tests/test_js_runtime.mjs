@@ -5688,6 +5688,73 @@ try {
       unescapedOk && winPathPreservedOk && quickSchemasOk && autoSuggestOk && craftPromptHardenedOk && svgFlagsOk,
       `unesc=${unescapedOk},path=${winPathPreservedOk},qs=${quickSchemasOk},sugg=${autoSuggestOk},prompt=${craftPromptHardenedOk},svg=${svgFlagsOk}`
     );
+
+    // SolidCraft Start-Screen Auto-Init + Backstage Dismiss + craft_save_to_vfs (headless VFS save without picker)
+    let scBackstageOpen = true;
+    const scExecLog = [];
+    let scSaveCalled = null;
+    const mockScApi = {
+      commands: async () => ({
+        ok: true,
+        result: [
+          { id: 'file.new', label: 'Nouvelle conception en mm', params: {} },
+          { id: 'file.save', label: 'Enregistrer', params: {} },
+          { id: 'sketch.rect', label: 'Rectangle 2D', params: { w: 100, h: 50 } }
+        ]
+      }),
+      uiInspect: async () => ({ ok: true, result: { backstage: scBackstageOpen ? 'start' : null } }),
+      execute: async (cmd, params) => {
+        scExecLog.push(cmd);
+        if (cmd === 'ui.backstage') { scBackstageOpen = false; return { ok: true, result: {} }; }
+        if (cmd === 'file.save') {
+          if (scInst._onEmitSave) scInst._onEmitSave('Support_L.sc', new Uint8Array([1, 2, 3, 4]));
+          return { ok: true, result: { saved: true } };
+        }
+        return { ok: true, result: { applied: cmd, params } };
+      }
+    };
+    const scInst = {
+      id: 'solidcraft',
+      windowId: 'webapp-solidcraft',
+      hostBridge: { prefix: 'solidcraft' },
+      activeFile: null,
+      isDirty: false,
+      _programmaticSave: null,
+      armProgrammaticSave(vfsPath) {
+        return new Promise((resolve) => {
+          this._onEmitSave = (name, bytes) => {
+            scSaveCalled = { vfsPath, name, size: bytes.length };
+            resolve({ success: true, path: vfsPath, filename: vfsPath.split('/').pop(), size_bytes: bytes.length });
+          };
+        });
+      },
+      getIframeElement: () => ({ contentWindow: { location: { origin: 'https://atelier.local' }, solidcraft: mockScApi }, contentDocument: null })
+    };
+    const scWin = {
+      location: { origin: 'https://atelier.local' },
+      ATELIER_USER_HOME: 'users/admin',
+      IS_ADMIN: true,
+      addEventListener: () => {},
+      WebAppHost: { instances: new Map([['solidcraft', scInst]]), get: () => scInst },
+      sys: {}
+    };
+    new Function('window', bridgeCodeCraft)(scWin);
+    const scTools = scWin.sys.webAppAgentBridge.getDynamicTools('autonomous_app', new Set());
+    const scBatchTool = scTools.find(t => t.name === 'craft_execute_batch');
+    const scSaveTool = scTools.find(t => t.name === 'craft_save_to_vfs');
+
+    const scDrawRes = await scBatchTool.handler({ app_id: 'solidcraft', steps: [{ command: 'sketch.rect', params: { w: 100, h: 50 } }] }, { disabledApps: new Set() });
+    const scSaveRes = await scSaveTool.handler({ app_id: 'solidcraft', path: '~/Documents/Support_L.sc' }, { disabledApps: new Set() });
+
+    const scAutoInitOk = scDrawRes && scDrawRes.success === true && scDrawRes.auto_created_document === 'file.new' && scExecLog[0] === 'file.new' && scExecLog.includes('ui.backstage') && scExecLog.includes('sketch.rect') && scBackstageOpen === false;
+    const scSaveVfsOk = Boolean(scSaveTool && scSaveTool.risk === 'mutate_fs' && scSaveRes && scSaveRes.success === true && scSaveCalled && scSaveCalled.vfsPath === 'users/admin/Documents/Support_L.sc');
+    const hostJsSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppHost.js'), 'utf8');
+    const scPromptOk = copilotCodeCraft.includes('ALWAYS CREATE A DOCUMENT FIRST') && copilotCodeCraft.includes('craft_save_to_vfs') && hostJsSrc.includes('armProgrammaticSave');
+
+    assert("SolidCraft / Craft Guardrails: auto-création de document si bloqué sur Backstage/Début, fermeture auto du Backstage, outil natif craft_save_to_vfs (sans popup) & prompt CAO",
+      scAutoInitOk && scSaveVfsOk && scPromptOk,
+      `autoInit=${scAutoInitOk},saveVfs=${scSaveVfsOk},prompt=${scPromptOk},log=${scExecLog.join('>')}`
+    );
   }
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);

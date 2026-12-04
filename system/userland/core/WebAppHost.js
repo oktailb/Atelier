@@ -276,9 +276,43 @@
       }
     }
 
+    /**
+     * Arms a one-shot programmatic VFS save destination (used by Compagnon's `craft_save_to_vfs`
+     * so Craft apps can persist native .docx/.xlsx/.pptx/.sc files straight to VFS without opening
+     * a blocking human file-picker dialog). Enforces the exact same VFS ACL/quota upload pipeline.
+     */
+    armProgrammaticSave(vfsPath, timeoutMs = 15000) {
+      if (this._programmaticSave) {
+        clearTimeout(this._programmaticSave.timer);
+        try { this._programmaticSave.resolve({ success: false, error: 'Superseded by a newer save request.' }); } catch (e) {}
+        this._programmaticSave = null;
+      }
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          if (this._programmaticSave && this._programmaticSave.resolve === resolve) {
+            this._programmaticSave = null;
+            resolve({ success: false, error: 'Timed out waiting for Craft app to emit save payload.' });
+          }
+        }, Math.max(2000, Number(timeoutMs) || 15000));
+        this._programmaticSave = {
+          vfsPath: String(vfsPath || '').trim().replace(/^\/+/, ''),
+          resolve,
+          timer
+        };
+      });
+    }
+
     async handleHostBridgeSave(suggestedName, rawBytes) {
       const bridge = window.sys && window.sys.webAppVfsBridge;
-      if (!bridge || typeof bridge.uploadBlobToVfs !== 'function' || !rawBytes) return false;
+      const prog = this._programmaticSave || null;
+      if (prog) {
+        this._programmaticSave = null;
+        clearTimeout(prog.timer);
+      }
+      if (!bridge || typeof bridge.uploadBlobToVfs !== 'function' || !rawBytes) {
+        if (prog) prog.resolve({ success: false, error: 'VFS bridge unavailable or empty save payload.' });
+        return false;
+      }
       const cleanName = String(suggestedName || 'export.bin').trim() || 'export.bin';
       const saveExt = cleanName.includes('.') ? cleanName.split('.').pop().toLowerCase() : '';
       const mime = this.guessMimeType({ name: cleanName, extension: saveExt });
@@ -288,9 +322,19 @@
       let targetFilename = cleanName;
       let overwrite = true;
 
+      if (prog && prog.vfsPath) {
+        const split = bridge.splitVfsPath(prog.vfsPath);
+        targetDir = split.dir || '';
+        targetFilename = split.filename || cleanName;
+        if (saveExt && !targetFilename.includes('.')) {
+          targetFilename = `${targetFilename}.${saveExt}`;
+        }
+        overwrite = true;
+      }
+
       // If saving the same document format as the currently opened VFS file (Ctrl+S), overwrite in-place
       // (supports both local homes/media with auto-versioning AND `ext://<id>` cloud mounts!).
-      if (this.activeFile && this.activeFile.path) {
+      if (targetDir === null && this.activeFile && this.activeFile.path) {
         const activeSplit = bridge.splitVfsPath(this.activeFile.path);
         const activeExt = (this.activeFile.extension || (activeSplit.filename.includes('.') ? activeSplit.filename.split('.').pop() : '')).toLowerCase();
         if (activeSplit.filename && (!saveExt || !activeExt || saveExt === activeExt)) {
@@ -301,7 +345,10 @@
 
       // Otherwise (Export PDF / Save As / brand-new document), ask user where to save in VFS
       if (targetDir === null) {
-        if (!window.sys || typeof window.sys.pickSaveLocation !== 'function') return false;
+        if (!window.sys || typeof window.sys.pickSaveLocation !== 'function') {
+          if (prog) prog.resolve({ success: false, error: 'Save location picker unavailable.' });
+          return false;
+        }
         const initDir = (this.activeFile && this.activeFile.path)
           ? bridge.splitVfsPath(this.activeFile.path).dir
           : ((window.explorerApp && window.explorerApp.state && window.explorerApp.state.currentPath) || '');
@@ -311,7 +358,10 @@
           suggestedName: cleanName,
           allowLocalFallback: false
         });
-        if (!dest) return false;
+        if (!dest) {
+          if (prog) prog.resolve({ success: false, error: 'Save cancelled.' });
+          return false;
+        }
         targetDir = dest.dir || '';
         targetFilename = dest.filename || cleanName;
         overwrite = dest.overwrite !== false;
@@ -319,19 +369,23 @@
 
       const res = await bridge.uploadBlobToVfs(blob, targetDir, targetFilename, overwrite);
       if (res && res.success) {
-        if (!this.activeFile || !this.activeFile.path) {
-          this.activeFile = { name: targetFilename, path: res.path, extension: saveExt };
+        const finalExt = targetFilename.includes('.') ? targetFilename.split('.').pop().toLowerCase() : saveExt;
+        if (!this.activeFile || !this.activeFile.path || prog) {
+          this.activeFile = { name: targetFilename, path: res.path, extension: finalExt };
         }
         this.isDirty = false;
         this.updateWindowTitle();
         if (window.sys && window.sys.toast && typeof window.sys.toast.success === 'function') {
           window.sys.toast.success(this.t('vfs.saved_to_gallery', { name: targetFilename }));
         }
+        if (prog) prog.resolve({ success: true, path: res.path, filename: targetFilename, size_bytes: blob.size });
         return true;
       }
+      const errMsg = (res && res.error) || this.t('vfs.save_denied');
       if (window.sys && window.sys.toast && typeof window.sys.toast.error === 'function') {
-        window.sys.toast.error((res && res.error) || this.t('vfs.save_denied'));
+        window.sys.toast.error(errMsg);
       }
+      if (prog) prog.resolve({ success: false, error: errMsg });
       return false;
     }
 

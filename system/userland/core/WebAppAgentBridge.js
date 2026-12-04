@@ -536,7 +536,7 @@
           craft_prefix: craft.prefix,
           active_file: craft.inst.activeFile ? craft.inst.activeFile.name : null,
           is_dirty: Boolean(craft.inst.isDirty),
-          available_tools: ['craft_commands', 'craft_doc_inspect', 'craft_ui_inspect', 'craft_execute', 'craft_execute_batch', 'craft_screenshot']
+          available_tools: ['craft_commands', 'craft_doc_inspect', 'craft_ui_inspect', 'craft_execute', 'craft_execute_batch', 'craft_save_to_vfs', 'craft_screenshot']
         };
       }
 
@@ -568,9 +568,77 @@
       return byWin;
     }
 
+    async _isBackstageOpen(target) {
+      if (!target || !target.api || typeof target.api.uiInspect !== 'function') return false;
+      try {
+        const uiRaw = await withTimeout(target.api.uiInspect({}), 2500, `${target.prefix}.uiInspect`);
+        const uiUnwrapped = unwrapCraftResult(uiRaw);
+        const uiStr = JSON.stringify(uiUnwrapped.result || '').toLowerCase();
+        return /"backstage"\s*:\s*(true|"[^"]+"|\{)/.test(uiStr)
+          || /"start_?screen"\s*:\s*true/.test(uiStr)
+          || /"screen"\s*:\s*"(start|backstage|welcome)"/.test(uiStr);
+      } catch (e) {
+        return false;
+      }
+    }
+
     /**
-     * Dismisses Start Screen / Backstage overlay if still open after `file.new` / `file.open`,
-     * ensures the newly created document is active, and wakes egui/eframe canvas rendering.
+     * Ensures a Craft app is not still stuck on its Start Screen / Backstage without an initialized
+     * document before running content/CAD drawing commands (`sketch.*`, `feature.*`, `text.*`, etc.).
+     */
+    async _ensureCraftDocumentReady(target, firstCmd) {
+      const cmd = String(firstCmd || '').trim();
+      if (!target || !target.api || !cmd) return null;
+      if (/^(file|design|document|workbook|presentation|view|ui|app|window|help)\./i.test(cmd)) {
+        return null;
+      }
+      const backstageOpen = await this._isBackstageOpen(target);
+      if (!backstageOpen) return null;
+
+      let autoCreatedCmd = null;
+      const hasLoadedFile = Boolean(target.inst && (target.inst.activeFile || target.inst.isDirty));
+      if (!hasLoadedFile) {
+        const enabled = await this._getEnabledCommands(target, false);
+        const preferredOrder = [
+          'file.new',
+          'file.newmm',
+          'design.new',
+          'document.new',
+          'workbook.new',
+          'presentation.new'
+        ];
+        let matchItem = null;
+        for (const pref of preferredOrder) {
+          matchItem = enabled.find((it) => String((it && (it.id || it.name)) || '').toLowerCase() === pref);
+          if (matchItem) break;
+        }
+        if (matchItem) {
+          const newCmdId = String(matchItem.id || matchItem.name);
+          const idLow = String(target.appId || '').toLowerCase();
+          const defaultParams = ['wordcraft', 'gridcraft', 'deckcraft'].includes(idLow)
+            ? { template: 'blank' }
+            : {};
+          try {
+            const rawNew = await withTimeout(
+              target.api.execute(newCmdId, defaultParams),
+              RPC_TIMEOUT_MS,
+              `${target.prefix}.execute(${newCmdId})`
+            );
+            const unNew = unwrapCraftResult(rawNew);
+            if (unNew.success) {
+              autoCreatedCmd = newCmdId;
+            }
+          } catch (e) {}
+        }
+      }
+
+      await this._revealAndRepaintCraftApp(target, true);
+      return autoCreatedCmd;
+    }
+
+    /**
+     * Dismisses Start Screen / Backstage overlay if still open after document creation or editing,
+     * ensures the newest document is active, and wakes egui/eframe canvas rendering.
      */
     async _revealAndRepaintCraftApp(target, ranDocOpen = false) {
       if (!target) return;
@@ -578,33 +646,24 @@
       const doc = target.iframe && target.iframe.contentDocument;
       const canvas = doc && doc.querySelector('canvas');
 
-      if (ranDocOpen && target.api) {
-        // 1. Ensure the newest open document is active in the root window
-        try {
-          const swRaw = await withTimeout(target.api.execute('view.switchWindows', {}), 2500, `${target.prefix}.switchWindows`);
-          const sw = unwrapCraftResult(swRaw);
-          const docs = sw.success && sw.result && Array.isArray(sw.result.documents) ? sw.result.documents : [];
-          if (docs.length > 0) {
-            const targetDoc = docs.find((d) => d && d.active) || docs[docs.length - 1];
-            if (targetDoc && targetDoc.id !== undefined) {
-              await withTimeout(target.api.execute('view.switchWindows', { id: targetDoc.id }), 2000, `${target.prefix}.switchWindows.id`).catch(() => {});
-            }
-          }
-        } catch (e) {}
-
-        // 2. Dismiss Backstage / Start Screen if still covering the document
-        let backstageOpen = false;
-        if (typeof target.api.uiInspect === 'function') {
+      if (target.api) {
+        if (ranDocOpen) {
+          // 1. Ensure the newest open document is active in the root window
           try {
-            const uiRaw = await withTimeout(target.api.uiInspect({}), 2500, `${target.prefix}.uiInspect`);
-            const uiUnwrapped = unwrapCraftResult(uiRaw);
-            const uiStr = JSON.stringify(uiUnwrapped.result || '').toLowerCase();
-            backstageOpen = /"backstage"\s*:\s*(true|"[^"]+"|\{)/.test(uiStr)
-              || /"start_?screen"\s*:\s*true/.test(uiStr)
-              || /"screen"\s*:\s*"(start|backstage|welcome)"/.test(uiStr);
+            const swRaw = await withTimeout(target.api.execute('view.switchWindows', {}), 2500, `${target.prefix}.switchWindows`);
+            const sw = unwrapCraftResult(swRaw);
+            const docs = sw.success && sw.result && Array.isArray(sw.result.documents) ? sw.result.documents : [];
+            if (docs.length > 0) {
+              const targetDoc = docs.find((d) => d && d.active) || docs[docs.length - 1];
+              if (targetDoc && targetDoc.id !== undefined) {
+                await withTimeout(target.api.execute('view.switchWindows', { id: targetDoc.id }), 2000, `${target.prefix}.switchWindows.id`).catch(() => {});
+              }
+            }
           } catch (e) {}
         }
 
+        // 2. Always dismiss Backstage / Start Screen if still covering the document/viewport
+        const backstageOpen = await this._isBackstageOpen(target);
         if (backstageOpen) {
           // Try explicit UI command if supported, then dispatch Escape on window + document + canvas (eframe listens on window)
           try { await withTimeout(target.api.execute('ui.backstage', { page: null }), 1500, 'ui.backstage'); } catch (e) {}
@@ -911,6 +970,7 @@
             const cmd = String(args.command || '').trim();
             if (!cmd) return { success: false, error: 'Command name is required.' };
             const t = resolved.target;
+            const autoCreated = await this._ensureCraftDocumentReady(t, cmd);
             const raw = await withTimeout(
               t.api.execute(cmd, normalizeCraftCommandParams(t.appId, cmd, args.params)),
               RPC_TIMEOUT_MS,
@@ -919,11 +979,16 @@
             const unwrapped = unwrapCraftResult(raw);
             if (!unwrapped.success) {
               const suggested = await this._suggestCommands(t, cmd);
-              return suggested.length > 0 ? Object.assign({}, unwrapped, { suggested_commands: suggested }) : unwrapped;
+              const errOut = suggested.length > 0 ? Object.assign({}, unwrapped, { suggested_commands: suggested }) : unwrapped;
+              if (autoCreated) errOut.auto_created_document = autoCreated;
+              return errOut;
             }
-            await this._revealAndRepaintCraftApp(t, /^file\.(new|open|newFromTemplate)$/i.test(cmd));
+            const ranDocOpen = /^(file|design|document|workbook|presentation)\.(new|open|newFromTemplate|newMm|newInches)$/i.test(cmd);
+            await this._revealAndRepaintCraftApp(t, ranDocOpen);
             const bounded = truncateValue(unwrapped.result, 12000);
-            return { success: true, app_id: t.appId, window_id: t.windowId, command: cmd, result: bounded.data };
+            const out = { success: true, app_id: t.appId, window_id: t.windowId, command: cmd, result: bounded.data };
+            if (autoCreated) out.auto_created_document = autoCreated;
+            return out;
           }
         });
 
@@ -963,6 +1028,8 @@
             const results = [];
             let allOk = true;
             let ranDocOpen = false;
+            const firstCmd = String((steps[0] && steps[0].command) || '').trim();
+            const autoCreated = await this._ensureCraftDocumentReady(t, firstCmd);
 
             for (let i = 0; i < steps.length; i++) {
               const s = steps[i] || {};
@@ -973,7 +1040,7 @@
                 if (!continueOnErr) break;
                 continue;
               }
-              if (/^file\.(new|open|newFromTemplate)$/i.test(cmd)) ranDocOpen = true;
+              if (/^(file|design|document|workbook|presentation)\.(new|open|newFromTemplate|newMm|newInches)$/i.test(cmd)) ranDocOpen = true;
               try {
                 const raw = await withTimeout(
                   t.api.execute(cmd, normalizeCraftCommandParams(t.appId, cmd, s.params)),
@@ -1000,7 +1067,7 @@
 
             await this._revealAndRepaintCraftApp(t, ranDocOpen);
 
-            return {
+            const batchOut = {
               success: allOk,
               app_id: t.appId,
               window_id: t.windowId,
@@ -1009,6 +1076,78 @@
               truncated: rawSteps.length > MAX_BATCH_STEPS,
               results
             };
+            if (autoCreated) batchOut.auto_created_document = autoCreated;
+            return batchOut;
+          }
+        });
+
+        tools.push({
+          name: 'craft_save_to_vfs',
+          description: `Saves the active document of an open Craft app (${openIds.join(', ')}) directly to a target VFS path (e.g. "users/admin/Documents/Report.docx", "~/Documents/Specs.xlsx", "~/Documents/Part.sc") without prompting a file-picker dialog.`,
+          risk: 'mutate_fs',
+          parameters: {
+            type: 'object',
+            properties: {
+              app_id: { type: 'string', description: idsDesc },
+              window_id: { type: 'string', description: winIdDesc },
+              path: { type: 'string', description: 'Destination VFS path including filename (e.g. "users/admin/Documents/Support_L.docx" or "~/Documents/Cotes.xlsx").' }
+            },
+            required: ['path']
+          },
+          handler: async (args, ctx) => {
+            const resolved = this._resolveCraftTarget(args.app_id, ctx.disabledApps, args.window_id);
+            if (resolved.error) return { success: false, error: resolved.error };
+            const t = resolved.target;
+            if (!t.inst || typeof t.inst.armProgrammaticSave !== 'function') {
+              return { success: false, error: `Host bridge for '${t.appId}' does not support programmatic VFS save.` };
+            }
+            let targetPath = String(args.path || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+            if (!targetPath) return { success: false, error: 'Destination VFS path is required.' };
+            const homeDir = (window.ATELIER_CURRENT_USER && window.ATELIER_CURRENT_USER.home_dir)
+              || window.ATELIER_USER_HOME
+              || (window.IS_ADMIN ? 'users/admin' : '');
+            if (homeDir) {
+              const cleanHome = String(homeDir).replace(/^\/+|\/+$/g, '');
+              if (targetPath === '~' || targetPath.startsWith('~/')) {
+                targetPath = cleanHome + targetPath.slice(1);
+              } else if (targetPath === 'home' || targetPath.startsWith('home/')) {
+                targetPath = cleanHome + targetPath.slice(4);
+              }
+            }
+
+            const enabled = await this._getEnabledCommands(t, false);
+            const saveCandidates = ['file.save', 'file.saveas', 'file.save_as', 'file.export'];
+            let saveCmd = 'file.save';
+            for (const cand of saveCandidates) {
+              const hit = enabled.find((it) => String((it && (it.id || it.name)) || '').toLowerCase() === cand);
+              if (hit) {
+                saveCmd = String(hit.id || hit.name);
+                break;
+              }
+            }
+
+            const savePromise = t.inst.armProgrammaticSave(targetPath, 15000);
+            try {
+              const execRaw = await withTimeout(t.api.execute(saveCmd, {}), RPC_TIMEOUT_MS, `${t.prefix}.execute(${saveCmd})`);
+              const execUnwrapped = unwrapCraftResult(execRaw);
+              if (!execUnwrapped.success) {
+                // Cancel armed promise cleanly if command itself failed
+                if (t.inst._programmaticSave) {
+                  clearTimeout(t.inst._programmaticSave.timer);
+                  t.inst._programmaticSave = null;
+                }
+                return { success: false, app_id: t.appId, command: saveCmd, error: execUnwrapped.error };
+              }
+            } catch (err) {
+              if (t.inst._programmaticSave) {
+                clearTimeout(t.inst._programmaticSave.timer);
+                t.inst._programmaticSave = null;
+              }
+              return { success: false, app_id: t.appId, command: saveCmd, error: err && err.message ? err.message : String(err) };
+            }
+
+            const saved = await savePromise;
+            return Object.assign({ app_id: t.appId, window_id: t.windowId, command: saveCmd }, saved);
           }
         });
 
