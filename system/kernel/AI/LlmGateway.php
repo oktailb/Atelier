@@ -211,11 +211,14 @@ class LlmGateway {
             $transport
         );
 
+        $rateLimits = self::parseRateLimitHeaders($type, is_array($res['headers'] ?? null) ? $res['headers'] : []);
+
         if (!$res['success']) {
             return [
-                'success' => false,
-                'status'  => $res['status'] ?: 502,
-                'error'   => $res['error'] ?: 'LLM provider request failed.'
+                'success'     => false,
+                'status'      => $res['status'] ?: 502,
+                'error'       => $res['error'] ?: 'LLM provider request failed.',
+                'rate_limits' => $rateLimits
             ];
         }
 
@@ -239,7 +242,76 @@ class LlmGateway {
             'model'         => $resolvedModel,
             'message'       => $parsed['message'],
             'usage'         => $normalizedUsage,
-            'cost_estimate' => $costEstimate
+            'cost_estimate' => $costEstimate,
+            'rate_limits'   => $rateLimits
+        ];
+    }
+
+    /**
+     * Parses provider HTTP rate-limit headers (`x-ratelimit-*`, `anthropic-ratelimit-*`, `retry-after`)
+     * into a normalized real-time quota snapshot.
+     */
+    public static function parseRateLimitHeaders(string $type, array $headers): ?array {
+        if (empty($headers)) return null;
+        $h = [];
+        foreach ($headers as $k => $v) {
+            $h[strtolower(trim((string)$k))] = trim((string)$v);
+        }
+
+        $parseDurationSec = static function (?string $raw): ?int {
+            if ($raw === null || $raw === '') return null;
+            $s = trim($raw);
+            if (ctype_digit($s)) return (int)$s;
+            // OpenAI duration strings e.g. "1m30s", "6s", "250ms", "2h5m"
+            if (preg_match('/^(?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+(?:\.\d+)?)s)?(?:(\d+)ms)?$/i', $s, $m) && $s !== '') {
+                $sec = ((int)($m[1] ?? 0)) * 3600 + ((int)($m[2] ?? 0)) * 60 + (int)ceil((float)($m[3] ?? 0));
+                if (!empty($m[4]) && $sec === 0) $sec = 1;
+                return $sec;
+            }
+            // RFC 3339 timestamp (Anthropic reset headers e.g. "2026-12-04T09:05:00Z")
+            $ts = strtotime($s);
+            if ($ts !== false) {
+                return max(0, $ts - time());
+            }
+            return null;
+        };
+
+        $reqLim = null;
+        $reqRem = null;
+        $reqReset = null;
+        $tokLim = null;
+        $tokRem = null;
+        $tokReset = null;
+
+        if (isset($h['anthropic-ratelimit-requests-limit']) || isset($h['anthropic-ratelimit-tokens-limit'])) {
+            $reqLim = isset($h['anthropic-ratelimit-requests-limit']) ? (int)$h['anthropic-ratelimit-requests-limit'] : null;
+            $reqRem = isset($h['anthropic-ratelimit-requests-remaining']) ? (int)$h['anthropic-ratelimit-requests-remaining'] : null;
+            $reqReset = $parseDurationSec($h['anthropic-ratelimit-requests-reset'] ?? null);
+            $tokLim = isset($h['anthropic-ratelimit-tokens-limit']) ? (int)$h['anthropic-ratelimit-tokens-limit'] : null;
+            $tokRem = isset($h['anthropic-ratelimit-tokens-remaining']) ? (int)$h['anthropic-ratelimit-tokens-remaining'] : null;
+            $tokReset = $parseDurationSec($h['anthropic-ratelimit-tokens-reset'] ?? null);
+        } elseif (isset($h['x-ratelimit-limit-requests']) || isset($h['x-ratelimit-limit-tokens'])) {
+            $reqLim = isset($h['x-ratelimit-limit-requests']) ? (int)$h['x-ratelimit-limit-requests'] : null;
+            $reqRem = isset($h['x-ratelimit-remaining-requests']) ? (int)$h['x-ratelimit-remaining-requests'] : null;
+            $reqReset = $parseDurationSec($h['x-ratelimit-reset-requests'] ?? null);
+            $tokLim = isset($h['x-ratelimit-limit-tokens']) ? (int)$h['x-ratelimit-limit-tokens'] : null;
+            $tokRem = isset($h['x-ratelimit-remaining-tokens']) ? (int)$h['x-ratelimit-remaining-tokens'] : null;
+            $tokReset = $parseDurationSec($h['x-ratelimit-reset-tokens'] ?? null);
+        }
+
+        $retryAfter = $parseDurationSec($h['retry-after'] ?? null);
+        if ($reqLim === null && $tokLim === null && $retryAfter === null) {
+            return null;
+        }
+        return [
+            'requests_limit'     => $reqLim,
+            'requests_remaining' => $reqRem,
+            'requests_reset_sec' => $reqReset,
+            'tokens_limit'       => $tokLim,
+            'tokens_remaining'   => $tokRem,
+            'tokens_reset_sec'   => $tokReset,
+            'retry_after_sec'    => $retryAfter,
+            'captured_at'        => time()
         ];
     }
 
@@ -987,6 +1059,7 @@ class LlmGateway {
         }
 
         $respBody = '';
+        $respHeaders = [];
         $sizeExceeded = false;
 
         $ch = curl_init($validated['url']);
@@ -1012,6 +1085,18 @@ class LlmGateway {
             $encoded = json_encode($jsonBody, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
             curl_setopt($ch, CURLOPT_POSTFIELDS, $encoded);
         }
+        curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($chHandle, string $headerLine) use (&$respHeaders): int {
+            $len = strlen($headerLine);
+            $colonPos = strpos($headerLine, ':');
+            if ($colonPos !== false) {
+                $k = strtolower(trim(substr($headerLine, 0, $colonPos)));
+                $v = trim(substr($headerLine, $colonPos + 1));
+                if ($k !== '' && (strpos($k, 'ratelimit') !== false || $k === 'retry-after')) {
+                    $respHeaders[$k] = $v;
+                }
+            }
+            return $len;
+        });
         curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($chHandle, string $chunk) use (&$respBody, &$sizeExceeded): int {
             $len = strlen($chunk);
             if (strlen($respBody) + $len > self::MAX_RESPONSE_BYTES) {
@@ -1043,7 +1128,8 @@ class LlmGateway {
             return [
                 'success' => false,
                 'status'  => $status ?: 502,
-                'error'   => $apiErr !== '' ? ("HTTP {$status}: " . mb_substr($apiErr, 0, 300)) : ("LLM provider returned HTTP {$status}.")
+                'error'   => $apiErr !== '' ? ("HTTP {$status}: " . mb_substr($apiErr, 0, 300)) : ("LLM provider returned HTTP {$status}."),
+                'headers' => $respHeaders
             ];
         }
 
@@ -1054,7 +1140,8 @@ class LlmGateway {
         return [
             'success' => true,
             'status'  => $status,
-            'json'    => $decoded
+            'json'    => $decoded,
+            'headers' => $respHeaders
         ];
     }
 }

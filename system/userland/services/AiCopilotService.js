@@ -236,6 +236,10 @@
       this.conversations = []; // Multi-conversation persistent store per user
       this.activeConversationId = null;
       this.showHistoryPanel = false;
+      this.showQuotasPanel = false;
+      this.quotasData = null;
+      this.quotasLoading = false;
+      this.quotasError = '';
       this.historyPanelTab = 'chats'; // 'chats' | 'memory'
       this.historySearchQuery = '';
       this.rememberHistory = true;
@@ -295,6 +299,9 @@
           this.memorySuggestions = [];
           this.attachedContext = [];
           this.showHistoryPanel = false;
+          this.showQuotasPanel = false;
+          this.quotasData = null;
+          this.quotasError = '';
           this._historyUpdatedAt = 0;
           this.configLoaded = false;
           this.loadConfig().then(async () => {
@@ -305,9 +312,14 @@
           });
         });
         window.EventBus.on('ai:config:changed', () => {
+          this.quotasData = null;
           this.loadConfig().then(() => {
-            this.renderFooterControls();
-            this.renderPopupBody();
+            if (this.showQuotasPanel) {
+              this.loadQuotas(false);
+            } else {
+              this.renderFooterControls();
+              this.renderPopupBody();
+            }
             this.updateTaskbarVisibility();
           });
         });
@@ -436,8 +448,9 @@
           window.explorerApp.state.draggingPaths = null;
         }
         paths.forEach((p) => this.attachFile(p));
-        if (this.showHistoryPanel) {
+        if (this.showHistoryPanel || this.showQuotasPanel) {
           this.showHistoryPanel = false;
+          this.showQuotasPanel = false;
           this.renderAll();
         }
       });
@@ -739,6 +752,7 @@
       this.activeConversationId = null;
       this.messages = [];
       this.showHistoryPanel = false;
+      this.showQuotasPanel = false;
       this._historyUpdatedAt = Date.now();
       this._writeLocalHistory();
       this._scheduleServerHistorySync(false);
@@ -756,6 +770,7 @@
       this.activeConversationId = conv.id;
       this.messages = Array.isArray(conv.messages) ? conv.messages.slice(-MAX_MESSAGES_PER_CONVERSATION) : [];
       this.showHistoryPanel = false;
+      this.showQuotasPanel = false;
       this._historyUpdatedAt = Date.now();
       this._writeLocalHistory();
       this._scheduleServerHistorySync(false);
@@ -1158,7 +1173,7 @@
         isDir: Boolean(detectedDir)
       };
       this.attachedContext.push(item);
-      if (this.isOpen && !this.showHistoryPanel) {
+      if (this.isOpen && !this.showHistoryPanel && !this.showQuotasPanel) {
         this.renderAttachmentsBar();
         this.renderContextBar();
       }
@@ -1192,7 +1207,7 @@
         title: resolvedTitle || resolvedAppId || wid
       };
       this.attachedContext.push(item);
-      if (this.isOpen && !this.showHistoryPanel) {
+      if (this.isOpen && !this.showHistoryPanel && !this.showQuotasPanel) {
         this.renderAttachmentsBar();
         this.renderContextBar();
       }
@@ -1202,7 +1217,7 @@
     removeAttachment(attId) {
       const before = this.attachedContext.length;
       this.attachedContext = this.attachedContext.filter(a => a.id !== attId);
-      if (this.attachedContext.length !== before && this.isOpen && !this.showHistoryPanel) {
+      if (this.attachedContext.length !== before && this.isOpen && !this.showHistoryPanel && !this.showQuotasPanel) {
         this.renderAttachmentsBar();
         this.renderContextBar();
       }
@@ -1210,7 +1225,7 @@
 
     clearAttachments() {
       this.attachedContext = [];
-      if (this.isOpen && !this.showHistoryPanel) {
+      if (this.isOpen && !this.showHistoryPanel && !this.showQuotasPanel) {
         this.renderAttachmentsBar();
         this.renderContextBar();
       }
@@ -1686,6 +1701,8 @@
         ? `<span class="copilot-active-thread-title" title="${esc(activeConv.title)}">${esc(activeConv.title)}</span>`
         : '';
 
+      const hideChat = this.showHistoryPanel || this.showQuotasPanel;
+
       popup.innerHTML = `
         <div class="copilot-drop-overlay">
           <span style="font-size:1.6rem;">📎</span>
@@ -1699,6 +1716,7 @@
             ${this.isRunning ? `<span class="copilot-live-dot" title="${esc(this.t('copilot.running'))}"></span>` : ''}
           </div>
           <div class="copilot-header-actions">
+            <button type="button" id="copilotQuotasBtn" class="copilot-icon-btn ${this.showQuotasPanel ? 'active' : ''}" title="${esc(this.t('copilot.quotas_btn'))}">📊</button>
             <button type="button" id="copilotHistoryBtn" class="copilot-icon-btn ${this.showHistoryPanel ? 'active' : ''}" title="${esc(this.t('copilot.history_btn'))}">
               🕒${convCount > 0 ? `<span class="copilot-history-badge">${convCount}</span>` : ''}
             </button>
@@ -1708,19 +1726,22 @@
             <button type="button" id="copilotCloseBtn" class="copilot-icon-btn" title="${esc(this.t('common.close'))}">✕</button>
           </div>
         </div>
+        <div id="copilotQuotasPanel" class="copilot-quotas-panel" style="display:${this.showQuotasPanel ? 'flex' : 'none'};"></div>
         <div id="copilotHistoryPanel" class="copilot-history-panel" style="display:${this.showHistoryPanel ? 'flex' : 'none'};"></div>
-        <div id="copilotContextBar" class="copilot-context-bar" style="display:${this.showHistoryPanel ? 'none' : 'flex'};"></div>
-        <div id="copilotUsageBar" class="copilot-usage-bar" style="display:${this.showHistoryPanel ? 'none' : 'flex'};"></div>
-        <div id="copilotMessages" class="copilot-messages" style="display:${this.showHistoryPanel ? 'none' : 'flex'};"></div>
-        <div id="copilotFooter" class="copilot-footer" style="display:${this.showHistoryPanel ? 'none' : 'flex'};"></div>
+        <div id="copilotContextBar" class="copilot-context-bar" style="display:${hideChat ? 'none' : 'flex'};"></div>
+        <div id="copilotUsageBar" class="copilot-usage-bar" style="display:${hideChat ? 'none' : 'flex'};"></div>
+        <div id="copilotMessages" class="copilot-messages" style="display:${hideChat ? 'none' : 'flex'};"></div>
+        <div id="copilotFooter" class="copilot-footer" style="display:${hideChat ? 'none' : 'flex'};"></div>
       `;
 
       const bind = (id, fn) => {
         const el = document.getElementById(id);
         if (el) el.addEventListener('click', fn);
       };
+      bind('copilotQuotasBtn', () => this.toggleQuotasPanel());
       bind('copilotHistoryBtn', () => {
         this.showHistoryPanel = !this.showHistoryPanel;
+        if (this.showHistoryPanel) this.showQuotasPanel = false;
         this.renderAll();
       });
       bind('copilotNewChatBtn', () => this.startNewConversation());
@@ -1736,7 +1757,9 @@
       });
       bind('copilotCloseBtn', () => this.close());
 
-      if (this.showHistoryPanel) {
+      if (this.showQuotasPanel) {
+        this.renderQuotasPanel();
+      } else if (this.showHistoryPanel) {
         this.renderHistoryPanel();
       } else {
         this.renderContextBar();
@@ -1744,6 +1767,434 @@
         this.renderPopupBody();
         this.renderFooterControls();
       }
+    }
+
+    toggleQuotasPanel(forceState) {
+      const next = (typeof forceState === 'boolean') ? forceState : !this.showQuotasPanel;
+      this.showQuotasPanel = next;
+      if (this.showQuotasPanel) {
+        this.showHistoryPanel = false;
+      }
+      this.renderAll();
+      if (this.showQuotasPanel) {
+        this.loadQuotas(!this.quotasData);
+      }
+    }
+
+    async loadQuotas(showSpinner = true) {
+      if (!window.sys || !window.sys.api || typeof window.sys.api.get !== 'function') return null;
+      if (showSpinner) {
+        this.quotasLoading = true;
+        this.quotasError = '';
+        if (this.showQuotasPanel) this.renderQuotasPanel();
+      }
+      try {
+        const res = await window.sys.api.get('ai_get_quotas');
+        this.quotasLoading = false;
+        if (res && res.success) {
+          this.quotasData = res;
+          this.quotasError = '';
+        } else {
+          this.quotasError = (res && res.error) ? String(res.error) : this.t('copilot.quotas_load_error');
+        }
+      } catch (err) {
+        this.quotasLoading = false;
+        this.quotasError = (err && err.message) ? String(err.message) : this.t('copilot.quotas_load_error');
+      }
+      if (this.showQuotasPanel) {
+        this.renderQuotasPanel();
+      }
+      return this.quotasData;
+    }
+
+    _formatQuotaDuration(totalSec) {
+      const sec = Math.max(0, Math.round(Number(totalSec) || 0));
+      if (sec <= 0) return '';
+      if (sec >= 86400) {
+        const d = Math.floor(sec / 86400);
+        const h = Math.floor((sec % 86400) / 3600);
+        return h > 0
+          ? this.t('copilot.quotas_dur_days_hours', { d, h })
+          : this.t('copilot.quotas_dur_days', { d });
+      }
+      if (sec >= 3600) {
+        const h = Math.floor(sec / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        return m > 0
+          ? this.t('copilot.quotas_dur_hours_mins', { h, m })
+          : this.t('copilot.quotas_dur_hours', { h });
+      }
+      if (sec >= 60) {
+        return this.t('copilot.quotas_dur_mins', { m: Math.ceil(sec / 60) });
+      }
+      return this.t('copilot.quotas_dur_secs', { s: sec });
+    }
+
+    _renderQuotaRing(pct, tone = 'auto') {
+      const clamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+      const radius = 14;
+      const circumference = 2 * Math.PI * radius;
+      const offset = (circumference * (1 - clamped / 100)).toFixed(2);
+      let strokeColor = '#22c55e';
+      if (tone === 'info') {
+        strokeColor = '#6366f1';
+      } else if (tone === 'local') {
+        strokeColor = '#22c55e';
+      } else if (clamped < 20) {
+        strokeColor = '#ef4444';
+      } else if (clamped < 50) {
+        strokeColor = '#f59e0b';
+      }
+      return `
+        <svg class="copilot-quota-ring" width="32" height="32" viewBox="0 0 36 36" aria-hidden="true">
+          <circle class="copilot-quota-ring-track" cx="18" cy="18" r="${radius}" fill="none" stroke-width="3.2"></circle>
+          <circle class="copilot-quota-ring-fill" cx="18" cy="18" r="${radius}" fill="none" stroke="${strokeColor}" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="${circumference.toFixed(2)}" stroke-dashoffset="${offset}" transform="rotate(-90 18 18)"></circle>
+        </svg>
+      `;
+    }
+
+    renderQuotasPanel() {
+      const panel = document.getElementById('copilotQuotasPanel');
+      if (!panel) return;
+
+      const isLoggedIn = Boolean(window.ATELIER_CURRENT_USER || window.IS_ADMIN);
+      const toolbarHtml = `
+        <div class="copilot-quotas-toolbar">
+          <div class="copilot-quotas-toolbar-left">
+            <button type="button" id="copilotQuotasBackBtn" class="copilot-icon-btn" title="${esc(this.t('copilot.quotas_back'))}">←</button>
+            <strong class="copilot-quotas-heading">📊 ${esc(this.t('copilot.quotas_title'))}</strong>
+          </div>
+          <div class="copilot-quotas-toolbar-right">
+            <button type="button" id="copilotQuotasRefreshBtn" class="copilot-icon-btn" title="${esc(this.t('copilot.quotas_refresh'))}" ${this.quotasLoading ? 'disabled' : ''}>🔄</button>
+            <button type="button" id="copilotQuotasSettingsBtn" class="copilot-icon-btn" title="${esc(this.t('copilot.open_settings'))}">⚙️</button>
+          </div>
+        </div>
+      `;
+
+      let bodyHtml = '';
+      if (!isLoggedIn) {
+        bodyHtml = `<div class="copilot-empty-state"><div style="font-size:1.5rem;">🔑</div><p>${esc(this.t('copilot.login_required'))}</p></div>`;
+      } else if (this.quotasLoading && !this.quotasData) {
+        bodyHtml = `<div class="copilot-empty-state"><div style="font-size:1.4rem;">⏳</div><p>${esc(this.t('copilot.quotas_loading'))}</p></div>`;
+      } else if (this.quotasError && !this.quotasData) {
+        bodyHtml = `<div class="copilot-empty-state"><div style="font-size:1.4rem;">⚠️</div><p>${esc(this.quotasError)}</p></div>`;
+      } else {
+        const data = this.quotasData || { caps: {}, global: { windows: {} }, profiles: [] };
+        const caps = data.caps || {};
+        const profiles = Array.isArray(data.profiles) ? data.profiles : [];
+        const stats = this._getActiveUsageStats();
+        const pre = stats.last_preflight || null;
+
+        // 1) Active Session & Context Window group
+        const ctxUsed = (pre && Number(pre.input_tokens) > 0) ? Number(pre.input_tokens) : (Number(stats.input_tokens) || 0);
+        const ctxCeiling = Math.max(32000, Number(caps.auto_compact_threshold) || 200000);
+        const ctxLimit = Math.max(ctxCeiling, 200000);
+        const ctxRemPct = Math.max(0, Math.min(100, Math.round((1 - (ctxUsed / ctxLimit)) * 100)));
+        const sessionCachePct = (Number(stats.input_tokens) > 0 && Number(stats.cached_tokens) > 0)
+          ? Math.min(100, Math.round((Number(stats.cached_tokens) / Number(stats.input_tokens)) * 100))
+          : 0;
+        const ctxSub = sessionCachePct > 0
+          ? this.t('copilot.quotas_ctx_sub_cache', {
+              used: formatCompactTokens(ctxUsed),
+              limit: formatCompactTokens(ctxLimit),
+              cache: sessionCachePct
+            })
+          : this.t('copilot.quotas_ctx_sub', {
+              used: formatCompactTokens(ctxUsed),
+              limit: formatCompactTokens(ctxLimit)
+            });
+
+        const sessionCap = Math.max(0, Number(caps.session_cost_cap_usd) || 0);
+        const sessionSpent = Math.max(0, Number(stats.cost_usd) || 0);
+        const sessionCalls = Number(stats.calls) || 0;
+        const sessionTotalTok = Number(stats.total_tokens) || 0;
+        const ecoLabelVal = caps.eco_mode || 'standard';
+        let sessionRowRight = '';
+        let sessionRowSub = '';
+        if (stats.local_free && sessionCalls > 0) {
+          sessionRowSub = this.t('copilot.quotas_local_session_sub', { calls: sessionCalls });
+          sessionRowRight = `<span class="copilot-quota-pct">∞</span>${this._renderQuotaRing(100, 'local')}`;
+        } else if (sessionCap > 0) {
+          const sesPct = Math.max(0, Math.min(100, Math.round((1 - (sessionSpent / sessionCap)) * 100)));
+          sessionRowSub = this.t('copilot.quotas_budget_sub', {
+            spent: formatUsdCost(sessionSpent),
+            cap: formatUsdCost(sessionCap),
+            calls: sessionCalls
+          });
+          sessionRowRight = `<span class="copilot-quota-pct">${sesPct}%</span>${this._renderQuotaRing(sesPct, 'auto')}`;
+        } else {
+          sessionRowSub = this.t('copilot.quotas_session_uncapped_sub', {
+            calls: sessionCalls,
+            tokens: formatCompactTokens(sessionTotalTok)
+          });
+          sessionRowRight = `<span class="copilot-quota-pct copilot-quota-val-muted">${esc(formatUsdCost(sessionSpent))}</span>${this._renderQuotaRing(100, 'info')}`;
+        }
+
+        const sections = [];
+        sections.push(`
+          <div class="copilot-quota-group">
+            <div class="copilot-quota-group-header">
+              <span class="copilot-quota-group-title">${esc(this.t('copilot.quotas_session_group'))}</span>
+              <span class="copilot-quota-mode-badge mode-session">${esc(this.t('copilot.quotas_eco_label', { eco: ecoLabelVal }))}</span>
+            </div>
+            <div class="copilot-quota-card">
+              <div class="copilot-quota-row">
+                <div class="copilot-quota-row-main">
+                  <div class="copilot-quota-row-title">${esc(this.t('copilot.quotas_context_remaining'))}</div>
+                  <div class="copilot-quota-row-sub">${esc(ctxSub)}</div>
+                </div>
+                <div class="copilot-quota-row-metric">
+                  <span class="copilot-quota-pct">${ctxRemPct}%</span>
+                  ${this._renderQuotaRing(ctxRemPct, 'auto')}
+                </div>
+              </div>
+              <div class="copilot-quota-row">
+                <div class="copilot-quota-row-main">
+                  <div class="copilot-quota-row-title">${esc(this.t('copilot.quotas_session_budget'))}</div>
+                  <div class="copilot-quota-row-sub">${esc(sessionRowSub)}</div>
+                </div>
+                <div class="copilot-quota-row-metric">${sessionRowRight}</div>
+              </div>
+            </div>
+          </div>
+        `);
+
+        // 2) Configured Profile Groups (Local Ollama / BYOK Cloud / Shared Provider)
+        const weeklyCap = Math.max(0, Number(caps.weekly_cost_cap_usd) || 0);
+        const dailyCap = Math.max(0, Number(caps.daily_request_cap) || 0);
+
+        if (profiles.length === 0) {
+          sections.push(`
+            <div class="copilot-empty-state" style="padding:14px 8px;">
+              <div style="font-size:1.35rem;">🤖</div>
+              <p>${esc(this.t('copilot.quotas_no_profiles'))}</p>
+              <button type="button" id="copilotQuotasSetupBtn" class="copilot-cta-btn">${esc(this.t('copilot.open_settings'))}</button>
+            </div>
+          `);
+        } else {
+          profiles.forEach((p) => {
+            const mode = String(p.mode || 'byok');
+            const modeKey = mode === 'local'
+              ? 'copilot.quotas_mode_local'
+              : (mode === 'shared' ? 'copilot.quotas_mode_shared' : 'copilot.quotas_mode_byok');
+            const wins = p.windows || {};
+            const w5h = wins['5h'] || { requests: 0, total_tokens: 0, cost_usd: 0, reset_in_sec: 0 };
+            const w24h = wins['24h'] || { requests: 0, total_tokens: 0, cost_usd: 0, reset_in_sec: 0 };
+            const w7d = wins['7d'] || { requests: 0, total_tokens: 0, cost_usd: 0, saved_by_cache_usd: 0, reset_in_sec: 0 };
+            const w5hReq = Number(w5h.requests) || 0;
+            const w5hTok = formatCompactTokens(Number(w5h.total_tokens) || 0);
+            const w24hReq = Number(w24h.requests) || 0;
+            const w7dReq = Number(w7d.requests) || 0;
+            const w7dTok = formatCompactTokens(Number(w7d.total_tokens) || 0);
+            const rowsHtml = [];
+
+            if (mode === 'local') {
+              rowsHtml.push(`
+                <div class="copilot-quota-row">
+                  <div class="copilot-quota-row-main">
+                    <div class="copilot-quota-row-title">${esc(this.t('copilot.quotas_local_unlimited'))}</div>
+                    <div class="copilot-quota-row-sub">${esc(this.t('copilot.quotas_local_7d_sub', { req: w7dReq, tokens: w7dTok }))}</div>
+                  </div>
+                  <div class="copilot-quota-row-metric">
+                    <span class="copilot-quota-pct">∞</span>
+                    ${this._renderQuotaRing(100, 'local')}
+                  </div>
+                </div>
+                <div class="copilot-quota-row">
+                  <div class="copilot-quota-row-main">
+                    <div class="copilot-quota-row-title">${esc(this.t('copilot.quotas_five_hour_remaining'))}</div>
+                    <div class="copilot-quota-row-sub">${esc(this.t('copilot.quotas_window_activity_local', { req: w5hReq, tokens: w5hTok }))}</div>
+                  </div>
+                  <div class="copilot-quota-row-metric">
+                    <span class="copilot-quota-pct">100%</span>
+                    ${this._renderQuotaRing(100, 'local')}
+                  </div>
+                </div>
+              `);
+            } else {
+              // Row 1: Weekly Limit Remaining (7d)
+              const w7dResetDur = this._formatQuotaDuration(w7d.reset_in_sec);
+              if (p.weekly_remaining_pct !== null && p.weekly_remaining_pct !== undefined) {
+                const wkPct = Number(p.weekly_remaining_pct);
+                const wkDetail = weeklyCap > 0
+                  ? `${formatUsdCost(w7d.cost_usd)} / ${formatUsdCost(weeklyCap)}`
+                  : `${w7dReq} / ${dailyCap * 7} req`;
+                const wkSub = (wkPct < 100 && w7dResetDur)
+                  ? this.t('copilot.quotas_weekly_refresh_sub', { detail: wkDetail, dur: w7dResetDur })
+                  : this.t('copilot.quotas_weekly_full_sub', { detail: wkDetail });
+                rowsHtml.push(`
+                  <div class="copilot-quota-row">
+                    <div class="copilot-quota-row-main">
+                      <div class="copilot-quota-row-title">${esc(this.t('copilot.quotas_weekly_remaining'))}</div>
+                      <div class="copilot-quota-row-sub">${esc(wkSub)}</div>
+                    </div>
+                    <div class="copilot-quota-row-metric">
+                      <span class="copilot-quota-pct">${wkPct}%</span>
+                      ${this._renderQuotaRing(wkPct, 'auto')}
+                    </div>
+                  </div>
+                `);
+              } else {
+                const cacheHint = Number(p.cache_hit_pct_7d) > 0
+                  ? ` · ⚡ ${p.cache_hit_pct_7d}% cache`
+                  : '';
+                const wkUsageSub = this.t('copilot.quotas_uncapped_7d_sub', {
+                  req: w7dReq,
+                  tokens: w7dTok
+                }) + cacheHint;
+                rowsHtml.push(`
+                  <div class="copilot-quota-row">
+                    <div class="copilot-quota-row-main">
+                      <div class="copilot-quota-row-title">${esc(this.t('copilot.quotas_weekly_usage'))}</div>
+                      <div class="copilot-quota-row-sub">${esc(wkUsageSub)}</div>
+                    </div>
+                    <div class="copilot-quota-row-metric">
+                      <span class="copilot-quota-pct copilot-quota-val-muted">${esc(formatUsdCost(w7d.cost_usd))}</span>
+                      ${this._renderQuotaRing(100, 'info')}
+                    </div>
+                  </div>
+                `);
+              }
+
+              // Row 2: Daily (24h RPD cap) OR Five Hour Window
+              if (p.daily_remaining_pct !== null && p.daily_remaining_pct !== undefined && dailyCap > 0) {
+                const dPct = Number(p.daily_remaining_pct);
+                const dResetDur = this._formatQuotaDuration(w24h.reset_in_sec);
+                const dSub = (dPct < 100 && dResetDur)
+                  ? this.t('copilot.quotas_daily_refresh_sub', { used: w24hReq, cap: dailyCap, dur: dResetDur })
+                  : this.t('copilot.quotas_daily_full_sub', { used: w24hReq, cap: dailyCap });
+                rowsHtml.push(`
+                  <div class="copilot-quota-row">
+                    <div class="copilot-quota-row-main">
+                      <div class="copilot-quota-row-title">${esc(this.t('copilot.quotas_daily_remaining'))}</div>
+                      <div class="copilot-quota-row-sub">${esc(dSub)}</div>
+                    </div>
+                    <div class="copilot-quota-row-metric">
+                      <span class="copilot-quota-pct">${dPct}%</span>
+                      ${this._renderQuotaRing(dPct, 'auto')}
+                    </div>
+                  </div>
+                `);
+              } else {
+                const w5hResetDur = this._formatQuotaDuration(w5h.reset_in_sec);
+                const w5hSub = (w5hReq > 0)
+                  ? this.t('copilot.quotas_five_hour_activity', {
+                      req: w5hReq,
+                      tokens: w5hTok,
+                      cost: formatUsdCost(w5h.cost_usd)
+                    }) + (w5hResetDur ? ` · ↺ ${w5hResetDur}` : '')
+                  : this.t('copilot.quotas_five_hour_idle');
+                rowsHtml.push(`
+                  <div class="copilot-quota-row">
+                    <div class="copilot-quota-row-main">
+                      <div class="copilot-quota-row-title">${esc(this.t('copilot.quotas_five_hour_remaining'))}</div>
+                      <div class="copilot-quota-row-sub">${esc(w5hSub)}</div>
+                    </div>
+                    <div class="copilot-quota-row-metric">
+                      <span class="copilot-quota-pct">${w5hReq > 0 ? esc(String(w5hReq) + ' req') : '100%'}</span>
+                      ${this._renderQuotaRing(100, w5hReq > 0 ? 'info' : 'auto')}
+                    </div>
+                  </div>
+                `);
+              }
+
+              // Row 3: Live Real-Time API Rate-Limit headers (Anthropic / OpenAI / OpenRouter / 429 Retry-After)
+              const rl = p.rate_limits;
+              if (rl && typeof rl === 'object') {
+                if (Number(rl.retry_after_rem_sec) > 0) {
+                  const cdDur = this._formatQuotaDuration(rl.retry_after_rem_sec);
+                  rowsHtml.push(`
+                    <div class="copilot-quota-row copilot-quota-row-alert">
+                      <div class="copilot-quota-row-main">
+                        <div class="copilot-quota-row-title">⚠️ ${esc(this.t('copilot.quotas_rate_limited'))}</div>
+                        <div class="copilot-quota-row-sub">${esc(this.t('copilot.quotas_retry_in', { dur: cdDur }))}</div>
+                      </div>
+                      <div class="copilot-quota-row-metric">
+                        <span class="copilot-quota-pct">0%</span>
+                        ${this._renderQuotaRing(0, 'auto')}
+                      </div>
+                    </div>
+                  `);
+                } else if (rl.requests_pct !== null && rl.requests_pct !== undefined) {
+                  const rlReset = this._formatQuotaDuration(rl.requests_reset_sec);
+                  const rlSub = this.t('copilot.quotas_api_rl_req_sub', {
+                    rem: rl.requests_remaining,
+                    lim: rl.requests_limit
+                  }) + (rlReset ? ` · ↺ ${rlReset}` : '');
+                  rowsHtml.push(`
+                    <div class="copilot-quota-row">
+                      <div class="copilot-quota-row-main">
+                        <div class="copilot-quota-row-title">${esc(this.t('copilot.quotas_api_rl_title'))}</div>
+                        <div class="copilot-quota-row-sub">${esc(rlSub)}</div>
+                      </div>
+                      <div class="copilot-quota-row-metric">
+                        <span class="copilot-quota-pct">${Number(rl.requests_pct)}%</span>
+                        ${this._renderQuotaRing(Number(rl.requests_pct), 'auto')}
+                      </div>
+                    </div>
+                  `);
+                } else if (rl.tokens_pct !== null && rl.tokens_pct !== undefined) {
+                  const tokReset = this._formatQuotaDuration(rl.tokens_reset_sec);
+                  const tokSub = this.t('copilot.quotas_api_rl_tok_sub', {
+                    rem: formatCompactTokens(rl.tokens_remaining),
+                    lim: formatCompactTokens(rl.tokens_limit)
+                  }) + (tokReset ? ` · ↺ ${tokReset}` : '');
+                  rowsHtml.push(`
+                    <div class="copilot-quota-row">
+                      <div class="copilot-quota-row-main">
+                        <div class="copilot-quota-row-title">${esc(this.t('copilot.quotas_api_rl_title'))}</div>
+                        <div class="copilot-quota-row-sub">${esc(tokSub)}</div>
+                      </div>
+                      <div class="copilot-quota-row-metric">
+                        <span class="copilot-quota-pct">${Number(rl.tokens_pct)}%</span>
+                        ${this._renderQuotaRing(Number(rl.tokens_pct), 'auto')}
+                      </div>
+                    </div>
+                  `);
+                }
+              }
+            }
+
+            const modelTitle = p.default_model ? `${p.provider} · ${p.default_model}` : String(p.provider || '');
+            sections.push(`
+              <div class="copilot-quota-group" data-profile-id="${esc(p.profile_id)}">
+                <div class="copilot-quota-group-header">
+                  <span class="copilot-quota-group-title" title="${esc(modelTitle)}">
+                    ${esc(p.label)}
+                    <span class="copilot-quota-info-dot" title="${esc(modelTitle)}">ⓘ</span>
+                  </span>
+                  <span class="copilot-quota-mode-badge mode-${esc(mode)}">${esc(this.t(modeKey))}</span>
+                </div>
+                <div class="copilot-quota-card">${rowsHtml.join('')}</div>
+              </div>
+            `);
+          });
+        }
+
+        if (profiles.some(p => p.mode !== 'local') && weeklyCap === 0 && dailyCap === 0) {
+          sections.push(`
+            <div class="copilot-quotas-tip">
+              <span>💡 ${esc(this.t('copilot.quotas_caps_tip'))}</span>
+              <button type="button" id="copilotQuotasConfigureCapsBtn" class="copilot-quotas-tip-btn">${esc(this.t('copilot.quotas_configure_caps'))}</button>
+            </div>
+          `);
+        }
+
+        bodyHtml = `<div class="copilot-quotas-body">${sections.join('')}</div>`;
+      }
+
+      panel.innerHTML = toolbarHtml + bodyHtml;
+
+      const backBtn = panel.querySelector('#copilotQuotasBackBtn');
+      if (backBtn) backBtn.addEventListener('click', () => this.toggleQuotasPanel(false));
+      const refreshBtn = panel.querySelector('#copilotQuotasRefreshBtn');
+      if (refreshBtn) refreshBtn.addEventListener('click', () => this.loadQuotas(true));
+      const settingsBtn = panel.querySelector('#copilotQuotasSettingsBtn');
+      if (settingsBtn) settingsBtn.addEventListener('click', () => this.openSettingsTab());
+      const setupBtn = panel.querySelector('#copilotQuotasSetupBtn');
+      if (setupBtn) setupBtn.addEventListener('click', () => this.openSettingsTab());
+      const cfgCapsBtn = panel.querySelector('#copilotQuotasConfigureCapsBtn');
+      if (cfgCapsBtn) cfgCapsBtn.addEventListener('click', () => this.openSettingsTab());
     }
 
     renderHistoryPanel() {
@@ -2019,7 +2470,12 @@
         if (!conv.usage || typeof conv.usage !== 'object') conv.usage = createEmptyUsageStats();
         applyTo(conv.usage);
       }
-      this.renderUsageBar();
+      this.quotasData = null;
+      if (this.showQuotasPanel) {
+        this.loadQuotas(false);
+      } else {
+        this.renderUsageBar();
+      }
     }
 
     async countPayloadTokens(profileId, model, messages, tools = []) {
@@ -2090,9 +2546,17 @@
         : (this.isCompacting ? `<span class="copilot-usage-badge">⏳ ${esc(this.t('copilot.compacting'))}</span>` : '');
 
       bar.innerHTML = `
-        <span class="copilot-usage-summary" title="${esc(tooltipText)}">📊 ${esc(summaryText)}</span>
+        <button type="button" id="copilotOpenQuotasSummaryBtn" class="copilot-usage-summary copilot-usage-summary-btn" title="${esc(tooltipText)}">📊 ${esc(summaryText)}</button>
         <div class="copilot-usage-pills">${badges.join('')}${compactBtnHtml}</div>
       `;
+
+      const openQuotasBtn = bar.querySelector('#copilotOpenQuotasSummaryBtn');
+      if (openQuotasBtn) {
+        openQuotasBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.toggleQuotasPanel(true);
+        });
+      }
 
       const compactBtn = bar.querySelector('#copilotCompactBtn');
       if (compactBtn) {

@@ -13,6 +13,7 @@
 namespace Atelier\Kernel\Actions;
 
 use Atelier\Kernel\AI\AiSettings;
+use Atelier\Kernel\AI\AiUsageLedger;
 use Atelier\Kernel\AI\LlmGateway;
 use Atelier\Kernel\AI\LlmPricingCatalog;
 use Atelier\Kernel\Auth\AuditLogger;
@@ -212,12 +213,59 @@ class AiAgentActions {
                 (array)$policy['allowed_domains']
             );
 
+            // Persist lightweight FinOps & real-time rate-limit telemetry per user/profile
+            if ($scope !== 'anon' && (!empty($res['success']) || !empty($res['rate_limits']) || (int)($res['status'] ?? 0) === 429)) {
+                $u = is_array($res['usage'] ?? null) ? $res['usage'] : [];
+                $ce = is_array($res['cost_estimate'] ?? null) ? $res['cost_estimate'] : [];
+                AiUsageLedger::recordCall($project_root, $scope, [
+                    'profile_id'         => (string)($profile['id'] ?? 'default'),
+                    'provider'           => (string)($profile['type'] ?? 'openai_compat'),
+                    'model'              => (string)($res['model'] ?? $profile['model'] ?? ''),
+                    'input_tokens'       => (int)($u['input_tokens'] ?? 0),
+                    'output_tokens'      => (int)($u['output_tokens'] ?? 0),
+                    'thought_tokens'     => (int)($u['thought_tokens'] ?? 0),
+                    'cached_tokens'      => (int)($u['cached_tokens'] ?? 0),
+                    'cost_usd'           => (float)($ce['cost_usd'] ?? 0.0),
+                    'saved_by_cache_usd' => (float)($ce['saved_by_cache_usd'] ?? 0.0),
+                    'local_free'         => !empty($ce['local_free']),
+                    'status'             => (int)($res['status'] ?? 200),
+                    'rate_limits'        => is_array($res['rate_limits'] ?? null) ? $res['rate_limits'] : null
+                ]);
+            }
+
             AuditLogger::log($project_root, 'ai_chat', $profile['type'] . ':' . $profile['model'], !empty($res['success']) ? 'ok' : 'failed', [
                 'profile_id' => $profile['id'],
                 'tools_cnt'  => count($tools)
             ]);
 
             return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'ai_get_quotas') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $scope = AiSettings::getCurrentActorScope();
+            if ($scope === null) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $userCfg = AiSettings::getUserConfigForUi($project_root, $scope);
+            $policy = AiSettings::loadAdminPolicy($project_root);
+            $summary = AiUsageLedger::getQuotaSummary($project_root, $scope, $userCfg, $policy);
+            return ['status' => 200, 'data' => $summary];
+        }
+
+        if ($action === 'ai_reset_usage_ledger') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $scope = AiSettings::getCurrentActorScope();
+            if ($scope === null) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            AiUsageLedger::resetUserLedger($project_root, $scope);
+            AuditLogger::log($project_root, 'ai_reset_usage_ledger', $scope, 'ok');
+            return ['status' => 200, 'data' => ['success' => true]];
         }
 
         if ($action === 'ai_count_tokens') {

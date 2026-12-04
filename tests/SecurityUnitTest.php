@@ -5434,6 +5434,157 @@ HTACCESS;
             && !empty($goodSub['success']) && !empty($subSyncRes['success']) && ($subSyncRes['imported'] ?? 0) === 1
         );
 
+        // =========================================================================
+        // COMPAGNON QUOTAS & MODELS LEDGER + REAL-TIME RATE-LIMIT HEADERS
+        // =========================================================================
+        $qRoot = sys_get_temp_dir() . '/atelier_ai_quotas_' . uniqid();
+        @mkdir($qRoot . '/storage', 0755, true);
+
+        // 1. CSRF & Guest 403 enforcement
+        $qCsrfOk = \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('ai_reset_usage_ledger') === true
+            && \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('ai_get_quotas') === false;
+        $_SESSION = [];
+        $guestGetQuotas = \Atelier\Kernel\Actions\AiAgentActions::handle('ai_get_quotas', [], ['base_dir' => $qRoot]);
+        $guestResetQuotas = \Atelier\Kernel\Actions\AiAgentActions::handle('ai_reset_usage_ledger', [], ['base_dir' => $qRoot]);
+
+        // 2. Real-time Rate-Limit Header parser (OpenAI/Groq duration + Anthropic RFC3339 + Retry-After)
+        $rlOpenAi = \Atelier\Kernel\AI\LlmGateway::parseRateLimitHeaders('openai_compat', [
+            'x-ratelimit-limit-requests'     => '100',
+            'x-ratelimit-remaining-requests' => '47',
+            'x-ratelimit-reset-requests'     => '1m30s',
+            'x-ratelimit-limit-tokens'       => '200000',
+            'x-ratelimit-remaining-tokens'   => '120000',
+            'x-ratelimit-reset-tokens'       => '45s'
+        ]);
+        $futureIso = gmdate('Y-m-d\TH:i:s\Z', time() + 120);
+        $rlAnthropic = \Atelier\Kernel\AI\LlmGateway::parseRateLimitHeaders('anthropic', [
+            'anthropic-ratelimit-requests-limit'     => '50',
+            'anthropic-ratelimit-requests-remaining' => '25',
+            'anthropic-ratelimit-requests-reset'     => $futureIso,
+            'retry-after'                            => '60'
+        ]);
+        $rlParserOk = is_array($rlOpenAi)
+            && ($rlOpenAi['requests_limit'] ?? 0) === 100
+            && ($rlOpenAi['requests_remaining'] ?? -1) === 47
+            && ($rlOpenAi['requests_reset_sec'] ?? 0) === 90
+            && ($rlOpenAi['tokens_limit'] ?? 0) === 200000
+            && ($rlOpenAi['tokens_remaining'] ?? -1) === 120000
+            && ($rlOpenAi['tokens_reset_sec'] ?? 0) === 45
+            && is_array($rlAnthropic)
+            && ($rlAnthropic['requests_limit'] ?? 0) === 50
+            && ($rlAnthropic['requests_remaining'] ?? -1) === 25
+            && ($rlAnthropic['requests_reset_sec'] ?? 0) >= 100
+            && ($rlAnthropic['retry_after_sec'] ?? 0) === 60;
+
+        // 3. AiSettings weekly_cost_cap_usd & daily_request_cap persistence
+        $qUserCfgSaved = \Atelier\Kernel\AI\AiSettings::saveUserConfig($qRoot, [
+            'weekly_cost_cap_usd'  => 10.0,
+            'daily_request_cap'    => 10,
+            'session_cost_cap_usd' => 2.5
+        ], 'user_alice');
+        $qUserCfgRead = \Atelier\Kernel\AI\AiSettings::getUserConfigForUi($qRoot, 'user_alice');
+        $qCapsSavedOk = !empty($qUserCfgSaved['success'])
+            && abs((float)($qUserCfgRead['weekly_cost_cap_usd'] ?? 0) - 10.0) < 0.001
+            && (int)($qUserCfgRead['daily_request_cap'] ?? 0) === 10;
+
+        // 4. AiUsageLedger recording, window aggregation, user isolation & reset
+        $nowFixed = 1796400000;
+        \Atelier\Kernel\AI\AiUsageLedger::recordCall($qRoot, 'user_alice', [
+            'profile_id'         => 'prof_gemini',
+            'provider'           => 'gemini',
+            'model'              => 'gemini-2.5-pro',
+            'input_tokens'       => 10000,
+            'output_tokens'      => 2000,
+            'cached_tokens'      => 5000,
+            'cost_usd'           => 5.30,
+            'saved_by_cache_usd' => 0.40,
+            'local_free'         => false,
+            'rate_limits'        => [
+                'requests_limit'     => 100,
+                'requests_remaining' => 47,
+                'requests_reset_sec' => 90,
+                'captured_at'        => $nowFixed
+            ]
+        ], $nowFixed - 2 * 86400);
+        \Atelier\Kernel\AI\AiUsageLedger::recordCall($qRoot, 'user_alice', [
+            'profile_id'    => 'prof_gemini',
+            'provider'      => 'gemini',
+            'model'         => 'gemini-2.5-pro',
+            'input_tokens'  => 1000,
+            'output_tokens' => 500,
+            'cost_usd'      => 0.0,
+            'local_free'    => false
+        ], $nowFixed - 600);
+        \Atelier\Kernel\AI\AiUsageLedger::recordCall($qRoot, 'user_alice', [
+            'profile_id'    => 'prof_ollama',
+            'provider'      => 'ollama',
+            'model'         => 'qwen2.5:14b',
+            'input_tokens'  => 4000,
+            'output_tokens' => 1000,
+            'cost_usd'      => 0.0,
+            'local_free'    => true
+        ], $nowFixed - 300);
+        \Atelier\Kernel\AI\AiUsageLedger::recordCall($qRoot, 'user_bob', [
+            'profile_id'    => 'prof_gemini',
+            'provider'      => 'gemini',
+            'model'         => 'gemini-2.5-flash',
+            'input_tokens'  => 500,
+            'output_tokens' => 200,
+            'cost_usd'      => 1.0,
+            'local_free'    => false
+        ], $nowFixed - 120);
+
+        $mockUserCfg = [
+            'weekly_cost_cap_usd'  => 10.0,
+            'daily_request_cap'    => 10,
+            'session_cost_cap_usd' => 2.0,
+            'profiles'             => [
+                ['id' => 'prof_gemini', 'label' => 'Gemini Models', 'type' => 'gemini', 'default_model' => 'gemini-2.5-pro'],
+                ['id' => 'prof_ollama', 'label' => 'Ollama Local', 'type' => 'ollama', 'default_model' => 'qwen2.5:14b']
+            ]
+        ];
+        $aliceQuotas = \Atelier\Kernel\AI\AiUsageLedger::getQuotaSummary($qRoot, 'user_alice', $mockUserCfg, [], $nowFixed);
+        $bobQuotas = \Atelier\Kernel\AI\AiUsageLedger::getQuotaSummary($qRoot, 'user_bob', $mockUserCfg, [], $nowFixed);
+
+        $gemProf = null;
+        $ollProf = null;
+        foreach (($aliceQuotas['profiles'] ?? []) as $pr) {
+            if (($pr['profile_id'] ?? '') === 'prof_gemini') $gemProf = $pr;
+            if (($pr['profile_id'] ?? '') === 'prof_ollama') $ollProf = $pr;
+        }
+        $aliceLedgerOk = is_array($gemProf) && is_array($ollProf)
+            && ($gemProf['mode'] ?? '') === 'byok'
+            && ($gemProf['weekly_remaining_pct'] ?? -1) === 47
+            && ($gemProf['daily_remaining_pct'] ?? -1) === 90
+            && (int)($gemProf['windows']['7d']['reset_in_sec'] ?? 0) === 5 * 86400
+            && ($gemProf['rate_limits']['requests_pct'] ?? -1) === 47
+            && ($ollProf['mode'] ?? '') === 'local'
+            && ($ollProf['weekly_remaining_pct'] ?? -1) === 100
+            && ($ollProf['daily_remaining_pct'] ?? -1) === 100
+            && file_exists($qRoot . '/storage/ai_usage/.htaccess');
+
+        $bobIsoOk = ($bobQuotas['global']['windows']['7d']['requests'] ?? -1) === 1
+            && abs((float)($bobQuotas['global']['windows']['7d']['cost_usd'] ?? 0) - 1.0) < 0.001;
+
+        // Reset Alice's ledger -> Alice drops to 0, Bob keeps his 1 call
+        \Atelier\Kernel\AI\AiUsageLedger::resetUserLedger($qRoot, 'user_alice');
+        $aliceAfterReset = \Atelier\Kernel\AI\AiUsageLedger::getQuotaSummary($qRoot, 'user_alice', $mockUserCfg, [], $nowFixed);
+        $bobAfterReset = \Atelier\Kernel\AI\AiUsageLedger::getQuotaSummary($qRoot, 'user_bob', $mockUserCfg, [], $nowFixed);
+        $resetIsoOk = ($aliceAfterReset['global']['windows']['7d']['requests'] ?? -1) === 0
+            && ($bobAfterReset['global']['windows']['7d']['requests'] ?? -1) === 1;
+
+        $this->assert(
+            "Compagnon Quotas & Modèles: CSRF/403 invité, parseRateLimitHeaders (OpenAI/Anthropic/429), AiSettings caps, AiUsageLedger fenêtres 5h/24h/7j (47% BYOK / 100% Local) & isolation/reset par utilisateur",
+            $qCsrfOk
+            && ($guestGetQuotas['status'] ?? 0) === 403
+            && ($guestResetQuotas['status'] ?? 0) === 403
+            && $rlParserOk
+            && $qCapsSavedOk
+            && $aliceLedgerOk
+            && $bobIsoOk
+            && $resetIsoOk
+        );
+
         $_SESSION = $saved_sess;
         \Atelier\Kernel\Data\AtelierStore::resetCache();
     }

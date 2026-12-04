@@ -1128,3 +1128,196 @@ body.no-taskbar #webosDesktop {
   background: rgba(99, 102, 241, 0.28);
   transform: translateY(-1px);
 }
+
+/* ============================================================
+   Compagnon Quotas & Models Panel (Circular SVG Progress Rings)
+   ============================================================ */
+.copilot-usage-summary-btn {
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border-radius: 6px;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.copilot-usage-summary-btn:hover {
+  background: rgba(99, 102, 241, 0.16);
+  color: var(--text-main, #f8fafc);
+}
+.copilot-quotas-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.copilot-quotas-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
+  background: rgba(15, 23, 42, 0.14);
+}
+.copilot-quotas-toolbar-left,
+.copilot-quotas-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.copilot-quotas-heading {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--text-main, #f8fafc);
+}
+.copilot-quotas-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.copilot-quota-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.copilot-quota-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+.copilot-quota-group-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--text-main, #f8fafc);
+}
+.copilot-quota-info-dot {
+  font-size: 0.72rem;
+  font-weight: 400;
+  color: var(--text-muted, #94a3b8);
+  cursor: help;
+}
+.copilot-quota-mode-badge {
+  font-size: 0.66rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.14));
+  color: var(--text-muted, #94a3b8);
+  background: rgba(148, 163, 184, 0.12);
+}
+.copilot-quota-mode-badge.mode-local {
+  color: #22c55e;
+  background: rgba(34, 197, 94, 0.14);
+  border-color: rgba(34, 197, 94, 0.32);
+}
+.copilot-quota-mode-badge.mode-byok {
+  color: #818cf8;
+  background: rgba(99, 102, 241, 0.14);
+  border-color: rgba(99, 102, 241, 0.32);
+}
+.copilot-quota-mode-badge.mode-shared {
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.32);
+}
+.copilot-quota-card {
+  border-radius: 10px;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+  background: var(--bg-card, rgba(30, 41, 59, 0.56));
+  overflow: hidden;
+}
+.copilot-quota-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+}
+.copilot-quota-row + .copilot-quota-row {
+  border-top: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
+}
+.copilot-quota-row-alert {
+  background: rgba(239, 68, 68, 0.1);
+}
+.copilot-quota-row-main {
+  min-width: 0;
+  flex: 1;
+}
+.copilot-quota-row-title {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-main, #f8fafc);
+  line-height: 1.3;
+}
+.copilot-quota-row-sub {
+  font-size: 0.7rem;
+  color: var(--text-muted, #94a3b8);
+  margin-top: 2px;
+  line-height: 1.35;
+}
+.copilot-quota-row-metric {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.copilot-quota-pct {
+  font-size: 0.78rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-main, #f8fafc);
+  white-space: nowrap;
+}
+.copilot-quota-val-muted {
+  color: var(--text-muted, #cbd5e1);
+  font-weight: 600;
+}
+.copilot-quota-ring {
+  display: block;
+  flex-shrink: 0;
+}
+.copilot-quota-ring-track {
+  stroke: var(--border-color, rgba(148, 163, 184, 0.28));
+}
+.copilot-quota-ring-fill {
+  transition: stroke-dashoffset 0.35s ease;
+}
+.copilot-quotas-tip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-color, rgba(148, 163, 184, 0.3));
+  background: rgba(99, 102, 241, 0.07);
+  font-size: 0.7rem;
+  color: var(--text-muted, #94a3b8);
+}
+.copilot-quotas-tip-btn {
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(99, 102, 241, 0.42);
+  background: rgba(99, 102, 241, 0.16);
+  color: var(--text-main, #f8fafc);
+  font-size: 0.7rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.copilot-quotas-tip-btn:hover {
+  background: rgba(99, 102, 241, 0.28);
+}

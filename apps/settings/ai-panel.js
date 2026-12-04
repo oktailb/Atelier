@@ -253,6 +253,8 @@
       const contextCaching = cfg.context_caching !== false;
       const autoCompactThr = cfg.auto_compact_threshold !== undefined ? cfg.auto_compact_threshold : 48000;
       const sessionCostCap = cfg.session_cost_cap_usd !== undefined ? cfg.session_cost_cap_usd : 0;
+      const weeklyCostCap = cfg.weekly_cost_cap_usd !== undefined ? cfg.weekly_cost_cap_usd : 0;
+      const dailyReqCap = cfg.daily_request_cap !== undefined ? cfg.daily_request_cap : 0;
       const iterConfirmThr = cfg.iteration_confirm_threshold !== undefined ? cfg.iteration_confirm_threshold : 10;
 
       const modelDataList = activeModelsList.map(m => `<option value="${esc(m)}"></option>`).join('');
@@ -329,14 +331,25 @@
                   <input type="number" id="aiSessionCostCap" min="0" max="500" step="0.05" value="${esc(sessionCostCap)}" style="${inputStyle}" />
                 </label>
                 <label style="${labelStyle}">
+                  <span>${esc(t('ai.finops_weekly_cost_cap_label'))}</span>
+                  <input type="number" id="aiWeeklyCostCap" min="0" max="5000" step="0.50" value="${esc(weeklyCostCap)}" style="${inputStyle}" />
+                </label>
+                <label style="${labelStyle}">
+                  <span>${esc(t('ai.finops_daily_req_cap_label'))}</span>
+                  <input type="number" id="aiDailyReqCap" min="0" max="100000" step="10" value="${esc(dailyReqCap)}" style="${inputStyle}" />
+                </label>
+                <label style="${labelStyle}">
                   <span>${esc(t('ai.finops_iter_confirm_label'))}</span>
                   <input type="number" id="aiIterConfirmThreshold" min="0" max="25" value="${esc(iterConfirmThr)}" style="${inputStyle}" />
                 </label>
               </div>
-              <label style="display:flex;align-items:center;gap:8px;font-size:0.79rem;color:var(--text-main);">
-                <input type="checkbox" id="aiContextCaching" ${contextCaching ? 'checked' : ''} />
-                <span>⚡ ${esc(t('ai.finops_caching_label'))}</span>
-              </label>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                <label style="display:flex;align-items:center;gap:8px;font-size:0.79rem;color:var(--text-main);">
+                  <input type="checkbox" id="aiContextCaching" ${contextCaching ? 'checked' : ''} />
+                  <span>⚡ ${esc(t('ai.finops_caching_label'))}</span>
+                </label>
+                <button type="button" id="aiResetUsageBtn" style="padding:5px 10px;border-radius:6px;border:1px solid var(--border-color);background:transparent;color:var(--text-muted);cursor:pointer;font-size:0.75rem;">🔄 ${esc(t('ai.finops_reset_usage_btn'))}</button>
+              </div>
             </div>
             <label style="${labelStyle}">
               <span>${esc(t('ai.system_prompt_label'))}</span>
@@ -686,6 +699,8 @@
             thinking_budget: container.querySelector('#aiThinkingBudget')?.value || 'auto',
             eco_mode: container.querySelector('#aiEcoMode')?.value || 'standard',
             session_cost_cap_usd: Number(container.querySelector('#aiSessionCostCap')?.value ?? 0),
+            weekly_cost_cap_usd: Number(container.querySelector('#aiWeeklyCostCap')?.value ?? 0),
+            daily_request_cap: Number(container.querySelector('#aiDailyReqCap')?.value ?? 0),
             iteration_confirm_threshold: Number(container.querySelector('#aiIterConfirmThreshold')?.value ?? 10),
             system_prompt: container.querySelector('#aiSystemPrompt')?.value || '',
             disabled_apps: disabledApps
@@ -697,6 +712,27 @@
           renderAiPanel(container, settingsApp);
         } else {
           settingsApp.toast.error((r && r.error) || t('users.action_error'));
+        }
+      });
+    }
+
+    const resetUsageBtn = container.querySelector('#aiResetUsageBtn');
+    if (resetUsageBtn) {
+      resetUsageBtn.addEventListener('click', async () => {
+        if (!window.confirm(t('ai.finops_reset_usage_confirm'))) return;
+        resetUsageBtn.disabled = true;
+        try {
+          const r = await settingsApp.api.post('ai_reset_usage_ledger', {});
+          if (r && r.success) {
+            settingsApp.toast.success(t('ai.finops_reset_usage_toast'));
+            if (window.EventBus) window.EventBus.emit('ai:config:changed', {});
+          } else {
+            settingsApp.toast.error((r && r.error) || t('users.action_error'));
+          }
+        } catch (err) {
+          settingsApp.toast.error((err && err.message) || t('users.action_error'));
+        } finally {
+          resetUsageBtn.disabled = false;
         }
       });
     }

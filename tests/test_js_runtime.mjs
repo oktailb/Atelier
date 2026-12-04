@@ -5154,6 +5154,151 @@ try {
       !tribIdxHtml.includes('apple-mobile-web-app-capable') &&
       webManifest.share_target && webManifest.share_target.enctype === 'application/x-www-form-urlencoded'
     );
+
+    // Compagnon Quotas & Models Dashboard (circular SVG rings, BYOK/Local/429 adaptation, Settings caps, strict FR/EN/JA parity)
+    const copilotSrc = fs.readFileSync(path.join(rootDir, 'system/userland/services/AiCopilotService.js'), 'utf8');
+    const settingsAiSrc = fs.readFileSync(path.join(rootDir, 'apps/settings/ai-panel.js'), 'utf8');
+    const taskbarCssSrc = fs.readFileSync(path.join(rootDir, 'apps/taskbar/style.css'), 'utf8');
+    const locFr = JSON.parse(fs.readFileSync(path.join(rootDir, 'locales/fr.json'), 'utf8')).translations || {};
+    const locEn = JSON.parse(fs.readFileSync(path.join(rootDir, 'locales/en.json'), 'utf8')).translations || {};
+    const locJa = JSON.parse(fs.readFileSync(path.join(rootDir, 'locales/ja.json'), 'utf8')).translations || {};
+    const setFr = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/locales/fr.json'), 'utf8'));
+    const setEn = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/locales/en.json'), 'utf8'));
+    const setJa = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/locales/ja.json'), 'utf8'));
+
+    const qKeysCore = Object.keys(locFr).filter(k => k.startsWith('copilot.quotas_'));
+    const qCoreParity = qKeysCore.length >= 40 && qKeysCore.every(k => typeof locEn[k] === 'string' && typeof locJa[k] === 'string');
+    const qKeysSet = ['ai.finops_weekly_cost_cap_label', 'ai.finops_daily_req_cap_label', 'ai.finops_reset_usage_btn', 'ai.finops_reset_usage_confirm', 'ai.finops_reset_usage_toast'];
+    const qSetParity = qKeysSet.every(k => typeof setFr[k] === 'string' && typeof setEn[k] === 'string' && typeof setJa[k] === 'string');
+
+    // Sandbox runtime test of AiCopilotService Quotas panel rendering
+    const qEls = {};
+    const makeQEl = (id) => {
+      const el = {
+        id,
+        innerHTML: '',
+        style: { display: '' },
+        classList: { toggle() {}, add() {}, remove() {} },
+        addEventListener() {},
+        querySelector() { return null; },
+        querySelectorAll() { return []; }
+      };
+      qEls[id] = el;
+      return el;
+    };
+    ['taskbarCopilotPopup', 'copilotQuotasPanel', 'copilotHistoryPanel', 'copilotContextBar', 'copilotUsageBar', 'copilotMessages', 'copilotFooter'].forEach(makeQEl);
+    const qDoc = {
+      getElementById: (id) => qEls[id] || null,
+      addEventListener() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; }
+    };
+    const qWin = {
+      document: qDoc,
+      ATELIER_CURRENT_USER: { id: 1, username: 'alice' },
+      IS_ADMIN: false,
+      I18nEngine: {
+        t: (k, params) => {
+          let s = locFr[k] || k;
+          if (params) Object.entries(params).forEach(([pk, pv]) => { s = s.replace(new RegExp('\\{' + pk + '\\}', 'g'), String(pv)); });
+          return s;
+        }
+      },
+      sys: {
+        api: {
+          get: async (action) => {
+            if (action === 'ai_get_quotas') {
+              return {
+                success: true,
+                caps: { session_cost_cap_usd: 2.0, weekly_cost_cap_usd: 10.0, daily_request_cap: 10, auto_compact_threshold: 48000, eco_mode: 'standard' },
+                global: { windows: {} },
+                profiles: [
+                  {
+                    profile_id: 'prof_gemini',
+                    label: 'Gemini Models',
+                    provider: 'gemini',
+                    default_model: 'gemini-2.5-pro',
+                    mode: 'byok',
+                    weekly_remaining_pct: 47,
+                    daily_remaining_pct: 80,
+                    cache_hit_pct_7d: 50,
+                    windows: {
+                      '5h': { requests: 1, total_tokens: 1500, cost_usd: 0.02, reset_in_sec: 14000 },
+                      '24h': { requests: 2, total_tokens: 13500, cost_usd: 5.3, reset_in_sec: 36000 },
+                      '7d': { requests: 2, total_tokens: 13500, cost_usd: 5.3, reset_in_sec: 432000 }
+                    },
+                    rate_limits: { requests_limit: 100, requests_remaining: 47, requests_pct: 47, requests_reset_sec: 45 }
+                  },
+                  {
+                    profile_id: 'prof_ollama',
+                    label: 'Ollama Local',
+                    provider: 'ollama',
+                    default_model: 'qwen2.5:14b',
+                    mode: 'local',
+                    weekly_remaining_pct: 100,
+                    daily_remaining_pct: 100,
+                    windows: {
+                      '5h': { requests: 3, total_tokens: 5000, cost_usd: 0, reset_in_sec: 0 },
+                      '7d': { requests: 12, total_tokens: 42000, cost_usd: 0, reset_in_sec: 0 }
+                    },
+                    rate_limits: null
+                  },
+                  {
+                    profile_id: 'prof_claude',
+                    label: 'Claude API',
+                    provider: 'anthropic',
+                    default_model: 'claude-3-7-sonnet',
+                    mode: 'byok',
+                    weekly_remaining_pct: 100,
+                    daily_remaining_pct: null,
+                    windows: {
+                      '5h': { requests: 0, total_tokens: 0, cost_usd: 0, reset_in_sec: 0 },
+                      '7d': { requests: 0, total_tokens: 0, cost_usd: 0, reset_in_sec: 0 }
+                    },
+                    rate_limits: { retry_after_rem_sec: 90 }
+                  }
+                ]
+              };
+            }
+            return { success: true };
+          }
+        },
+        storage: { get: () => null, set: () => {} }
+      }
+    };
+    new Function('window', 'document', copilotSrc)(qWin, qDoc);
+    const copInst = qWin.sys.copilot;
+    copInst.toggleQuotasPanel(true);
+    await copInst.loadQuotas(false);
+    const qHtml = qEls.copilotQuotasPanel.innerHTML;
+    const ringsCount = (qHtml.match(/class="copilot-quota-ring"/g) || []).length;
+    const quotasRenderOk = copInst.showQuotasPanel === true
+      && ringsCount >= 6
+      && qHtml.includes('Gemini Models')
+      && qHtml.includes('47%')
+      && qHtml.includes('5 j')
+      && qHtml.includes('Ollama Local')
+      && qHtml.includes('∞')
+      && qHtml.includes('copilot-quota-row-alert')
+      && qHtml.includes('429');
+    copInst.toggleQuotasPanel(false);
+    const quotasCloseOk = copInst.showQuotasPanel === false;
+
+    const qFailed = Object.entries({
+      core_locale_parity: qCoreParity,
+      settings_locale_parity: qSetParity,
+      no_raw_fetch: !/\bfetch\s*\(/.test(copilotSrc) && !/\bfetch\s*\(/.test(settingsAiSrc),
+      no_hardcoded_t_fallback: !/this\.t\([^)]*\)\s*\|\|\s*['"`]/.test(copilotSrc) && !/\bt\([^)]*\)\s*\|\|\s*['"`]/.test(settingsAiSrc),
+      css_rules_present: taskbarCssSrc.includes('.copilot-quotas-panel') && taskbarCssSrc.includes('.copilot-quota-ring'),
+      settings_controls_present: settingsAiSrc.includes('aiWeeklyCostCap') && settingsAiSrc.includes('aiDailyReqCap') && settingsAiSrc.includes('aiResetUsageBtn') && settingsAiSrc.includes('ai_reset_usage_ledger'),
+      quotas_render_ok: quotasRenderOk,
+      quotas_close_ok: quotasCloseOk
+    }).filter(([, v]) => !v).map(([k]) => k);
+
+    assert("Compagnon Quotas & Modèles (UI SVG Rings & Settings): Panneau Quotas adaptatif BYOK/Local/429, jauges circulaires SVG, plafonds Settings, parité FR/EN/JA & zéro fetch brut",
+      qFailed.length === 0,
+      qFailed.length > 0 ? 'failed=' + qFailed.join(',') : ''
+    );
   }
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);

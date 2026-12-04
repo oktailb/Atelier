@@ -749,5 +749,10 @@
   "updates.ops_testing": "Envoi du test…",
   "updates.ops_test_ok_toast": "Notification Ops de test envoyée.",
   "updates.ops_test_no_channel_toast": "Configurez d'abord un e-mail ou un webhook Ops puis enregistrez.",
-  "updates.ops_test_fail_toast": "Échec de l'envoi de la notification Ops."
+  "updates.ops_test_fail_toast": "Échec de l'envoi de la notification Ops.",
+  "ai.finops_weekly_cost_cap_label": "Plafond budget hebdo 7 j (USD, 0 = illimité)",
+  "ai.finops_daily_req_cap_label": "Quota requêtes / 24 h (RPD, 0 = illimité)",
+  "ai.finops_reset_usage_btn": "Réinitialiser mes compteurs",
+  "ai.finops_reset_usage_confirm": "Réinitialiser vos compteurs de consommation IA (5 h / 24 h / 7 j / 30 j) ?",
+  "ai.finops_reset_usage_toast": "Compteurs de consommation IA réinitialisés."
 }

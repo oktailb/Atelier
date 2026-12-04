@@ -749,5 +749,10 @@
   "updates.ops_testing": "テスト送信中…",
   "updates.ops_test_ok_toast": "テスト Ops 通知を送信しました。",
   "updates.ops_test_no_channel_toast": "先にメールアドレスまたは Webhook URL を設定して保存してください。",
-  "updates.ops_test_fail_toast": "Ops 通知の送信に失敗しました。"
+  "updates.ops_test_fail_toast": "Ops 通知の送信に失敗しました。",
+  "ai.finops_weekly_cost_cap_label": "週間予算上限 7日間 (USD、0 = 無制限)",
+  "ai.finops_daily_req_cap_label": "1日のリクエスト上限 24時間 (RPD、0 = 無制限)",
+  "ai.finops_reset_usage_btn": "使用カウンターをリセット",
+  "ai.finops_reset_usage_confirm": "AI 使用カウンター（5時間 / 24時間 / 7日間 / 30日間）をリセットしますか？",
+  "ai.finops_reset_usage_toast": "AI 使用カウンターをリセットしました。"
 }

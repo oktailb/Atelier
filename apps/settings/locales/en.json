@@ -749,5 +749,10 @@
   "updates.ops_testing": "Sending test…",
   "updates.ops_test_ok_toast": "Test Ops notification sent.",
   "updates.ops_test_no_channel_toast": "Configure an Ops email or webhook URL and save first.",
-  "updates.ops_test_fail_toast": "Failed to send Ops notification."
+  "updates.ops_test_fail_toast": "Failed to send Ops notification.",
+  "ai.finops_weekly_cost_cap_label": "Weekly budget cap 7d (USD, 0 = unlimited)",
+  "ai.finops_daily_req_cap_label": "Daily request quota 24h (RPD, 0 = unlimited)",
+  "ai.finops_reset_usage_btn": "Reset usage counters",
+  "ai.finops_reset_usage_confirm": "Reset your AI usage counters (5h / 24h / 7d / 30d)?",
+  "ai.finops_reset_usage_toast": "AI usage counters reset."
 }

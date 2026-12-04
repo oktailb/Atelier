@@ -134,6 +134,8 @@ class AiSettings {
         'thinking_budget'             => 'auto',
         'eco_mode'                    => 'standard',
         'session_cost_cap_usd'        => 0.0,
+        'weekly_cost_cap_usd'         => 0.0,
+        'daily_request_cap'           => 0,
         'iteration_confirm_threshold' => 10
     ];
 
@@ -347,6 +349,8 @@ class AiSettings {
             $compactThr = max(8000, min(180000, $compactThr));
         }
         $costCap = max(0.0, min(500.0, round((float)($raw['session_cost_cap_usd'] ?? 0.0), 4)));
+        $weeklyCap = max(0.0, min(5000.0, round((float)($raw['weekly_cost_cap_usd'] ?? 0.0), 4)));
+        $dailyReqCap = max(0, min(100000, (int)($raw['daily_request_cap'] ?? 0)));
         $iterConfirm = max(0, min(25, (int)($raw['iteration_confirm_threshold'] ?? 10)));
 
         return [
@@ -371,6 +375,8 @@ class AiSettings {
                 ? (string)$raw['eco_mode']
                 : 'standard',
             'session_cost_cap_usd'        => $costCap,
+            'weekly_cost_cap_usd'         => $weeklyCap,
+            'daily_request_cap'           => $dailyReqCap,
             'iteration_confirm_threshold' => $iterConfirm
         ];
     }
@@ -495,6 +501,14 @@ class AiSettings {
             ? max(0.0, min(500.0, round((float)$input['session_cost_cap_usd'], 4)))
             : max(0.0, min(500.0, round((float)($existing['session_cost_cap_usd'] ?? 0.0), 4)));
 
+        $weeklyCap = array_key_exists('weekly_cost_cap_usd', $input)
+            ? max(0.0, min(5000.0, round((float)$input['weekly_cost_cap_usd'], 4)))
+            : max(0.0, min(5000.0, round((float)($existing['weekly_cost_cap_usd'] ?? 0.0), 4)));
+
+        $dailyReqCap = array_key_exists('daily_request_cap', $input)
+            ? max(0, min(100000, (int)$input['daily_request_cap']))
+            : max(0, min(100000, (int)($existing['daily_request_cap'] ?? 0)));
+
         $iterConfirm = array_key_exists('iteration_confirm_threshold', $input)
             ? max(0, min(25, (int)$input['iteration_confirm_threshold']))
             : max(0, min(25, (int)($existing['iteration_confirm_threshold'] ?? 10)));
@@ -515,6 +529,8 @@ class AiSettings {
             'thinking_budget'             => $thinkingBudget,
             'eco_mode'                    => $ecoMode,
             'session_cost_cap_usd'        => $costCap,
+            'weekly_cost_cap_usd'         => $weeklyCap,
+            'daily_request_cap'           => $dailyReqCap,
             'iteration_confirm_threshold' => $iterConfirm,
             'updated_at'                  => time()
         ];
