@@ -5624,7 +5624,7 @@ try {
       no_undefined_bg_panel: !usersPanelSrc.includes('var(--bg-panel'),
       admin_edit_modal_wired: usersPanelSrc.includes('openEditUserModal') && usersPanelSrc.includes('editUserFullForm') && usersPanelSrc.includes('novalidate') && usersPanelSrc.includes('editUserErrorBox') && usersPanelSrc.includes('editUserSaveBtn') && usersPanelSrc.includes('editUserUsername') && usersPanelSrc.includes('users-edit-btn'),
       self_profile_card_wired: usersPanelSrc.includes('renderSelfProfileCard') && usersPanelSrc.includes('update_own_profile') && usersPanelSrc.includes('upload_own_avatar') && usersPanelSrc.includes('readonly disabled') && settingsJsSrc.includes('settingsSelfProfileHost'),
-      scoped_perms_ui_wired: usersPanelSrc.includes('perm-scope-selector') && usersPanelSrc.includes('scoped_permissions') && usersPanelSrc.includes('list_external_mounts'),
+      scoped_perms_ui_wired: usersPanelSrc.includes('perm-scope-selector') && usersPanelSrc.includes('scoped_permissions') && usersPanelSrc.includes('list_external_mounts') && usersPanelSrc.includes('toPlainScopesMap') && usersPanelSrc.includes('Array.isArray(val)') && usersPanelSrc.includes('reopenState'),
       topbar_avatar_wired: idxHtml.includes('avatar_url') && usersPanelSrc.includes('syncTopbarUserBadge')
     }).filter(([, v]) => !v).map(([k]) => k);
 

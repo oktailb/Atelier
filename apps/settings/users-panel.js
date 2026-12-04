@@ -111,19 +111,36 @@
     return units;
   }
 
+  function toPlainMap(val) {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return {};
+    return { ...val };
+  }
+
+  function toPlainScopesMap(val) {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return {};
+    const out = {};
+    Object.keys(val).forEach((k) => {
+      const sub = val[k];
+      if (sub && typeof sub === 'object' && !Array.isArray(sub)) {
+        out[k] = { ...sub };
+      }
+    });
+    return out;
+  }
+
   function countTotalOverrides(flatOv, scopedOv) {
-    let total = (flatOv && typeof flatOv === 'object') ? Object.keys(flatOv).length : 0;
-    if (scopedOv && typeof scopedOv === 'object') {
-      Object.values(scopedOv).forEach((m) => {
-        if (m && typeof m === 'object') total += Object.keys(m).length;
-      });
-    }
+    const flat = toPlainMap(flatOv);
+    const scoped = toPlainScopesMap(scopedOv);
+    let total = Object.keys(flat).length;
+    Object.values(scoped).forEach((m) => {
+      total += Object.keys(m).length;
+    });
     return total;
   }
 
   function renderOverridesEditor(targetType, targetId, overrides, scopedOverrides, storageUnits, t) {
-    const ov = (overrides && typeof overrides === 'object') ? overrides : {};
-    const scoped = (scopedOverrides && typeof scopedOverrides === 'object') ? scopedOverrides : {};
+    const ov = toPlainMap(overrides);
+    const scoped = toPlainScopesMap(scopedOverrides);
     const count = countTotalOverrides(ov, scoped);
     const units = buildStorageUnitOptions(storageUnits, t);
     const badge = count > 0
@@ -132,7 +149,7 @@
     const stateJson = esc(JSON.stringify({ global: ov, scopes: scoped }));
 
     return `
-      <details class="perm-overrides-details" style="width:100%;margin-top:6px;border-top:1px dashed var(--border-color);padding-top:6px;">
+      <details class="perm-overrides-details" data-ov-type="${targetType}" data-ov-id="${targetId}" style="width:100%;margin-top:6px;border-top:1px dashed var(--border-color);padding-top:6px;">
         <summary style="cursor:pointer;font-size:0.76rem;color:var(--text-muted);user-select:none;">
           🔑 ${esc(t('users.perm_overrides_btn'))}${badge}
         </summary>
@@ -143,7 +160,7 @@
               ${units.map(u => {
       const cnt = u.id === 'global'
         ? Object.keys(ov).length
-        : ((scoped[u.id] && typeof scoped[u.id] === 'object') ? Object.keys(scoped[u.id]).length : 0);
+        : (scoped[u.id] ? Object.keys(scoped[u.id]).length : 0);
       const suffix = cnt > 0 ? ` (${cnt})` : '';
       return `<option value="${esc(u.id)}">${u.icon || '💽'} ${esc(u.label)}${suffix}</option>`;
     }).join('')}
@@ -174,7 +191,7 @@
     `;
   }
 
-  function bindOverridesEditors(container, settingsApp, rerender) {
+  function bindOverridesEditors(container, settingsApp, rerender, reopenState = null) {
     const t = (k, p) => settingsApp.t(k, p);
 
     container.querySelectorAll('.perm-overrides-box').forEach(box => {
@@ -182,8 +199,8 @@
       try {
         const parsed = JSON.parse(box.dataset.ovState || '{}');
         state = {
-          global: (parsed.global && typeof parsed.global === 'object') ? parsed.global : {},
-          scopes: (parsed.scopes && typeof parsed.scopes === 'object') ? parsed.scopes : {}
+          global: toPlainMap(parsed.global),
+          scopes: toPlainScopesMap(parsed.scopes)
         };
       } catch (e) {}
 
@@ -210,7 +227,10 @@
 
       const paintScope = (nextScope) => {
         activeScope = nextScope || 'global';
-        const curMap = activeScope === 'global' ? state.global : (state.scopes[activeScope] || {});
+        if (scopeSel && scopeSel.value !== activeScope) {
+          scopeSel.value = activeScope;
+        }
+        const curMap = activeScope === 'global' ? state.global : toPlainMap(state.scopes[activeScope]);
         box.querySelectorAll('.perm-ov-row').forEach(row => {
           const isStorage = row.dataset.storageOnly === '1';
           row.style.display = (activeScope === 'global' || isStorage) ? 'flex' : 'none';
@@ -229,6 +249,18 @@
         });
       }
 
+      if (
+        reopenState &&
+        reopenState.type === box.dataset.ovType &&
+        String(reopenState.id) === String(box.dataset.ovId)
+      ) {
+        const detailsEl = box.closest('.perm-overrides-details');
+        if (detailsEl) detailsEl.open = true;
+        if (reopenState.scope) {
+          paintScope(reopenState.scope);
+        }
+      }
+
       const saveBtn = box.querySelector('.perm-ov-save-btn');
       if (saveBtn) {
         saveBtn.addEventListener('click', async () => {
@@ -237,14 +269,19 @@
           const targetId = parseInt(box.dataset.ovId, 10);
           const action = targetType === 'group' ? 'set_group_permissions' : 'set_user_permissions';
           const payload = targetType === 'group'
-            ? { group_id: targetId, permission_overrides: state.global, scoped_permissions: state.scopes }
-            : { user_id: targetId, permission_overrides: state.global, scoped_permissions: state.scopes };
-          const res = await settingsApp.api.post(action, payload);
-          if (res && res.success) {
-            settingsApp.toast.success(t('users.perms_saved_toast'));
-            rerender();
-          } else {
-            settingsApp.toast.error((res && res.error) || t('users.action_error'));
+            ? { group_id: targetId, permission_overrides: toPlainMap(state.global), scoped_permissions: toPlainScopesMap(state.scopes) }
+            : { user_id: targetId, permission_overrides: toPlainMap(state.global), scoped_permissions: toPlainScopesMap(state.scopes) };
+          saveBtn.disabled = true;
+          try {
+            const res = await settingsApp.api.post(action, payload);
+            if (res && res.success) {
+              settingsApp.toast.success(t('users.perms_saved_toast'));
+              rerender({ type: targetType, id: targetId, scope: activeScope });
+            } else {
+              settingsApp.toast.error((res && res.error) || t('users.action_error'));
+            }
+          } finally {
+            saveBtn.disabled = false;
           }
         });
       }
@@ -634,7 +671,7 @@
   // ---------------------------------------------------------------------------
   // SECTION 1: USERS & GROUPS (`users`)
   // ---------------------------------------------------------------------------
-  async function renderUsersAndGroupsSection(container, settingsApp) {
+  async function renderUsersAndGroupsSection(container, settingsApp, reopenState = null) {
     const t = (k, p) => settingsApp.t(k, p);
     if (!settingsApp.isAdmin) {
       return renderAdminRequired(container, settingsApp, 'settings.tab_users_accounts', '👤');
@@ -825,8 +862,8 @@
       ${window.sys.ui.card({ title: 'users.section_groups', icon: '👥', content: groupsSectionHtml })}
     `;
 
-    const rerender = () => renderUsersAndGroupsSection(container, settingsApp);
-    container.querySelector('#usersPanelRefreshBtn')?.addEventListener('click', rerender);
+    const rerender = (nextReopen = null) => renderUsersAndGroupsSection(container, settingsApp, nextReopen);
+    container.querySelector('#usersPanelRefreshBtn')?.addEventListener('click', () => rerender());
 
     container.querySelectorAll('.users-approve-btn').forEach(btn => {
       btn.addEventListener('click', async () => {
@@ -955,7 +992,7 @@
       });
     });
 
-    bindOverridesEditors(container, settingsApp, rerender);
+    bindOverridesEditors(container, settingsApp, rerender, reopenState);
   }
 
   // ---------------------------------------------------------------------------
