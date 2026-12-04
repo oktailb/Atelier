@@ -5773,7 +5773,7 @@ try {
     const scExtrudeResult = scDrawRes && Array.isArray(scDrawRes.results) ? scDrawRes.results.find(r => r.command === 'solid.extrude') : null;
     const scDepthAliasedOk = Boolean(scExtrudeResult && scExtrudeResult.result && scExtrudeResult.result.params && scExtrudeResult.result.params.distance === 50 && scExtrudeResult.result.params.depth === undefined);
     const scAutoInitOk = scDrawRes && scDrawRes.success === true && scDrawRes.auto_created_document === 'file.new' && scExecLog[0] === 'file.new' && scDomBtnClicked === true && scExecLog.includes('sketch.rect') && scExecLog.includes('solid.extrude') && scExecLog.includes('view.fit') && scBackstageOpen === false && scDepthAliasedOk;
-    const scThrowSuggestOk = Boolean(scThrowRes && scThrowRes.success === false && Array.isArray(scThrowRes.results[0].suggested_commands) && scThrowRes.results[0].suggested_commands.some(c => c.id === 'solid.extrude'));
+    const scThrowSuggestOk = Boolean(scThrowRes && scThrowRes.success === false && typeof scThrowRes.error === 'string' && scThrowRes.error.includes('sketch.extrude') && Array.isArray(scThrowRes.results[0].suggested_commands) && scThrowRes.results[0].suggested_commands.some(c => c.id === 'solid.extrude'));
     const scSaveVfsOk = Boolean(scSaveTool && scSaveTool.risk === 'mutate_fs' && scSaveRes && scSaveRes.success === true && scSaveCalled && scSaveCalled.vfsPath === 'users/admin/Documents/Support_L.sc');
     const hostJsSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppHost.js'), 'utf8');
     const scPromptOk = copilotCodeCraft.includes('ALWAYS CREATE A DOCUMENT FIRST') && copilotCodeCraft.includes('craft_save_to_vfs') && copilotCodeCraft.includes('autoRecoveryNudges') && hostJsSrc.includes('armProgrammaticSave');

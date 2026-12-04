@@ -785,7 +785,8 @@
         }
 
         // 2. Always dismiss Backstage / Start Screen if still covering the document/viewport
-        await this._dismissBackstage(target, ranDocOpen);
+        // Never force-dispatch Escape after sketch commands unless backstage is actually detected open!
+        await this._dismissBackstage(target, false);
 
         // 3. Auto-frame 3D solid viewport after creating 3D geometry so the model is immediately visible
         if (ranSolidOp) {
@@ -1106,6 +1107,9 @@
             }
             const ranDocOpen = /^(file|design|document|workbook|presentation)\.(new|open|newFromTemplate|newMm|newInches)$/i.test(cmd);
             const ranSolidOp = /^(solid|surface)\.(extrude|box|cylinder|sphere|torus|cone|revolve|sweep|loft|fillet|chamfer|hole)/i.test(cmd);
+            if (ranDocOpen) {
+              await this._dismissBackstage(t, true);
+            }
             await this._revealAndRepaintCraftApp(t, ranDocOpen, ranSolidOp);
             const bounded = truncateValue(unwrapped.result, 12000);
             const out = { success: true, app_id: t.appId, window_id: t.windowId, command: cmd, result: bounded.data };
@@ -1199,6 +1203,7 @@
 
             await this._revealAndRepaintCraftApp(t, ranDocOpen, ranSolidOp);
 
+            const firstFailed = results.find((r) => r && r.success === false);
             const batchOut = {
               success: allOk,
               app_id: t.appId,
@@ -1208,6 +1213,9 @@
               truncated: rawSteps.length > MAX_BATCH_STEPS,
               results
             };
+            if (!allOk && firstFailed) {
+              batchOut.error = `${firstFailed.command || 'step'}: ${firstFailed.error || 'Command failed'}`;
+            }
             if (autoCreated) batchOut.auto_created_document = autoCreated;
             return batchOut;
           }

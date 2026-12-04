@@ -3288,7 +3288,13 @@
               if (hasDirectSugg || hasBatchSugg) {
                 lastStepRecoverableErr = true;
               }
-              const errSig = toolName + '::' + String((toolResult && toolResult.error) || 'error').slice(0, 120);
+              const failedStep = Array.isArray(toolResult && toolResult.results)
+                ? toolResult.results.find((r) => r && r.success === false)
+                : null;
+              const errDetail = (toolResult && toolResult.error)
+                ? String(toolResult.error)
+                : (failedStep ? `${failedStep.command || 'step'}:${failedStep.error || 'error'}` : 'error');
+              const errSig = toolName + '::' + errDetail.slice(0, 120);
               if (errSig === consecutiveErrSig) {
                 consecutiveErrCount++;
               } else {
