@@ -51,6 +51,7 @@ class I18nEngine {
                         'name'        => $data['_meta']['name'] ?? strtoupper($code),
                         'native_name' => $data['_meta']['native_name'] ?? ($data['_meta']['name'] ?? strtoupper($code)),
                         'flag'        => $data['_meta']['flag'] ?? '🌐',
+                        'flag_svg'    => self::getLocaleFlagSvg($code),
                         'direction'   => $data['_meta']['direction'] ?? 'ltr'
                     ];
                 }
@@ -63,6 +64,7 @@ class I18nEngine {
                 'name'        => 'Français',
                 'native_name' => 'Français',
                 'flag'        => '🇫🇷',
+                'flag_svg'    => self::getLocaleFlagSvg('fr'),
                 'direction'   => 'ltr'
             ];
             $locales['en'] = [
@@ -70,6 +72,7 @@ class I18nEngine {
                 'name'        => 'English',
                 'native_name' => 'English',
                 'flag'        => '🇬🇧',
+                'flag_svg'    => self::getLocaleFlagSvg('en'),
                 'direction'   => 'ltr'
             ];
         }
@@ -78,16 +81,49 @@ class I18nEngine {
     }
 
     /**
-     * Get HTML emoji flag or badge for a given locale
+     * Crisp inline 16x12 SVG flags so Windows browsers never render regional-indicator emojis as "FR FR" / "GB EN".
+     */
+    public static function getLocaleFlagSvg(string $code): string {
+        $c = strtolower(trim($code));
+        $base = 'width="16" height="12" viewBox="0 0 16 12" style="display:inline-block;vertical-align:-1px;border-radius:2px;box-shadow:0 0 0 1px rgba(0,0,0,0.14);" aria-hidden="true"';
+        if ($c === 'fr') {
+            return '<svg ' . $base . '><rect width="5.34" height="12" fill="#0055A4"/><rect x="5.33" width="5.34" height="12" fill="#FFFFFF"/><rect x="10.66" width="5.34" height="12" fill="#EF4135"/></svg>';
+        }
+        if ($c === 'en' || $c === 'gb') {
+            return '<svg ' . $base . '><rect width="16" height="12" fill="#012169"/><path d="M0 0L16 12M16 0L0 12" stroke="#FFFFFF" stroke-width="2.2"/><path d="M0 0L16 12M16 0L0 12" stroke="#C8102E" stroke-width="1"/><path d="M8 0V12M0 6H16" stroke="#FFFFFF" stroke-width="3.2"/><path d="M8 0V12M0 6H16" stroke="#C8102E" stroke-width="1.8"/></svg>';
+        }
+        if ($c === 'ja' || $c === 'jp') {
+            return '<svg ' . $base . '><rect width="16" height="12" fill="#FFFFFF"/><circle cx="8" cy="6" r="3.4" fill="#BC002D"/></svg>';
+        }
+        return '';
+    }
+
+    /**
+     * Get HTML SVG flag (cross-platform) or emoji fallback for a given locale
      */
     public static function getLocaleFlagHtml($locale_or_code, string $fallback = '🌐', array $available_locales = []): string {
+        $code = '';
         $flag = '';
+        $flagSvg = '';
         if (is_array($locale_or_code)) {
-            $flag = $locale_or_code['flag'] ?? '';
+            $code = (string)($locale_or_code['code'] ?? '');
+            $flag = (string)($locale_or_code['flag'] ?? '');
+            $flagSvg = (string)($locale_or_code['flag_svg'] ?? '');
         } elseif (is_string($locale_or_code)) {
-            if (!empty($available_locales[$locale_or_code]['flag'])) {
-                $flag = $available_locales[$locale_or_code]['flag'];
+            $code = $locale_or_code;
+            if (!empty($available_locales[$locale_or_code]['flag_svg'])) {
+                $flagSvg = (string)$available_locales[$locale_or_code]['flag_svg'];
             }
+            if (!empty($available_locales[$locale_or_code]['flag'])) {
+                $flag = (string)$available_locales[$locale_or_code]['flag'];
+            }
+        }
+
+        if ($flagSvg === '' && $code !== '') {
+            $flagSvg = self::getLocaleFlagSvg($code);
+        }
+        if ($flagSvg !== '') {
+            return '<span class="locale-flag" aria-hidden="true">' . $flagSvg . '</span>';
         }
 
         if (empty($flag)) {

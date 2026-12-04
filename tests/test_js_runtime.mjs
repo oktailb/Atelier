@@ -5632,6 +5632,62 @@ try {
       umFailed.length === 0,
       umFailed.length > 0 ? 'failed=' + umFailed.join(',') : ''
     );
+
+    // Craft Bridge Polish & Topbar SVG Flags (unescape \\n, quick_schemas, auto-suggestions on failed command, hardened prompt & SVG flags)
+    const bridgeCodeCraft = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppAgentBridge.js'), 'utf8');
+    const copilotCodeCraft = fs.readFileSync(path.join(rootDir, 'system/userland/services/AiCopilotService.js'), 'utf8');
+    const i18nPhpSrc = fs.readFileSync(path.join(rootDir, 'system/kernel/I18n/I18nEngine.php'), 'utf8');
+    const capturedExecs = [];
+    const mockWcApi = {
+      commands: async () => ({
+        ok: true,
+        result: [
+          { id: 'file.new', label: 'New document', params: { template: 'blank' } },
+          { id: 'text.insert', label: 'Insert text', params: { text: 'string' } },
+          { id: 'table.insert', label: 'Insert table', params: { rows: 2, cols: 2 } },
+          { id: 'para.align', label: 'Align paragraph', params: { align: 'left' } }
+        ]
+      }),
+      execute: async (cmd, params) => {
+        capturedExecs.push({ cmd, params });
+        if (cmd === 'table.create_wrong') return { ok: false, error: 'Unknown command: table.create_wrong' };
+        return { ok: true, result: { applied: cmd } };
+      }
+    };
+    const wcInst = {
+      id: 'wordcraft',
+      windowId: 'webapp-wordcraft',
+      hostBridge: { prefix: 'wordcraft' },
+      getIframeElement: () => ({ contentWindow: { location: { origin: 'https://atelier.local' }, wordcraft: mockWcApi }, contentDocument: null })
+    };
+    const cbWin = {
+      location: { origin: 'https://atelier.local' },
+      addEventListener: () => {},
+      WebAppHost: { instances: new Map([['wordcraft', wcInst]]), get: () => wcInst },
+      sys: {}
+    };
+    new Function('window', bridgeCodeCraft)(cbWin);
+    const cbTools = cbWin.sys.webAppAgentBridge.getDynamicTools('autonomous_app', new Set());
+    const cbCmdTool = cbTools.find(t => t.name === 'craft_commands');
+    const cbExecTool = cbTools.find(t => t.name === 'craft_execute');
+    const cbBatchTool = cbTools.find(t => t.name === 'craft_execute_batch');
+
+    const catalogRes = await cbCmdTool.handler({ app_id: 'wordcraft' }, { disabledApps: new Set() });
+    await cbExecTool.handler({ app_id: 'wordcraft', command: 'text.insert', params: { text: 'Titre\\n\\nLigne 2\\tOK' } }, { disabledApps: new Set() });
+    await cbExecTool.handler({ app_id: 'wordcraft', command: 'text.insert', params: { text: 'C:\\new\\report.docx' } }, { disabledApps: new Set() });
+    const badExecRes = await cbBatchTool.handler({ app_id: 'wordcraft', steps: [{ command: 'table.create_wrong', params: {} }] }, { disabledApps: new Set() });
+
+    const unescapedOk = capturedExecs[0] && capturedExecs[0].params.text === 'Titre\n\nLigne 2\tOK';
+    const winPathPreservedOk = capturedExecs[1] && capturedExecs[1].params.text === 'C:\\new\\report.docx';
+    const quickSchemasOk = Boolean(catalogRes && catalogRes.quick_schemas && catalogRes.quick_schemas['text.insert'] && catalogRes.quick_schemas['table.insert']);
+    const autoSuggestOk = Boolean(badExecRes && badExecRes.success === false && Array.isArray(badExecRes.results[0].suggested_commands) && badExecRes.results[0].suggested_commands.some(c => c.id === 'table.insert'));
+    const craftPromptHardenedOk = copilotCodeCraft.includes('CRAFT INTEROPERABILITY & QUALITY RULES') && copilotCodeCraft.includes('sheet.add') && copilotCodeCraft.includes('table.*');
+    const svgFlagsOk = i18nPhpSrc.includes('getLocaleFlagSvg') && i18nPhpSrc.includes('#0055A4') && i18nPhpSrc.includes('#BC002D');
+
+    assert("Interopérabilité Craft & Drapeaux SVG Topbar: déséchappement \\n dans text.insert (hors chemins Windows), quick_schemas dans craft_commands, auto-suggestions sur erreur, prompt durci & drapeaux SVG FR/EN/JA",
+      unescapedOk && winPathPreservedOk && quickSchemasOk && autoSuggestOk && craftPromptHardenedOk && svgFlagsOk,
+      `unesc=${unescapedOk},path=${winPathPreservedOk},qs=${quickSchemasOk},sugg=${autoSuggestOk},prompt=${craftPromptHardenedOk},svg=${svgFlagsOk}`
+    );
   }
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);

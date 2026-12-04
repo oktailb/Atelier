@@ -43,9 +43,34 @@
     return val;
   }
 
+  function unescapeLlmTextLiterals(str) {
+    if (typeof str !== 'string' || str.indexOf('\\') === -1) return str;
+    // Repair common LLM double-escaped newline/tab sequences ("Line 1\\nLine 2") when no real newlines exist
+    // Avoid touching Windows-like drive paths (e.g. C:\new) by checking for drive/path prefix.
+    if (/^[a-zA-Z]:\\/.test(str)) return str;
+    if (str.indexOf('\n') === -1 && /\\r\\n|\\n/.test(str)) {
+      return str
+        .replace(/\\r\\n/g, '\n')
+        .replace(/\\n/g, '\n')
+        .replace(/\\t/g, '\t');
+    }
+    return str;
+  }
+
   function normalizeCraftCommandParams(appId, cmd, rawParams) {
     const params = Object.assign({}, plainObject(rawParams));
     const cmdLow = String(cmd || '').toLowerCase();
+
+    // Auto-repair LLM double-escaped "\\n" / "\\t" inside Craft text insertion commands
+    if (
+      typeof params.text === 'string' &&
+      /^(text\.|para\.|paragraph\.|shape\.|cell\.|note\.|comment\.|header\.|footer\.)/i.test(cmdLow)
+    ) {
+      params.text = unescapeLlmTextLiterals(params.text);
+    }
+    if (typeof params.content === 'string' && /^(text\.|para\.|paragraph\.|document\.)/i.test(cmdLow)) {
+      params.content = unescapeLlmTextLiterals(params.content);
+    }
 
     // Auto-normalize hex color fields (`#RRGGBB` vs `RRGGBB`) per Craft app conventions
     if (typeof params.color === 'string') {
@@ -256,9 +281,68 @@
       this.pmToolsByApp = new Map();     // appId -> Array<toolDef>
       this.pmContextByApp = new Map();   // appId -> object
       this.pendingCalls = new Map();     // callId -> { resolve, reject, timer, appId }
+      this._commandsCache = new Map();   // cacheKey -> { ts, list }
       this._callSeq = 0;
       this._bound = false;
       this._provider = null;
+    }
+
+    async _getEnabledCommands(t, forceRefresh = false) {
+      if (!t || !t.api || typeof t.api.commands !== 'function') return [];
+      const key = `${t.appId}:${t.windowId || ''}`;
+      const cached = this._commandsCache.get(key);
+      if (!forceRefresh && cached && (Date.now() - cached.ts) < 60000) {
+        return cached.list;
+      }
+      const raw = await withTimeout(t.api.commands(), RPC_TIMEOUT_MS, `${t.prefix}.commands`);
+      const unwrapped = unwrapCraftResult(raw);
+      if (!unwrapped.success) return [];
+      let list = unwrapped.result;
+      if (list && typeof list === 'object' && !Array.isArray(list) && Array.isArray(list.commands)) {
+        list = list.commands;
+      }
+      if (!Array.isArray(list)) return [];
+      const enabled = list.filter((item) => !item || item.enabled !== false);
+      this._commandsCache.set(key, { ts: Date.now(), list: enabled });
+      return enabled;
+    }
+
+    _formatCompactCommand(item) {
+      const entry = {
+        id: item.id || item.name,
+        label: item.label || item.description || ''
+      };
+      if (item.params !== undefined && item.params !== '{}') {
+        const pStr = typeof item.params === 'string' ? item.params : JSON.stringify(item.params);
+        entry.params = pStr.length > 360 ? (pStr.slice(0, 360) + '…') : item.params;
+      }
+      return entry;
+    }
+
+    async _suggestCommands(t, failedCmd) {
+      try {
+        const enabled = await this._getEnabledCommands(t, false);
+        if (!enabled.length) return [];
+        const low = String(failedCmd || '').toLowerCase();
+        const parts = low.split(/[._\-\s]+/).filter(Boolean);
+        const ns = low.includes('.') ? low.split('.')[0] : (parts[0] || '');
+        const scored = [];
+        for (const item of enabled) {
+          const id = String((item && (item.id || item.name)) || '').toLowerCase();
+          if (!id) continue;
+          let score = 0;
+          if (id === low) score += 100;
+          if (ns && id.startsWith(ns + '.')) score += 40;
+          for (const p of parts) {
+            if (p.length >= 2 && id.includes(p)) score += 15;
+          }
+          if (score > 0) scored.push({ score, item });
+        }
+        scored.sort((a, b) => b.score - a.score);
+        return scored.slice(0, 8).map((s) => this._formatCompactCommand(s.item));
+      } catch (e) {
+        return [];
+      }
     }
 
     init() {
@@ -291,6 +375,11 @@
       if (!id) return;
       this.pmToolsByApp.delete(id);
       this.pmContextByApp.delete(id);
+      for (const k of Array.from(this._commandsCache.keys())) {
+        if (k === id || k.startsWith(id + ':')) {
+          this._commandsCache.delete(k);
+        }
+      }
       for (const [callId, entry] of this.pendingCalls.entries()) {
         if (entry.appId === id) {
           clearTimeout(entry.timer);
@@ -648,6 +737,7 @@
 
             // Exclude currently disabled commands to reduce noise & tokens
             const enabledList = list.filter((item) => !item || item.enabled !== false);
+            this._commandsCache.set(`${t.appId}:${t.windowId || ''}`, { ts: Date.now(), list: enabledList });
             const wantedIds = Array.isArray(args.ids)
               ? new Set(args.ids.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean))
               : null;
@@ -656,6 +746,8 @@
             // Compact overview mode when no filter/ids given (saves ~85% tokens on large Craft apps!)
             if (!filter && (!wantedIds || wantedIds.size === 0)) {
               const grouped = {};
+              const quickSchemas = {};
+              const CORE_QUICK_RE = /^(file\.(new|open|save)|sheet\.(add|new|select|read|rename)|range\.(setvalues|getvalues|select|clear)|cell\.set|text\.(insert|newline|enter)|para\.(new|align|style|heading)|table\.(insert|add|set)|slide\.(add|new|select))$/i;
               for (const item of enabledList) {
                 const id = String((item && (item.id || item.name)) || '');
                 if (!id) continue;
@@ -663,6 +755,9 @@
                 if (!grouped[ns]) grouped[ns] = [];
                 const lbl = item.label ? `${id} (${item.label})` : id;
                 grouped[ns].push(lbl);
+                if (CORE_QUICK_RE.test(id)) {
+                  quickSchemas[id] = this._formatCompactCommand(item).params ?? {};
+                }
               }
               const bounded = truncateValue(grouped, 10000);
               return {
@@ -673,7 +768,8 @@
                 mode: 'compact_catalog',
                 total_enabled: enabledList.length,
                 truncated: bounded.truncated,
-                hint: 'Call craft_commands again with ids:[...] or filter:"<keyword>" (e.g. "text", "font", "color", "paragraph") to retrieve exact JSON parameter schemas.',
+                hint: 'Core schemas are included in quick_schemas. For other commands, pass comma-separated filter (e.g. "file,text,para,table,format") or ids:[...] in ONE call.',
+                quick_schemas: quickSchemas,
                 namespaces: bounded.data
               };
             }
@@ -699,19 +795,9 @@
               });
             }
 
-            const compactMatched = matched.slice(0, 45).map((item) => {
-              const entry = {
-                id: item.id || item.name,
-                label: item.label || item.description || ''
-              };
-              if (item.params !== undefined && item.params !== '{}') {
-                const pStr = typeof item.params === 'string' ? item.params : JSON.stringify(item.params);
-                entry.params = pStr.length > 360 ? (pStr.slice(0, 360) + '…') : item.params;
-              }
-              return entry;
-            });
+            const compactMatched = matched.slice(0, 60).map((item) => this._formatCompactCommand(item));
 
-            const bounded = truncateValue(compactMatched, 13000);
+            const bounded = truncateValue(compactMatched, 14000);
             return {
               success: true,
               app_id: t.appId,
@@ -719,7 +805,7 @@
               prefix: t.prefix,
               total_matched: matched.length,
               returned: Array.isArray(bounded.data) ? bounded.data.length : 0,
-              truncated: bounded.truncated || matched.length > 45,
+              truncated: bounded.truncated || matched.length > 60,
               commands: bounded.data
             };
           }
@@ -831,7 +917,10 @@
               `${t.prefix}.execute(${cmd})`
             );
             const unwrapped = unwrapCraftResult(raw);
-            if (!unwrapped.success) return unwrapped;
+            if (!unwrapped.success) {
+              const suggested = await this._suggestCommands(t, cmd);
+              return suggested.length > 0 ? Object.assign({}, unwrapped, { suggested_commands: suggested }) : unwrapped;
+            }
             await this._revealAndRepaintCraftApp(t, /^file\.(new|open|newFromTemplate)$/i.test(cmd));
             const bounded = truncateValue(unwrapped.result, 12000);
             return { success: true, app_id: t.appId, window_id: t.windowId, command: cmd, result: bounded.data };
@@ -893,7 +982,10 @@
                 );
                 const unwrapped = unwrapCraftResult(raw);
                 if (!unwrapped.success) {
-                  results.push({ step: i, command: cmd, success: false, error: unwrapped.error });
+                  const suggested = await this._suggestCommands(t, cmd);
+                  const stepErr = { step: i, command: cmd, success: false, error: unwrapped.error };
+                  if (suggested.length > 0) stepErr.suggested_commands = suggested;
+                  results.push(stepErr);
                   allOk = false;
                   if (!continueOnErr) break;
                 } else {
