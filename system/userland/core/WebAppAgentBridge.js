@@ -67,6 +67,10 @@
       /^(text\.|para\.|paragraph\.|shape\.|cell\.|note\.|comment\.|header\.|footer\.)/i.test(cmdLow)
     ) {
       params.text = unescapeLlmTextLiterals(params.text);
+      // WordCraft `text.insert` requires `paragraphs: true` to split "\n" into real paragraphs
+      if (String(appId || '').toLowerCase() === 'wordcraft' && cmdLow === 'text.insert' && params.text.indexOf('\n') !== -1 && params.paragraphs === undefined) {
+        params.paragraphs = true;
+      }
     }
     if (typeof params.content === 'string' && /^(text\.|para\.|paragraph\.|document\.)/i.test(cmdLow)) {
       params.content = unescapeLlmTextLiterals(params.content);
@@ -568,18 +572,130 @@
       return byWin;
     }
 
+    _findBackstageCloseButton(doc) {
+      if (!doc || typeof doc.querySelectorAll !== 'function') return null;
+      try {
+        const direct = doc.querySelector('[data-backstage-close], [data-action="close-backstage"], .backstage-back, .backstage-close');
+        if (direct && typeof direct.click === 'function') return direct;
+        const buttons = doc.querySelectorAll('button, [role="button"]');
+        for (const btn of buttons) {
+          if (!btn || typeof btn.click !== 'function') continue;
+          const style = btn.ownerDocument && btn.ownerDocument.defaultView && typeof btn.ownerDocument.defaultView.getComputedStyle === 'function'
+            ? btn.ownerDocument.defaultView.getComputedStyle(btn)
+            : null;
+          if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) continue;
+          const txt = String(btn.textContent || '').replace(/\s+/g, ' ').trim();
+          if (!txt) continue;
+          if (/^[\s<←‹\u2039\u2190]*((?:revenir|retour)\s+[àa]|back\s+to)(?=\s|$)/i.test(txt)) {
+            return btn;
+          }
+        }
+      } catch (e) {}
+      return null;
+    }
+
     async _isBackstageOpen(target) {
-      if (!target || !target.api || typeof target.api.uiInspect !== 'function') return false;
+      if (!target) return false;
+      const doc = target.iframe && target.iframe.contentDocument;
+      if (this._findBackstageCloseButton(doc)) return true;
+      if (!target.api || typeof target.api.uiInspect !== 'function') return false;
       try {
         const uiRaw = await withTimeout(target.api.uiInspect({}), 2500, `${target.prefix}.uiInspect`);
         const uiUnwrapped = unwrapCraftResult(uiRaw);
         const uiStr = JSON.stringify(uiUnwrapped.result || '').toLowerCase();
-        return /"backstage"\s*:\s*(true|"[^"]+"|\{)/.test(uiStr)
-          || /"start_?screen"\s*:\s*true/.test(uiStr)
-          || /"screen"\s*:\s*"(start|backstage|welcome)"/.test(uiStr);
+        return /"backstage(?:_open|_page|_visible)?"\s*:\s*(true|"[^"]+"|\{)/.test(uiStr)
+          || /"(start_?screen|start_?page|file_?menu|home_?screen|welcome_?screen|welcome)"\s*:\s*true/.test(uiStr)
+          || /"(screen|page|panel|overlay|mode|view)"\s*:\s*"(start|backstage|welcome|home|file_menu)"/.test(uiStr);
       } catch (e) {
         return false;
       }
+    }
+
+    async _dismissBackstage(target, forceTryApi = false) {
+      if (!target) return false;
+      const cw = target.iframe && target.iframe.contentWindow;
+      const doc = target.iframe && target.iframe.contentDocument;
+      const canvas = doc && doc.querySelector('canvas');
+      let dismissed = false;
+
+      // 1. Click visible HTML Backstage "Back to / Revenir à <doc> [Esc]" button if present (e.g. SolidCraft HTML shell)
+      const closeBtn = this._findBackstageCloseButton(doc);
+      if (closeBtn) {
+        try {
+          closeBtn.click();
+          dismissed = true;
+        } catch (e) {}
+      }
+
+      const stillOpen = dismissed ? (await this._isBackstageOpen(target)) : (forceTryApi || await this._isBackstageOpen(target));
+      if (!stillOpen) return dismissed;
+
+      // 2. Try explicit API command (`ui.backstage` or any enabled `*backstage*` command)
+      if (target.api && typeof target.api.execute === 'function') {
+        try {
+          await withTimeout(target.api.execute('ui.backstage', { page: null, open: false }), 1500, 'ui.backstage');
+          dismissed = true;
+        } catch (e) {}
+        try {
+          const enabled = await this._getEnabledCommands(target, false);
+          const bsCmd = enabled.find((it) => {
+            const id = String((it && (it.id || it.name)) || '').toLowerCase();
+            return id && id !== 'ui.backstage' && /backstage|start_?screen|close_?welcome/.test(id);
+          });
+          if (bsCmd) {
+            const bsId = String(bsCmd.id || bsCmd.name);
+            await withTimeout(target.api.execute(bsId, { open: false, page: null, visible: false }), 1500, bsId).catch(() => {});
+            dismissed = true;
+          }
+        } catch (e) {}
+      }
+
+      // 3. Dispatch Escape on window + document + canvas when backstage is still open (eframe/SolidCraft listen on window)
+      const openBeforeEsc = await this._isBackstageOpen(target);
+      if (openBeforeEsc || (forceTryApi && !dismissed)) {
+        try {
+          if (cw && typeof cw.KeyboardEvent === 'function') {
+            const mkEsc = (type) => new cw.KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true });
+            if (typeof cw.focus === 'function') cw.focus();
+            if (canvas && typeof canvas.focus === 'function') canvas.focus();
+            [cw, doc, canvas].filter(Boolean).forEach((el) => {
+              el.dispatchEvent(mkEsc('keydown'));
+              el.dispatchEvent(mkEsc('keyup'));
+            });
+            dismissed = true;
+          }
+        } catch (e) {}
+      }
+      return dismissed;
+    }
+
+    async _autoFrame3dViewport(target) {
+      if (!target || !target.api || typeof target.api.execute !== 'function') return;
+      try {
+        const enabled = await this._getEnabledCommands(target, false);
+        const fitCandidates = [
+          'view.fit',
+          'view.fit_all',
+          'view.fitall',
+          'view.zoom_to_fit',
+          'view.zoomtofit',
+          'view.frame_all',
+          'view.frameall',
+          'camera.fit',
+          'camera.fit_all',
+          'camera.frame_all',
+          'camera.zoom_to_fit',
+          'camera.home'
+        ];
+        for (const cand of fitCandidates) {
+          const hit = enabled.find((it) => String((it && (it.id || it.name)) || '').toLowerCase() === cand);
+          if (hit) {
+            const fitId = String(hit.id || hit.name);
+            await withTimeout(target.api.execute(fitId, {}), 2000, `${target.prefix}.execute(${fitId})`).catch(() => {});
+            return;
+          }
+        }
+      } catch (e) {}
     }
 
     /**
@@ -638,9 +754,9 @@
 
     /**
      * Dismisses Start Screen / Backstage overlay if still open after document creation or editing,
-     * ensures the newest document is active, and wakes egui/eframe canvas rendering.
+     * ensures the newest document is active, frames 3D geometry when relevant, and wakes canvas rendering.
      */
-    async _revealAndRepaintCraftApp(target, ranDocOpen = false) {
+    async _revealAndRepaintCraftApp(target, ranDocOpen = false, ranSolidOp = false) {
       if (!target) return;
       const cw = target.iframe && target.iframe.contentWindow;
       const doc = target.iframe && target.iframe.contentDocument;
@@ -663,21 +779,11 @@
         }
 
         // 2. Always dismiss Backstage / Start Screen if still covering the document/viewport
-        const backstageOpen = await this._isBackstageOpen(target);
-        if (backstageOpen) {
-          // Try explicit UI command if supported, then dispatch Escape on window + document + canvas (eframe listens on window)
-          try { await withTimeout(target.api.execute('ui.backstage', { page: null }), 1500, 'ui.backstage'); } catch (e) {}
-          try {
-            if (cw && typeof cw.KeyboardEvent === 'function') {
-              const mkEsc = (type) => new cw.KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true });
-              if (typeof cw.focus === 'function') cw.focus();
-              if (canvas && typeof canvas.focus === 'function') canvas.focus();
-              [cw, doc, canvas].filter(Boolean).forEach((el) => {
-                el.dispatchEvent(mkEsc('keydown'));
-                el.dispatchEvent(mkEsc('keyup'));
-              });
-            }
-          } catch (e) {}
+        await this._dismissBackstage(target, ranDocOpen);
+
+        // 3. Auto-frame 3D solid viewport after creating 3D geometry so the model is immediately visible
+        if (ranSolidOp) {
+          await this._autoFrame3dViewport(target);
         }
       }
 
@@ -971,11 +1077,20 @@
             if (!cmd) return { success: false, error: 'Command name is required.' };
             const t = resolved.target;
             const autoCreated = await this._ensureCraftDocumentReady(t, cmd);
-            const raw = await withTimeout(
-              t.api.execute(cmd, normalizeCraftCommandParams(t.appId, cmd, args.params)),
-              RPC_TIMEOUT_MS,
-              `${t.prefix}.execute(${cmd})`
-            );
+            let raw;
+            try {
+              raw = await withTimeout(
+                t.api.execute(cmd, normalizeCraftCommandParams(t.appId, cmd, args.params)),
+                RPC_TIMEOUT_MS,
+                `${t.prefix}.execute(${cmd})`
+              );
+            } catch (err) {
+              const suggested = await this._suggestCommands(t, cmd);
+              const errOut = { success: false, error: err && err.message ? err.message : String(err) };
+              if (suggested.length > 0) errOut.suggested_commands = suggested;
+              if (autoCreated) errOut.auto_created_document = autoCreated;
+              return errOut;
+            }
             const unwrapped = unwrapCraftResult(raw);
             if (!unwrapped.success) {
               const suggested = await this._suggestCommands(t, cmd);
@@ -984,7 +1099,8 @@
               return errOut;
             }
             const ranDocOpen = /^(file|design|document|workbook|presentation)\.(new|open|newFromTemplate|newMm|newInches)$/i.test(cmd);
-            await this._revealAndRepaintCraftApp(t, ranDocOpen);
+            const ranSolidOp = /^(solid|surface)\.(extrude|box|cylinder|sphere|torus|cone|revolve|sweep|loft|fillet|chamfer|hole)/i.test(cmd);
+            await this._revealAndRepaintCraftApp(t, ranDocOpen, ranSolidOp);
             const bounded = truncateValue(unwrapped.result, 12000);
             const out = { success: true, app_id: t.appId, window_id: t.windowId, command: cmd, result: bounded.data };
             if (autoCreated) out.auto_created_document = autoCreated;
@@ -1028,6 +1144,7 @@
             const results = [];
             let allOk = true;
             let ranDocOpen = false;
+            let ranSolidOp = false;
             const firstCmd = String((steps[0] && steps[0].command) || '').trim();
             const autoCreated = await this._ensureCraftDocumentReady(t, firstCmd);
 
@@ -1040,7 +1157,9 @@
                 if (!continueOnErr) break;
                 continue;
               }
-              if (/^(file|design|document|workbook|presentation)\.(new|open|newFromTemplate|newMm|newInches)$/i.test(cmd)) ranDocOpen = true;
+              const isDocOpenStep = /^(file|design|document|workbook|presentation)\.(new|open|newFromTemplate|newMm|newInches)$/i.test(cmd);
+              if (isDocOpenStep) ranDocOpen = true;
+              if (/^(solid|surface)\.(extrude|box|cylinder|sphere|torus|cone|revolve|sweep|loft|fillet|chamfer|hole)/i.test(cmd)) ranSolidOp = true;
               try {
                 const raw = await withTimeout(
                   t.api.execute(cmd, normalizeCraftCommandParams(t.appId, cmd, s.params)),
@@ -1057,15 +1176,22 @@
                   if (!continueOnErr) break;
                 } else {
                   results.push({ step: i, command: cmd, success: true, result: truncateValue(unwrapped.result, 1500).data });
+                  // Dismiss Start/Backstage immediately after file.new before running subsequent drawing/sketch steps
+                  if (isDocOpenStep) {
+                    await this._dismissBackstage(t, true);
+                  }
                 }
               } catch (err) {
-                results.push({ step: i, command: cmd, success: false, error: err && err.message ? err.message : String(err) });
+                const suggested = await this._suggestCommands(t, cmd);
+                const stepErr = { step: i, command: cmd, success: false, error: err && err.message ? err.message : String(err) };
+                if (suggested.length > 0) stepErr.suggested_commands = suggested;
+                results.push(stepErr);
                 allOk = false;
                 if (!continueOnErr) break;
               }
             }
 
-            await this._revealAndRepaintCraftApp(t, ranDocOpen);
+            await this._revealAndRepaintCraftApp(t, ranDocOpen, ranSolidOp);
 
             const batchOut = {
               success: allOk,

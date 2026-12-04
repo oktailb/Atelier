@@ -496,6 +496,14 @@
           if (host && typeof host.get === 'function' && host.get(appId) && agentBridge && typeof agentBridge.waitForAppReady === 'function') {
             const readyInfo = await agentBridge.waitForAppReady(appId, 8000);
             if (readyInfo && readyInfo.ready) {
+              const craftFilterHintMap = {
+                wordcraft: 'file,text,para,table,font,color',
+                gridcraft: 'file,sheet,range,cell,format',
+                deckcraft: 'file,slide,design,shape,text',
+                solidcraft: 'file,sketch,solid,extrude,plane',
+                cadcraft: 'file,sketch,solid,extrude,plane'
+              };
+              const suggestedFilter = craftFilterHintMap[String(appId).toLowerCase()] || 'file,text,edit,format';
               return {
                 success: true,
                 launched: appId,
@@ -503,7 +511,7 @@
                 agent_protocol: readyInfo.protocol,
                 craft_prefix: readyInfo.prefix || undefined,
                 hint: readyInfo.protocol === 'craft-web-api'
-                  ? `Application '${appId}' is ready with craft-web-api. Call craft_commands once (supports comma-separated filter like "text,font,color,para") then craft_execute_batch (include file.new first if no document is open yet).`
+                  ? `Application '${appId}' is ready with craft-web-api. Call craft_commands once (supports comma-separated filter like "${suggestedFilter}") then craft_execute_batch (include file.new first if no document is open yet).`
                   : `Application '${appId}' registered dynamic agent tools.`
               };
             }

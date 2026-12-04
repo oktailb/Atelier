@@ -5677,8 +5677,8 @@ try {
     await cbExecTool.handler({ app_id: 'wordcraft', command: 'text.insert', params: { text: 'C:\\new\\report.docx' } }, { disabledApps: new Set() });
     const badExecRes = await cbBatchTool.handler({ app_id: 'wordcraft', steps: [{ command: 'table.create_wrong', params: {} }] }, { disabledApps: new Set() });
 
-    const unescapedOk = capturedExecs[0] && capturedExecs[0].params.text === 'Titre\n\nLigne 2\tOK';
-    const winPathPreservedOk = capturedExecs[1] && capturedExecs[1].params.text === 'C:\\new\\report.docx';
+    const unescapedOk = capturedExecs[0] && capturedExecs[0].params.text === 'Titre\n\nLigne 2\tOK' && capturedExecs[0].params.paragraphs === true;
+    const winPathPreservedOk = capturedExecs[1] && capturedExecs[1].params.text === 'C:\\new\\report.docx' && capturedExecs[1].params.paragraphs === undefined;
     const quickSchemasOk = Boolean(catalogRes && catalogRes.quick_schemas && catalogRes.quick_schemas['text.insert'] && catalogRes.quick_schemas['table.insert']);
     const autoSuggestOk = Boolean(badExecRes && badExecRes.success === false && Array.isArray(badExecRes.results[0].suggested_commands) && badExecRes.results[0].suggested_commands.some(c => c.id === 'table.insert'));
     const craftPromptHardenedOk = copilotCodeCraft.includes('CRAFT INTEROPERABILITY & QUALITY RULES') && copilotCodeCraft.includes('sheet.add') && copilotCodeCraft.includes('table.*');
@@ -5689,8 +5689,9 @@ try {
       `unesc=${unescapedOk},path=${winPathPreservedOk},qs=${quickSchemasOk},sugg=${autoSuggestOk},prompt=${craftPromptHardenedOk},svg=${svgFlagsOk}`
     );
 
-    // SolidCraft Start-Screen Auto-Init + Backstage Dismiss + craft_save_to_vfs (headless VFS save without picker)
+    // SolidCraft Start-Screen Auto-Init + HTML Backstage Dismiss + Auto-Fit 3D + Rejected-Promise Suggestions + craft_save_to_vfs
     let scBackstageOpen = true;
+    let scDomBtnClicked = false;
     const scExecLog = [];
     let scSaveCalled = null;
     const mockScApi = {
@@ -5699,12 +5700,17 @@ try {
         result: [
           { id: 'file.new', label: 'Nouvelle conception en mm', params: {} },
           { id: 'file.save', label: 'Enregistrer', params: {} },
-          { id: 'sketch.rect', label: 'Rectangle 2D', params: { w: 100, h: 50 } }
+          { id: 'sketch.rect', label: 'Rectangle 2D', params: { w: 100, h: 50 } },
+          { id: 'solid.extrude', label: 'Extrude', params: { distance: 50 } },
+          { id: 'view.fit', label: 'Zoom Fit', params: {} }
         ]
       }),
       uiInspect: async () => ({ ok: true, result: { backstage: scBackstageOpen ? 'start' : null } }),
       execute: async (cmd, params) => {
         scExecLog.push(cmd);
+        if (cmd === 'sketch.extrude') {
+          throw new Error('unknown command `sketch.extrude`');
+        }
         if (cmd === 'ui.backstage') { scBackstageOpen = false; return { ok: true, result: {} }; }
         if (cmd === 'file.save') {
           if (scInst._onEmitSave) scInst._onEmitSave('Support_L.sc', new Uint8Array([1, 2, 3, 4]));
@@ -5712,6 +5718,14 @@ try {
         }
         return { ok: true, result: { applied: cmd, params } };
       }
+    };
+    const mockBackBtn = {
+      textContent: '< Revenir à Untitled Esc',
+      click() { scDomBtnClicked = true; scBackstageOpen = false; }
+    };
+    const mockScDoc = {
+      querySelector: () => null,
+      querySelectorAll: () => (scBackstageOpen ? [mockBackBtn] : [])
     };
     const scInst = {
       id: 'solidcraft',
@@ -5728,7 +5742,7 @@ try {
           };
         });
       },
-      getIframeElement: () => ({ contentWindow: { location: { origin: 'https://atelier.local' }, solidcraft: mockScApi }, contentDocument: null })
+      getIframeElement: () => ({ contentWindow: { location: { origin: 'https://atelier.local' }, solidcraft: mockScApi }, contentDocument: mockScDoc })
     };
     const scWin = {
       location: { origin: 'https://atelier.local' },
@@ -5743,17 +5757,28 @@ try {
     const scBatchTool = scTools.find(t => t.name === 'craft_execute_batch');
     const scSaveTool = scTools.find(t => t.name === 'craft_save_to_vfs');
 
-    const scDrawRes = await scBatchTool.handler({ app_id: 'solidcraft', steps: [{ command: 'sketch.rect', params: { w: 100, h: 50 } }] }, { disabledApps: new Set() });
+    const scDrawRes = await scBatchTool.handler({
+      app_id: 'solidcraft',
+      steps: [
+        { command: 'sketch.rect', params: { w: 100, h: 50 } },
+        { command: 'solid.extrude', params: { distance: 50 } }
+      ]
+    }, { disabledApps: new Set() });
+    const scThrowRes = await scBatchTool.handler({
+      app_id: 'solidcraft',
+      steps: [{ command: 'sketch.extrude', params: { distance: 50 } }]
+    }, { disabledApps: new Set() });
     const scSaveRes = await scSaveTool.handler({ app_id: 'solidcraft', path: '~/Documents/Support_L.sc' }, { disabledApps: new Set() });
 
-    const scAutoInitOk = scDrawRes && scDrawRes.success === true && scDrawRes.auto_created_document === 'file.new' && scExecLog[0] === 'file.new' && scExecLog.includes('ui.backstage') && scExecLog.includes('sketch.rect') && scBackstageOpen === false;
+    const scAutoInitOk = scDrawRes && scDrawRes.success === true && scDrawRes.auto_created_document === 'file.new' && scExecLog[0] === 'file.new' && scDomBtnClicked === true && scExecLog.includes('sketch.rect') && scExecLog.includes('solid.extrude') && scExecLog.includes('view.fit') && scBackstageOpen === false;
+    const scThrowSuggestOk = Boolean(scThrowRes && scThrowRes.success === false && Array.isArray(scThrowRes.results[0].suggested_commands) && scThrowRes.results[0].suggested_commands.some(c => c.id === 'solid.extrude'));
     const scSaveVfsOk = Boolean(scSaveTool && scSaveTool.risk === 'mutate_fs' && scSaveRes && scSaveRes.success === true && scSaveCalled && scSaveCalled.vfsPath === 'users/admin/Documents/Support_L.sc');
     const hostJsSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppHost.js'), 'utf8');
     const scPromptOk = copilotCodeCraft.includes('ALWAYS CREATE A DOCUMENT FIRST') && copilotCodeCraft.includes('craft_save_to_vfs') && hostJsSrc.includes('armProgrammaticSave');
 
-    assert("SolidCraft / Craft Guardrails: auto-création de document si bloqué sur Backstage/Début, fermeture auto du Backstage, outil natif craft_save_to_vfs (sans popup) & prompt CAO",
-      scAutoInitOk && scSaveVfsOk && scPromptOk,
-      `autoInit=${scAutoInitOk},saveVfs=${scSaveVfsOk},prompt=${scPromptOk},log=${scExecLog.join('>')}`
+    assert("SolidCraft / Craft Guardrails: auto-création de document, clic auto bouton HTML Backstage + view.fit 3D, suggestions sur Promise rejetée, craft_save_to_vfs & prompt CAO",
+      scAutoInitOk && scThrowSuggestOk && scSaveVfsOk && scPromptOk,
+      `autoInit=${scAutoInitOk},throwSugg=${scThrowSuggestOk},saveVfs=${scSaveVfsOk},prompt=${scPromptOk},log=${scExecLog.join('>')}`
     );
   }
 } catch (e) {
