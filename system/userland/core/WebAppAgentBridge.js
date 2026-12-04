@@ -76,6 +76,12 @@
       params.content = unescapeLlmTextLiterals(params.content);
     }
 
+    // SolidCraft/CADCraft convenience alias: `solid.extrude` / `surface.extrude` expects `distance`, not `depth`
+    if ((cmdLow === 'solid.extrude' || cmdLow === 'surface.extrude') && params.distance === undefined && params.depth !== undefined) {
+      params.distance = params.depth;
+      delete params.depth;
+    }
+
     // Auto-normalize hex color fields (`#RRGGBB` vs `RRGGBB`) per Craft app conventions
     if (typeof params.color === 'string') {
       params.color = normalizeHexColorForApp(appId, params.color);
