@@ -200,11 +200,13 @@
           ? window.sys.shares.getCurrentUser()
           : (window.ATELIER_CURRENT_USER || null);
 
-        // In Save mode, default a standard user to their personal home when no explicit folder was requested
+        // In Save mode, default to the current user's personal home when no explicit folder was requested
         let currentPath = options.initialPath || '';
-        if (isSaveMode && !currentPath && !window.IS_ADMIN && currentUser && currentUser.home_dir) {
-          currentPath = currentUser.home_dir;
+        if (isSaveMode && !currentPath) {
+          const fallbackHome = (currentUser && currentUser.home_dir) || window.ATELIER_USER_HOME || '';
+          if (fallbackHome) currentPath = fallbackHome;
         }
+        let pickerLoadGen = 0;
         let currentParentPath = null;
         let currentCanUpload = true;
         const selectedItems = new Map();
@@ -560,6 +562,12 @@
 
             // Render Files (for file selection, or as overwrite reference in save mode)
             if (!isFolderMode) {
+              const curLoadGen = ++pickerLoadGen;
+              const e2ee = window.sys && window.sys.e2ee;
+              const e2eeActive = Boolean(e2ee && typeof e2ee.isE2eeActive === 'function' && e2ee.isE2eeActive());
+              const e2eeUnlocked = Boolean(e2eeActive && typeof e2ee.isUnlocked === 'function' && e2ee.isUnlocked());
+              const e2eeThumbQueue = [];
+
               files.forEach((file) => {
                 const card = document.createElement('div');
                 card.className = 'picker-item picker-file';
@@ -571,19 +579,24 @@
                   transition: background 0.15s, border-color 0.15s;
                 `;
 
-                const thumbUrl = file.thumb_url || `system/endpoints/thumb.php?file=${encodeURIComponent(file.path)}`;
+                const isE2eeFile = Boolean(file.e2ee_thumb || (e2eeActive && e2ee.isUserSpacePath(file.path)));
                 const isImg = file.category === 'image' || file.category === 'video';
+                const thumbUrl = isE2eeFile ? '' : (file.thumb_url || `system/endpoints/thumb.php?file=${encodeURIComponent(file.path)}`);
 
                 card.innerHTML = `
-                  <div style="width: 100%; height: 72px; border-radius: 6px; overflow: hidden; background: rgba(0,0,0,0.22); display: flex; align-items: center; justify-content: center;">
-                    ${isImg
+                  <div class="picker-thumb-box" style="width: 100%; height: 72px; border-radius: 6px; overflow: hidden; background: rgba(0,0,0,0.22); display: flex; align-items: center; justify-content: center;">
+                    ${isImg && !isE2eeFile
                       ? `<img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(file.name)}" style="width: 100%; height: 100%; object-fit: cover;" loading="lazy">`
-                      : `<span style="font-size: 28px;">📄</span>`
+                      : `<span style="font-size: 28px;">${isE2eeFile ? '🔐' : '📄'}</span>`
                     }
                   </div>
                   <div style="font-size: 11px; font-weight: 500; color: ${palette.text}; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; width: 100%;" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</div>
                   <div style="font-size: 10px; color: ${palette.muted};">${escapeHtml(file.size_formatted || '')}</div>
                 `;
+
+                if (isE2eeFile && e2eeUnlocked && file.category === 'image' && file.extension !== 'svg') {
+                  e2eeThumbQueue.push({ file, box: card.querySelector('.picker-thumb-box') });
+                }
 
                 card.addEventListener('mouseenter', () => {
                   if (!selectedItems.has(file.path)) card.style.background = palette.cardHover;
@@ -632,6 +645,19 @@
 
                 contentEl.appendChild(card);
               });
+
+              if (e2eeThumbQueue.length > 0 && e2ee && typeof e2ee.generateClientThumbnailUrl === 'function') {
+                (async () => {
+                  for (const entry of e2eeThumbQueue) {
+                    if (curLoadGen !== pickerLoadGen || !overlay.isConnected) return;
+                    const blobUrl = await e2ee.generateClientThumbnailUrl(entry.file.path, entry.file.file_url || '', entry.file.mtime || 0);
+                    if (curLoadGen !== pickerLoadGen || !entry.box || !entry.box.isConnected) return;
+                    if (blobUrl) {
+                      entry.box.innerHTML = `<img src="${escapeHtml(blobUrl)}" alt="${escapeHtml(entry.file.name)}" style="width: 100%; height: 100%; object-fit: cover;" loading="lazy">`;
+                    }
+                  }
+                })().catch(() => {});
+              }
             }
           } catch (err) {
             contentEl.innerHTML = `<div style="grid-column: 1 / -1; text-align: center; color: #ef4444; padding: 40px;">${escapeHtml(translate('vfs.load_error'))}</div>`;

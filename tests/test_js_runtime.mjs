@@ -5769,12 +5769,21 @@ try {
       steps: [{ command: 'sketch.extrude', params: { distance: 50 } }]
     }, { disabledApps: new Set() });
     const scSaveRes = await scSaveTool.handler({ app_id: 'solidcraft', path: '~/Documents/Support_L.sc' }, { disabledApps: new Set() });
+    const createdDirsLog = [];
+    scWin.sys.api = { fs: { createFolder: async (dir, name) => { createdDirsLog.push(`${dir}/${name}`); return { success: true }; } } };
+    const scBatchWithSaveRes = await scBatchTool.handler({
+      app_id: 'solidcraft',
+      steps: [
+        { command: 'sketch.rect', params: { w: 20, h: 10 } },
+        { command: 'craft_save_to_vfs', params: { path: '~/Documents/SubDir/AutoSaved.sc' } }
+      ]
+    }, { disabledApps: new Set() });
 
     const scExtrudeResult = scDrawRes && Array.isArray(scDrawRes.results) ? scDrawRes.results.find(r => r.command === 'solid.extrude') : null;
     const scDepthAliasedOk = Boolean(scExtrudeResult && scExtrudeResult.result && scExtrudeResult.result.params && scExtrudeResult.result.params.distance === 50 && scExtrudeResult.result.params.depth === undefined);
     const scAutoInitOk = scDrawRes && scDrawRes.success === true && scDrawRes.auto_created_document === 'file.new' && scExecLog[0] === 'file.new' && scDomBtnClicked === true && scExecLog.includes('sketch.rect') && scExecLog.includes('solid.extrude') && scExecLog.includes('view.fit') && scBackstageOpen === false && scDepthAliasedOk;
     const scThrowSuggestOk = Boolean(scThrowRes && scThrowRes.success === false && Array.isArray(scThrowRes.results[0].suggested_commands) && scThrowRes.results[0].suggested_commands.some(c => c.id === 'solid.extrude'));
-    const scSaveVfsOk = Boolean(scSaveTool && scSaveTool.risk === 'mutate_fs' && scSaveRes && scSaveRes.success === true && scSaveCalled && scSaveCalled.vfsPath === 'users/admin/Documents/Support_L.sc');
+    const scSaveVfsOk = Boolean(scSaveTool && scSaveTool.risk === 'mutate_fs' && scSaveRes && scSaveRes.success === true && scSaveCalled && scSaveCalled.vfsPath === 'users/admin/Documents/SubDir/AutoSaved.sc' && scBatchWithSaveRes && scBatchWithSaveRes.success === true && createdDirsLog.includes('users/admin/Documents') && createdDirsLog.includes('users/admin/Documents/SubDir'));
     const hostJsSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppHost.js'), 'utf8');
     const scPromptOk = copilotCodeCraft.includes('ALWAYS CREATE A DOCUMENT FIRST') && copilotCodeCraft.includes('craft_save_to_vfs') && copilotCodeCraft.includes('autoRecoveryNudges') && hostJsSrc.includes('armProgrammaticSave');
 

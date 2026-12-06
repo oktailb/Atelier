@@ -139,6 +139,22 @@
     } catch (e) {}
   }
 
+  function resolveDefaultSaveDir(appInstance, explicitDir = '') {
+    if (explicitDir && typeof explicitDir === 'string') return explicitDir;
+    if (appInstance && appInstance.activeFile && appInstance.activeFile.path) {
+      const split = splitVfsPath(appInstance.activeFile.path);
+      if (split && typeof split.dir === 'string' && split.dir !== '') {
+        return split.dir;
+      }
+    }
+    const expDir = getCurrentExplorerDir();
+    if (expDir) return expDir;
+    const u = (window.sys && window.sys.shares && typeof window.sys.shares.getCurrentUser === 'function')
+      ? window.sys.shares.getCurrentUser()
+      : window.ATELIER_CURRENT_USER;
+    return (u && u.home_dir) || window.ATELIER_USER_HOME || '';
+  }
+
   async function fetchVfsFileAsBlob(appInstance, file) {
     const fileUrl = appInstance && typeof appInstance.resolveFileUrl === 'function'
       ? appInstance.resolveFileUrl(file)
@@ -510,7 +526,7 @@
 
           const dest = await window.sys.pickSaveLocation({
             title: translate('vfs.save_for_app', { app: appTitle }),
-            initialPath: getCurrentExplorerDir(),
+            initialPath: resolveDefaultSaveDir(appInstance),
             suggestedName,
             allowLocalFallback: Boolean(origShowSaveFilePicker)
           });
@@ -560,7 +576,7 @@
           blobPromise.then(async (capturedBlob) => {
             const dest = await window.sys.pickSaveLocation({
               title: translate('vfs.save_for_app', { app: appTitle }),
-              initialPath: getCurrentExplorerDir(),
+              initialPath: resolveDefaultSaveDir(appInstance),
               suggestedName,
               allowLocalFallback: true
             });
@@ -847,7 +863,7 @@
 
         const dest = await window.sys.pickSaveLocation({
           title: msg.title || translate('vfs.save_for_app', { app: appTitle }),
-          initialPath: msg.dir || getCurrentExplorerDir(),
+          initialPath: resolveDefaultSaveDir(matchedInstance, msg.dir || ''),
           suggestedName,
           allowLocalFallback: false
         });

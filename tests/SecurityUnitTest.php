@@ -6246,6 +6246,26 @@ HTACCESS;
             && ($legacyMig['status'] ?? 0) === 200
         );
 
+        // 11. Kernel `~` home expansion in PathValidator (multi-user, legacy admin, guest rejection, anti-traversal)
+        $_SESSION = [];
+        $tildeGuest = \Atelier\Kernel\Security\PathValidator::canonicalize('~', $pjMedia, false, true);
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uAlice['user'], $pjRoot);
+        $tildeAlice = \Atelier\Kernel\Security\PathValidator::canonicalize('~', $pjMedia, true, true);
+        $tildeAliceDoc = \Atelier\Kernel\Security\PathValidator::canonicalize('~/Documents/secret.jpg', $pjMedia, true, false);
+        $tildeTraversal = \Atelier\Kernel\Security\PathValidator::canonicalize('~/../pj_bob/Documents', $pjMedia, false, true);
+        $_SESSION = ['atelier_admin_logged' => true, 'is_admin' => true];
+        \Atelier\Kernel\Auth\UserManager::ensureUserHomeDir($pjMedia, 'admin', 'Admin');
+        $tildeAdmin = \Atelier\Kernel\Security\PathValidator::canonicalize('~', $pjMedia, true, true);
+
+        $this->assert(
+            "Kernel PathValidator `~` expansion: résout vers users/<me> (multi-user & admin legacy), refuse invité (null) et bloque ~/../ traversal",
+            $tildeGuest === null
+            && is_string($tildeAlice) && substr($tildeAlice, -strlen('/users/pj_alice')) === '/users/pj_alice'
+            && is_string($tildeAliceDoc) && substr($tildeAliceDoc, -strlen('/users/pj_alice/Documents/secret.jpg')) === '/users/pj_alice/Documents/secret.jpg'
+            && $tildeTraversal === null
+            && is_string($tildeAdmin) && substr($tildeAdmin, -strlen('/users/admin')) === '/users/admin'
+        );
+
         $_SESSION = $saved_sess;
         \Atelier\Kernel\Data\AtelierStore::resetCache();
     }
