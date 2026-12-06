@@ -35,7 +35,7 @@ We welcome responsible security research and coordinated vulnerability disclosur
 
 ### How to Report
 1. Use **GitHub Private Vulnerability Reporting** (*Security → Advisories → Report a vulnerability*) on the repository, **or**
-2. Contact the maintainers privately via the security contact channel listed in the repository metadata (`security@gallustech.example` / maintainer PGP key if published).
+2. Contact the maintainers privately via the security contact channel listed in the repository metadata (`contact@gallus.technology` / maintainer PGP key if published).
 
 ### What to Include
 - Clear description of the vulnerability, affected component(s), and security impact.
