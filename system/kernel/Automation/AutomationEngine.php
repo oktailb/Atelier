@@ -821,6 +821,17 @@ class AutomationEngine {
             ]
         ];
 
+        // AUD-J-05: Enforce E2EE Sovereign AI isolation on background automation LLM actions
+        if (!\Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($projectRoot, $profile)) {
+            AuditLogger::log($projectRoot, 'ai_cloud_blocked_e2ee', (string)($profile['type'] ?? 'cloud'), 'blocked', ['action' => 'automation_ai_action']);
+            return [
+                'success' => false,
+                'status'  => 'blocked',
+                'code'    => 'e2ee_cloud_ai_blocked',
+                'error'   => 'Third-party cloud LLM providers are blocked in Automation rules while E2EE Sovereign AI isolation is active.'
+            ];
+        }
+
         $transport = isset($overrides['llm_transport']) && is_callable($overrides['llm_transport'])
             ? $overrides['llm_transport'] : null;
 

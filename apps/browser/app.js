@@ -405,7 +405,7 @@
                 <div class="browser-welcome-title">${this.escapeHtml(this.t('browser.welcome_title'))}</div>
                 <div class="browser-welcome-sub">${this.escapeHtml(this.t('browser.welcome_sub'))}</div>
                 
-                <form class="browser-welcome-search" onsubmit="return false;">
+                <form class="browser-welcome-search">
                   <span style="margin-right:8px;opacity:0.6;">🔍</span>
                   <input type="text" class="browser-home-search-input" data-tab-index="${idx}" placeholder="${this.escapeHtml(this.t('browser.address_placeholder'))}" autofocus />
                 </form>
@@ -545,7 +545,10 @@
         omnibar.onfocus = () => omnibar.select();
       }
 
-      // Welcome Screen Search Inputs
+      // Welcome Screen Search Inputs (CSP-strict: delegated submit handler)
+      root.querySelectorAll('.browser-welcome-search').forEach(form => {
+        form.addEventListener('submit', (e) => e.preventDefault());
+      });
       root.querySelectorAll('.browser-home-search-input').forEach(inp => {
         inp.onkeydown = (e) => {
           if (e.key === 'Enter') {

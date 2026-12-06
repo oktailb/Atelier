@@ -124,6 +124,7 @@ class SecurityUnitTestSuite {
         $this->testPhaseJLot1CryptoPolicyAndE2ee();
         $this->testPhaseJLot3HardeningAndWebAuthn();
         $this->testPhaseJLot4ComplianceAndSdlc();
+        $this->testAuditPhaseJRemediations();
 
         $_SESSION = $saved_session;
 
@@ -3275,6 +3276,7 @@ HTACCESS;
         $nat64_pub = \Atelier\Kernel\Security\UrlValidator::isSafePublicIp('64:ff9b::127.0.0.1');
 
         \Atelier\Kernel\Auth\AuthManager::logoutSession();
+        \Atelier\Kernel\Security\RateLimiter::reset('unlock_' . md5('empty_pw_dir') . '_' . \Atelier\Kernel\Security\RateLimiter::getClientIp());
         $empty_pw_unlock = \Atelier\Kernel\Actions\FileActions::handle('unlock_folder', [], [
             'base_dir' => $aud_media, 'project_root' => $aud_root,
             'raw_body' => ['dir' => 'empty_pw_dir', 'password' => 'anything']
@@ -6824,6 +6826,386 @@ HTACCESS;
         );
 
         $_SESSION = $saved_sess;
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+    }
+
+    /**
+     * 19. POST-PHASE J SECURITY AUDIT REMEDIATIONS (AUD-J-01 .. AUD-J-17)
+     */
+    private function testAuditPhaseJRemediations(): void {
+        echo "\n🛡️ [19/19] Audit de Sécurité Post-Phase J — Remédiations AUD-J-01..17...\n";
+
+        $saved_sess = $_SESSION ?? [];
+        $_SESSION = [];
+
+        $audRoot = $this->temp_test_dir . '/aud_j_sandbox';
+        $audMedia = $audRoot . '/storage/media';
+        @mkdir($audMedia, 0755, true);
+
+        $uSuper = \Atelier\Kernel\Auth\UserManager::createUser($audRoot, $audMedia, [
+            'username' => 'audj_super', 'password' => 'AudJSuper123!', 'email' => 'audj_super@example.test', 'role' => 'superadmin'
+        ]);
+        $uAdmin = \Atelier\Kernel\Auth\UserManager::createUser($audRoot, $audMedia, [
+            'username' => 'audj_admin', 'password' => 'AudJAdmin123!', 'email' => 'audj_admin@example.test', 'role' => 'admin'
+        ]);
+        $uBob = \Atelier\Kernel\Auth\UserManager::createUser($audRoot, $audMedia, [
+            'username' => 'audj_bob', 'password' => 'AudJBob123!', 'email' => 'audj_bob@example.test', 'role' => 'user'
+        ]);
+        $superId = (int)($uSuper['user']['id'] ?? 0);
+        $adminId = (int)($uAdmin['user']['id'] ?? 0);
+        $bobId   = (int)($uBob['user']['id'] ?? 0);
+
+        // AUD-J-01 & AUD-J-03 & AUD-J-11: Keyring rotation preserves TOTP, AuthSettings, AI profiles, Audit Chain & Compliance Seal; KMS origin check; SIEM async queue
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $audRoot);
+        $totpSetup = \Atelier\Kernel\Auth\TotpManager::beginSetup($audRoot, $superId);
+        $totpSecretOrig = (string)($totpSetup['secret'] ?? '');
+        $totpConf = \Atelier\Kernel\Auth\TotpManager::confirmSetup($audRoot, $superId, \Atelier\Kernel\Auth\TotpManager::getCode($totpSecretOrig));
+        \Atelier\Kernel\Auth\AuthSettings::save($audRoot, [
+            'smtp_password'      => 'SmtpRotateSecret99!',
+            'oidc_client_secret' => 'OidcRotateSecret88!'
+        ]);
+        \Atelier\Kernel\Security\HardeningService::savePolicy($audRoot, [
+            'kms_provider'  => 'hashicorp_vault',
+            'kms_endpoint'  => 'https://vault.corp.example:8200/v1/sys/health',
+            'kms_token'     => 'hvs.ROTATE_ME_SECRET_TOKEN',
+            'siem_enabled'  => true,
+            'siem_endpoint' => 'https://siem.corp.example/ingest',
+            'siem_secret'   => 'siem-rotate-secret-01'
+        ]);
+        \Atelier\Kernel\Auth\AuditLogger::log($audRoot, 'audj_pre_rotate_event', 'test/a', 'ok');
+        $dossierBefore = \Atelier\Kernel\Security\ComplianceService::generateEvidenceDossier($audRoot, 'json');
+        $dossierBeforeDec = @json_decode((string)($dossierBefore['content'] ?? ''), true);
+        // Check SIEM queue populated non-blockingly (AUD-J-11)
+        $siemQueuePath = \Atelier\Kernel\Config\ConfigStore::getStorageDir($audRoot) . '/cache/siem_queue.jsonl';
+        $siemQueuedOk = is_file($siemQueuePath) && filesize($siemQueuePath) > 20;
+
+        // Rotate master key TWICE to verify historical keyring continuity
+        $rot1 = \Atelier\Kernel\Security\KmsConnector::rotateLocalMasterKey($audRoot);
+        \Atelier\Kernel\Auth\AuditLogger::log($audRoot, 'audj_mid_rotate_event', 'test/b', 'ok');
+        $rot2 = \Atelier\Kernel\Security\KmsConnector::rotateLocalMasterKey($audRoot);
+        \Atelier\Kernel\Auth\AuditLogger::log($audRoot, 'audj_post_rotate_event', 'test/c', 'ok');
+
+        $chainAfterRot = \Atelier\Kernel\Auth\AuditLogger::verifyChain($audRoot, 500);
+        $sealAfterRot = is_array($dossierBeforeDec)
+            && \Atelier\Kernel\Security\ComplianceService::verifyDossierSeal($audRoot, (array)$dossierBeforeDec['dossier'], (array)$dossierBeforeDec['seal']);
+        $superRowAfter = \Atelier\Kernel\Auth\UserManager::findById($audRoot, $superId);
+        $totpRawAfter = (string)($superRowAfter['totp_secret'] ?? '');
+        $totpVerifyAfter = \Atelier\Kernel\Auth\TotpManager::verifyUserLoginCode($audRoot, $superRowAfter, \Atelier\Kernel\Auth\TotpManager::getCode($totpSecretOrig, time() + 30));
+        $totpDecAfter = \Atelier\Kernel\Storage\CredentialVault::decryptJson($audRoot, strpos($totpRawAfter, 'enc:') === 0 ? substr($totpRawAfter, 4) : $totpRawAfter);
+        $authAfter = \Atelier\Kernel\Auth\AuthSettings::load($audRoot);
+        $hardPolAfter = \Atelier\Kernel\Security\HardeningService::getPolicy($audRoot);
+        $kmsTokAfter = \Atelier\Kernel\Storage\CredentialVault::decryptJson($audRoot, (string)($hardPolAfter['kms_token_enc'] ?? ''));
+
+        // AUD-J-03: KMS testConnection refuses to send persisted token to a different origin & ComplianceService scores local key as warn (not pass)
+        $kmsOriginMismatch = \Atelier\Kernel\Security\KmsConnector::testConnection($audRoot, [
+            'kms_provider' => 'hashicorp_vault',
+            'kms_endpoint' => 'https://attacker.evil.example/steal-token'
+        ]);
+        $compDash = \Atelier\Kernel\Security\ComplianceService::evaluateReadiness($audRoot);
+        $kmsChkStatus = '';
+        foreach (($compDash['checks'] ?? []) as $c) {
+            if (($c['id'] ?? '') === 'kms_hsm_master_key') {
+                $kmsChkStatus = (string)($c['status'] ?? '');
+            }
+        }
+
+        $this->assert(
+            "AUD-J-01/03/11: Keyring versionné survit à 2 rotations (TOTP, AuthSettings, KMS token, chaîne d'audit SHA-384 & sceau dossier), KMS bloque changement d'origine (400), score KMS honnête (warn) & file SIEM asynchrone",
+            !empty($rot1['success']) && !empty($rot2['success'])
+            && ($rot2['active_kid'] ?? '') !== ($rot1['active_kid'] ?? '')
+            && !empty($chainAfterRot['valid']) && (int)($chainAfterRot['checked'] ?? 0) >= 3
+            && $sealAfterRot
+            && !empty($totpConf['success'])
+            && !empty($totpVerifyAfter['ok'])
+            && ($totpDecAfter['s'] ?? '') === $totpSecretOrig
+            && ($authAfter['smtp_password'] ?? '') === 'SmtpRotateSecret99!'
+            && ($kmsTokAfter['token'] ?? '') === 'hvs.ROTATE_ME_SECRET_TOKEN'
+            && ($kmsOriginMismatch['status'] ?? 0) === 400
+            && $kmsChkStatus === 'warn'
+            && $siemQueuedOk
+        );
+
+        // AUD-J-02 & AUD-J-10: WebAuthn enforcement (blocks password downgrade), UV bit enforcement, attestation attStmt/x5c check, anti-enumeration & CSRF
+        $waCsrfOk = in_array('webauthn_auth_begin', \Atelier\Kernel\Actions\ActionRouter::MUTATING_ACTIONS, true)
+            && in_array('webauthn_auth_finish', \Atelier\Kernel\Actions\ActionRouter::MUTATING_ACTIONS, true);
+
+        // Register a real P-384 WebAuthn passkey for audj_admin
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uAdmin['user'], $audRoot);
+        $ecKey384 = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+        $ecDet384 = openssl_pkey_get_details($ecKey384);
+        $x384 = str_pad((string)$ecDet384['ec']['x'], 48, "\x00", STR_PAD_LEFT);
+        $y384 = str_pad((string)$ecDet384['ec']['y'], 48, "\x00", STR_PAD_LEFT);
+        $cborBytes = static function (string $b): string {
+            $n = strlen($b);
+            if ($n < 24) return chr(0x40 | $n) . $b;
+            if ($n < 256) return "\x58" . chr($n) . $b;
+            return "\x59" . pack('n', $n) . $b;
+        };
+        $cborStr = static function (string $s): string {
+            $n = strlen($s);
+            if ($n < 24) return chr(0x60 | $n) . $s;
+            return "\x78" . chr($n) . $s;
+        };
+        $cose384 = "\xa5\x01\x02\x03\x38\x22\x20\x02\x21" . $cborBytes($x384) . "\x22" . $cborBytes($y384);
+        $credIdBin = random_bytes(16);
+        $credIdB64u = \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($credIdBin);
+
+        // First test AUD-J-10: webauthn_require_attestation rejects fake fmt='packed' with empty attStmt
+        \Atelier\Kernel\Security\HardeningService::savePolicy($audRoot, ['webauthn_require_attestation' => true]);
+        $regAttBegin = \Atelier\Kernel\Auth\WebAuthnService::beginRegistration($audRoot, 'audj.local', 'https://audj.local');
+        $cdAtt = json_encode(['type' => 'webauthn.create', 'challenge' => $regAttBegin['options']['challenge'], 'origin' => 'https://audj.local']);
+        $adAtt = hash('sha256', 'audj.local', true) . chr(0x45) . pack('N', 1) . str_repeat("\x00", 16) . pack('n', strlen($credIdBin)) . $credIdBin . $cose384;
+        $fakePackedAttObj = "\xa3" . $cborStr('fmt') . $cborStr('packed') . $cborStr('attStmt') . "\xa0" . $cborStr('authData') . $cborBytes($adAtt);
+        $fakeAttRejected = \Atelier\Kernel\Auth\WebAuthnService::finishRegistration($audRoot, [
+            'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cdAtt),
+            'attestationObject' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($fakePackedAttObj),
+            'label'             => 'FakePacked'
+        ]);
+
+        // Now register legitimately with attestation disabled and enforce webauthn_policy='required_admins'
+        \Atelier\Kernel\Security\HardeningService::savePolicy($audRoot, ['webauthn_require_attestation' => false, 'webauthn_policy' => 'required_admins']);
+        $regBegin = \Atelier\Kernel\Auth\WebAuthnService::beginRegistration($audRoot, 'audj.local', 'https://audj.local');
+        $cdReg = json_encode(['type' => 'webauthn.create', 'challenge' => $regBegin['options']['challenge'], 'origin' => 'https://audj.local']);
+        $attObj = "\xa2" . $cborStr('fmt') . $cborStr('none') . $cborStr('authData') . $cborBytes($adAtt);
+        $regDone = \Atelier\Kernel\Auth\WebAuthnService::finishRegistration($audRoot, [
+            'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cdReg),
+            'attestationObject' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($attObj),
+            'label'             => 'AdminKey384'
+        ]);
+
+        // Empty username beginAuthentication must NOT enumerate credentials (allowCredentials === [])
+        $authEnumCheck = \Atelier\Kernel\Auth\WebAuthnService::beginAuthentication($audRoot, '', 'audj.local', 'https://audj.local');
+        // Targeted username returns allowCredentials & userVerification='required'
+        $authBegin = \Atelier\Kernel\Auth\WebAuthnService::beginAuthentication($audRoot, 'audj_admin', 'audj.local', 'https://audj.local');
+        $cdGet = json_encode(['type' => 'webauthn.get', 'challenge' => $authBegin['options']['challenge'], 'origin' => 'https://audj.local']);
+        // Try assertion with UP=1 but UV=0 (flags 0x01) -> MUST BE BLOCKED (403) under required_admins!
+        $adNoUv = hash('sha256', 'audj.local', true) . chr(0x01) . pack('N', 2);
+        openssl_sign($adNoUv . hash('sha256', $cdGet, true), $sigNoUv, $ecKey384, OPENSSL_ALGO_SHA384);
+        $noUvBlocked = \Atelier\Kernel\Auth\WebAuthnService::finishAuthentication($audRoot, [
+            'credentialId'      => $credIdB64u,
+            'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cdGet),
+            'authenticatorData' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($adNoUv),
+            'signature'         => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($sigNoUv)
+        ]);
+
+        // Now try assertion WITH UV=1 (flags 0x05) -> MUST SUCCEED (200)
+        $authBegin2 = \Atelier\Kernel\Auth\WebAuthnService::beginAuthentication($audRoot, 'audj_admin', 'audj.local', 'https://audj.local');
+        $cdGet2 = json_encode(['type' => 'webauthn.get', 'challenge' => $authBegin2['options']['challenge'], 'origin' => 'https://audj.local']);
+        $adWithUv = hash('sha256', 'audj.local', true) . chr(0x05) . pack('N', 3);
+        openssl_sign($adWithUv . hash('sha256', $cdGet2, true), $sigWithUv, $ecKey384, OPENSSL_ALGO_SHA384);
+        $withUvOk = \Atelier\Kernel\Auth\WebAuthnService::finishAuthentication($audRoot, [
+            'credentialId'      => $credIdB64u,
+            'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cdGet2),
+            'authenticatorData' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($adWithUv),
+            'signature'         => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($sigWithUv)
+        ]);
+
+        // Password downgrade attempt for audj_admin (enrolled + required_admins) -> MUST BE BLOCKED (403 webauthn_required)
+        \Atelier\Kernel\Auth\AuthManager::logoutSession();
+        $pwdDowngrade = \Atelier\Kernel\Actions\AuthActions::handle('login', [], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot,
+            'raw_body' => ['username' => 'audj_admin', 'password' => 'AudJAdmin123!']
+        ]);
+        // Standard user audj_bob under required_admins -> still allowed via password (200)
+        $bobLoginOk = \Atelier\Kernel\Actions\AuthActions::handle('login', [], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot,
+            'raw_body' => ['username' => 'audj_bob', 'password' => 'AudJBob123!']
+        ]);
+
+        $this->assert(
+            "AUD-J-02 & AUD-J-10: WebAuthn bloque downgrade mot de passe admin (403), exige UV (0x04), rejette attStmt vide, supprime énumération allowCredentials & CSRF sur webauthn_auth_*",
+            $waCsrfOk
+            && ($fakeAttRejected['status'] ?? 0) === 400
+            && ($regDone['status'] ?? 0) === 200
+            && empty($authEnumCheck['options']['allowCredentials'])
+            && ($authBegin['options']['userVerification'] ?? '') === 'required'
+            && ($noUvBlocked['status'] ?? 0) === 403
+            && ($withUvOk['status'] ?? 0) === 200
+            && ($pwdDowngrade['status'] ?? 0) === 403
+            && ($pwdDowngrade['data']['code'] ?? '') === 'webauthn_required'
+            && ($bobLoginOk['status'] ?? 0) === 200
+        );
+
+        // AUD-J-05: Sovereign AI blocks ai_test_profile, ai_count_tokens, AutomationEngine & 169.254.169.254 cloud metadata IP
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $audRoot);
+        \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($audRoot, $audMedia, [
+            'user_storage_mode'          => 'e2ee_encrypted',
+            'block_third_party_cloud_ai' => true
+        ]);
+        \Atelier\Kernel\AI\AiSettings::saveUserConfig($audRoot, [
+            'active_profile_id' => 'cloud_openai',
+            'profiles' => [[
+                'id'       => 'cloud_openai',
+                'label'    => 'Cloud OpenAI',
+                'type'     => 'openai',
+                'base_url' => 'https://api.openai.com/v1',
+                'model'    => 'gpt-4o-mini',
+                'api_key'  => 'sk-dummy-test-key'
+            ]]
+        ]);
+        $aiTestBlocked = \Atelier\Kernel\Actions\AiAgentActions::handle('ai_test_profile', [], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot,
+            'raw_body' => ['profile_id' => 'cloud_openai']
+        ]);
+        $aiCountBlocked = \Atelier\Kernel\Actions\AiAgentActions::handle('ai_count_tokens', [], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot,
+            'raw_body' => ['profile_id' => 'cloud_openai', 'messages' => [['role' => 'user', 'content' => 'secret']]]
+        ]);
+        $metaBlocked = !\Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($audRoot, [
+            'type' => 'openai_compat', 'base_url' => 'http://169.254.169.254/latest/meta-data/'
+        ]);
+        $lanStillOk = \Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($audRoot, [
+            'type' => 'ollama', 'base_url' => 'http://192.168.1.50:11434'
+        ]);
+        $autoSrc = (string)@file_get_contents($this->base_dir . '/system/kernel/Automation/AutomationEngine.php');
+
+        $this->assert(
+            "AUD-J-05: Cloisonnement IA Souveraine bloque ai_test_profile (403), ai_count_tokens (403), AutomationEngine & IP metadata cloud (169.254.169.254)",
+            ($aiTestBlocked['status'] ?? 0) === 403
+            && ($aiTestBlocked['data']['code'] ?? '') === 'e2ee_cloud_ai_blocked'
+            && ($aiCountBlocked['status'] ?? 0) === 403
+            && ($aiCountBlocked['data']['code'] ?? '') === 'e2ee_cloud_ai_blocked'
+            && $metaBlocked
+            && $lanStillOk
+            && strpos($autoSrc, 'isSovereignAiProfile') !== false
+        );
+
+        // AUD-J-06: WebDAV preAuthenticatePut rejects unauthenticated & read-only PUT BEFORE disk I/O
+        $roTok = \Atelier\Kernel\Auth\AppPasswordManager::createForUser($audRoot, $bobId, 'ReadOnlyDav', 'read');
+        $rwTok = \Atelier\Kernel\Auth\AppPasswordManager::createForUser($audRoot, $bobId, 'ReadWriteDav', 'write');
+        $preAnon = \Atelier\Kernel\Dav\WebDavServer::preAuthenticatePut($audRoot, $audMedia, ['authorization' => '']);
+        $preRo = \Atelier\Kernel\Dav\WebDavServer::preAuthenticatePut($audRoot, $audMedia, [
+            'auth_user' => 'audj_bob', 'auth_pass' => (string)($roTok['app_password']['secret'] ?? '')
+        ]);
+        $preRw = \Atelier\Kernel\Dav\WebDavServer::preAuthenticatePut($audRoot, $audMedia, [
+            'auth_user' => 'audj_bob', 'auth_pass' => (string)($rwTok['app_password']['secret'] ?? '')
+        ]);
+        $davPhpSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/dav.php');
+
+        $this->assert(
+            "AUD-J-06: WebDAV PUT pré-authentifie avant lecture php://input (anonyme 401, read-only 403, write OK avec plafond max_bytes)",
+            empty($preAnon['ok']) && ($preAnon['response']['status'] ?? 0) === 401
+            && empty($preRo['ok']) && ($preRo['response']['status'] ?? 0) === 403
+            && !empty($preRw['ok']) && (int)($preRw['max_bytes'] ?? 0) > 0
+            && strpos($davPhpSrc, 'preAuthenticatePut') !== false
+        );
+
+        // AUD-J-07: ArchiveEngine blocks double extensions (shell.php.jpg) AND sanitizes extracted SVGs
+        $zipBadPath = $audRoot . '/storage/audj_test.zip';
+        $zipOutDir  = $audRoot . '/storage/audj_zip_out';
+        $zipOk = true;
+        if (class_exists('ZipArchive')) {
+            $z = new \ZipArchive();
+            $z->open($zipBadPath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+            $z->addFromString('shell.php.jpg', '<?php system($_GET["c"]); ?>');
+            $z->addFromString('evil.svg', '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>alert(2)</script><rect width="10" height="10"/></svg>');
+            $z->addFromString('safe.txt', 'hello world');
+            $z->close();
+            $extRes = \Atelier\Kernel\FS\ArchiveEngine::extractZipEntries($zipBadPath, $zipOutDir);
+            $svgContent = is_file($zipOutDir . '/evil.svg') ? (string)@file_get_contents($zipOutDir . '/evil.svg') : '';
+            $zipOk = !empty($extRes['success'])
+                && !file_exists($zipOutDir . '/shell.php.jpg')
+                && file_exists($zipOutDir . '/safe.txt')
+                && file_exists($zipOutDir . '/evil.svg')
+                && stripos($svgContent, '<script') === false
+                && stripos($svgContent, 'onload') === false;
+        }
+        $this->assert(
+            "AUD-J-07: ArchiveEngine rejette les doubles extensions dangereuses (shell.php.jpg) et assainit les SVG extraits (<script>/onload supprimés)",
+            $zipOk
+        );
+
+        // AUD-J-13: DotfileManager isolates users/ even if .private deleted; saveWrappedFolderKey fail-closed when home_dir empty; registerUserVault concurrency check
+        \Atelier\Kernel\Auth\AuthManager::logoutSession();
+        $bobHomeDir = \Atelier\Kernel\Security\PathValidator::getUsersRoot($audMedia) . '/audj_bob';
+        @mkdir($bobHomeDir, 0755, true);
+        @unlink($bobHomeDir . '/.private');
+        @unlink(\Atelier\Kernel\Security\PathValidator::getUsersRoot($audMedia) . '/.private');
+        $bobEffGuest = \Atelier\Kernel\FS\DotfileManager::getEffectiveAccessInfo($bobHomeDir, $audMedia);
+        // Empty home_dir user cannot save wrapped folder key anywhere
+        $storeAud = \Atelier\Kernel\Data\AtelierStore::forRoot($audRoot);
+        $storeAud->update('users', ['home_dir' => ''], ['id' => $bobId]);
+        $emptyHomeDenied = \Atelier\Kernel\Security\CryptoPolicyService::saveWrappedFolderKey($audRoot, $bobId, [
+            'target_user_id' => $bobId, 'folder_path' => 'users/audj_admin/Secret',
+            'wrapped_folder_key' => '{"ct":"x"}', 'suite_id' => 'p384-mlkem1024-aes256gcm-sha384'
+        ]);
+        // Concurrent vault identity rotation rejected (409) on fingerprint mismatch
+        $ekB64 = base64_encode(str_repeat("\x01", 1568));
+        $v1Reg = \Atelier\Kernel\Security\CryptoPolicyService::registerUserVaultIdentity($audRoot, $superId, [
+            'suite_id' => 'mlkem1024-pure-aes256gcm-sha512',
+            'public_key' => ['suite_id' => 'mlkem1024-pure-aes256gcm-sha512', 'mlkem1024_ek_b64' => $ekB64],
+            'wrapped_private_key' => '{"v":2}', 'wrapped_recovery_key' => '{"v":2}',
+            'wrapped_home_folder_key' => '{"v":1}', 'key_salt' => 'salt1', 'recovery_confirmed' => true
+        ]);
+        $vConflict = \Atelier\Kernel\Security\CryptoPolicyService::registerUserVaultIdentity($audRoot, $superId, [
+            'suite_id' => 'mlkem1024-pure-aes256gcm-sha512',
+            'public_key' => ['suite_id' => 'mlkem1024-pure-aes256gcm-sha512', 'mlkem1024_ek_b64' => $ekB64],
+            'wrapped_private_key' => '{"v":2}', 'wrapped_recovery_key' => '{"v":2}',
+            'wrapped_home_folder_key' => '{"v":1}', 'key_salt' => 'salt2', 'recovery_confirmed' => true,
+            'expected_previous_fingerprint' => 'uid:1:wrong_fingerprint_value'
+        ]);
+
+        $this->assert(
+            "AUD-J-13: DotfileManager isole users/ même sans .private, saveWrappedFolderKey fail-closed si home_dir vide (403) & registerUserVault rejette concurrence (409)",
+            empty($bobEffGuest['is_accessible'])
+            && ($bobEffGuest['mode'] ?? '') === 'private'
+            && ($emptyHomeDenied['status'] ?? 0) === 403
+            && ($v1Reg['status'] ?? 0) === 200
+            && ($vConflict['status'] ?? 0) === 409
+        );
+
+        // AUD-J-08/09/12/15/16/17: Strict CSP drops jsDelivr, webapp.php enforces external_apps_origin, HSTS X-Forwarded-Proto, Nginx sandbox+/book/+/cal/, P-384 catalog sigs, Dockerfile .build-deps+sodium, api.php 16MB cap, calendar_public CSRF
+        \Atelier\Kernel\Security\HardeningService::savePolicy($audRoot, ['csp_mode' => 'enforce']);
+        $strictHdrs = \Atelier\Kernel\Security\HardeningService::buildCspHeaders($audRoot, 'testnonce123');
+        $strictVal = (string)($strictHdrs[0]['value'] ?? '');
+
+        // P-384 ECDSA catalog signature verification (AUD-J-15)
+        $catKey384 = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+        $catPubPem = (string)(openssl_pkey_get_details($catKey384)['key'] ?? '');
+        $catManifest = ['schema' => 1, 'sig_alg' => 'ecdsa-p384-sha384', 'packages' => [['id' => 'demo', 'version' => '1.0.0']]];
+        $catCanon = \Atelier\Kernel\PackageManagerService::canonicalizeCatalogPayload($catManifest);
+        openssl_sign($catCanon, $catSigBin, $catKey384, OPENSSL_ALGO_SHA384);
+        $catManifest['signature'] = base64_encode($catSigBin);
+        $catVerOk = \Atelier\Kernel\PackageManagerService::verifyCatalogSignature($catManifest, $catPubPem);
+        $catTampered = $catManifest;
+        $catTampered['packages'][0]['version'] = '9.9.9';
+        $catVerTamper = \Atelier\Kernel\PackageManagerService::verifyCatalogSignature($catTampered, $catPubPem);
+        // Reject weak P-256 ECDSA catalog key
+        $catKey256 = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
+        $catPub256 = (string)(openssl_pkey_get_details($catKey256)['key'] ?? '');
+        $catVerWeak = \Atelier\Kernel\PackageManagerService::verifyCatalogSignature($catManifest, $catPub256);
+
+        $indexSrc = (string)@file_get_contents($this->base_dir . '/index.php');
+        $webappSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/webapp.php');
+        $nginxSrc = (string)@file_get_contents($this->base_dir . '/docker/nginx.conf');
+        $dockerSrc = (string)@file_get_contents($this->base_dir . '/Dockerfile');
+        $apiSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/api.php');
+        $calPubSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/calendar_public.php');
+
+        $this->assert(
+            "AUD-J-08/09/12/15/16/17: CSP strict sans jsDelivr, webapp.php SOP, HSTS X-Forwarded-Proto, Nginx sandbox+/book/+/cal/, signatures catalogue P-384 (rejet P-256), Dockerfile .build-deps+sodium, api.php 16 Mo & calendar_public CSRF",
+            preg_match("/script-src[^;]*cdn\.jsdelivr\.net/", $strictVal) !== 1
+            && strpos($webappSrc, 'external_apps_origin') !== false
+            && strpos($webappSrc, 'frame-ancestors') !== false
+            && strpos($indexSrc, 'HTTP_X_FORWARDED_PROTO') !== false
+            && strpos($nginxSrc, "script-src 'none'; sandbox;") !== false
+            && strpos($nginxSrc, 'plugin-types') === false
+            && strpos($nginxSrc, '/book/') !== false
+            && strpos($nginxSrc, '/cal/') !== false
+            && !empty($catVerOk['verified']) && ($catVerOk['alg'] ?? '') === 'ecdsa-p384-sha384'
+            && empty($catVerTamper['verified'])
+            && ($catVerWeak['status'] ?? '') === 'weak_key_rejected'
+            && strpos($dockerSrc, '--virtual .build-deps') !== false
+            && strpos($dockerSrc, 'apk del .build-deps') !== false
+            && strpos($dockerSrc, 'libsodium') !== false
+            && strpos($apiSrc, '16777216') !== false
+            && strpos($apiSrc, 'payload_too_large') !== false
+            && strpos($calPubSrc, 'CsrfManager::verifyToken') !== false
+            && strpos($calPubSrc, 'name="csrf_token"') !== false
+        );
+
+        $_SESSION = $saved_sess;
+        \Atelier\Kernel\Security\RateLimiter::reset('login_' . \Atelier\Kernel\Security\RateLimiter::getClientIp());
         \Atelier\Kernel\Data\AtelierStore::resetCache();
     }
 }

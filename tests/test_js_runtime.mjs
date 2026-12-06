@@ -6223,6 +6223,121 @@ try {
         compNonAdminOk && compSuperOk && compRulesOk && compLocalesParity && compWiringOk,
         `nonAdmin=${compNonAdminOk},super=${compSuperOk},rules=${compRulesOk},i18n=${compLocalesParity},wire=${compWiringOk}`
       );
+
+      // 7. Post-Phase J Audit Remediations (AUD-J-04, AUD-J-08, AUD-J-09, AUD-J-14)
+      // 7a. AUD-J-14: FIPS 203 §7.3 H(ek) verification inside MlKem1024.decapsulate()
+      const kemCheckKp = pjWin.AtelierMlKem1024.keygen();
+      const kemCheckEnc = pjWin.AtelierMlKem1024.encapsulate(kemCheckKp.ek);
+      const tamperedDk = Uint8Array.from(kemCheckKp.dk);
+      tamperedDk[3104] ^= 0xff; // Corrupt H(ek) inside dk
+      let hEkMismatchCaught = false;
+      try {
+        pjWin.AtelierMlKem1024.decapsulate(tamperedDk, kemCheckEnc.ct);
+      } catch (e) {
+        hEkMismatchCaught = String(e.message || '').includes('H(ek) mismatch');
+      }
+
+      // 7b. AUD-J-04: E2EE v2 vaultRootKey preserves recovery key across PQ suite upgrade + atomically re-wraps shared folderKeys
+      let lastRegisteredVault = null;
+      const e2eeAudWin = {
+        crypto: globalThis.crypto,
+        TextEncoder: globalThis.TextEncoder,
+        TextDecoder: globalThis.TextDecoder,
+        btoa: globalThis.btoa,
+        atob: globalThis.atob,
+        AtelierMlKem1024: pjWin.AtelierMlKem1024,
+        ATELIER_CRYPTO_POLICY: {
+          user_storage_mode: 'e2ee_encrypted',
+          active_suite_id: 'p384-mlkem1024-aes256gcm-sha384',
+          pbkdf2_iterations: 10000
+        },
+        sys: {
+          api: {
+            post: async (act, body) => {
+              if (act === 'crypto_register_vault') {
+                lastRegisteredVault = body.vault;
+                return { success: true, fingerprint: 'uid:1:fp_' + body.vault.suite_id, bundle: Object.assign({ fingerprint: 'uid:1:fp_' + body.vault.suite_id }, body.vault) };
+              }
+              return { success: true };
+            },
+            get: async () => ({ success: true, initialized: true, bundle: lastRegisteredVault, folder_keys: [] })
+          }
+        }
+      };
+      const e2eeSvcCodeAud = fs.readFileSync(path.join(rootDir, 'system/userland/services/E2eeCryptoService.js'), 'utf8');
+      new Function('window', e2eeSvcCodeAud)(e2eeAudWin);
+      const recKeyObj = e2eeAudWin.AtelierE2ee.generateRecoveryKey();
+      await e2eeAudWin.sys.e2ee.initializeUserVault('StrongPass!2026', recKeyObj, true);
+      const origBundle = Object.assign({ fingerprint: 'uid:1:fp_v1' }, lastRegisteredVault);
+      const sharedRawFk = globalThis.crypto.getRandomValues(new Uint8Array(32));
+      e2eeAudWin.sys.e2ee._session.folderKeys.set('users/alice/SharedDocs', Uint8Array.from(sharedRawFk));
+      // Upgrade active suite to pure Level-5 ML-KEM-1024 and trigger rewrap
+      e2eeAudWin.sys.e2ee.setPolicy({
+        user_storage_mode: 'e2ee_encrypted',
+        active_suite_id: 'mlkem1024-pure-aes256gcm-sha512',
+        pbkdf2_iterations: 10000
+      });
+      const rewrapOk = await e2eeAudWin.sys.e2ee.rewrapSessionToActiveSuite('StrongPass!2026', origBundle.wrapped_recovery_key);
+      const rotatedVault = lastRegisteredVault;
+      const rewrappedFkArr = Array.isArray(rotatedVault && rotatedVault.rewrap_folder_keys) ? rotatedVault.rewrap_folder_keys : [];
+      const rewrappedFkMatch = rewrappedFkArr.find(x => x.folder_path === 'users/alice/SharedDocs');
+      // Lock vault, then unlock using the ORIGINAL recovery key printed BEFORE the suite upgrade!
+      e2eeAudWin.sys.e2ee.lock();
+      const recoveryAfterRewrapOk = await e2eeAudWin.sys.e2ee.unlockWithRecoveryKey(recKeyObj.formatted, null, {
+        success: true,
+        initialized: true,
+        needs_rewrap: false,
+        bundle: rotatedVault,
+        folder_keys: rewrappedFkMatch ? [{ folder_path: 'users/alice/SharedDocs', wrapped_folder_key: rewrappedFkMatch.wrapped_folder_key, key_version: 2 }] : []
+      });
+      const recoveredSharedFk = e2eeAudWin.sys.e2ee.getFolderKeyForPath('users/alice/SharedDocs/plan.md');
+      const sharedFkIntact = recoveredSharedFk instanceof Uint8Array
+        && recoveredSharedFk.length === 32
+        && recoveredSharedFk.every((b, i) => b === sharedRawFk[i]);
+
+      // 7c. AUD-J-08: Zero inline on*= handlers across core & built-in apps
+      const inlineHandlerRe = /\bon(click|error|load|submit|change|input|keydown|keyup|mouseover|focus|blur)=/i;
+      const filesToScanInline = [
+        'index.php',
+        'system/userland/core/IconHelper.js',
+        'apps/explorer/views/list/view.js',
+        'apps/explorer/template.php',
+        'apps/explorer/explorer.js',
+        'apps/browser/app.js'
+      ];
+      const zeroInlineHandlers = filesToScanInline.every((rel) => {
+        const src = fs.readFileSync(path.join(rootDir, rel), 'utf8');
+        return !inlineHandlerRe.test(src);
+      });
+
+      // 7d. AUD-J-09: Dedicated external_apps_origin accepted by WebAppHost & WebAppAgentBridge while rejecting foreign origins
+      const hostCodeAud = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppHost.js'), 'utf8');
+      const agentBridgeCodeAud = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppAgentBridge.js'), 'utf8');
+      const vfsBridgeCodeAud = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppVfsBridge.js'), 'utf8');
+      const sopWin = {
+        location: { origin: 'https://atelier.example.test', href: 'https://atelier.example.test/' },
+        ATELIER_HARDENING_POLICY: { external_apps_origin: 'https://apps.example.test' },
+        URL: globalThis.URL,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        sys: {}
+      };
+      new Function('window', 'document', hostCodeAud)(sopWin, null);
+      const extHostInst = new sopWin.StandaloneWebAppInstance({ id: 'photocraft', name: 'PhotoCraft', html_entry: 'apps/external/photocraft/index.html', manifest: { source: 'external', entry: { html: 'apps/external/photocraft/index.html' } } });
+      const builtinHostInst = new sopWin.StandaloneWebAppInstance({ id: 'calc', name: 'Calc', html_entry: 'apps/calc/index.html', manifest: { source: 'builtin', entry: { html: 'apps/calc/index.html' } } });
+      const sopHostOk = extHostInst.getTargetOrigin() === 'https://apps.example.test'
+        && extHostInst.isAllowedOrigin('https://apps.example.test') === true
+        && extHostInst.isAllowedOrigin('https://atelier.example.test') === true
+        && extHostInst.isAllowedOrigin('https://evil.attacker.test') === false
+        && extHostInst.isAllowedOrigin('null') === false
+        && builtinHostInst.isAllowedOrigin('https://apps.example.test') === false
+        && vfsBridgeCodeAud.includes('isDedicatedExtOrigin')
+        && agentBridgeCodeAud.includes('_isAllowedOrigin');
+
+      assert("Audit Post-Phase J (AUD-J-04/08/09/14): ML-KEM H(ek) FIPS 203 §7.3, E2EE v2 vaultRootKey + recovery après rotation + shared folderKeys, zéro on*= inline & SOP external_apps_origin",
+        hEkMismatchCaught && rewrapOk && recoveryAfterRewrapOk && sharedFkIntact && zeroInlineHandlers && sopHostOk,
+        `hEk=${hEkMismatchCaught},rewrap=${rewrapOk},rec=${recoveryAfterRewrapOk},fk=${sharedFkIntact},inline=${zeroInlineHandlers},sop=${sopHostOk}`
+      );
     }
   }
 } catch (e) {

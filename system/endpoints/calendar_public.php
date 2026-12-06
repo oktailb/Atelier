@@ -13,6 +13,7 @@ require_once $project_root . '/system/kernel/functions.php';
 require_once $project_root . '/apps/calendar/backend/CalendarService.php';
 
 use Atelier\Apps\Calendar\Backend\CalendarService;
+use Atelier\Kernel\Security\CsrfManager;
 use Atelier\Kernel\Security\RateLimiter;
 
 if (!headers_sent()) {
@@ -49,6 +50,9 @@ if ($bookToken === '') {
 }
 
 header("Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; script-src 'none'; frame-ancestors 'none';");
+ensure_session_started();
+$bookingCsrfToken = CsrfManager::getToken();
+
 $info = CalendarService::getPublicBookingInfo($project_root, $bookToken, 14);
 if (!$info) {
     http_response_code(404);
@@ -61,7 +65,12 @@ $statusMsg = '';
 $statusOk = false;
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
     $rlKey = 'cal_book_' . md5(RateLimiter::getClientIp() . '|' . $bookToken);
-    if (!RateLimiter::check($rlKey, 8, 600)) {
+    // AUD-J-17: Require valid session CSRF token on public booking submissions
+    $submittedCsrf = trim((string)($_POST['csrf_token'] ?? ''));
+    if (!CsrfManager::verifyToken($submittedCsrf)) {
+        http_response_code(403);
+        $statusMsg = 'Jeton de sécurité (CSRF) expiré ou invalide. Veuillez recharger la page et réessayer.';
+    } elseif (!RateLimiter::check($rlKey, 8, 600)) {
         http_response_code(429);
         $statusMsg = 'Trop de tentatives. Veuillez réessayer dans quelques minutes.';
     } else {
@@ -113,6 +122,7 @@ header('Content-Type: text/html; charset=utf-8');
       <p class="meta">Aucun créneau disponible dans les 14 prochains jours.</p>
     <?php else: ?>
       <form method="post" action="">
+        <input type="hidden" name="csrf_token" value="<?= $h($bookingCsrfToken) ?>">
         <label for="slot">Créneau disponible</label>
         <select id="slot" name="start_ts" required>
           <?php foreach ($info['available_slots'] as $s): ?>

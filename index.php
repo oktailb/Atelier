@@ -11,7 +11,9 @@ header('Permissions-Policy: camera=(), microphone=(), geolocation=(self), paymen
 foreach (\Atelier\Kernel\Security\HardeningService::buildCspHeaders(__DIR__, $atelier_csp_nonce) as $_cspHdr) {
     header($_cspHdr['name'] . ': ' . $_cspHdr['value'], false);
 }
-if ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || ((int)($_SERVER['SERVER_PORT'] ?? 0) === 443)) {
+if ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+    || ((int)($_SERVER['SERVER_PORT'] ?? 0) === 443)
+    || (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower((string)$_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https')) {
     header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
 }
 

@@ -139,6 +139,8 @@ class ActionRouter {
         'hardening_clear_csp_violations',
         'webauthn_reg_begin',
         'webauthn_reg_finish',
+        'webauthn_auth_begin',
+        'webauthn_auth_finish',
         'webauthn_revoke_credential',
         'compliance_export_dossier',
         'compliance_generate_sbom',

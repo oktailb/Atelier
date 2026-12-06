@@ -108,11 +108,27 @@
         const safeUrl = this.escapeAttr(iconUrl);
         const safeFallback = this.escapeAttr(emoji);
         const refAttr = /^https:\/\//i.test(iconUrl) ? ' referrerpolicy="no-referrer"' : '';
-        return `<img src="${safeUrl}" class="webos-app-icon-img" alt="" draggable="false"${refAttr} onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='inline';"><span class="webos-app-icon-fallback" style="display:none;">${safeFallback}</span>`;
+        return `<img src="${safeUrl}" class="webos-app-icon-img atelier-fallback-img" data-fallback-display="inline" alt="" draggable="false"${refAttr}><span class="webos-app-icon-fallback" style="display:none;">${safeFallback}</span>`;
       }
 
       return emoji;
     }
+  }
+
+  // AUD-J-08: CSP-strict delegated image fallback (zero inline error attributes)
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function' && !window.__atelierFallbackImgBound) {
+    window.__atelierFallbackImgBound = true;
+    document.addEventListener('error', (event) => {
+      const target = event && event.target;
+      if (!target || target.tagName !== 'IMG' || !target.classList || !target.classList.contains('atelier-fallback-img')) {
+        return;
+      }
+      target.style.display = 'none';
+      const next = target.nextElementSibling;
+      if (next) {
+        next.style.display = target.getAttribute('data-fallback-display') || 'inline';
+      }
+    }, true);
   }
 
   window.IconHelper = new IconHelperClass();

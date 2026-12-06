@@ -564,6 +564,11 @@
     const hEk = dk.subarray(3104, 3136);
     const z = dk.subarray(3136, 3168);
 
+    // AUD-J-14 / FIPS 203 Section 7.3: Decapsulation key hash check H(ek) === dk[3104..3136]
+    if (!constantTimeEqual(sha3_256(ekPke), hEk)) {
+      throw new Error('Invalid ML-KEM-1024 decapsulation key: H(ek) mismatch.');
+    }
+
     const mPrime = kPkeDecrypt(dkPke, ct);
     const gPrime = sha3_512(concatBytes(mPrime, hEk));
     const kPrime = gPrime.subarray(0, 32);
@@ -571,14 +576,18 @@
     const kBar = shake256(concatBytes(z, ct), 32);
     const cPrime = kPkeEncrypt(ekPke, mPrime, rPrime);
 
-    // Constant-time select between kPrime (valid) and kBar (implicit rejection)
+    // Constant-time branchless select between kPrime (valid) and kBar (implicit rejection)
     const match = constantTimeEqual(ct, cPrime);
-    const mask = match ? 0xff : 0x00;
-    const invMask = match ? 0x00 : 0xff;
+    const mask = (-Number(match)) & 0xff;
+    const invMask = (~mask) & 0xff;
     const out = new Uint8Array(32);
     for (let i = 0; i < 32; i++) {
       out[i] = (kPrime[i] & mask) | (kBar[i] & invMask);
     }
+    // Zeroize intermediate secret buffers
+    mPrime.fill(0);
+    gPrime.fill(0);
+    kBar.fill(0);
     return out;
   }
 

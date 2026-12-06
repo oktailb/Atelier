@@ -788,14 +788,28 @@
       }
       if (!matchedInstance || !matchedIframe) return;
 
-      // Strictly require same-origin (defeats cross-origin iframe navigation hijacking)
+      // AUD-J-09: Strictly allow main origin OR configured dedicated `external_apps_origin` for external apps (still pinned to event.source === iframe.contentWindow)
       const expectedOrigin = (window.location && window.location.origin && window.location.origin !== 'null')
         ? window.location.origin
         : null;
-      if (!expectedOrigin || !event.origin || event.origin !== expectedOrigin) {
+      let extOrigin = '';
+      const rawExt = window.ATELIER_HARDENING_POLICY && window.ATELIER_HARDENING_POLICY.external_apps_origin;
+      if (rawExt && typeof rawExt === 'string') {
+        try {
+          const u = new URL(rawExt.trim());
+          if (u.protocol === 'http:' || u.protocol === 'https:') extOrigin = u.origin;
+        } catch (e) {
+          extOrigin = rawExt.trim().replace(/\/+$/, '');
+        }
+      }
+      const isExternalInst = typeof matchedInstance.isExternalApp === 'function'
+        ? matchedInstance.isExternalApp()
+        : Boolean((matchedInstance.htmlEntry && String(matchedInstance.htmlEntry).includes('apps/external/')) || (matchedInstance.manifest && matchedInstance.manifest.source === 'external'));
+      const isDedicatedExtOrigin = Boolean(extOrigin && isExternalInst && event.origin === extOrigin);
+      if (!expectedOrigin || !event.origin || event.origin === 'null' || (event.origin !== expectedOrigin && !isDedicatedExtOrigin)) {
         return;
       }
-      const targetOrigin = expectedOrigin;
+      const targetOrigin = event.origin;
 
       if (isCloseMsg) {
         if (typeof matchedInstance.requestCloseFromApp === 'function') {

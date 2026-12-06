@@ -33,30 +33,6 @@ if ($authHeader === '' && function_exists('apache_request_headers')) {
 }
 
 $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
-$body = '';
-$bodyTmpFile = null;
-if ($method === 'PUT') {
-    // Stream PUT payload directly to a private temporary file instead of loading multi-GB files into RAM (SEC-AUD-25)
-    $tmpDir = \Atelier\Kernel\Config\ConfigStore::getStorageDir($projectRoot) . '/chunks';
-    if (!is_dir($tmpDir)) {
-        @mkdir($tmpDir, 0700, true);
-    }
-    $candidateTmp = $tmpDir . '/dav_put_' . bin2hex(random_bytes(8)) . '.tmp';
-    $inFp = @fopen('php://input', 'rb');
-    $outFp = @fopen($candidateTmp, 'wb');
-    if ($inFp && $outFp) {
-        @chmod($candidateTmp, 0600);
-        stream_copy_to_stream($inFp, $outFp);
-        fclose($inFp);
-        fclose($outFp);
-        $bodyTmpFile = $candidateTmp;
-    } else {
-        if ($inFp) fclose($inFp);
-        if ($outFp) fclose($outFp);
-        if (file_exists($candidateTmp)) @unlink($candidateTmp);
-    }
-}
-
 $req = [
     'method'        => $method,
     'dav_path'      => $davPath,
@@ -68,16 +44,82 @@ $req = [
     'destination'   => $_SERVER['HTTP_DESTINATION'] ?? '',
     'overwrite'     => $_SERVER['HTTP_OVERWRITE'] ?? 'T',
     'client_ip'     => $_SERVER['REMOTE_ADDR'] ?? '',
-    'body'          => $body,
-    'body_file'     => $bodyTmpFile
+    'body'          => '',
+    'body_file'     => null
 ];
-
 if ($req['auth_user'] === null) {
     unset($req['auth_user'], $req['auth_pass']);
 }
 
+$bodyTmpFile = null;
+$earlyResp = null;
+if ($method === 'PUT') {
+    // AUD-J-06: Authenticate & verify write scope BEFORE reading php://input to disk (anti-disk-DoS)
+    $pre = WebDavServer::preAuthenticatePut($projectRoot, $mediaDir, $req);
+    if (empty($pre['ok'])) {
+        $earlyResp = $pre['response'];
+    } else {
+        $req['_verified_auth'] = $pre['auth'];
+        $maxPutBytes = (int)($pre['max_bytes'] ?? 2147483648);
+        $contentLength = isset($_SERVER['CONTENT_LENGTH']) ? (int)$_SERVER['CONTENT_LENGTH'] : 0;
+        if ($contentLength > $maxPutBytes) {
+            $earlyResp = [
+                'status'    => 413,
+                'headers'   => ['Content-Type' => 'text/plain; charset=utf-8'],
+                'body'      => 'Payload Too Large (exceeds WebDAV upload/quota ceiling).',
+                'file_path' => null
+            ];
+        } else {
+            // Stream PUT payload directly to a private temporary file with strict byte ceiling (SEC-AUD-25 + AUD-J-06)
+            $tmpDir = \Atelier\Kernel\Config\ConfigStore::getStorageDir($projectRoot) . '/chunks';
+            if (!is_dir($tmpDir)) {
+                @mkdir($tmpDir, 0700, true);
+            }
+            $candidateTmp = $tmpDir . '/dav_put_' . bin2hex(random_bytes(8)) . '.tmp';
+            $inFp = @fopen('php://input', 'rb');
+            $outFp = @fopen($candidateTmp, 'wb');
+            if ($inFp && $outFp) {
+                @chmod($candidateTmp, 0600);
+                $streamed = 0;
+                $exceeded = false;
+                while (!feof($inFp)) {
+                    $chunk = fread($inFp, 65536);
+                    if ($chunk === false || $chunk === '') {
+                        if ($chunk === false) break;
+                        continue;
+                    }
+                    $streamed += strlen($chunk);
+                    if ($streamed > $maxPutBytes) {
+                        $exceeded = true;
+                        break;
+                    }
+                    fwrite($outFp, $chunk);
+                }
+                fclose($inFp);
+                fclose($outFp);
+                if ($exceeded) {
+                    @unlink($candidateTmp);
+                    $earlyResp = [
+                        'status'    => 413,
+                        'headers'   => ['Content-Type' => 'text/plain; charset=utf-8'],
+                        'body'      => 'Payload Too Large (exceeds WebDAV upload/quota ceiling).',
+                        'file_path' => null
+                    ];
+                } else {
+                    $bodyTmpFile = $candidateTmp;
+                    $req['body_file'] = $bodyTmpFile;
+                }
+            } else {
+                if ($inFp) fclose($inFp);
+                if ($outFp) fclose($outFp);
+                if (file_exists($candidateTmp)) @unlink($candidateTmp);
+            }
+        }
+    }
+}
+
 try {
-    $resp = WebDavServer::handleRequest($projectRoot, $mediaDir, $req);
+    $resp = $earlyResp ?? WebDavServer::handleRequest($projectRoot, $mediaDir, $req);
 } finally {
     if ($bodyTmpFile !== null && file_exists($bodyTmpFile)) {
         @unlink($bodyTmpFile);

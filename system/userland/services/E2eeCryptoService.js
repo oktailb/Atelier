@@ -252,40 +252,50 @@
     const ek = fromBase64(recipientPublicKey.mlkem1024_ek_b64);
     const { ct: mlkemCt, ss: mlkemSs } = await getMlKem().encapsulate(ek);
 
-    let ikmParts = [mlkemSs];
-    let ephJwk = null;
+    let ecdhSs = null;
+    let ikm = null;
+    let wrapKey = null;
+    try {
+      let ikmParts = [mlkemSs];
+      let ephJwk = null;
 
-    if (suite.hybrid) {
-      if (!recipientPublicKey.ecdh_jwk || recipientPublicKey.ecdh_jwk.crv !== suite.eccCurve) {
-        throw new Error(`Recipient public key must expose ECDH ${suite.eccCurve}.`);
+      if (suite.hybrid) {
+        if (!recipientPublicKey.ecdh_jwk || recipientPublicKey.ecdh_jwk.crv !== suite.eccCurve) {
+          throw new Error(`Recipient public key must expose ECDH ${suite.eccCurve}.`);
+        }
+        const subtle = getCrypto().subtle;
+        const recPub = await subtle.importKey('jwk', recipientPublicKey.ecdh_jwk, { name: 'ECDH', namedCurve: suite.eccCurve }, false, []);
+        const ephKp = await subtle.generateKey({ name: 'ECDH', namedCurve: suite.eccCurve }, true, ['deriveBits']);
+        const bitLen = suite.eccCurve === 'P-521' ? 528 : 384;
+        ecdhSs = new Uint8Array(await subtle.deriveBits({ name: 'ECDH', public: recPub }, ephKp.privateKey, bitLen));
+        ephJwk = await subtle.exportKey('jwk', ephKp.publicKey);
+        const ephRaw = new Uint8Array(await subtle.exportKey('raw', ephKp.publicKey));
+        ikmParts = [mlkemSs, ecdhSs, mlkemCt, ephRaw];
+      } else {
+        ikmParts = [mlkemSs, mlkemCt];
       }
-      const subtle = getCrypto().subtle;
-      const recPub = await subtle.importKey('jwk', recipientPublicKey.ecdh_jwk, { name: 'ECDH', namedCurve: suite.eccCurve }, false, []);
-      const ephKp = await subtle.generateKey({ name: 'ECDH', namedCurve: suite.eccCurve }, true, ['deriveBits']);
-      const bitLen = suite.eccCurve === 'P-521' ? 528 : 384;
-      const ecdhSs = new Uint8Array(await subtle.deriveBits({ name: 'ECDH', public: recPub }, ephKp.privateKey, bitLen));
-      ephJwk = await subtle.exportKey('jwk', ephKp.publicKey);
-      const ephRaw = new Uint8Array(await subtle.exportKey('raw', ephKp.publicKey));
-      ikmParts = [mlkemSs, ecdhSs, mlkemCt, ephRaw];
-    } else {
-      ikmParts = [mlkemSs, mlkemCt];
+
+      const salt = randBytes(32);
+      ikm = concatBytes(...ikmParts);
+      wrapKey = await hkdfDeriveBytes(ikm, salt, `atelier-kem-v1:${suite.id}`, suite.hash, 32);
+      const aad = utf8Encode(`atelier-wrap-v1:${suite.id}`);
+      const { iv, ct } = await aesGcmEncrypt(wrapKey, rawSecretBytes, aad);
+
+      return {
+        v: 1,
+        suite_id: suite.id,
+        mlkem1024_ct_b64: toBase64(mlkemCt),
+        ephemeral_ecdh_jwk: ephJwk,
+        hkdf_salt_b64: toBase64(salt),
+        iv_b64: toBase64(iv),
+        wrapped_b64: toBase64(ct)
+      };
+    } finally {
+      zeroize(mlkemSs);
+      zeroize(ecdhSs);
+      zeroize(ikm);
+      zeroize(wrapKey);
     }
-
-    const salt = randBytes(32);
-    const wrapKey = await hkdfDeriveBytes(concatBytes(...ikmParts), salt, `atelier-kem-v1:${suite.id}`, suite.hash, 32);
-    const aad = utf8Encode(`atelier-wrap-v1:${suite.id}`);
-    const { iv, ct } = await aesGcmEncrypt(wrapKey, rawSecretBytes, aad);
-    zeroize(wrapKey);
-
-    return {
-      v: 1,
-      suite_id: suite.id,
-      mlkem1024_ct_b64: toBase64(mlkemCt),
-      ephemeral_ecdh_jwk: ephJwk,
-      hkdf_salt_b64: toBase64(salt),
-      iv_b64: toBase64(iv),
-      wrapped_b64: toBase64(ct)
-    };
   }
 
   async function decapsulateKeyWithIdentity(wrappedObj, privateIdentity) {
@@ -299,25 +309,33 @@
     const mlkemCt = fromBase64(obj.mlkem1024_ct_b64);
     const mlkemSs = await getMlKem().decapsulate(dk, mlkemCt);
 
-    let ikmParts = [mlkemSs];
-    if (suite.hybrid) {
-      const subtle = getCrypto().subtle;
-      const ephPub = await subtle.importKey('jwk', obj.ephemeral_ecdh_jwk, { name: 'ECDH', namedCurve: suite.eccCurve }, true, []);
-      const ownPriv = await subtle.importKey('jwk', privateIdentity.ecdh_jwk, { name: 'ECDH', namedCurve: suite.eccCurve }, false, ['deriveBits']);
-      const bitLen = suite.eccCurve === 'P-521' ? 528 : 384;
-      const ecdhSs = new Uint8Array(await subtle.deriveBits({ name: 'ECDH', public: ephPub }, ownPriv, bitLen));
-      const ephRaw = new Uint8Array(await subtle.exportKey('raw', ephPub));
-      ikmParts = [mlkemSs, ecdhSs, mlkemCt, ephRaw];
-    } else {
-      ikmParts = [mlkemSs, mlkemCt];
-    }
-
-    const salt = fromBase64(obj.hkdf_salt_b64);
-    const wrapKey = await hkdfDeriveBytes(concatBytes(...ikmParts), salt, `atelier-kem-v1:${suite.id}`, suite.hash, 32);
-    const aad = utf8Encode(`atelier-wrap-v1:${suite.id}`);
+    let ecdhSs = null;
+    let ikm = null;
+    let wrapKey = null;
     try {
+      let ikmParts = [mlkemSs];
+      if (suite.hybrid) {
+        const subtle = getCrypto().subtle;
+        const ephPub = await subtle.importKey('jwk', obj.ephemeral_ecdh_jwk, { name: 'ECDH', namedCurve: suite.eccCurve }, true, []);
+        const ownPriv = await subtle.importKey('jwk', privateIdentity.ecdh_jwk, { name: 'ECDH', namedCurve: suite.eccCurve }, false, ['deriveBits']);
+        const bitLen = suite.eccCurve === 'P-521' ? 528 : 384;
+        ecdhSs = new Uint8Array(await subtle.deriveBits({ name: 'ECDH', public: ephPub }, ownPriv, bitLen));
+        const ephRaw = new Uint8Array(await subtle.exportKey('raw', ephPub));
+        ikmParts = [mlkemSs, ecdhSs, mlkemCt, ephRaw];
+      } else {
+        ikmParts = [mlkemSs, mlkemCt];
+      }
+
+      const salt = fromBase64(obj.hkdf_salt_b64);
+      ikm = concatBytes(...ikmParts);
+      wrapKey = await hkdfDeriveBytes(ikm, salt, `atelier-kem-v1:${suite.id}`, suite.hash, 32);
+      const aad = utf8Encode(`atelier-wrap-v1:${suite.id}`);
       return await aesGcmDecrypt(wrapKey, fromBase64(obj.iv_b64), fromBase64(obj.wrapped_b64), aad);
     } finally {
+      zeroize(dk);
+      zeroize(mlkemSs);
+      zeroize(ecdhSs);
+      zeroize(ikm);
       zeroize(wrapKey);
     }
   }
@@ -546,6 +564,7 @@
 
     lock() {
       if (this._session) {
+        zeroize(this._session.vaultRootKey);
         zeroize(this._session.homeFolderKey);
         if (this._session.folderKeys instanceof Map) {
           this._session.folderKeys.forEach(k => zeroize(k));
@@ -601,13 +620,20 @@
       const salt = randBytes(32);
       const { keyBytes: masterKey, kdfParams } = await deriveMasterKey(passphrase, salt, policy);
       const identity = await generateIdentityKeys(suiteId);
+      const vaultRootKey = randBytes(32);
       const homeFolderKey = randBytes(32);
 
+      // AUD-J-04: v2 immutable VaultRootKey indirection so recovery keys survive unlimited PQ suite upgrades
       const privBytes = utf8Encode(JSON.stringify(identity.privateKey));
-      const privAad = utf8Encode(`atelier-priv-v1:${suiteId}`);
-      const encPriv = await aesGcmEncrypt(masterKey, privBytes, privAad);
-      const encRecovery = await aesGcmEncrypt(recoveryObj.rawBytes, privBytes, utf8Encode(`atelier-recovery-v1:${suiteId}`));
-      zeroize(masterKey);
+      let encRk, encPriv, encRecovery;
+      try {
+        encRk = await aesGcmEncrypt(masterKey, vaultRootKey, utf8Encode('atelier-rk-v2'));
+        encPriv = await aesGcmEncrypt(vaultRootKey, privBytes, utf8Encode(`atelier-priv-v2:${suiteId}`));
+        encRecovery = await aesGcmEncrypt(recoveryObj.rawBytes, vaultRootKey, utf8Encode('atelier-recovery-v2'));
+      } finally {
+        zeroize(masterKey);
+        zeroize(privBytes);
+      }
 
       const wrappedHome = await encapsulateKeyForRecipient(homeFolderKey, identity.publicKey, suiteId);
 
@@ -617,8 +643,18 @@
           public_key: identity.publicKey,
           key_salt: toBase64(salt),
           kdf_params: kdfParams,
-          wrapped_private_key: JSON.stringify({ iv_b64: toBase64(encPriv.iv), ct_b64: toBase64(encPriv.ct) }),
-          wrapped_recovery_key: JSON.stringify({ iv_b64: toBase64(encRecovery.iv), ct_b64: toBase64(encRecovery.ct) }),
+          wrapped_private_key: JSON.stringify({
+            v: 2,
+            rk_iv_b64: toBase64(encRk.iv),
+            rk_ct_b64: toBase64(encRk.ct),
+            pk_iv_b64: toBase64(encPriv.iv),
+            pk_ct_b64: toBase64(encPriv.ct)
+          }),
+          wrapped_recovery_key: JSON.stringify({
+            v: 2,
+            iv_b64: toBase64(encRecovery.iv),
+            ct_b64: toBase64(encRecovery.ct)
+          }),
           wrapped_home_folder_key: JSON.stringify(wrappedHome),
           recovery_confirmed: Boolean(recoveryConfirmed),
           migration_status: 'pending'
@@ -626,16 +662,20 @@
       });
 
       if (!res || !res.success) {
+        zeroize(vaultRootKey);
         zeroize(homeFolderKey);
         throw new Error((res && res.error) || 'Failed to register Zero-Knowledge vault.');
       }
 
       this._session = {
         suiteId,
+        fingerprint: (res.bundle && res.bundle.fingerprint) || res.fingerprint || null,
         publicKey: identity.publicKey,
         privateKey: identity.privateKey,
+        vaultRootKey,
         homeFolderKey,
-        folderKeys: new Map()
+        folderKeys: new Map(),
+        folderKeyVersions: new Map()
       };
       if (window.EventBus && typeof window.EventBus.emit === 'function') {
         window.EventBus.emit('e2ee:unlocked', { suiteId });
@@ -658,13 +698,24 @@
       const { keyBytes: masterKey } = await deriveMasterKey(passphrase, salt, kdfPolicy);
       const encPriv = JSON.parse(b.wrapped_private_key);
       let privateKey;
+      let vaultRootKey = null;
+      let plain = null;
       try {
-        const plain = await aesGcmDecrypt(masterKey, fromBase64(encPriv.iv_b64), fromBase64(encPriv.ct_b64), utf8Encode(`atelier-priv-v1:${suiteId}`));
+        if (encPriv && encPriv.v === 2 && encPriv.rk_iv_b64 && encPriv.rk_ct_b64) {
+          vaultRootKey = await aesGcmDecrypt(masterKey, fromBase64(encPriv.rk_iv_b64), fromBase64(encPriv.rk_ct_b64), utf8Encode('atelier-rk-v2'));
+          plain = await aesGcmDecrypt(vaultRootKey, fromBase64(encPriv.pk_iv_b64), fromBase64(encPriv.pk_ct_b64), utf8Encode(`atelier-priv-v2:${suiteId}`));
+        } else {
+          plain = await aesGcmDecrypt(masterKey, fromBase64(encPriv.iv_b64), fromBase64(encPriv.ct_b64), utf8Encode(`atelier-priv-v1:${suiteId}`));
+        }
         privateKey = JSON.parse(utf8Decode(plain));
+      } catch (err) {
+        zeroize(vaultRootKey);
+        throw err;
       } finally {
         zeroize(masterKey);
+        zeroize(plain);
       }
-      return this._activateSession(data, privateKey, passphrase);
+      return this._activateSession(data, privateKey, passphrase, vaultRootKey);
     }
 
     async unlockWithRecoveryKey(recoveryFormatted, newPassphrase = null, bundleRes = null) {
@@ -677,34 +728,51 @@
       const recBytes = parseRecoveryKey(recoveryFormatted);
       const encRec = JSON.parse(b.wrapped_recovery_key);
       let privateKey;
+      let vaultRootKey = null;
+      let plain = null;
       try {
-        const plain = await aesGcmDecrypt(recBytes, fromBase64(encRec.iv_b64), fromBase64(encRec.ct_b64), utf8Encode(`atelier-recovery-v1:${suiteId}`));
+        if (encRec && encRec.v === 2) {
+          vaultRootKey = await aesGcmDecrypt(recBytes, fromBase64(encRec.iv_b64), fromBase64(encRec.ct_b64), utf8Encode('atelier-recovery-v2'));
+          const encPriv = JSON.parse(b.wrapped_private_key);
+          plain = await aesGcmDecrypt(vaultRootKey, fromBase64(encPriv.pk_iv_b64), fromBase64(encPriv.pk_ct_b64), utf8Encode(`atelier-priv-v2:${suiteId}`));
+        } else {
+          plain = await aesGcmDecrypt(recBytes, fromBase64(encRec.iv_b64), fromBase64(encRec.ct_b64), utf8Encode(`atelier-recovery-v1:${suiteId}`));
+        }
         privateKey = JSON.parse(utf8Decode(plain));
+      } catch (err) {
+        zeroize(vaultRootKey);
+        throw err;
       } finally {
         zeroize(recBytes);
+        zeroize(plain);
       }
-      return this._activateSession(data, privateKey, newPassphrase);
+      return this._activateSession(data, privateKey, newPassphrase, vaultRootKey);
     }
 
-    async _activateSession(data, privateKey, passphraseForRewrap = null) {
+    async _activateSession(data, privateKey, passphraseForRewrap = null, vaultRootKey = null) {
       const b = data.bundle;
       const homeFolderKey = await decapsulateKeyWithIdentity(b.wrapped_home_folder_key, privateKey);
       const folderKeys = new Map();
+      const folderKeyVersions = new Map();
       if (Array.isArray(data.folder_keys)) {
         for (const fk of data.folder_keys) {
           try {
             const raw = await decapsulateKeyWithIdentity(fk.wrapped_folder_key, privateKey);
             folderKeys.set(fk.folder_path, raw);
+            folderKeyVersions.set(fk.folder_path, Number(fk.key_version) || 1);
           } catch (e) { /* skip unreadable share key */ }
         }
       }
 
       this._session = {
         suiteId: b.suite_id,
+        fingerprint: b.fingerprint || null,
         publicKey: b.public_key,
         privateKey,
+        vaultRootKey,
         homeFolderKey,
-        folderKeys
+        folderKeys,
+        folderKeyVersions
       };
 
       // Crypto-agility: if SuperAdmin upgraded suite or triggered rewrap, automatically re-wrap keys with active suite
@@ -731,27 +799,77 @@
       const salt = randBytes(32);
       const { keyBytes: masterKey, kdfParams } = await deriveMasterKey(passphrase, salt, policy);
       const privBytes = utf8Encode(JSON.stringify(newIdentity.privateKey));
-      const encPriv = await aesGcmEncrypt(masterKey, privBytes, utf8Encode(`atelier-priv-v1:${targetSuite}`));
-      zeroize(masterKey);
+
+      let wrappedPrivateStr;
+      let wrappedRecoveryStr = existingWrappedRecovery;
+      try {
+        if (this._session.vaultRootKey instanceof Uint8Array) {
+          // AUD-J-04: Re-wrap private key under the immutable vaultRootKey so existingWrappedRecovery remains 100% valid!
+          const encRk = await aesGcmEncrypt(masterKey, this._session.vaultRootKey, utf8Encode('atelier-rk-v2'));
+          const encPriv = await aesGcmEncrypt(this._session.vaultRootKey, privBytes, utf8Encode(`atelier-priv-v2:${targetSuite}`));
+          wrappedPrivateStr = JSON.stringify({
+            v: 2,
+            rk_iv_b64: toBase64(encRk.iv),
+            rk_ct_b64: toBase64(encRk.ct),
+            pk_iv_b64: toBase64(encPriv.iv),
+            pk_ct_b64: toBase64(encPriv.ct)
+          });
+        } else {
+          // Legacy v1 vault without vaultRootKey
+          const encPriv = await aesGcmEncrypt(masterKey, privBytes, utf8Encode(`atelier-priv-v1:${targetSuite}`));
+          wrappedPrivateStr = JSON.stringify({ iv_b64: toBase64(encPriv.iv), ct_b64: toBase64(encPriv.ct) });
+          if (!wrappedRecoveryStr) {
+            wrappedRecoveryStr = wrappedPrivateStr;
+          }
+        }
+      } finally {
+        zeroize(masterKey);
+        zeroize(privBytes);
+      }
 
       const wrappedHome = await encapsulateKeyForRecipient(this._session.homeFolderKey, newIdentity.publicKey, targetSuite);
-      const res = await api.post('crypto_register_vault', {
-        vault: {
-          suite_id: targetSuite,
-          public_key: newIdentity.publicKey,
-          key_salt: toBase64(salt),
-          kdf_params: kdfParams,
-          wrapped_private_key: JSON.stringify({ iv_b64: toBase64(encPriv.iv), ct_b64: toBase64(encPriv.ct) }),
-          wrapped_recovery_key: existingWrappedRecovery || JSON.stringify({ iv_b64: toBase64(encPriv.iv), ct_b64: toBase64(encPriv.ct) }),
-          wrapped_home_folder_key: JSON.stringify(wrappedHome),
-          recovery_confirmed: true,
-          migration_status: 'completed'
+
+      // AUD-J-04: Re-encapsulate ALL shared folder keys for this user atomically alongside the new PQ identity
+      const rewrapFolderKeys = [];
+      if (this._session.folderKeys instanceof Map && this._session.folderKeys.size > 0) {
+        for (const [folderPath, rawFolderKey] of this._session.folderKeys.entries()) {
+          try {
+            const wrappedFk = await encapsulateKeyForRecipient(rawFolderKey, newIdentity.publicKey, targetSuite);
+            rewrapFolderKeys.push({
+              folder_path: folderPath,
+              wrapped_folder_key: JSON.stringify(wrappedFk)
+            });
+          } catch (e) { /* keep remaining folder keys progressing */ }
         }
-      });
+      }
+
+      const vaultPayload = {
+        suite_id: targetSuite,
+        public_key: newIdentity.publicKey,
+        key_salt: toBase64(salt),
+        kdf_params: kdfParams,
+        wrapped_private_key: wrappedPrivateStr,
+        wrapped_recovery_key: wrappedRecoveryStr,
+        wrapped_home_folder_key: JSON.stringify(wrappedHome),
+        rewrap_folder_keys: rewrapFolderKeys,
+        recovery_confirmed: true,
+        migration_status: 'completed'
+      };
+      if (this._session.fingerprint) {
+        vaultPayload.expected_previous_fingerprint = this._session.fingerprint;
+      }
+
+      const res = await api.post('crypto_register_vault', { vault: vaultPayload });
       if (res && res.success) {
         this._session.suiteId = targetSuite;
+        this._session.fingerprint = (res.bundle && res.bundle.fingerprint) || res.fingerprint || this._session.fingerprint;
         this._session.publicKey = newIdentity.publicKey;
         this._session.privateKey = newIdentity.privateKey;
+        if (this._session.folderKeyVersions instanceof Map) {
+          for (const item of rewrapFolderKeys) {
+            this._session.folderKeyVersions.set(item.folder_path, (this._session.folderKeyVersions.get(item.folder_path) || 1) + 1);
+          }
+        }
         return true;
       }
       return false;

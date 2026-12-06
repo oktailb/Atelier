@@ -1306,19 +1306,41 @@
       return tools;
     }
 
+    _isAllowedOrigin(origin, inst) {
+      if (!origin || origin === 'null') return false;
+      const selfOrigin = (window.location && window.location.origin && window.location.origin !== 'null')
+        ? window.location.origin
+        : '';
+      if (selfOrigin && origin === selfOrigin) return true;
+      const rawExt = window.ATELIER_HARDENING_POLICY && window.ATELIER_HARDENING_POLICY.external_apps_origin;
+      if (!rawExt || typeof rawExt !== 'string') return false;
+      let extOrigin = '';
+      try {
+        const u = new URL(rawExt.trim());
+        if (u.protocol === 'http:' || u.protocol === 'https:') extOrigin = u.origin;
+      } catch (e) {
+        extOrigin = rawExt.trim().replace(/\/+$/, '');
+      }
+      if (!extOrigin) return false;
+      const isExternalInst = (inst && typeof inst.isExternalApp === 'function')
+        ? inst.isExternalApp()
+        : Boolean(inst && ((inst.htmlEntry && String(inst.htmlEntry).includes('apps/external/')) || (inst.manifest && inst.manifest.source === 'external')));
+      return Boolean(isExternalInst && origin === extOrigin);
+    }
+
     /**
-     * Resolves which mounted WebAppHost instance owns a given `postMessage` event.source (strictly same-origin).
+     * Resolves which mounted WebAppHost instance owns a given `postMessage` event.source
+     * (strictly pinned to main origin OR configured dedicated `external_apps_origin` for external apps, AUD-J-09).
      */
     _resolveSourceApp(event) {
       if (!event || !event.source) return null;
-      const expectedOrigin = window.location && window.location.origin;
-      if (expectedOrigin && event.origin && event.origin !== expectedOrigin) {
-        return null;
-      }
       for (const inst of this._getHostInstances()) {
         const iframe = typeof inst.getIframeElement === 'function' ? inst.getIframeElement() : null;
         if (iframe && iframe.contentWindow && iframe.contentWindow === event.source) {
-          return { appId: inst.id, inst, iframe };
+          if (!this._isAllowedOrigin(event.origin, inst)) {
+            return null;
+          }
+          return { appId: inst.id, inst, iframe, origin: event.origin };
         }
       }
       return null;
@@ -1469,7 +1491,10 @@
         }, RPC_TIMEOUT_MS);
 
         this.pendingCalls.set(callId, { resolve, reject, timer, appId });
-        const targetOrigin = (window.location && window.location.origin) ? window.location.origin : '*';
+        const hostInst = this._getHostInstances().find((x) => x && x.id === appId) || null;
+        const targetOrigin = (hostInst && typeof hostInst.getTargetOrigin === 'function')
+          ? hostInst.getTargetOrigin()
+          : ((window.location && window.location.origin) ? window.location.origin : '*');
         try {
           iframe.contentWindow.postMessage({
             type: 'webos:agent-call',

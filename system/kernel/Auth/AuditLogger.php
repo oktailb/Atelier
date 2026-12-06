@@ -72,9 +72,90 @@ class AuditLogger {
         return hash('sha384', (string)$payload);
     }
 
-    private static function signEntryHash(string $root, string $entryHash): string {
-        $signKey = CredentialVault::derivePurposeKey($root, 'audit_chain_v2');
+    private static function signEntryHash(string $root, string $entryHash, ?string $kid = null): string {
+        $signKey = CredentialVault::derivePurposeKey($root, 'audit_chain_v2', $kid);
         return hash_hmac('sha384', 'atelier-audit-v2:' . $entryHash, $signKey);
+    }
+
+    private static function verifyEntrySignature(string $root, string $entryHash, string $recordedSig, ?string $kid = null): bool {
+        if ($recordedSig === '') return false;
+        if ($kid !== null && $kid !== '') {
+            $expected = self::signEntryHash($root, $entryHash, $kid);
+            if (hash_equals($expected, $recordedSig)) {
+                return true;
+            }
+        }
+        // Fallback across all keys in versioned keyring (handles pre-kid historical rows after key rotation)
+        foreach (CredentialVault::deriveAllPurposeKeys($root, 'audit_chain_v2') as $signKey) {
+            if (hash_equals(hash_hmac('sha384', 'atelier-audit-v2:' . $entryHash, $signKey), $recordedSig)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static function enqueueSiemEvent(string $root, array $rowData): void {
+        try {
+            $cacheDir = rtrim(str_replace('\\', '/', ConfigStore::getStorageDir($root)), '/') . '/cache';
+            if (!is_dir($cacheDir)) @mkdir($cacheDir, 0700, true);
+            $queueFile = $cacheDir . '/siem_queue.jsonl';
+            // Cap spool at 5 MB to prevent unbounded growth if SIEM stays offline
+            if (is_file($queueFile) && @filesize($queueFile) > 5242880) {
+                return;
+            }
+            $line = json_encode($rowData, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            if ($line !== false) {
+                @file_put_contents($queueFile, $line . "\n", FILE_APPEND | LOCK_EX);
+                @chmod($queueFile, 0600);
+            }
+        } catch (\Throwable $e) {
+            // Non-blocking best-effort spool
+        }
+    }
+
+    /**
+     * Drains queued SIEM events asynchronously (invoked by `bin/worker.php` or maintenance tasks).
+     */
+    public static function flushSiemQueue(string $projectRoot, int $maxBatch = 50): array {
+        $root = ConfigStore::resolveRoot($projectRoot);
+        $queueFile = rtrim(str_replace('\\', '/', ConfigStore::getStorageDir($root)), '/') . '/cache/siem_queue.jsonl';
+        if (!is_file($queueFile)) {
+            return ['sent' => 0, 'failed' => 0, 'remaining' => 0];
+        }
+        $pol = HardeningService::getPolicy($root);
+        if (empty($pol['siem_enabled']) || empty($pol['siem_endpoint'])) {
+            return ['sent' => 0, 'failed' => 0, 'remaining' => 0];
+        }
+        $lines = @file($queueFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+        if (!is_array($lines) || empty($lines)) {
+            @unlink($queueFile);
+            return ['sent' => 0, 'failed' => 0, 'remaining' => 0];
+        }
+        $sent = 0;
+        $failed = 0;
+        $keep = [];
+        foreach ($lines as $idx => $ln) {
+            if ($idx >= $maxBatch) {
+                $keep[] = $ln;
+                continue;
+            }
+            $row = @json_decode($ln, true);
+            if (!is_array($row)) continue;
+            $r = self::forwardToSiem($root, $row, $pol);
+            if (!empty($r['success'])) {
+                $sent++;
+            } else {
+                $failed++;
+                $keep[] = $ln;
+            }
+        }
+        if (empty($keep)) {
+            @unlink($queueFile);
+        } else {
+            @file_put_contents($queueFile, implode("\n", $keep) . "\n", LOCK_EX);
+            @chmod($queueFile, 0600);
+        }
+        return ['sent' => $sent, 'failed' => $failed, 'remaining' => count($keep)];
     }
 
     public static function log(
@@ -127,12 +208,14 @@ class AuditLogger {
                 'created_at'  => $now
             ];
 
+            $activeKid = CredentialVault::getActiveKeyId($root);
             $entryHash = self::computeEntryHash($prevHash, $rowData, $cleanDetails);
-            $sig = self::signEntryHash($root, $entryHash);
+            $sig = self::signEntryHash($root, $entryHash, $activeKid);
             $storedDetails = $cleanDetails;
             $storedDetails['_chain'] = [
                 'v'          => 2,
                 'alg'        => 'SHA-384+HMAC-SHA-384',
+                'kid'        => $activeKid,
                 'prev_hash'  => $prevHash,
                 'entry_hash' => $entryHash,
                 'sig'        => $sig
@@ -142,11 +225,11 @@ class AuditLogger {
             $insertedId = $store->insert('audit_logs', $rowData);
             $rowData['id'] = $insertedId;
 
-            // Optional real-time SIEM WORM forwarding (non-blocking, short timeout, anti-SSRF)
+            // AUD-J-11: Enqueue SIEM WORM events non-blockingly so slow/offline SIEM never stalls user API requests
             if (class_exists('\Atelier\Kernel\Security\HardeningService')) {
                 $hardPol = HardeningService::getPolicy($root);
                 if (!empty($hardPol['siem_enabled']) && !empty($hardPol['siem_endpoint'])) {
-                    self::forwardToSiem($root, $rowData, $hardPol);
+                    self::enqueueSiemEvent($root, $rowData);
                 }
             }
         } catch (\Throwable $e) {
@@ -202,8 +285,8 @@ class AuditLogger {
             if (!hash_equals($recomputed, $recordedHash)) {
                 $reasons[] = 'entry_hash_mismatch';
             }
-            $expectedSig = self::signEntryHash($root, $recordedHash);
-            if (!hash_equals($expectedSig, $recordedSig)) {
+            $entryKid = isset($chain['kid']) && is_string($chain['kid']) ? $chain['kid'] : null;
+            if (!self::verifyEntrySignature($root, $recordedHash, $recordedSig, $entryKid)) {
                 $reasons[] = 'hmac_signature_mismatch';
             }
             if (!empty($reasons)) {
@@ -331,8 +414,12 @@ class AuditLogger {
             CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_SSL_VERIFYHOST => 2
         ]);
-        if (!empty($validated['ips'][0])) {
-            curl_setopt($ch, CURLOPT_RESOLVE, [$validated['host'] . ':' . $validated['port'] . ':' . $validated['ips'][0]]);
+        if (defined('CURLPROTO_HTTP') && defined('CURLPROTO_HTTPS')) {
+            curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+        }
+        if (!empty($validated['ips'][0]) && !filter_var($validated['host'], FILTER_VALIDATE_IP) && defined('CURLOPT_RESOLVE')) {
+            $pinIp = (strpos($validated['ips'][0], ':') !== false) ? ('[' . $validated['ips'][0] . ']') : $validated['ips'][0];
+            curl_setopt($ch, CURLOPT_RESOLVE, [$validated['host'] . ':' . $validated['port'] . ':' . $pinIp]);
         }
         $resp = curl_exec($ch);
         $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
@@ -350,8 +437,24 @@ class AuditLogger {
 
     public static function testSiemConnection(string $projectRoot, ?array $override = null): array {
         $pol = HardeningService::getPolicy($projectRoot);
+        $persistedEndpoint = trim((string)($pol['siem_endpoint'] ?? ''));
         if (is_array($override)) {
-            if (!empty($override['siem_endpoint'])) $pol['siem_endpoint'] = (string)$override['siem_endpoint'];
+            if (!empty($override['siem_endpoint'])) {
+                $overrideEndpoint = trim((string)$override['siem_endpoint']);
+                // AUD-J-03: Never forward persisted SIEM HMAC secret to an untrusted override origin
+                $originOf = static function (string $url): string {
+                    $p = @parse_url($url);
+                    if (!is_array($p) || empty($p['scheme']) || empty($p['host'])) return '';
+                    $sch = strtolower((string)$p['scheme']);
+                    $host = strtolower((string)$p['host']);
+                    $port = isset($p['port']) ? (int)$p['port'] : ($sch === 'https' ? 443 : 80);
+                    return $sch . '://' . $host . ':' . $port;
+                };
+                if ($persistedEndpoint === '' || $originOf($overrideEndpoint) !== $originOf($persistedEndpoint)) {
+                    $pol['siem_secret_enc'] = '';
+                }
+                $pol['siem_endpoint'] = $overrideEndpoint;
+            }
             if (!empty($override['siem_format'])) $pol['siem_format'] = (string)$override['siem_format'];
             if (array_key_exists('siem_allow_lan', $override)) $pol['siem_allow_lan'] = !empty($override['siem_allow_lan']);
         }

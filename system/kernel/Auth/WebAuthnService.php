@@ -45,6 +45,28 @@ class WebAuthnService {
         return is_string($bin) ? $bin : null;
     }
 
+    public static function isRequiredForRole(string $projectRoot, string $role): bool {
+        $pol = HardeningService::getPolicy(ConfigStore::resolveRoot($projectRoot));
+        $mode = (string)($pol['webauthn_policy'] ?? 'optional');
+        if ($mode === 'required_all') {
+            return true;
+        }
+        if ($mode === 'required_admins') {
+            return in_array(strtolower(trim($role)), ['admin', 'superadmin'], true);
+        }
+        return false;
+    }
+
+    public static function hasEnrolledCredential(string $projectRoot, int $actorId): bool {
+        $root = ConfigStore::resolveRoot($projectRoot);
+        foreach (self::listAllRawCredentials($root) as $item) {
+            if ((int)($item['row']['owner_user_id'] ?? 0) === $actorId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static function resolveRpInfo(?string $overrideRpId = null, ?string $overrideOrigin = null): array {
         $host = trim((string)($overrideRpId ?: ($_SERVER['HTTP_HOST'] ?? 'localhost')));
         $rpId = strtolower(preg_replace('/:\d+$/', '', $host));
@@ -282,8 +304,32 @@ class WebAuthnService {
                 throw new \RuntimeException('Missing authData in attestationObject.');
             }
             $hardPol = HardeningService::getPolicy($root);
-            if (!empty($hardPol['webauthn_require_attestation']) && (string)($attestObj['fmt'] ?? 'none') === 'none') {
-                return ['success' => false, 'status' => 400, 'error' => 'Hardware attestation is required by instance hardening policy.'];
+            $fmt = (string)($attestObj['fmt'] ?? 'none');
+            if (!empty($hardPol['webauthn_require_attestation'])) {
+                if ($fmt === 'none') {
+                    return ['success' => false, 'status' => 400, 'error' => 'Hardware attestation is required by instance hardening policy.'];
+                }
+                // AUD-J-10: Require non-empty attestation statement with signature & valid DER X.509 certificate
+                $attStmt = $attestObj['attStmt'] ?? null;
+                if (!is_array($attStmt) || empty($attStmt['sig']) || !is_string($attStmt['sig']) || empty($attStmt['x5c']) || !is_array($attStmt['x5c']) || !is_string($attStmt['x5c'][0] ?? null)) {
+                    return ['success' => false, 'status' => 400, 'error' => 'Hardware attestation statement (sig + x5c certificate) is missing or invalid.'];
+                }
+                $certDer = (string)$attStmt['x5c'][0];
+                $certPem = "-----BEGIN CERTIFICATE-----\n" . chunk_split(base64_encode($certDer), 64, "\n") . "-----END CERTIFICATE-----\n";
+                if (!function_exists('openssl_x509_read') || @openssl_x509_read($certPem) === false) {
+                    return ['success' => false, 'status' => 400, 'error' => 'Hardware attestation x5c certificate failed X.509 validation.'];
+                }
+                if ($fmt === 'packed' && function_exists('openssl_verify')) {
+                    $attAlg = (int)($attStmt['alg'] ?? self::COSE_ALG_ES256);
+                    $attSslAlg = ($attAlg === self::COSE_ALG_ES384)
+                        ? OPENSSL_ALGO_SHA384
+                        : (($attAlg === self::COSE_ALG_ES512) ? OPENSSL_ALGO_SHA512 : OPENSSL_ALGO_SHA256);
+                    $attSigned = $attestObj['authData'] . hash('sha256', $clientDataBin, true);
+                    $attPub = @openssl_pkey_get_public($certPem);
+                    if ($attPub === false || @openssl_verify($attSigned, (string)$attStmt['sig'], $attPub, $attSslAlg) !== 1) {
+                        return ['success' => false, 'status' => 400, 'error' => 'Hardware attestation cryptographic signature verification failed.'];
+                    }
+                }
             }
 
             $authData = $attestObj['authData'];
@@ -390,12 +436,18 @@ class WebAuthnService {
         $rp = self::resolveRpInfo($rpIdOverride, $originOverride);
         $challengeB64 = self::b64uEncode(random_bytes(32));
 
+        $hardPol = HardeningService::getPolicy($root);
+        $uvRequired = ((string)($hardPol['webauthn_policy'] ?? 'optional') !== 'optional');
+
+        // AUD-J-10: Never enumerate all instance credentials when username is empty (use discoverable passkeys)
         $allowCreds = [];
-        $all = self::listAllRawCredentials($root);
         $cleanUser = strtolower(trim($username));
-        foreach ($all as $item) {
-            if ($cleanUser === '' || strtolower((string)($item['meta']['username'] ?? '')) === $cleanUser) {
-                $allowCreds[] = ['type' => 'public-key', 'id' => (string)$item['meta']['credential_id']];
+        if ($cleanUser !== '') {
+            $all = self::listAllRawCredentials($root);
+            foreach ($all as $item) {
+                if (strtolower((string)($item['meta']['username'] ?? '')) === $cleanUser) {
+                    $allowCreds[] = ['type' => 'public-key', 'id' => (string)$item['meta']['credential_id']];
+                }
             }
         }
 
@@ -413,7 +465,7 @@ class WebAuthnService {
                 'challenge'        => $challengeB64,
                 'rpId'             => $rp['rp_id'],
                 'timeout'          => 60000,
-                'userVerification' => 'preferred',
+                'userVerification' => $uvRequired ? 'required' : 'preferred',
                 'allowCredentials' => $allowCreds
             ]
         ];
@@ -452,8 +504,14 @@ class WebAuthnService {
         if (!hash_equals(hash('sha256', (string)$pending['rp_id'], true), substr($authDataBin, 0, 32))) {
             return ['success' => false, 'status' => 400, 'error' => 'RP ID hash mismatch.'];
         }
-        if ((ord($authDataBin[32]) & 0x01) === 0) {
+        $authFlags = ord($authDataBin[32]);
+        if (($authFlags & 0x01) === 0) {
             return ['success' => false, 'status' => 400, 'error' => 'User presence flag not set.'];
+        }
+        // AUD-J-10: Enforce User Verification (UV, bit 0x04) when instance Passkey policy mandates WebAuthn
+        $hardPol = HardeningService::getPolicy($root);
+        if ((string)($hardPol['webauthn_policy'] ?? 'optional') !== 'optional' && ($authFlags & 0x04) === 0) {
+            return ['success' => false, 'status' => 403, 'error' => 'User verification (UV) is required by instance Passkey policy.'];
         }
         $newSignCount = (int)unpack('N', substr($authDataBin, 33, 4))[1];
 
@@ -507,9 +565,17 @@ class WebAuthnService {
         $ownerId = (int)$row['owner_user_id'];
         $authedUser = null;
         if ($ownerId === CryptoPolicyService::LEGACY_ADMIN_USER_ID) {
+            // AUD-J-02: Prevent session fixation and register legacy admin session on WebAuthn login
+            if (PHP_SAPI !== 'cli') {
+                if (session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
+                    @session_regenerate_id(true);
+                }
+                \Atelier\Kernel\Security\CsrfManager::regenerateToken();
+            }
             unset($_SESSION['atelier_user'], $_SESSION['atelier_2fa_pending']);
             $_SESSION['atelier_admin_logged'] = true;
             $_SESSION['is_admin'] = true;
+            SessionRegistry::registerCurrentSession($root, null, 'admin');
         } else {
             $uRow = UserManager::findById($root, $ownerId);
             if (!$uRow || empty($uRow['is_active'])) {

@@ -122,12 +122,23 @@
               <p style="color: var(--text-muted, #94a3b8); font-size: 0.9rem; max-width: 480px; margin: 0 auto 1.5rem auto;">
                 ${this.escapeHtml(this.t('explorer.err_template_missing_desc'))}
               </p>
-              <button type="button" onclick="location.reload()" style="padding: 0.5rem 1.25rem; border-radius: 8px; border: 1px solid rgba(255,255,255,0.2); background: rgba(99,102,241,0.2); color: #fff; cursor: pointer;">
+              <button type="button" class="explorer-missing-template-reload-btn" style="padding: 0.5rem 1.25rem; border-radius: 8px; border: 1px solid rgba(255,255,255,0.2); background: rgba(99,102,241,0.2); color: #fff; cursor: pointer;">
                 ${this.escapeHtml(this.t('explorer.refresh_page'))}
               </button>
             </div>
           `;
+          const reloadBtn = this.containerEl.querySelector('.explorer-missing-template-reload-btn');
+          if (reloadBtn) {
+            reloadBtn.addEventListener('click', () => window.location.reload());
+          }
         }
+      }
+      const diagCloseBtn = this.containerEl.querySelector('.storage-diagnostic-close-btn');
+      if (diagCloseBtn) {
+        diagCloseBtn.addEventListener('click', () => {
+          const banner = diagCloseBtn.closest('.storage-diagnostic-banner');
+          if (banner) banner.style.display = 'none';
+        });
       }
       this.containerEl.id = `explorer-container-${this.id}`;
     }

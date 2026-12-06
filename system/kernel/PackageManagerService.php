@@ -307,22 +307,56 @@ class PackageManagerService {
     }
 
     /**
-     * Verifies a detached Ed25519 signature over a canonicalized catalog manifest.
+     * Verifies a detached signature over a canonicalized catalog manifest.
+     * Supports CNSA-aligned ECDSA P-384 / P-521 (`sig_alg: 'ecdsa-p384-sha384'` / `'ecdsa-p521-sha512'`, PEM SPKI)
+     * as well as legacy Ed25519 signatures (AUD-J-15).
      */
     public static function verifyCatalogSignature(array $catalog, string $publicKeyEncoded): array {
         $sigEncoded = trim((string)($catalog['signature'] ?? ''));
         if ($sigEncoded === '') {
             return ['verified' => false, 'status' => 'unsigned', 'reason' => 'Catalog manifest is not signed.'];
         }
-        if (trim($publicKeyEncoded) === '') {
-            return ['verified' => false, 'status' => 'no_public_key', 'reason' => 'No Ed25519 public key configured for this catalog source.'];
+        $pkTrim = trim($publicKeyEncoded);
+        if ($pkTrim === '') {
+            return ['verified' => false, 'status' => 'no_public_key', 'reason' => 'No public key configured for this catalog source.'];
         }
+
+        $sigAlg = strtolower(trim((string)($catalog['sig_alg'] ?? '')));
+        $isEcdsaHigh = in_array($sigAlg, ['ecdsa-p384-sha384', 'ecdsa-p521-sha512'], true)
+            || strpos($pkTrim, '-----BEGIN PUBLIC KEY-----') !== false;
+
+        if ($isEcdsaHigh) {
+            if (!function_exists('openssl_verify') || !function_exists('openssl_pkey_get_public')) {
+                return ['verified' => false, 'status' => 'openssl_unavailable', 'reason' => 'PHP OpenSSL extension is required to verify ECDSA P-384/P-521 catalog signatures.'];
+            }
+            $pubKey = @openssl_pkey_get_public($pkTrim);
+            if ($pubKey === false) {
+                return ['verified' => false, 'status' => 'malformed_key_or_sig', 'reason' => 'Invalid PEM public key for ECDSA catalog signature.'];
+            }
+            $details = @openssl_pkey_get_details($pubKey);
+            $bits = is_array($details) ? (int)($details['bits'] ?? 0) : 0;
+            $keyType = is_array($details) ? (int)($details['type'] ?? -1) : -1;
+            if ($keyType !== OPENSSL_KEYTYPE_EC || $bits < 384) {
+                return ['verified' => false, 'status' => 'weak_key_rejected', 'reason' => 'ECDSA catalog public key must be >= 384 bits (P-384 or P-521).'];
+            }
+            $sigBin = @base64_decode($sigEncoded, true);
+            if (!is_string($sigBin) || strlen($sigBin) < 64) {
+                return ['verified' => false, 'status' => 'malformed_key_or_sig', 'reason' => 'Invalid base64 DER ECDSA signature encoding.'];
+            }
+            $canonical = self::canonicalizeCatalogPayload($catalog);
+            $opensslAlg = ($sigAlg === 'ecdsa-p521-sha512' || $bits >= 521) ? OPENSSL_ALGO_SHA512 : OPENSSL_ALGO_SHA384;
+            $ok = @openssl_verify($canonical, $sigBin, $pubKey, $opensslAlg);
+            return ($ok === 1)
+                ? ['verified' => true, 'status' => 'verified', 'alg' => ($opensslAlg === OPENSSL_ALGO_SHA512 ? 'ecdsa-p521-sha512' : 'ecdsa-p384-sha384'), 'reason' => 'ECDSA >=384-bit signature valid.']
+                : ['verified' => false, 'status' => 'invalid_signature', 'reason' => 'ECDSA signature mismatch (tampered or wrong key).'];
+        }
+
         if (!function_exists('sodium_crypto_sign_verify_detached')) {
             return ['verified' => false, 'status' => 'sodium_unavailable', 'reason' => 'PHP ext-sodium is not available on this server.'];
         }
         $pkLen = defined('SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES') ? SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES : 32;
         $sigLen = defined('SODIUM_CRYPTO_SIGN_BYTES') ? SODIUM_CRYPTO_SIGN_BYTES : 64;
-        $pkBin = self::decodeKeyOrSig($publicKeyEncoded, $pkLen);
+        $pkBin = self::decodeKeyOrSig($pkTrim, $pkLen);
         $sigBin = self::decodeKeyOrSig($sigEncoded, $sigLen);
         if ($pkBin === null || $sigBin === null) {
             return ['verified' => false, 'status' => 'malformed_key_or_sig', 'reason' => 'Invalid Ed25519 public key or signature encoding.'];
@@ -335,7 +369,7 @@ class PackageManagerService {
             return ['verified' => false, 'status' => 'verify_error', 'reason' => 'Signature verification threw an error.'];
         }
         return $ok
-            ? ['verified' => true, 'status' => 'verified', 'reason' => 'Ed25519 signature valid.']
+            ? ['verified' => true, 'status' => 'verified', 'alg' => 'ed25519', 'reason' => 'Ed25519 signature valid.']
             : ['verified' => false, 'status' => 'invalid_signature', 'reason' => 'Ed25519 signature mismatch (tampered or wrong key).'];
     }
 

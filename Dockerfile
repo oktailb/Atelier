@@ -3,10 +3,23 @@
 
 FROM php:8.3-fpm-alpine AS runtime
 
+# AUD-J-16: Separate runtime libs from temporary .build-deps and enable libsodium
 RUN apk add --no-cache \
       nginx \
       supervisor \
       ffmpeg \
+      libpng \
+      libjpeg-turbo \
+      libwebp \
+      freetype \
+      libzip \
+      sqlite-libs \
+      libcurl \
+      oniguruma \
+      icu-libs \
+      libsodium \
+    && apk add --no-cache --virtual .build-deps \
+      $PHPIZE_DEPS \
       libpng-dev \
       libjpeg-turbo-dev \
       libwebp-dev \
@@ -16,8 +29,10 @@ RUN apk add --no-cache \
       curl-dev \
       oniguruma-dev \
       icu-dev \
+      libsodium-dev \
     && docker-php-ext-configure gd --with-freetype --with-jpeg --with-webp \
-    && docker-php-ext-install -j$(nproc) gd exif zip pdo_sqlite curl mbstring intl opcache \
+    && docker-php-ext-install -j$(nproc) gd exif zip pdo_sqlite curl mbstring intl opcache sodium \
+    && apk del .build-deps \
     && rm -rf /var/cache/apk/*
 
 ARG ATELIER_BUILD_SHA=unknown

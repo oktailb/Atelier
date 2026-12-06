@@ -88,15 +88,54 @@
       return this.icon;
     }
 
+    isExternalApp() {
+      return Boolean(
+        (this.htmlEntry && String(this.htmlEntry).includes('apps/external/'))
+        || (this.manifest && this.manifest.source === 'external')
+      );
+    }
+
+    getConfiguredExternalOrigin() {
+      const raw = window.ATELIER_HARDENING_POLICY && window.ATELIER_HARDENING_POLICY.external_apps_origin;
+      if (!raw || typeof raw !== 'string') return '';
+      try {
+        const u = new URL(raw.trim());
+        return (u.protocol === 'http:' || u.protocol === 'https:') ? u.origin : '';
+      } catch (e) {
+        return raw.trim().replace(/\/+$/, '');
+      }
+    }
+
+    getTargetOrigin() {
+      const extOrigin = this.getConfiguredExternalOrigin();
+      if (extOrigin && this.isExternalApp()) {
+        return extOrigin;
+      }
+      return (window.location && window.location.origin && window.location.origin !== 'null')
+        ? window.location.origin
+        : '*';
+    }
+
+    isAllowedOrigin(origin) {
+      if (!origin || origin === 'null') return false;
+      const selfOrigin = (window.location && window.location.origin && window.location.origin !== 'null')
+        ? window.location.origin
+        : '';
+      if (selfOrigin && origin === selfOrigin) return true;
+      const extOrigin = this.getConfiguredExternalOrigin();
+      if (extOrigin && this.isExternalApp() && origin === extOrigin) return true;
+      return false;
+    }
+
     getEffectiveSrc(startupFile = null) {
       if (!this.htmlEntry) return 'about:blank';
       let baseEntry = (this.manifest && this.manifest.publicBase)
         ? `system/endpoints/webapp.php?app=${encodeURIComponent(this.id)}`
         : this.htmlEntry;
 
-      // Phase J (Lot 3): Dedicated SOP origin isolation for apps/external/ when configured by SuperAdmin
-      const extOrigin = window.ATELIER_HARDENING_POLICY && window.ATELIER_HARDENING_POLICY.external_apps_origin;
-      if (extOrigin && !/^https?:\/\//i.test(baseEntry) && (String(this.htmlEntry).includes('apps/external/') || (this.manifest && this.manifest.source === 'external'))) {
+      // Phase J (Lot 3) + AUD-J-09: Dedicated SOP origin isolation for apps/external/ when configured by SuperAdmin
+      const extOrigin = this.getConfiguredExternalOrigin();
+      if (extOrigin && !/^https?:\/\//i.test(baseEntry) && this.isExternalApp()) {
         baseEntry = extOrigin.replace(/\/+$/, '') + '/' + String(baseEntry).replace(/^\/+/, '');
       }
       const params = [];
@@ -213,7 +252,7 @@
       const prefix = String(this.hostBridge.prefix || this.id).toLowerCase();
       this._onHostMessage = (event) => {
         if (!event || !event.data || typeof event.data !== 'object') return;
-        if (window.location && event.origin && event.origin !== window.location.origin) return;
+        if (!this.isAllowedOrigin(event.origin)) return;
         const curIframe = this.getIframeElement();
         if (!curIframe || !curIframe.contentWindow || event.source !== curIframe.contentWindow) return;
         const msg = event.data;
@@ -292,7 +331,7 @@
         const fetched = await this.fetchDecryptedFileBytes(file, fileUrl);
         const bytes = fetched.bytes;
         const effectiveName = fileName || fetched.origName || 'document';
-        const targetOrigin = (window.location && window.location.origin) ? window.location.origin : '*';
+        const targetOrigin = this.getTargetOrigin();
         iframe.contentWindow.postMessage(
           { type: `${prefix}:open`, name: effectiveName, bytes },
           targetOrigin,
@@ -1086,7 +1125,7 @@
               extension: file.extension || '',
               mime
             }
-          }, window.location.origin);
+          }, this.getTargetOrigin());
         }
 
         // 2. Synthetic Drag & Drop File injection (works natively with egui/eframe/WASM & modern web editors)

@@ -33,6 +33,49 @@ class WebDavServer {
     private const ALLOWED_METHODS = 'OPTIONS, PROPFIND, GET, HEAD, PUT, MKCOL, DELETE, MOVE, COPY';
 
     /**
+     * AUD-J-06: Pre-authenticates and authorizes a WebDAV PUT request BEFORE reading `php://input` to disk,
+     * preventing unauthenticated disk-exhaustion DoS via streaming PUT payloads.
+     *
+     * @return array{ok:bool, auth?:array, max_bytes?:int, response?:array}
+     */
+    public static function preAuthenticatePut(string $projectRoot, string $mediaDir, array $req): array {
+        [$username, $secret] = self::extractBasicAuth($req);
+        $clientIp = (string)($req['client_ip'] ?? '');
+        $auth = ($username !== '' && $secret !== '')
+            ? AppPasswordManager::authenticate($projectRoot, $username, $secret, $clientIp)
+            : null;
+        if (!$auth) {
+            return [
+                'ok'       => false,
+                'response' => [
+                    'status'    => 401,
+                    'headers'   => [
+                        'WWW-Authenticate' => 'Basic realm="Atelier WebDAV", charset="UTF-8"',
+                        'Content-Type'     => 'text/plain; charset=utf-8'
+                    ],
+                    'body'      => 'Authentication required (use your Atelier username and an App Password).',
+                    'file_path' => null
+                ]
+            ];
+        }
+        if (($auth['scope'] ?? 'read') !== 'write') {
+            return [
+                'ok'       => false,
+                'response' => self::textResponse(403, 'Write access requires a read-write App Password.')
+            ];
+        }
+        $user = $auth['user'];
+        $maxBytes = 2147483648; // 2 GiB hard streaming ceiling per PUT
+        $quotaBytes = (int)($user['quota_bytes'] ?? 0);
+        if ($quotaBytes > 0) {
+            $qInfo = UserManager::getUserQuotaInfo($projectRoot, $mediaDir, $user);
+            $remaining = max(0, (int)($qInfo['quota_bytes'] ?? $quotaBytes) - (int)($qInfo['used_bytes'] ?? 0));
+            $maxBytes = min($maxBytes, max(4194304, $remaining + 4194304));
+        }
+        return ['ok' => true, 'auth' => $auth, 'max_bytes' => $maxBytes];
+    }
+
+    /**
      * Handles a single WebDAV request and returns a structured HTTP response array:
      *   ['status' => int, 'headers' => array<string,string>, 'body' => string, 'file_path' => ?string]
      */
@@ -45,35 +88,43 @@ class WebDavServer {
         $rawDavPath = (string)($req['dav_path'] ?? '');
         $clientIp = (string)($req['client_ip'] ?? '');
 
-        // Extract Basic Auth credentials
-        [$username, $secret] = self::extractBasicAuth($req);
+        $preAuth = (isset($req['_verified_auth']) && is_array($req['_verified_auth']) && !empty($req['_verified_auth']['user']))
+            ? $req['_verified_auth']
+            : null;
 
-        // Allow unauthenticated OPTIONS discovery for clients that probe before prompting
-        if ($method === 'OPTIONS' && ($username === '' || $secret === '')) {
-            return [
-                'status'    => 200,
-                'headers'   => [
-                    'DAV'           => '1, 2',
-                    'Allow'         => self::ALLOWED_METHODS,
-                    'MS-Author-Via' => 'DAV',
-                    'Content-Length'=> '0'
-                ],
-                'body'      => '',
-                'file_path' => null
-            ];
-        }
+        if ($preAuth !== null) {
+            $auth = $preAuth;
+        } else {
+            // Extract Basic Auth credentials
+            [$username, $secret] = self::extractBasicAuth($req);
 
-        $auth = AppPasswordManager::authenticate($projectRoot, $username, $secret, $clientIp);
-        if (!$auth) {
-            return [
-                'status'    => 401,
-                'headers'   => [
-                    'WWW-Authenticate' => 'Basic realm="Atelier WebDAV", charset="UTF-8"',
-                    'Content-Type'     => 'text/plain; charset=utf-8'
-                ],
-                'body'      => 'Authentication required (use your Atelier username and an App Password).',
-                'file_path' => null
-            ];
+            // Allow unauthenticated OPTIONS discovery for clients that probe before prompting
+            if ($method === 'OPTIONS' && ($username === '' || $secret === '')) {
+                return [
+                    'status'    => 200,
+                    'headers'   => [
+                        'DAV'           => '1, 2',
+                        'Allow'         => self::ALLOWED_METHODS,
+                        'MS-Author-Via' => 'DAV',
+                        'Content-Length'=> '0'
+                    ],
+                    'body'      => '',
+                    'file_path' => null
+                ];
+            }
+
+            $auth = AppPasswordManager::authenticate($projectRoot, $username, $secret, $clientIp);
+            if (!$auth) {
+                return [
+                    'status'    => 401,
+                    'headers'   => [
+                        'WWW-Authenticate' => 'Basic realm="Atelier WebDAV", charset="UTF-8"',
+                        'Content-Type'     => 'text/plain; charset=utf-8'
+                    ],
+                    'body'      => 'Authentication required (use your Atelier username and an App Password).',
+                    'file_path' => null
+                ];
+            }
         }
 
         if ($method === 'OPTIONS') {

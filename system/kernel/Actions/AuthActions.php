@@ -10,10 +10,12 @@ use Atelier\Kernel\Auth\SessionRegistry;
 use Atelier\Kernel\Auth\ShareManager;
 use Atelier\Kernel\Auth\TotpManager;
 use Atelier\Kernel\Auth\UserManager;
+use Atelier\Kernel\Auth\WebAuthnService;
 use Atelier\Kernel\Config\ConfigStore;
 use Atelier\Kernel\Data\AtelierStore;
 use Atelier\Kernel\FS\PermissionsManager;
 use Atelier\Kernel\Mail\Mailer;
+use Atelier\Kernel\Security\CryptoPolicyService;
 use Atelier\Kernel\Security\RateLimiter;
 
 class AuthActions {
@@ -51,6 +53,23 @@ class AuthActions {
                     $has2fa = !empty($rawUser['totp_secret']) && !empty($rawUser['totp_confirmed_at']);
                     $totpRequired = AuthSettings::isTotpRequiredForRole((string)($rawUser['role'] ?? 'user'), $cfg);
 
+                    // AUD-J-02: Enforce mandatory WebAuthn (FIDO2) policy — block password downgrade when a Passkey is enrolled
+                    $webauthnRequired = WebAuthnService::isRequiredForRole($project_root, (string)($rawUser['role'] ?? 'user'));
+                    $hasPasskey = $webauthnRequired ? WebAuthnService::hasEnrolledCredential($project_root, (int)$rawUser['id']) : false;
+                    if ($webauthnRequired && $hasPasskey) {
+                        AuditLogger::log($project_root, 'user_login_webauthn_required', (string)$rawUser['home_dir'], 'blocked', [
+                            'username' => $rawUser['username'],
+                            'role'     => (string)($rawUser['role'] ?? 'user')
+                        ]);
+                        return ['status' => 403, 'data' => [
+                            'success'           => false,
+                            'code'              => 'webauthn_required',
+                            'requires_webauthn' => true,
+                            'username'          => $authUser['username'],
+                            'error'             => 'Passkey (FIDO2) authentication is required by instance hardening policy. Please sign in with your Passkey.'
+                        ]];
+                    }
+
                     // Case A: Account has 2FA enabled
                     if ($has2fa) {
                         if ($totpCode !== '') {
@@ -71,14 +90,15 @@ class AuthActions {
                             AuthManager::loginUserSession($freshUser, $project_root);
                             AuditLogger::log($project_root, 'user_login', $freshUser['home_dir'], 'ok', ['username' => $freshUser['username'], '2fa' => true]);
                             return ['status' => 200, 'data' => [
-                                'success'                  => true,
-                                'message'                  => __t('api.msg_auth_success'),
-                                'user'                     => $freshUser,
-                                'is_admin'                 => AuthManager::isAdminLoggedIn(),
-                                'mounted_volumes'          => ShareManager::getMountedVolumesForCurrentUser($base_dir),
-                                'used_recovery_code'       => !empty($v['used_recovery']),
-                                'remaining_recovery_codes' => $v['remaining_recovery_codes'] ?? null,
-                                'csrf_token'               => get_csrf_token()
+                                'success'                      => true,
+                                'message'                      => __t('api.msg_auth_success'),
+                                'user'                         => $freshUser,
+                                'is_admin'                     => AuthManager::isAdminLoggedIn(),
+                                'mounted_volumes'              => ShareManager::getMountedVolumesForCurrentUser($base_dir),
+                                'used_recovery_code'           => !empty($v['used_recovery']),
+                                'remaining_recovery_codes'     => $v['remaining_recovery_codes'] ?? null,
+                                'webauthn_enrollment_required' => ($webauthnRequired && !$hasPasskey),
+                                'csrf_token'                   => get_csrf_token()
                             ]];
                         }
 
@@ -124,12 +144,13 @@ class AuthActions {
                     AuthManager::loginUserSession($authUser, $project_root);
                     AuditLogger::log($project_root, 'user_login', $authUser['home_dir'], 'ok', ['username' => $authUser['username']]);
                     return ['status' => 200, 'data' => [
-                        'success'         => true,
-                        'message'         => __t('api.msg_auth_success'),
-                        'user'            => $authUser,
-                        'is_admin'        => AuthManager::isAdminLoggedIn(),
-                        'mounted_volumes' => ShareManager::getMountedVolumesForCurrentUser($base_dir),
-                        'csrf_token'      => get_csrf_token()
+                        'success'                      => true,
+                        'message'                      => __t('api.msg_auth_success'),
+                        'user'                         => $authUser,
+                        'is_admin'                     => AuthManager::isAdminLoggedIn(),
+                        'mounted_volumes'              => ShareManager::getMountedVolumesForCurrentUser($base_dir),
+                        'webauthn_enrollment_required' => ($webauthnRequired && !$hasPasskey),
+                        'csrf_token'                   => get_csrf_token()
                     ]];
                 }
 
@@ -179,6 +200,18 @@ class AuthActions {
             if ($hasSqliteAdmin && AuthSettings::isTotpRequiredForRole('admin', $authCfg)) {
                 RateLimiter::increment($ip_key);
                 return ['status' => 403, 'data' => ['success' => false, 'error' => 'Legacy admin login is disabled while mandatory 2FA is enforced. Sign in with your multi-user admin account.']];
+            }
+            // AUD-J-02: Block legacy password bypass when mandatory admin Passkey policy is active
+            $legacyWebauthnReq = WebAuthnService::isRequiredForRole($project_root, 'admin');
+            if ($legacyWebauthnReq && ($hasSqliteAdmin || WebAuthnService::hasEnrolledCredential($project_root, CryptoPolicyService::LEGACY_ADMIN_USER_ID))) {
+                RateLimiter::increment($ip_key);
+                AuditLogger::log($project_root, 'admin_login_webauthn_required', '', 'blocked');
+                return ['status' => 403, 'data' => [
+                    'success'           => false,
+                    'code'              => 'webauthn_required',
+                    'requires_webauthn' => true,
+                    'error'             => 'Legacy admin password login is disabled while mandatory Passkey (FIDO2) policy is enforced.'
+                ]];
             }
 
             $admin_hash = AuthManager::getPasswordHash('', $base_dir);

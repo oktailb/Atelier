@@ -215,14 +215,18 @@ class ComplianceService {
             [
                 'id'            => 'kms_hsm_master_key',
                 'category'      => 'kms',
-                'status'        => ($kmsProvider !== 'local_file' || $envVaultKey) ? 'pass' : 'warn',
+                'status'        => $envVaultKey ? 'pass' : 'warn',
                 'weight'        => 8,
-                'detail'        => $kmsProvider !== 'local_file'
-                    ? "External KMS/HSM configured ({$kmsProvider}, gen #" . (int)($hardPol['kms_key_generation'] ?? 1) . ')'
-                    : ($envVaultKey ? 'ATELIER_VAULT_KEY env supplied' : 'Local 0600 file key (configure Vault/PKCS#11/Cloud KMS for HSM tier)'),
-                'detail_key'    => $kmsProvider !== 'local_file'
-                    ? 'compliance.det_kms_ext'
-                    : ($envVaultKey ? 'compliance.det_kms_env' : 'compliance.det_kms_local'),
+                'detail'        => $envVaultKey
+                    ? ($kmsProvider !== 'local_file'
+                        ? "ATELIER_VAULT_KEY env active + {$kmsProvider} connector configured (gen #" . (int)($hardPol['kms_key_generation'] ?? 1) . ')'
+                        : 'ATELIER_VAULT_KEY env supplied (outside storage/)')
+                    : ($kmsProvider !== 'local_file'
+                        ? "External connector ({$kmsProvider}) configured, but vault still uses local 0600 keyring (inject ATELIER_VAULT_KEY from KMS/HSM for full isolation)"
+                        : 'Local 0600 versioned keyring (inject ATELIER_VAULT_KEY from KMS/HSM for HSM tier)'),
+                'detail_key'    => $envVaultKey
+                    ? 'compliance.det_kms_env'
+                    : ($kmsProvider !== 'local_file' ? 'compliance.det_kms_ext' : 'compliance.det_kms_local'),
                 'detail_params' => ['provider' => $kmsProvider, 'gen' => (int)($hardPol['kms_key_generation'] ?? 1)],
                 'action_tab'    => 'hardening',
                 'frameworks'    => ['FIPS140-3', 'SecNumCloud']
@@ -452,10 +456,12 @@ class ComplianceService {
 
         $canonicalJson = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         $sha384 = hash('sha384', (string)$canonicalJson);
-        $sealKey = CredentialVault::derivePurposeKey($root, 'compliance-dossier-v1');
+        $activeKid = CredentialVault::getActiveKeyId($root);
+        $sealKey = CredentialVault::derivePurposeKey($root, 'compliance-dossier-v1', $activeKid);
         $hmac = hash_hmac('sha384', (string)$canonicalJson, $sealKey);
         $seal = [
             'alg'         => 'SHA-384+HMAC-SHA-384',
+            'kid'         => $activeKid,
             'sha384'      => $sha384,
             'hmac_sha384' => $hmac
         ];
@@ -504,10 +510,24 @@ class ComplianceService {
         $canonicalJson = json_encode($dossierPayload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         if (!is_string($canonicalJson)) return false;
         $expectedSha = hash('sha384', $canonicalJson);
-        $sealKey = CredentialVault::derivePurposeKey($root, 'compliance-dossier-v1');
-        $expectedHmac = hash_hmac('sha384', $canonicalJson, $sealKey);
-        return hash_equals($expectedSha, (string)($seal['sha384'] ?? ''))
-            && hash_equals($expectedHmac, (string)($seal['hmac_sha384'] ?? ''));
+        if (!hash_equals($expectedSha, (string)($seal['sha384'] ?? ''))) {
+            return false;
+        }
+        $recHmac = (string)($seal['hmac_sha384'] ?? '');
+        if ($recHmac === '') return false;
+        $kid = isset($seal['kid']) && is_string($seal['kid']) ? $seal['kid'] : null;
+        if ($kid !== null && $kid !== '') {
+            $k = CredentialVault::derivePurposeKey($root, 'compliance-dossier-v1', $kid);
+            if (hash_equals(hash_hmac('sha384', $canonicalJson, $k), $recHmac)) {
+                return true;
+            }
+        }
+        foreach (CredentialVault::deriveAllPurposeKeys($root, 'compliance-dossier-v1') as $k) {
+            if (hash_equals(hash_hmac('sha384', $canonicalJson, $k), $recHmac)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static function renderMarkdownReport(array $payload, array $seal): string {

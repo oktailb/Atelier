@@ -275,6 +275,11 @@ class CryptoPolicyService {
             return true;
         }
 
+        // AUD-J-05: Never treat cloud metadata IPs (169.254.169.254, fd00:ec2::254, etc.) as sovereign LAN AI hosts
+        if (UrlValidator::isCloudMetadataIp($host)) {
+            return false;
+        }
+
         // Private RFC1918 IPv4 / ULA IPv6 (self-hosted Ollama / vLLM / LM Studio on LAN)
         if (filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
             $isPublic = filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE);
@@ -568,6 +573,19 @@ class CryptoPolicyService {
         }
 
         if ($identityRow) {
+            // AUD-J-13: Optimistic concurrency guard when rotating an existing vault identity
+            $expectedPrevFp = trim((string)($input['expected_previous_fingerprint'] ?? ''));
+            if ($expectedPrevFp !== '') {
+                $currentFp = (string)($identityRow['key_fingerprint'] ?? '');
+                $currentSuffix = (string)preg_replace('/^uid:-?\d+:/', '', $currentFp);
+                if (!hash_equals($currentFp, $expectedPrevFp) && !hash_equals($currentSuffix, $expectedPrevFp)) {
+                    return [
+                        'success' => false,
+                        'status'  => 409,
+                        'error'   => 'Vault identity fingerprint mismatch (concurrent rotation or stale session detected).'
+                    ];
+                }
+            }
             $store->update('vault_keys', [
                 'key_fingerprint' => 'uid:' . $userId . ':' . substr($fingerprint, 0, 32),
                 'algorithm'       => $suiteId,
@@ -587,17 +605,49 @@ class CryptoPolicyService {
             ]);
         }
 
+        // AUD-J-04: Atomically re-wrap the actor's OWN existing shared folder keys during PQ identity rotation
+        $rewrappedFolderCount = 0;
+        if (isset($input['rewrap_folder_keys']) && is_array($input['rewrap_folder_keys'])) {
+            $existingByPath = [];
+            foreach ($existingKeys as $ekRow) {
+                $ekMeta = @json_decode((string)($ekRow['wrapped_key'] ?? ''), true);
+                if (is_array($ekMeta) && ($ekMeta['kind'] ?? '') === 'folder_key_v1' && !empty($ekMeta['folder_path'])) {
+                    $existingByPath[(string)$ekMeta['folder_path']] = ['row' => $ekRow, 'meta' => $ekMeta];
+                }
+            }
+            foreach (array_slice($input['rewrap_folder_keys'], 0, 200) as $rfk) {
+                if (!is_array($rfk)) continue;
+                $rPath = trim(str_replace('\\', '/', (string)($rfk['folder_path'] ?? '')), '/');
+                $rWrapped = trim((string)($rfk['wrapped_folder_key'] ?? ''));
+                if ($rPath === '' || $rWrapped === '' || !isset($existingByPath[$rPath])) continue;
+                if (self::containsForbiddenWeakCurve($rWrapped)) continue;
+                $curRow = $existingByPath[$rPath]['row'];
+                $curMeta = $existingByPath[$rPath]['meta'];
+                $curMeta['suite_id'] = $suiteId;
+                $curMeta['key_version'] = max(1, (int)($curMeta['key_version'] ?? 1)) + 1;
+                $curMeta['wrapped_folder_key'] = $rWrapped;
+                $store->update('vault_keys', [
+                    'algorithm'   => $suiteId,
+                    'wrapped_key' => json_encode($curMeta, JSON_UNESCAPED_SLASHES),
+                    'rotated_at'  => $now
+                ], ['id' => (int)$curRow['id']]);
+                $rewrappedFolderCount++;
+            }
+        }
+
         AuditLogger::log($root, 'crypto_vault_identity_saved', 'users/' . ($user['username'] ?? $userId), 'ok', [
-            'suite_id'         => $suiteId,
-            'suite_generation' => (int)$policy['suite_generation'],
-            'fingerprint'      => substr($fingerprint, 0, 24)
+            'suite_id'               => $suiteId,
+            'suite_generation'       => (int)$policy['suite_generation'],
+            'fingerprint'            => substr($fingerprint, 0, 24),
+            'rewrapped_folder_keys'  => $rewrappedFolderCount
         ]);
 
         return [
-            'success'     => true,
-            'status'      => 200,
-            'fingerprint' => substr($fingerprint, 0, 32),
-            'bundle'      => self::getUserVaultBundle($root, $userId)['bundle'] ?? null
+            'success'               => true,
+            'status'                => 200,
+            'fingerprint'           => substr($fingerprint, 0, 32),
+            'rewrapped_folder_keys' => $rewrappedFolderCount,
+            'bundle'                => self::getUserVaultBundle($root, $userId)['bundle'] ?? null
         ];
     }
 
@@ -700,14 +750,16 @@ class CryptoPolicyService {
             return ['success' => false, 'status' => 404, 'error' => 'User not found.'];
         }
 
-        // Only the folder's owner (home_dir prefix) or an admin may distribute wrapped keys for a folder
+        // AUD-J-13: Fail-closed ownership check (empty home_dir is DENIED, not bypassed; only folder owner or admin may distribute wrapped keys)
         $actorHome = trim(str_replace('\\', '/', (string)($actor['home_dir'] ?? '')), '/');
         $isAdmin = in_array((string)($actor['role'] ?? ''), ['superadmin', 'admin'], true);
-        if (!$isAdmin && $actorHome !== '' && $folderPath !== $actorHome && strpos($folderPath, $actorHome . '/') !== 0) {
+        if (!$isAdmin && ($actorHome === '' || ($folderPath !== $actorHome && strpos($folderPath, $actorHome . '/') !== 0))) {
             return ['success' => false, 'status' => 403, 'error' => 'Only the folder owner can manage wrapped folder keys.'];
         }
 
         $fp = 'fk:' . $targetUserId . ':' . substr(hash('sha384', $folderPath), 0, 32);
+        $existing = $store->selectOne('vault_keys', ['key_fingerprint' => $fp]);
+
         $payload = json_encode([
             'kind'               => 'folder_key_v1',
             'folder_path'        => $folderPath,
@@ -718,7 +770,6 @@ class CryptoPolicyService {
         ], JSON_UNESCAPED_SLASHES);
 
         $now = time();
-        $existing = $store->selectOne('vault_keys', ['key_fingerprint' => $fp]);
         if ($existing) {
             $store->update('vault_keys', [
                 'algorithm'   => $suiteId,
