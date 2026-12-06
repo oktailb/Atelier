@@ -496,16 +496,22 @@
         if (this.el.searchResultsBanner) this.el.searchResultsBanner.style.display = 'none';
 
         const norm = (url) => this.stateManager ? this.stateManager.normalizeThumbUrl(url) : url;
+        const e2eeSvc = window.sys && window.sys.e2ee;
+        const e2eeActive = Boolean(e2eeSvc && typeof e2eeSvc.isE2eeActive === 'function' && e2eeSvc.isE2eeActive());
 
         this.state.directories = (json.directories || []).map(d => ({
           ...d,
-          cover: norm(d.cover)
+          cover: (e2eeActive && e2eeSvc.isUserSpacePath(d.path)) ? null : norm(d.cover)
         }));
-        this.state.files = (json.files || []).map(f => ({
-          ...f,
-          thumb_url: norm(f.thumb_url),
-          file_url: norm(f.file_url)
-        }));
+        this.state.files = (json.files || []).map(f => {
+          const isE2eeItem = Boolean(f.e2ee_thumb || (e2eeActive && e2eeSvc.isUserSpacePath(f.path)));
+          return {
+            ...f,
+            e2ee_thumb: isE2eeItem,
+            thumb_url: isE2eeItem ? this._getE2eePlaceholderThumb(f) : norm(f.thumb_url),
+            file_url: norm(f.file_url)
+          };
+        });
         this.state.overrides = json.overrides || {};
         if (this.state.overrides.background) {
           this.state.overrides.background = norm(this.state.overrides.background);
@@ -998,6 +1004,12 @@
 
       this.bindMediaCardEvents();
       this._hydrateE2eeThumbnails(initialSlice, renderGen);
+    }
+
+    _getE2eePlaceholderThumb(file) {
+      const icon = (file && file.category === 'image') ? '🔐' : (window.IconHelper ? window.IconHelper.getFileIcon(file) : '🔒');
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="240" viewBox="0 0 320 240"><rect width="320" height="240" rx="12" fill="#1e293b"/><text x="160" y="132" text-anchor="middle" font-size="56">${icon}</text></svg>`;
+      return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
     }
 
     _hydrateE2eeThumbnails(slice, renderGen) {
@@ -2329,6 +2341,22 @@
             if (inst.navigationManager) inst.navigationManager.updateStatusBar();
           });
           this.updateViewModeUI();
+        });
+
+        window.EventBus.on('e2ee:unlocked', () => {
+          this.instances.forEach(inst => {
+            if (inst && inst.state && Array.isArray(inst.state.filteredFiles) && typeof inst._hydrateE2eeThumbnails === 'function') {
+              inst._hydrateE2eeThumbnails(inst.state.filteredFiles.slice(0, 80), inst._renderGeneration);
+            }
+          });
+        });
+
+        window.EventBus.on('e2ee:locked', () => {
+          this.instances.forEach(inst => {
+            if (inst && inst.state && Array.isArray(inst.state.filteredFiles) && typeof inst.renderGallery === 'function') {
+              inst.renderGallery();
+            }
+          });
         });
 
         window.EventBus.on('fs:changed', () => {

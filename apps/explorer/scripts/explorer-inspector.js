@@ -271,10 +271,26 @@
         }
       }
 
-      // Preview rendering with fallback on error
+      // Preview rendering with fallback on error (E2EE-aware: never fires 403 to thumb.php)
       if (el.inspectorPreviewImg && el.inspectorPreviewIcon) {
         const fallbackIcon = window.IconHelper ? window.IconHelper.getFileIcon(file) : '📄';
-        if (file.category === 'image' || file.thumb_url) {
+        const e2ee = window.sys && window.sys.e2ee;
+        const isE2eeImg = Boolean(e2ee && e2ee.isE2eeActive() && e2ee.isUserSpacePath(file.path));
+        if (isE2eeImg) {
+          el.inspectorPreviewImg.style.display = 'none';
+          el.inspectorPreviewIcon.style.display = 'block';
+          el.inspectorPreviewIcon.textContent = '🔐';
+          if (file.category === 'image' && file.extension !== 'svg' && e2ee.isUnlocked()) {
+            const targetPath = file.path;
+            e2ee.generateClientThumbnailUrl(file.path, file.file_url || '', file.mtime || 0).then((blobUrl) => {
+              if (blobUrl && this.inst.state.inspectorFile && this.inst.state.inspectorFile.path === targetPath) {
+                el.inspectorPreviewImg.src = blobUrl;
+                el.inspectorPreviewImg.style.display = 'block';
+                el.inspectorPreviewIcon.style.display = 'none';
+              }
+            }).catch(() => {});
+          }
+        } else if (file.category === 'image' || file.thumb_url) {
           el.inspectorPreviewImg.onerror = () => {
             el.inspectorPreviewImg.style.display = 'none';
             el.inspectorPreviewIcon.style.display = 'block';

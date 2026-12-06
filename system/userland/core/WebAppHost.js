@@ -237,6 +237,38 @@
       window.addEventListener('message', this._onHostMessage);
     }
 
+    shouldPassFileViaQuery(file) {
+      if (!file || !this.manifest || !this.manifest.openFileParam) return false;
+      // Never hand raw E2EE ciphertext URLs via ?file= query param — decrypt in host RAM and deliver via bridge/injection
+      if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.isE2eeActive === 'function'
+          && window.sys.e2ee.isE2eeActive() && window.sys.e2ee.isUserSpacePath(file.path || '')) {
+        return false;
+      }
+      return true;
+    }
+
+    async fetchDecryptedFileBytes(file, fileUrl) {
+      const resp = await fetch(fileUrl, { credentials: 'same-origin', cache: 'no-store' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      let rawBytes = new Uint8Array(await resp.arrayBuffer());
+      let origMime = '';
+      let origName = '';
+      if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.decryptBytesForPath === 'function'
+          && window.AtelierE2ee && window.AtelierE2ee.isEncryptedEnvelope(rawBytes)) {
+        const dec = await window.sys.e2ee.decryptBytesForPath(rawBytes, file.path || '');
+        if (dec && dec.encrypted && dec.bytes instanceof Uint8Array) {
+          rawBytes = dec.bytes;
+          origMime = dec.origMime || '';
+          origName = dec.origName || '';
+        }
+      }
+      // Return a standalone owned ArrayBuffer safe for postMessage transfer list
+      const owned = rawBytes.byteOffset === 0 && rawBytes.byteLength === rawBytes.buffer.byteLength
+        ? rawBytes.buffer
+        : rawBytes.slice().buffer;
+      return { bytes: owned, u8: rawBytes, origMime, origName };
+    }
+
     async sendFileViaHostBridge(file) {
       if (!file || !this.isHostBridgeActive()) return false;
       const iframe = this.getIframeElement();
@@ -251,12 +283,12 @@
         window.sys.toast.info(this.t('webapp.opening_file', { name: fileName, app: appTitle }));
       }
       try {
-        const resp = await fetch(fileUrl, { credentials: 'same-origin' });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const bytes = await resp.arrayBuffer();
+        const fetched = await this.fetchDecryptedFileBytes(file, fileUrl);
+        const bytes = fetched.bytes;
+        const effectiveName = fileName || fetched.origName || 'document';
         const targetOrigin = (window.location && window.location.origin) ? window.location.origin : '*';
         iframe.contentWindow.postMessage(
-          { type: `${prefix}:open`, name: fileName, bytes },
+          { type: `${prefix}:open`, name: effectiveName, bytes },
           targetOrigin,
           [bytes]
         );
@@ -787,7 +819,7 @@
 
       this.iframeLoaded = false;
 
-      const filePassedViaQuery = !!(file && this.manifest && this.manifest.openFileParam);
+      const filePassedViaQuery = this.shouldPassFileViaQuery(file);
       const effectiveSrc = this.getEffectiveSrc(filePassedViaQuery ? file : null);
       const flags = Array.isArray(this.manifest.rendererFlags) ? this.manifest.rendererFlags : [];
       const rendererBtnsHtml = flags.map(f =>
@@ -891,7 +923,7 @@
         window.sys.webAppAgentBridge.detachApp(this.id);
       }
       this.showBootOverlay('');
-      const filePassedViaQuery = !!(this.activeFile && this.manifest && this.manifest.openFileParam);
+      const filePassedViaQuery = this.shouldPassFileViaQuery(this.activeFile);
       iframe.src = this.getEffectiveSrc(filePassedViaQuery ? this.activeFile : null);
       this.bindBootLifecycle(iframe, filePassedViaQuery);
     }
@@ -1031,11 +1063,10 @@
 
       try {
         const doc = await this.waitForIframeReady(iframe);
-        const resp = await fetch(fileUrl, { credentials: 'same-origin' });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const blob = await resp.blob();
-        const mime = this.guessMimeType(file) || blob.type || 'application/octet-stream';
-        const fileName = file.name || (file.path ? file.path.split('/').pop() : 'document');
+        const fetched = await this.fetchDecryptedFileBytes(file, fileUrl);
+        const mime = fetched.origMime || this.guessMimeType(file) || 'application/octet-stream';
+        const blob = new Blob([fetched.u8], { type: mime });
+        const fileName = file.name || fetched.origName || (file.path ? file.path.split('/').pop() : 'document');
         const fileObj = new File([blob], fileName, { type: mime });
 
         // 1. Standard WebOS postMessage bridge

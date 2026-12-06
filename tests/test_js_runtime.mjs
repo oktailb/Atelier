@@ -5977,7 +5977,12 @@ try {
         ['apps/audio-player/player.js', 'resolveFileObjectUrl'],
         ['apps/video-player/player.js', 'resolveFileObjectUrl'],
         ['apps/taskbar/template.php', 'taskbarE2eeBtn'],
-        ['apps/taskbar/app.js', 'syncE2eeVaultPill']
+        ['apps/taskbar/app.js', 'syncE2eeVaultPill'],
+        ['system/userland/core/WebAppHost.js', 'fetchDecryptedFileBytes'],
+        ['system/userland/core/WebAppHost.js', 'shouldPassFileViaQuery'],
+        ['apps/calendar/app.js', 'fetchDecryptedText'],
+        ['apps/graphing-calc/app.js', 'encryptBlobForPath'],
+        ['apps/template-app/app.js', 'isE2eeActive']
       ];
       const nativeWireOk = nativeWireFiles.every(([rel, needle]) => fs.readFileSync(path.join(rootDir, rel), 'utf8').includes(needle));
       const lot2UiOk = superContainer.innerHTML.includes('cryptoPaddingMode')

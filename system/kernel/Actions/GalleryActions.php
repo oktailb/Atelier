@@ -180,6 +180,10 @@ class GalleryActions {
             }
         }
 
+        $project_root_e2ee = \Atelier\Kernel\Config\ConfigStore::resolveRoot($base_dir);
+        $is_e2ee_user_dir = ($current_relative === 'users' || strpos($current_relative, 'users/') === 0)
+            && \Atelier\Kernel\Security\CryptoPolicyService::isUserE2eeEnabled($project_root_e2ee);
+
         if ($cached_raw !== null) {
             // CACHE HIT
             foreach ($cached_raw['directories'] as $dir_item) {
@@ -199,7 +203,7 @@ class GalleryActions {
                 }
 
                 $cover_thumb = null;
-                if ($sub_access['is_unlocked'] || AuthManager::isAdminLoggedIn()) {
+                if (!$is_e2ee_user_dir && ($sub_access['is_unlocked'] || AuthManager::isAdminLoggedIn())) {
                     $cover_exts = array_merge($media_types['image'] ?? [], $media_types['video'] ?? []);
                     $cover_thumb = ExifParser::findFirstImageThumbnail($full_item_path, $base_dir, $cover_exts);
                 }
@@ -229,7 +233,10 @@ class GalleryActions {
 
             foreach ($cached_raw['files'] as $file_item) {
                 $file_item['comment'] = $comments[$file_item['name']] ?? '';
-                if (isset($file_item['thumb_url']) && str_starts_with($file_item['thumb_url'], 'thumb.php?')) {
+                if ($is_e2ee_user_dir) {
+                    $file_item['thumb_url'] = '';
+                    $file_item['e2ee_thumb'] = true;
+                } elseif (isset($file_item['thumb_url']) && str_starts_with($file_item['thumb_url'], 'thumb.php?')) {
                     $file_item['thumb_url'] = 'system/endpoints/' . $file_item['thumb_url'];
                 }
                 if (isset($file_item['file_url']) && str_starts_with($file_item['file_url'], 'thumb.php?')) {
@@ -284,7 +291,7 @@ class GalleryActions {
                         }
 
                         $cover_thumb = null;
-                        if ($sub_access['is_unlocked'] || AuthManager::isAdminLoggedIn()) {
+                        if (!$is_e2ee_user_dir && ($sub_access['is_unlocked'] || AuthManager::isAdminLoggedIn())) {
                             $cover_exts = array_merge($media_types['image'] ?? [], $media_types['video'] ?? []);
                             $cover_thumb = ExifParser::findFirstImageThumbnail($full_item_path, $base_dir, $cover_exts);
                         }
@@ -312,7 +319,7 @@ class GalleryActions {
                         $size = filesize($full_item_path);
                         $mtime = filemtime($full_item_path);
 
-                        $exif = ($category === 'image') ? ExifParser::extractExifData($full_item_path) : null;
+                        $exif = (!$is_e2ee_user_dir && $category === 'image') ? ExifParser::extractExifData($full_item_path) : null;
                         $effective_mtime = ($exif && !empty($exif['date_ts'])) ? $exif['date_ts'] : $mtime;
 
                         $file_entry = [
@@ -325,7 +332,8 @@ class GalleryActions {
                             'mtime'          => $mtime,
                             'effective_mtime'=> $effective_mtime,
                             'exif'           => $exif,
-                            'thumb_url'      => 'system/endpoints/thumb.php?file=' . rawurlencode($item_relative),
+                            'thumb_url'      => $is_e2ee_user_dir ? '' : ('system/endpoints/thumb.php?file=' . rawurlencode($item_relative)),
+                            'e2ee_thumb'     => $is_e2ee_user_dir,
                             'file_url'       => 'system/endpoints/thumb.php?file=' . rawurlencode($item_relative) . '&raw=1',
                             'comment'        => $comments[$item] ?? ''
                         ];
