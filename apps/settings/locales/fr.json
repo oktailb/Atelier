@@ -814,5 +814,15 @@
   "crypto_admin.user_status_rewrap": "Re-wrapping requis",
   "crypto_admin.no_users": "Aucun compte utilisateur enregistré.",
   "crypto_admin.err_load": "Impossible de charger la politique cryptographique.",
-  "crypto_admin.err_save": "Impossible d'enregistrer la politique cryptographique."
+  "crypto_admin.err_save": "Impossible d'enregistrer la politique cryptographique.",
+  "crypto_admin.lot2_title": "Confidentialité des métadonnées, IA Souveraine & Journaux (Lot 2)",
+  "crypto_admin.padding_label": "Padding de taille des blobs chiffrés (anti-corrélation de trafic)",
+  "crypto_admin.padding_none": "Désactivé (taille exacte)",
+  "crypto_admin.padding_64k": "Blocs fixes de 64 Ko (surcoût modéré)",
+  "crypto_admin.padding_pow2": "Paliers puissance de 2 (protection maximale, jusqu’à +50 %)",
+  "crypto_admin.log_retention_label": "Rétention des journaux d’audit (jours)",
+  "crypto_admin.sovereign_domains_label": "Domaines IA souverains / enclaves TEE autorisés (séparés par des virgules)",
+  "crypto_admin.block_cloud_ai_label": "Bloquer strictement les LLM cloud tiers (OpenAI, Anthropic, Gemini…) en mode E2EE — autoriser uniquement Ollama / LAN / domaines souverains",
+  "crypto_admin.pseudonymize_logs_label": "Pseudonymiser et minimiser les journaux d’audit (masquage des chemins utilisateurs et adresses IP)",
+  "crypto_admin.open_vault_mgr_btn": "Gérer mon coffre / Migration & Rollback"
 }

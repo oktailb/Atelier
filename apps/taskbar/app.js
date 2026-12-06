@@ -199,12 +199,46 @@
       }
       this.syncWorkspacePills();
 
+      const e2eeBtn = this.taskbarEl.querySelector('#taskbarE2eeBtn');
+      if (e2eeBtn && !e2eeBtn._bound) {
+        e2eeBtn._bound = true;
+        e2eeBtn.onclick = () => {
+          if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.openVaultManagerModal === 'function') {
+            window.sys.e2ee.openVaultManagerModal();
+          }
+        };
+        if (window.EventBus && typeof window.EventBus.on === 'function') {
+          window.EventBus.on('e2ee:unlocked', () => this.syncE2eeVaultPill());
+          window.EventBus.on('e2ee:locked', () => this.syncE2eeVaultPill());
+          window.EventBus.on('e2ee:policy_changed', () => this.syncE2eeVaultPill());
+          window.EventBus.on('auth:changed', () => this.syncE2eeVaultPill());
+        }
+      }
+      this.syncE2eeVaultPill();
+
       // Document click to close popovers
       document.addEventListener('click', (e) => {
         if (!e.target.closest('#taskbarCalendarBtn') && !e.target.closest('#taskbarCalendarPopover')) {
           this.hideCalendar();
         }
       });
+    }
+
+    syncE2eeVaultPill() {
+      const btn = document.getElementById('taskbarE2eeBtn');
+      if (!btn) return;
+      const e2ee = window.sys && window.sys.e2ee;
+      const active = Boolean(e2ee && typeof e2ee.isE2eeActive === 'function' && e2ee.isE2eeActive());
+      const hasUser = Boolean(window.ATELIER_CURRENT_USER || window.IS_ADMIN || window.ATELIER_USER_HOME);
+      if (!active || !hasUser) {
+        btn.style.display = 'none';
+        return;
+      }
+      btn.style.display = 'inline-flex';
+      const unlocked = Boolean(typeof e2ee.isUnlocked === 'function' && e2ee.isUnlocked());
+      const iconEl = document.getElementById('taskbarE2eeIcon');
+      if (iconEl) iconEl.textContent = unlocked ? '🔓' : '🔒';
+      btn.classList.toggle('active', unlocked);
     }
 
     syncWorkspacePills() {

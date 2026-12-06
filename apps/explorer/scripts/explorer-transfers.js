@@ -212,11 +212,23 @@
 
           try {
             let res;
-            const useChunked = item.size >= CHUNK_THRESHOLD_BYTES
+            let uploadFile = item.file;
+            if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.encryptBlobForPath === 'function'
+                && window.sys.e2ee.isE2eeActive() && window.sys.e2ee.isUserSpacePath(item.targetDir)) {
+              const encRes = await window.sys.e2ee.encryptBlobForPath(item.file, item.targetDir, item.name);
+              if (encRes && encRes.blob) {
+                uploadFile = typeof File === 'function'
+                  ? new File([encRes.blob], item.name, { type: 'application/octet-stream' })
+                  : encRes.blob;
+              }
+            }
+
+            const effectiveSize = (uploadFile && typeof uploadFile.size === 'number') ? uploadFile.size : item.size;
+            const useChunked = effectiveSize >= CHUNK_THRESHOLD_BYTES
               && window.sys && window.sys.api && typeof window.sys.api.uploadChunked === 'function';
 
             if (useChunked) {
-              res = await window.sys.api.uploadChunked(item.file, item.targetDir, {
+              res = await window.sys.api.uploadChunked(uploadFile, item.targetDir, {
                 chunkSize: CHUNK_SIZE_BYTES,
                 isCancelled: () => item.cancelled || this._destroyed,
                 onProgress: (pct) => {
@@ -227,7 +239,7 @@
             } else {
               const fd = new FormData();
               fd.append('dir', item.targetDir);
-              fd.append('files[]', item.file, item.name);
+              fd.append('files[]', uploadFile, item.name);
               res = await window.sys.api.upload('upload_file', fd, (pct) => {
                 item.progress = Math.max(0, Math.min(100, Number(pct) || 0));
                 this._updateItemProgressDOM(item);

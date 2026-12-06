@@ -337,11 +337,30 @@
       && u8[4] === ENVELOPE_VERSION;
   }
 
+  function computePaddingLength(origLen, paddingMode = 'none') {
+    const mode = String(paddingMode || 'none').toLowerCase();
+    if (mode === 'block_64k') {
+      const block = 65536;
+      const target = Math.max(block, Math.ceil(Math.max(1, origLen) / block) * block);
+      return target - origLen;
+    }
+    if (mode === 'pow2') {
+      let target = 4096;
+      while (target < origLen && target < 64 * 1048576) {
+        target *= 2;
+      }
+      return target >= origLen ? (target - origLen) : 0;
+    }
+    return 0;
+  }
+
   async function encryptFileBytes(plainBytes, folderKeyBytes, meta = {}, policy = {}) {
     const u8 = plainBytes instanceof Uint8Array ? plainBytes : new Uint8Array(plainBytes);
     const suite = assertAllowedSuite(policy.active_suite_id || 'p384-mlkem1024-aes256gcm-sha384');
     const chunkSize = Math.max(65536, Math.min(4 * 1048576, (Number(policy.chunk_size_mb) || 2) * 1048576));
     const fileId = toBase64(randBytes(16));
+    const padLen = computePaddingLength(u8.length, policy.padding_mode || 'none');
+    const payload = padLen > 0 ? concatBytes(u8, randBytes(padLen)) : u8;
 
     // Per-file random DEK wrapped with FolderKey via AES-256-GCM
     const dek = randBytes(32);
@@ -351,18 +370,19 @@
     const wrappedDek = await aesGcmEncrypt(dekWrapKey, dek, dekAad);
     zeroize(dekWrapKey);
 
-    // Encrypt optional metadata (orig_name, orig_mime) with DEK so header never leaks plaintext names
+    // Encrypt metadata (orig_name, orig_mime, orig_size, pad_len) with DEK so header never leaks plaintext names or exact unpadded size
     const encMeta = await aesGcmEncrypt(
       dek,
       utf8Encode(JSON.stringify({
         orig_name: String(meta.orig_name || ''),
         orig_mime: String(meta.orig_mime || 'application/octet-stream'),
-        orig_size: u8.length
+        orig_size: u8.length,
+        pad_len: padLen
       })),
       utf8Encode(`meta|${fileId}|${suite.id}`)
     );
 
-    const chunkCount = Math.max(1, Math.ceil(u8.length / chunkSize));
+    const chunkCount = Math.max(1, Math.ceil(payload.length / chunkSize));
     const headerObj = {
       v: ENVELOPE_VERSION,
       suite_id: suite.id,
@@ -389,8 +409,8 @@
     const chunkBlocks = [prefix];
     for (let idx = 0; idx < chunkCount; idx++) {
       const start = idx * chunkSize;
-      const end = Math.min(u8.length, start + chunkSize);
-      const slice = u8.subarray(start, end);
+      const end = Math.min(payload.length, start + chunkSize);
+      const slice = payload.subarray(start, end);
       const isFinal = idx === (chunkCount - 1) ? 1 : 0;
       const aad = utf8Encode(`chunk|${fileId}|${suite.id}|${idx}|${isFinal}`);
       const enc = await aesGcmEncrypt(dek, slice, aad);
@@ -450,11 +470,16 @@
         throw new Error('Unexpected trailing bytes after final E2EE chunk.');
       }
 
+      const fullPlain = concatBytes(...plainChunks);
+      const origSize = (typeof meta.orig_size === 'number' && meta.orig_size >= 0 && meta.orig_size <= fullPlain.length)
+        ? meta.orig_size
+        : fullPlain.length;
       return {
-        bytes: concatBytes(...plainChunks),
+        bytes: origSize < fullPlain.length ? fullPlain.slice(0, origSize) : fullPlain,
         origName: String(meta.orig_name || ''),
         origMime: String(meta.orig_mime || 'application/octet-stream'),
-        suiteId: suite.id
+        suiteId: suite.id,
+        padLen: Math.max(0, fullPlain.length - origSize)
       };
     } finally {
       zeroize(dek);
@@ -470,6 +495,8 @@
       this._session = null; // RAM-only: { suiteId, publicKey, privateKey, homeFolderKey, folderKeys: Map }
       this._policy = window.ATELIER_CRYPTO_POLICY || null;
       this._bundleCache = null;
+      this._objectUrls = new Map();
+      this._thumbUrls = new Map();
 
       if (window.EventBus && typeof window.EventBus.on === 'function') {
         window.EventBus.on('auth:changed', () => {
@@ -494,6 +521,9 @@
       if (policy && typeof policy === 'object') {
         this._policy = policy;
         window.ATELIER_CRYPTO_POLICY = policy;
+        if (window.EventBus && typeof window.EventBus.emit === 'function') {
+          window.EventBus.emit('e2ee:policy_changed', policy);
+        }
       }
     }
 
@@ -519,6 +549,12 @@
         }
         this._session = null;
       }
+      if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        this._objectUrls.forEach(u => { try { URL.revokeObjectURL(u); } catch (e) {} });
+        this._thumbUrls.forEach(u => { try { URL.revokeObjectURL(u); } catch (e) {} });
+      }
+      this._objectUrls.clear();
+      this._thumbUrls.clear();
       if (window.EventBus && typeof window.EventBus.emit === 'function') {
         window.EventBus.emit('e2ee:locked');
       }
@@ -759,13 +795,203 @@
     }
 
     /**
+     * Resolves a file URL for native viewers (`image-viewer`, `video-player`, `audio-player`, `doc-viewer`, QuickLook).
+     * Transparently fetches & decrypts `ATE2` envelopes in RAM and returns a revocable `blob:` URL.
+     * For plaintext files or public gallery (`storage/media/`), returns `fileUrl` untouched.
+     */
+    async resolveFileObjectUrl(fileUrl, filePath, mimeHint = '') {
+      const url = fileUrl || (filePath ? `system/endpoints/thumb.php?file=${encodeURIComponent(filePath)}&raw=1` : '');
+      if (!url || !this.isUserSpacePath(filePath)) return url;
+      const api = window.sys && window.sys.api;
+      if (!api || typeof api.getArrayBuffer !== 'function') return url;
+
+      const cacheKey = `${filePath}|${url}`;
+      if (this._objectUrls.has(cacheKey)) {
+        return this._objectUrls.get(cacheKey);
+      }
+
+      const buf = await api.getArrayBuffer(url);
+      const u8 = new Uint8Array(buf);
+      if (!isEncryptedEnvelope(u8)) {
+        return url;
+      }
+      const dec = await this.decryptBytesForPath(u8, filePath);
+      const mime = (dec.origMime && dec.origMime !== 'application/octet-stream')
+        ? dec.origMime
+        : (mimeHint || this._guessMimeFromPath(filePath));
+      const blob = new Blob([dec.bytes], { type: mime });
+      const objUrl = URL.createObjectURL(blob);
+      this._objectUrls.set(cacheKey, objUrl);
+      return objUrl;
+    }
+
+    /**
+     * Fetches a text/Markdown/code file and transparently decrypts `ATE2` if encrypted.
+     */
+    async fetchDecryptedText(fileUrl, filePath) {
+      const api = window.sys && window.sys.api;
+      if (!api) throw new Error('API client unavailable.');
+      const url = fileUrl || `system/endpoints/thumb.php?file=${encodeURIComponent(filePath)}&raw=1`;
+      if (!this.isUserSpacePath(filePath) || typeof api.getArrayBuffer !== 'function') {
+        return api.getText(url, { cache: 'no-store' });
+      }
+      const buf = await api.getArrayBuffer(url);
+      const u8 = new Uint8Array(buf);
+      if (!isEncryptedEnvelope(u8)) {
+        return utf8Decode(u8);
+      }
+      const dec = await this.decryptBytesForPath(u8, filePath);
+      return utf8Decode(dec.bytes);
+    }
+
+    /**
+     * Saves a text/Markdown document: encrypts into `ATE2` when saving inside an E2EE user space,
+     * otherwise delegates directly to `api.fs.saveTextFile`.
+     */
+    async saveEncryptedTextFile(filePath, text) {
+      const api = window.sys && window.sys.api;
+      if (!api) throw new Error('API client unavailable.');
+      if (!this.isE2eeActive() || !this.isUserSpacePath(filePath)) {
+        return api.fs.saveTextFile(filePath, text);
+      }
+      const clean = String(filePath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      const idx = clean.lastIndexOf('/');
+      const dir = idx >= 0 ? clean.slice(0, idx) : '';
+      const name = idx >= 0 ? clean.slice(idx + 1) : clean;
+      const blob = new Blob([utf8Encode(String(text ?? ''))], { type: 'text/plain;charset=utf-8' });
+      const enc = await this.encryptBlobForPath(blob, dir, name);
+      const fd = new FormData();
+      fd.append('dir', dir);
+      fd.append('overwrite', '1');
+      fd.append('file', enc.blob, name);
+      const res = await api.upload('upload_file', fd);
+      this._invalidateCachedUrlForPath(clean);
+      return res;
+    }
+
+    /**
+     * Downloads a file cleanly: if encrypted (`ATE2`), decrypts in RAM before triggering browser download.
+     */
+    async downloadDecryptedFile(filePath, fileName, fallbackUrl = '') {
+      const api = window.sys && window.sys.api;
+      const dlUrl = fallbackUrl || `system/endpoints/thumb.php?file=${encodeURIComponent(filePath)}&download=1`;
+      const rawUrl = `system/endpoints/thumb.php?file=${encodeURIComponent(filePath)}&raw=1`;
+      const triggerLink = (href, name) => {
+        const a = document.createElement('a');
+        a.href = href;
+        a.download = name || (filePath ? filePath.split('/').pop() : 'download');
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      };
+
+      if (!this.isUserSpacePath(filePath) || !api || typeof api.getArrayBuffer !== 'function') {
+        triggerLink(dlUrl, fileName);
+        return;
+      }
+      const buf = await api.getArrayBuffer(rawUrl);
+      const u8 = new Uint8Array(buf);
+      if (!isEncryptedEnvelope(u8)) {
+        triggerLink(dlUrl, fileName);
+        return;
+      }
+      const dec = await this.decryptBytesForPath(u8, filePath);
+      const mime = dec.origMime || this._guessMimeFromPath(filePath);
+      const blobUrl = URL.createObjectURL(new Blob([dec.bytes], { type: mime }));
+      triggerLink(blobUrl, fileName || dec.origName);
+      setTimeout(() => { try { URL.revokeObjectURL(blobUrl); } catch (e) {} }, 10000);
+    }
+
+    /**
+     * Generates a 100% client-side resized thumbnail (Canvas) in RAM for E2EE images (Lot 2).
+     * Never prompts for unlock while scrolling — returns null if vault is still locked.
+     */
+    async generateClientThumbnailUrl(filePath, fileUrl = '', mtime = 0) {
+      if (!this.isUserSpacePath(filePath) || !this.isUnlocked()) return null;
+      if (typeof document === 'undefined' || typeof Image === 'undefined') return null;
+      const cacheKey = `${filePath}|${mtime}`;
+      if (this._thumbUrls.has(cacheKey)) return this._thumbUrls.get(cacheKey);
+
+      const api = window.sys && window.sys.api;
+      if (!api || typeof api.getArrayBuffer !== 'function') return null;
+      try {
+        const url = fileUrl || `system/endpoints/thumb.php?file=${encodeURIComponent(filePath)}&raw=1`;
+        const buf = await api.getArrayBuffer(url);
+        const u8 = new Uint8Array(buf);
+        const plainBytes = isEncryptedEnvelope(u8) ? (await this.decryptBytesForPath(u8, filePath)).bytes : u8;
+        const mime = this._guessMimeFromPath(filePath);
+        const srcUrl = URL.createObjectURL(new Blob([plainBytes], { type: mime }));
+        try {
+          const thumbUrl = await new Promise((resolve) => {
+            const img = new Image();
+            img.onload = () => {
+              try {
+                const maxDim = 360;
+                const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+                const w = Math.max(1, Math.round((img.naturalWidth || maxDim) * scale));
+                const h = Math.max(1, Math.round((img.naturalHeight || maxDim) * scale));
+                const canvas = document.createElement('canvas');
+                canvas.width = w;
+                canvas.height = h;
+                const ctx = canvas.getContext('2d');
+                if (!ctx) { resolve(null); return; }
+                ctx.drawImage(img, 0, 0, w, h);
+                canvas.toBlob((tb) => {
+                  resolve(tb ? URL.createObjectURL(tb) : null);
+                }, 'image/webp', 0.8);
+              } catch (e) { resolve(null); }
+            };
+            img.onerror = () => resolve(null);
+            img.src = srcUrl;
+          });
+          if (thumbUrl) {
+            this._thumbUrls.set(cacheKey, thumbUrl);
+            return thumbUrl;
+          }
+          return null;
+        } finally {
+          try { URL.revokeObjectURL(srcUrl); } catch (e) {}
+        }
+      } catch (e) {
+        return null;
+      }
+    }
+
+    _invalidateCachedUrlForPath(cleanPath) {
+      for (const [k, u] of this._objectUrls.entries()) {
+        if (k.startsWith(cleanPath + '|')) {
+          try { URL.revokeObjectURL(u); } catch (e) {}
+          this._objectUrls.delete(k);
+        }
+      }
+      for (const [k, u] of this._thumbUrls.entries()) {
+        if (k.startsWith(cleanPath + '|')) {
+          try { URL.revokeObjectURL(u); } catch (e) {}
+          this._thumbUrls.delete(k);
+        }
+      }
+    }
+
+    _guessMimeFromPath(filePath) {
+      const ext = (String(filePath || '').split('.').pop() || '').toLowerCase();
+      const map = {
+        jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif', avif: 'image/avif', bmp: 'image/bmp', svg: 'image/svg+xml',
+        mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mkv: 'video/x-matroska',
+        mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', flac: 'audio/flac', m4a: 'audio/mp4',
+        pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', json: 'application/json', html: 'text/html', css: 'text/css', js: 'text/javascript', csv: 'text/csv'
+      };
+      return map[ext] || 'application/octet-stream';
+    }
+
+    /**
      * Client-side migration of existing plaintext files in the current user's home directory.
+     * Verifies cryptographic round-trip before overwriting each file on the server.
      */
     async migrateExistingHomeFiles(onProgress = null) {
-      if (!this.isUnlocked()) return { encrypted: 0, total: 0 };
+      if (!this.isUnlocked()) return { encrypted: 0, total: 0, errors: 0 };
       const api = window.sys && window.sys.api;
       const homeDir = window.ATELIER_USER_HOME || (window.ATELIER_CURRENT_USER && window.ATELIER_CURRENT_USER.home_dir) || '';
-      if (!api || !homeDir || !this.isUserSpacePath(homeDir)) return { encrypted: 0, total: 0 };
+      if (!api || !homeDir || !this.isUserSpacePath(homeDir)) return { encrypted: 0, total: 0, errors: 0 };
 
       const files = [];
       const walk = async (dir) => {
@@ -773,7 +999,7 @@
         if (!res || !res.success) return;
         const items = Array.isArray(res.items) ? res.items : (Array.isArray(res.files) ? res.files : []);
         for (const it of items) {
-          if (it && it.path) files.push({ path: it.path, dir, name: it.name || it.path.split('/').pop(), mime: it.mime || 'application/octet-stream' });
+          if (it && it.path) files.push({ path: it.path, dir, name: it.name || it.path.split('/').pop(), mime: it.mime || this._guessMimeFromPath(it.path) });
         }
         const folders = Array.isArray(res.folders) ? res.folders : [];
         for (const f of folders) {
@@ -784,28 +1010,39 @@
       await walk(homeDir);
       const total = files.length;
       let encrypted = 0;
+      let errors = 0;
       await api.post('crypto_update_migration_status', { status: total === 0 ? 'completed' : 'in_progress', encrypted_files: 0, total_files: total });
 
       for (const f of files) {
         try {
           const rawUrl = `system/endpoints/thumb.php?file=${encodeURIComponent(f.path)}&raw=1`;
           const buf = typeof api.getArrayBuffer === 'function' ? await api.getArrayBuffer(rawUrl) : null;
-          if (!buf) continue;
+          if (!buf) { errors++; continue; }
           const u8 = new Uint8Array(buf);
           if (isEncryptedEnvelope(u8)) {
             encrypted++;
           } else {
             const folderKey = this.getFolderKeyForPath(f.dir);
             const env = await encryptFileBytes(u8, folderKey, { orig_name: f.name, orig_mime: f.mime }, this.getPolicy());
+            // Integrity self-check before overwriting server file
+            const check = await decryptFileBytes(env, folderKey);
+            if (check.bytes.length !== u8.length) {
+              throw new Error('Self-verification mismatch before upload.');
+            }
             const fd = new FormData();
             fd.append('dir', f.dir);
             fd.append('overwrite', '1');
             fd.append('file', new Blob([env], { type: 'application/octet-stream' }), f.name);
             const up = await api.upload('upload_file', fd);
-            if (up && up.success) encrypted++;
+            if (up && up.success) {
+              encrypted++;
+              this._invalidateCachedUrlForPath(f.path);
+            } else {
+              errors++;
+            }
           }
-          if (typeof onProgress === 'function') onProgress({ encrypted, total, current: f.name });
-        } catch (e) { /* continue remaining files */ }
+          if (typeof onProgress === 'function') onProgress({ encrypted, total, errors, current: f.name });
+        } catch (e) { errors++; }
       }
 
       await api.post('crypto_update_migration_status', {
@@ -813,7 +1050,177 @@
         encrypted_files: encrypted,
         total_files: total
       });
-      return { encrypted, total };
+      return { encrypted, total, errors };
+    }
+
+    /**
+     * Reversible client-side decryption of E2EE home files back to plaintext (safe rollback when returning to Standard WebDAV).
+     */
+    async decryptExistingHomeFiles(onProgress = null) {
+      const unlocked = await this.ensureUnlocked();
+      if (!unlocked) return { decrypted: 0, total: 0, errors: 0 };
+      const api = window.sys && window.sys.api;
+      const homeDir = window.ATELIER_USER_HOME || (window.ATELIER_CURRENT_USER && window.ATELIER_CURRENT_USER.home_dir) || '';
+      if (!api || !homeDir || !this.isUserSpacePath(homeDir)) return { decrypted: 0, total: 0, errors: 0 };
+
+      const files = [];
+      const walk = async (dir) => {
+        const res = await api.get('get_gallery', { dir });
+        if (!res || !res.success) return;
+        const items = Array.isArray(res.items) ? res.items : (Array.isArray(res.files) ? res.files : []);
+        for (const it of items) {
+          if (it && it.path) files.push({ path: it.path, dir, name: it.name || it.path.split('/').pop() });
+        }
+        const folders = Array.isArray(res.folders) ? res.folders : [];
+        for (const f of folders) {
+          if (f && f.path) await walk(f.path);
+        }
+      };
+
+      await walk(homeDir);
+      const total = files.length;
+      let decrypted = 0;
+      let errors = 0;
+
+      for (const f of files) {
+        try {
+          const rawUrl = `system/endpoints/thumb.php?file=${encodeURIComponent(f.path)}&raw=1`;
+          const buf = typeof api.getArrayBuffer === 'function' ? await api.getArrayBuffer(rawUrl) : null;
+          if (!buf) { errors++; continue; }
+          const u8 = new Uint8Array(buf);
+          if (!isEncryptedEnvelope(u8)) {
+            decrypted++;
+          } else {
+            const folderKey = this.getFolderKeyForPath(f.dir);
+            const dec = await decryptFileBytes(u8, folderKey);
+            const fd = new FormData();
+            fd.append('dir', f.dir);
+            fd.append('overwrite', '1');
+            fd.append('file', new Blob([dec.bytes], { type: dec.origMime || this._guessMimeFromPath(f.path) }), f.name);
+            const up = await api.upload('upload_file', fd);
+            if (up && up.success) {
+              decrypted++;
+              this._invalidateCachedUrlForPath(f.path);
+            } else {
+              errors++;
+            }
+          }
+          if (typeof onProgress === 'function') onProgress({ decrypted, total, errors, current: f.name });
+        } catch (e) { errors++; }
+      }
+
+      await api.post('crypto_update_migration_status', { status: 'pending', encrypted_files: 0, total_files: total });
+      return { decrypted, total, errors };
+    }
+
+    /**
+     * Explicit Vault Manager Modal: unlock/lock, live migration plaintext -> E2EE, and reversible rollback E2EE -> plaintext.
+     */
+    async openVaultManagerModal() {
+      if (!document || !document.body) return;
+      const existing = document.getElementById('atelierE2eeVaultMgrModal');
+      if (existing) existing.remove();
+
+      const bundleData = await this.refreshBundle();
+      const policy = (bundleData && bundleData.policy) || this.getPolicy();
+      const unlocked = this.isUnlocked();
+      const initialized = Boolean(bundleData && bundleData.initialized);
+
+      const overlay = document.createElement('div');
+      overlay.id = 'atelierE2eeVaultMgrModal';
+      overlay.style.cssText = 'position:fixed;inset:0;z-index:10025;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.65);backdrop-filter:blur(8px);padding:16px;';
+      overlay.innerHTML = `
+        <div style="width:100%;max-width:480px;background:var(--window-bg);color:var(--text-main);border:1px solid var(--border-color);border-radius:14px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,0.45);">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+            <h3 style="margin:0;font-size:1.05rem;">⚛️ ${esc(t('crypto.vault_mgr_title'))}</h3>
+            <button type="button" id="e2eeMgrClose" style="background:transparent;border:none;color:var(--text-muted);font-size:1.1rem;cursor:pointer;">✕</button>
+          </div>
+          <div style="padding:10px 12px;border-radius:10px;background:var(--bg-card);border:1px solid var(--border-color);font-size:0.83rem;margin-bottom:12px;">
+            <div>${esc(t('crypto.vault_mgr_status'))}: <strong>${esc(unlocked ? t('crypto.vault_status_unlocked') : t('crypto.vault_status_locked'))}</strong></div>
+            <div style="color:var(--text-muted);margin-top:4px;font-family:monospace;font-size:0.78rem;">${esc(policy.active_suite_id || '')}</div>
+          </div>
+          <div id="e2eeMgrProgressBox" style="display:none;margin-bottom:12px;padding:10px;border-radius:8px;background:var(--bg-main);border:1px solid var(--border-color);font-size:0.8rem;">
+            <div id="e2eeMgrProgressText"></div>
+            <div style="height:6px;border-radius:999px;background:var(--bg-card);overflow:hidden;margin-top:6px;">
+              <div id="e2eeMgrProgressBar" style="height:100%;width:0%;background:var(--accent-primary);transition:width 0.15s;"></div>
+            </div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            ${!unlocked ? `
+              <button type="button" id="e2eeMgrUnlockBtn" style="padding:9px 14px;border-radius:8px;border:none;background:var(--accent-primary);color:#fff;font-weight:600;cursor:pointer;">
+                🔓 ${esc(initialized ? t('crypto.modal_unlock_btn') : t('crypto.modal_init_btn'))}
+              </button>
+            ` : `
+              <button type="button" id="e2eeMgrMigrateBtn" style="padding:9px 14px;border-radius:8px;border:none;background:var(--accent-primary);color:#fff;font-weight:600;cursor:pointer;">
+                🔐 ${esc(t('crypto.vault_mgr_migrate_btn'))}
+              </button>
+              <button type="button" id="e2eeMgrDecryptBtn" style="padding:8px 14px;border-radius:8px;border:1px solid var(--border-color);background:var(--bg-card);color:var(--text-main);cursor:pointer;">
+                🔓 ${esc(t('crypto.vault_mgr_decrypt_btn'))}
+              </button>
+              <button type="button" id="e2eeMgrLockBtn" style="padding:8px 14px;border-radius:8px;border:1px solid var(--border-color);background:var(--bg-main);color:var(--text-main);cursor:pointer;">
+                🔒 ${esc(t('crypto.vault_mgr_lock_btn'))}
+              </button>
+            `}
+          </div>
+        </div>
+      `;
+      document.body.appendChild(overlay);
+
+      overlay.querySelector('#e2eeMgrClose').addEventListener('click', () => overlay.remove());
+      const progBox = overlay.querySelector('#e2eeMgrProgressBox');
+      const progTxt = overlay.querySelector('#e2eeMgrProgressText');
+      const progBar = overlay.querySelector('#e2eeMgrProgressBar');
+
+      const unlockBtn = overlay.querySelector('#e2eeMgrUnlockBtn');
+      if (unlockBtn) {
+        unlockBtn.addEventListener('click', async () => {
+          overlay.remove();
+          const ok = await this.ensureUnlocked();
+          if (ok && window.EventBus) window.EventBus.emit('fs:changed', { action: 'e2ee_unlocked' });
+        });
+      }
+      const lockBtn = overlay.querySelector('#e2eeMgrLockBtn');
+      if (lockBtn) {
+        lockBtn.addEventListener('click', () => {
+          this.lock();
+          overlay.remove();
+        });
+      }
+      const migBtn = overlay.querySelector('#e2eeMgrMigrateBtn');
+      if (migBtn) {
+        migBtn.addEventListener('click', async () => {
+          migBtn.disabled = true;
+          progBox.style.display = 'block';
+          progTxt.textContent = t('crypto.vault_mgr_running');
+          const res = await this.migrateExistingHomeFiles((p) => {
+            const pct = p.total > 0 ? Math.round((p.encrypted / p.total) * 100) : 100;
+            progBar.style.width = `${pct}%`;
+            progTxt.textContent = `${p.encrypted}/${p.total} — ${p.current}`;
+          });
+          progBar.style.width = '100%';
+          progTxt.textContent = t('crypto.vault_mgr_migrate_done', { done: res.encrypted, total: res.total });
+          migBtn.disabled = false;
+          if (window.EventBus) window.EventBus.emit('fs:changed', { action: 'e2ee_migrated' });
+        });
+      }
+      const decBtn = overlay.querySelector('#e2eeMgrDecryptBtn');
+      if (decBtn) {
+        decBtn.addEventListener('click', async () => {
+          if (!window.confirm(t('crypto.vault_mgr_decrypt_confirm'))) return;
+          decBtn.disabled = true;
+          progBox.style.display = 'block';
+          progTxt.textContent = t('crypto.vault_mgr_running');
+          const res = await this.decryptExistingHomeFiles((p) => {
+            const pct = p.total > 0 ? Math.round((p.decrypted / p.total) * 100) : 100;
+            progBar.style.width = `${pct}%`;
+            progTxt.textContent = `${p.decrypted}/${p.total} — ${p.current}`;
+          });
+          progBar.style.width = '100%';
+          progTxt.textContent = t('crypto.vault_mgr_decrypt_done', { done: res.decrypted, total: res.total });
+          decBtn.disabled = false;
+          if (window.EventBus) window.EventBus.emit('fs:changed', { action: 'e2ee_decrypted' });
+        });
+      }
     }
 
     /**
@@ -968,6 +1375,7 @@
   window.sys.e2ee = service;
   window.AtelierE2ee = {
     SUITES,
+    computePaddingLength,
     generateIdentityKeys,
     generateRecoveryKey,
     parseRecoveryKey,

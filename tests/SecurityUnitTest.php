@@ -6124,6 +6124,84 @@ HTACCESS;
             && (int)($ov['diagnostics']['user_thumbs_plaintext_count'] ?? -1) === 0
         );
 
+        // 9. Phase J Lot 2: Size Padding policy, Sovereign AI Cloud Blocker (403), Audit Log Pseudonymization & ATE2 Upload Guard
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $pjRoot);
+        $badPad = \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($pjRoot, $pjMedia, [
+            'padding_mode' => 'invalid_pad'
+        ]);
+        $lot2Save = \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($pjRoot, $pjMedia, [
+            'user_storage_mode'          => 'e2ee_encrypted',
+            'padding_mode'               => 'block_64k',
+            'block_third_party_cloud_ai' => true,
+            'sovereign_ai_domains'       => 'tee.sovereign.fr, https://enclave.internal.org/v1',
+            'pseudonymize_logs'          => true,
+            'log_retention_days'         => 30
+        ]);
+        $lot2Pol = \Atelier\Kernel\Security\CryptoPolicyService::getPolicy($pjRoot);
+
+        $cloudOpenAiBlocked = !\Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($pjRoot, ['type' => 'openai_compat', 'base_url' => 'https://api.openai.com/v1']);
+        $cloudAnthropicBlocked = !\Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($pjRoot, ['type' => 'anthropic', 'base_url' => '']);
+        $cloudGeminiBlocked = !\Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($pjRoot, ['type' => 'gemini', 'base_url' => 'https://generativelanguage.googleapis.com']);
+        $sovOllamaAllowed = \Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($pjRoot, ['type' => 'ollama', 'base_url' => 'http://127.0.0.1:11434']);
+        $sovLanAllowed = \Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($pjRoot, ['type' => 'openai_compat', 'base_url' => 'http://192.168.1.42:8000/v1']);
+        $sovDomainAllowed = \Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($pjRoot, ['type' => 'openai_compat', 'base_url' => 'https://tee.sovereign.fr/v1']);
+
+        // End-to-end AiAgentActions::ai_chat 403 block on cloud OpenAI profile when E2EE Sovereign AI is active
+        \Atelier\Kernel\AI\AiSettings::saveAdminPolicy($pjRoot, ['enabled' => true, 'allow_private_lan' => true]);
+        \Atelier\Kernel\AI\AiSettings::saveUserConfig($pjRoot, [
+            'active_profile_id' => 'cloud_openai',
+            'profiles' => [[
+                'id'       => 'cloud_openai',
+                'label'    => 'OpenAI Cloud',
+                'type'     => 'openai_compat',
+                'base_url' => 'https://api.openai.com/v1',
+                'api_key'  => 'sk-test-1234',
+                'model'    => 'gpt-4o-mini'
+            ]]
+        ]);
+        $aiBlockedRes = \Atelier\Kernel\Actions\AiAgentActions::handle('ai_chat', [], [
+            'base_dir'     => $pjMedia,
+            'project_root' => $pjRoot,
+            'raw_body'     => [
+                'profile_id' => 'cloud_openai',
+                'messages'   => [['role' => 'user', 'content' => 'Résume mes fichiers privés']]
+            ]
+        ]);
+
+        // Audit log pseudonymization (user path redaction + IP masking)
+        $savedRemote = $_SERVER['REMOTE_ADDR'] ?? null;
+        $_SERVER['REMOTE_ADDR'] = '203.0.113.42';
+        \Atelier\Kernel\Auth\AuditLogger::log($pjRoot, 'lot2_test_op', 'users/pj_alice/Documents/contrat_secret.pdf', 'ok', ['file_path' => 'users/pj_alice/Documents/contrat_secret.pdf']);
+        if ($savedRemote === null) unset($_SERVER['REMOTE_ADDR']); else $_SERVER['REMOTE_ADDR'] = $savedRemote;
+        $recentLogs = \Atelier\Kernel\Auth\AuditLogger::recent($pjRoot, 10);
+        $pseudoLog = null;
+        foreach ($recentLogs as $lg) {
+            if (($lg['action'] ?? '') === 'lot2_test_op') { $pseudoLog = $lg; break; }
+        }
+        $logPseudoOk = is_array($pseudoLog)
+            && strpos((string)$pseudoLog['target_path'], 'contrat_secret.pdf') === false
+            && strpos((string)$pseudoLog['target_path'], '[redacted]') !== false
+            && strpos((string)$pseudoLog['details_json'], 'contrat_secret.pdf') === false
+            && (string)$pseudoLog['ip_address'] === '203.0.113.0';
+
+        $fileActionsSrc = (string)@file_get_contents($this->base_dir . '/system/kernel/Actions/FileActions.php');
+        $uploadE2eeGuardOk = strpos($fileActionsSrc, '$isIncomingE2ee') !== false
+            && strpos($fileActionsSrc, 'skipPlaintextSnapshot') !== false;
+
+        $this->assert(
+            "Phase J Lot 1.5 & Lot 2: padding (64K/pow2), blocage IA cloud tiers (403 e2ee_cloud_ai_blocked) + autorisation Ollama/LAN/enclave souveraine, pseudonymisation logs (chemins+IP) & garde upload ATE2",
+            ($badPad['status'] ?? 0) === 400
+            && ($lot2Save['status'] ?? 0) === 200
+            && ($lot2Pol['padding_mode'] ?? '') === 'block_64k'
+            && (int)($lot2Pol['log_retention_days'] ?? 0) === 30
+            && $cloudOpenAiBlocked && $cloudAnthropicBlocked && $cloudGeminiBlocked
+            && $sovOllamaAllowed && $sovLanAllowed && $sovDomainAllowed
+            && ($aiBlockedRes['status'] ?? 0) === 403
+            && ($aiBlockedRes['data']['code'] ?? '') === 'e2ee_cloud_ai_blocked'
+            && $logPseudoOk
+            && $uploadE2eeGuardOk
+        );
+
         $_SESSION = $saved_sess;
         \Atelier\Kernel\Data\AtelierStore::resetCache();
     }

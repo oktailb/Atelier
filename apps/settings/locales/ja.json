@@ -814,5 +814,15 @@
   "crypto_admin.user_status_rewrap": "再ラップ待ち",
   "crypto_admin.no_users": "登録済みユーザーアカウントはありません。",
   "crypto_admin.err_load": "暗号ポリシーの読み込みに失敗しました。",
-  "crypto_admin.err_save": "暗号ポリシーの保存に失敗しました。"
+  "crypto_admin.err_save": "暗号ポリシーの保存に失敗しました。",
+  "crypto_admin.lot2_title": "メタデータ保護・ソブリンAI・監査ログ最小化 (Lot 2)",
+  "crypto_admin.padding_label": "暗号化ブロブのサイズパディング（トラフィック相関対策）",
+  "crypto_admin.padding_none": "無効（正確なサイズ）",
+  "crypto_admin.padding_64k": "64 KB 固定ブロック（中程度のオーバーヘッド）",
+  "crypto_admin.padding_pow2": "2のべき乗バケット（最大保護・最大+50%）",
+  "crypto_admin.log_retention_label": "監査ログ保持期間（日）",
+  "crypto_admin.sovereign_domains_label": "許可するソブリンAI / TEEエンクレーブドメイン（カンマ区切り）",
+  "crypto_admin.block_cloud_ai_label": "E2EEモード時は外部クラウドLLM（OpenAI、Anthropic、Gemini等）を厳格に遮断し、Ollama / LAN / 許可ドメインのみ許可",
+  "crypto_admin.pseudonymize_logs_label": "監査ログを仮名化・最小化する（ユーザーパスとIPアドレスをマスク）",
+  "crypto_admin.open_vault_mgr_btn": "マイボールト管理 / 移行・ロールバック"
 }

@@ -1225,6 +1225,17 @@
     "crypto.err_passphrase_mismatch": "Passphrases do not match.",
     "crypto.err_recovery_required": "You must confirm that you have saved your recovery key.",
     "crypto.err_init_failed": "Failed to initialize encrypted vault.",
-    "crypto.err_unlock_failed": "Invalid passphrase or recovery key."
+    "crypto.err_unlock_failed": "Invalid passphrase or recovery key.",
+    "crypto.vault_mgr_title": "Post-Quantum Vault (E2EE)",
+    "crypto.vault_mgr_status": "Vault status",
+    "crypto.vault_status_unlocked": "Unlocked in RAM",
+    "crypto.vault_status_locked": "Locked",
+    "crypto.vault_mgr_migrate_btn": "Encrypt plaintext files in my space",
+    "crypto.vault_mgr_decrypt_btn": "Decrypt my space to plaintext (rollback)",
+    "crypto.vault_mgr_lock_btn": "Lock immediately (zeroize RAM keys)",
+    "crypto.vault_mgr_running": "Cryptographic processing in progress…",
+    "crypto.vault_mgr_migrate_done": "Migration complete: {done}/{total} file(s) encrypted.",
+    "crypto.vault_mgr_decrypt_done": "Decryption complete: {done}/{total} file(s) restored to plaintext.",
+    "crypto.vault_mgr_decrypt_confirm": "Decrypt all E2EE files in your personal space back to plaintext on the server?"
   }
 }

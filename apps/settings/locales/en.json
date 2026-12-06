@@ -814,5 +814,15 @@
   "crypto_admin.user_status_rewrap": "Re-wrap required",
   "crypto_admin.no_users": "No user accounts registered.",
   "crypto_admin.err_load": "Failed to load cryptographic policy.",
-  "crypto_admin.err_save": "Failed to save cryptographic policy."
+  "crypto_admin.err_save": "Failed to save cryptographic policy.",
+  "crypto_admin.lot2_title": "Metadata Privacy, Sovereign AI & Audit Logs (Lot 2)",
+  "crypto_admin.padding_label": "Encrypted blob size padding (traffic-correlation mitigation)",
+  "crypto_admin.padding_none": "Disabled (exact size)",
+  "crypto_admin.padding_64k": "Fixed 64 KB blocks (moderate overhead)",
+  "crypto_admin.padding_pow2": "Power-of-2 buckets (maximum protection, up to +50%)",
+  "crypto_admin.log_retention_label": "Audit log retention (days)",
+  "crypto_admin.sovereign_domains_label": "Allowed sovereign AI / TEE enclave domains (comma-separated)",
+  "crypto_admin.block_cloud_ai_label": "Strictly block third-party cloud LLMs (OpenAI, Anthropic, Gemini…) in E2EE mode — allow only Ollama / LAN / sovereign domains",
+  "crypto_admin.pseudonymize_logs_label": "Pseudonymize and minimize audit logs (redact user file paths and IP addresses)",
+  "crypto_admin.open_vault_mgr_btn": "Manage my vault / Migrate & Rollback"
 }

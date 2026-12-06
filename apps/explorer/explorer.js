@@ -997,6 +997,34 @@
       }
 
       this.bindMediaCardEvents();
+      this._hydrateE2eeThumbnails(initialSlice, renderGen);
+    }
+
+    _hydrateE2eeThumbnails(slice, renderGen) {
+      const e2ee = window.sys && window.sys.e2ee;
+      if (!e2ee || !e2ee.isE2eeActive() || !this.el || !this.el.mediaGrid) return;
+      if (!Array.isArray(slice) || slice.length === 0) return;
+      if (!e2ee.isUnlocked()) return;
+
+      const imgs = slice
+        .map((file, idx) => ({ file, idx }))
+        .filter(({ file }) => file && file.category === 'image' && file.extension !== 'svg' && e2ee.isUserSpacePath(file.path));
+      if (imgs.length === 0) return;
+
+      (async () => {
+        for (const { file, idx } of imgs) {
+          if (renderGen !== this._renderGeneration) return;
+          const card = this.el.mediaGrid.querySelector(`[data-index="${idx}"]`);
+          const imgEl = card ? card.querySelector('img') : null;
+          if (!imgEl) continue;
+          const thumbBlobUrl = await e2ee.generateClientThumbnailUrl(file.path, file.file_url || '', file.mtime || 0);
+          if (renderGen !== this._renderGeneration) return;
+          if (thumbBlobUrl && imgEl.isConnected) {
+            imgEl.src = thumbBlobUrl;
+            imgEl.style.display = '';
+          }
+        }
+      })().catch(() => {});
     }
 
     _setupChunkedRendering(list, batchSize, viewPlugin, context, renderGen) {

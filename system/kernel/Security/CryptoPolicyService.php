@@ -80,6 +80,16 @@ class CryptoPolicyService {
         return $storageDir . '/crypto_policy.json';
     }
 
+    public const ALLOWED_PADDING_MODES = ['none', 'block_64k', 'pow2'];
+
+    /** Well-known third-party cloud LLM provider types/hosts blocked under Sovereign AI E2EE mode */
+    private const THIRD_PARTY_CLOUD_AI_TYPES = ['anthropic', 'gemini'];
+    private const THIRD_PARTY_CLOUD_AI_HOSTS = [
+        'api.openai.com', 'api.anthropic.com', 'generativelanguage.googleapis.com',
+        'openrouter.ai', 'api.mistral.ai', 'api.groq.com', 'api.together.xyz',
+        'api.deepseek.com', 'api.cohere.com', 'api.perplexity.ai', 'api.x.ai'
+    ];
+
     public static function getDefaultPolicy(): array {
         return [
             'user_storage_mode'               => self::MODE_STANDARD_WEBDAV,
@@ -92,6 +102,12 @@ class CryptoPolicyService {
             'chunk_size_mb'                   => 2,       // 1..4 MB streaming E2EE chunks
             'require_recovery_key_confirm'    => true,
             'suite_generation'                => 1,
+            // Phase J, Lot 2: Metadata / Size Padding, Sovereign AI & Audit Log Minimization
+            'padding_mode'                    => 'none',  // 'none' | 'block_64k' | 'pow2'
+            'block_third_party_cloud_ai'      => true,
+            'sovereign_ai_domains'            => [],
+            'pseudonymize_logs'               => false,
+            'log_retention_days'              => 90,
             'enabled_at'                      => null,
             'last_backup_filename'            => '',
             'updated_at'                      => null
@@ -137,7 +153,91 @@ class CryptoPolicyService {
         $merged['argon2_parallelism'] = max(1, min(4, (int)$merged['argon2_parallelism']));
         $merged['pbkdf2_iterations'] = max(300000, min(2000000, (int)$merged['pbkdf2_iterations']));
         $merged['suite_generation'] = max(1, (int)$merged['suite_generation']);
+        if (!in_array((string)($merged['padding_mode'] ?? 'none'), self::ALLOWED_PADDING_MODES, true)) {
+            $merged['padding_mode'] = 'none';
+        }
+        $merged['block_third_party_cloud_ai'] = !empty($merged['block_third_party_cloud_ai']);
+        $merged['sovereign_ai_domains'] = self::normalizeDomainList($merged['sovereign_ai_domains'] ?? []);
+        $merged['pseudonymize_logs'] = !empty($merged['pseudonymize_logs']);
+        $merged['log_retention_days'] = max(7, min(3650, (int)($merged['log_retention_days'] ?? 90)));
         return $merged;
+    }
+
+    public static function normalizeDomainList($raw): array {
+        if (is_string($raw)) {
+            $raw = preg_split('/[\r\n,;]+/', $raw) ?: [];
+        }
+        if (!is_array($raw)) return [];
+        $out = [];
+        foreach ($raw as $item) {
+            $d = strtolower(trim((string)$item));
+            $d = preg_replace('#^https?://#', '', $d);
+            $d = preg_replace('#[:/].*$#', '', (string)$d);
+            if ($d !== '' && preg_match('/^[a-z0-9.-]+$/', $d) && !in_array($d, $out, true)) {
+                $out[] = $d;
+            }
+        }
+        return array_slice($out, 0, 50);
+    }
+
+    /**
+     * Checks whether an LLM provider profile is allowed under Sovereign AI E2EE isolation.
+     * Allowed when:
+     *   - Instance is NOT in E2EE mode, OR `block_third_party_cloud_ai` is disabled, OR
+     *   - Provider type is `ollama`, OR
+     *   - Endpoint host is loopback / private RFC1918 LAN / `.local` / `.lan` / `.internal`, OR
+     *   - Endpoint host matches `sovereign_ai_domains` SuperAdmin allowlist.
+     */
+    public static function isSovereignAiProfile(string $projectRoot, array $profile): bool {
+        $policy = self::getPolicy($projectRoot);
+        if ($policy['user_storage_mode'] !== self::MODE_E2EE_ENCRYPTED || empty($policy['block_third_party_cloud_ai'])) {
+            return true;
+        }
+
+        $type = strtolower(trim((string)($profile['type'] ?? 'openai_compat')));
+        $baseUrl = trim((string)($profile['base_url'] ?? ''));
+
+        if ($baseUrl === '') {
+            if ($type === 'ollama') return true;
+            if (in_array($type, self::THIRD_PARTY_CLOUD_AI_TYPES, true)) return false;
+            return false; // Default openai_compat without base_url points to api.openai.com
+        }
+
+        $parts = @parse_url($baseUrl);
+        $host = strtolower(trim((string)($parts['host'] ?? ''), '[]'));
+        if ($host === '') return false;
+
+        // Explicit SuperAdmin sovereign / TEE allowlist
+        foreach ((array)$policy['sovereign_ai_domains'] as $dom) {
+            if ($host === $dom || (strlen($host) > strlen($dom) && substr($host, -(strlen($dom) + 1)) === '.' . $dom)) {
+                return true;
+            }
+        }
+
+        // Known third-party cloud LLM hosts are strictly blocked
+        foreach (self::THIRD_PARTY_CLOUD_AI_HOSTS as $cloudHost) {
+            if ($host === $cloudHost || substr($host, -(strlen($cloudHost) + 1)) === '.' . $cloudHost) {
+                return false;
+            }
+        }
+
+        // Loopback & local LAN hostnames
+        if ($host === 'localhost' || $host === '127.0.0.1' || $host === '::1'
+            || substr($host, -6) === '.local' || substr($host, -4) === '.lan' || substr($host, -9) === '.internal') {
+            return true;
+        }
+
+        // Private RFC1918 IPv4 / ULA IPv6 (self-hosted Ollama / vLLM / LM Studio on LAN)
+        if (filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+            $isPublic = filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE);
+            return ($isPublic === false);
+        }
+        if (filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
+            $isPublic = filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE);
+            return ($isPublic === false);
+        }
+
+        return false;
     }
 
     public static function getPublicPolicy(string $projectRoot): array {
@@ -229,6 +329,20 @@ class CryptoPolicyService {
             $nextGen++;
         }
 
+        $paddingMode = isset($input['padding_mode']) ? trim((string)$input['padding_mode']) : (string)($current['padding_mode'] ?? 'none');
+        if (!in_array($paddingMode, self::ALLOWED_PADDING_MODES, true)) {
+            return ['success' => false, 'status' => 400, 'error' => 'Invalid padding_mode (expected none, block_64k or pow2).'];
+        }
+        $sovereignDomains = array_key_exists('sovereign_ai_domains', $input)
+            ? self::normalizeDomainList($input['sovereign_ai_domains'])
+            : (array)($current['sovereign_ai_domains'] ?? []);
+        $blockCloudAi = array_key_exists('block_third_party_cloud_ai', $input)
+            ? !empty($input['block_third_party_cloud_ai'])
+            : !empty($current['block_third_party_cloud_ai']);
+        $pseudonymizeLogs = array_key_exists('pseudonymize_logs', $input)
+            ? !empty($input['pseudonymize_logs'])
+            : ($switchingToE2ee ? true : !empty($current['pseudonymize_logs']));
+
         $updated = [
             'user_storage_mode'            => $mode,
             'active_suite_id'              => $suiteId,
@@ -242,6 +356,11 @@ class CryptoPolicyService {
                 ? !empty($input['require_recovery_key_confirm'])
                 : !empty($current['require_recovery_key_confirm']),
             'suite_generation'             => $nextGen,
+            'padding_mode'                 => $paddingMode,
+            'block_third_party_cloud_ai'   => $blockCloudAi,
+            'sovereign_ai_domains'         => $sovereignDomains,
+            'pseudonymize_logs'            => $pseudonymizeLogs,
+            'log_retention_days'           => $clampInt($input['log_retention_days'] ?? null, 7, 3650, (int)($current['log_retention_days'] ?? 90)),
             'enabled_at'                   => $switchingToE2ee ? gmdate('c') : ($mode === self::MODE_E2EE_ENCRYPTED ? ($current['enabled_at'] ?: gmdate('c')) : $current['enabled_at']),
             'last_backup_filename'         => $backupFilename,
             'updated_at'                   => gmdate('c')

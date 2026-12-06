@@ -5952,6 +5952,47 @@ try {
         nonAdminBlockedOk && superRenderedOk && noRawFetchOk && noHardcodedT && noBgPanelOk && wiringOk && localesParityOk,
         `nonAdmin=${nonAdminBlockedOk},super=${superRenderedOk},noFetch=${noRawFetchOk},noT=${noHardcodedT},noBg=${noBgPanelOk},wire=${wiringOk},i18n=${localesParityOk}`
       );
+
+      // 4. Phase J Lot 1.5 & Lot 2: Size Padding (block_64k & pow2), Native Viewers/Explorer/Taskbar wiring & Lot 2 Settings UI
+      const pad64kEnv = await e2ee.encryptFileBytes(samplePlain, secretFolderKey, { orig_name: 'p.txt', orig_mime: 'text/plain' }, { active_suite_id: 'p384-mlkem1024-aes256gcm-sha384', chunk_size_mb: 1, padding_mode: 'block_64k' });
+      const decPad64k = await e2ee.decryptFileBytes(pad64kEnv, secretFolderKey);
+      const padPow2Env = await e2ee.encryptFileBytes(samplePlain, secretFolderKey, { orig_name: 'p.txt', orig_mime: 'text/plain' }, { active_suite_id: 'p384-mlkem1024-aes256gcm-sha384', chunk_size_mb: 1, padding_mode: 'pow2' });
+      const decPadPow2 = await e2ee.decryptFileBytes(padPow2Env, secretFolderKey);
+      const paddingOk = e2ee.computePaddingLength(100, 'block_64k') === (65536 - 100)
+        && e2ee.computePaddingLength(5000, 'pow2') === (8192 - 5000)
+        && pad64kEnv.length > 65536
+        && padPow2Env.length > 4096
+        && eqU8(samplePlain, decPad64k.bytes) && decPad64k.padLen === (65536 - samplePlain.length)
+        && eqU8(samplePlain, decPadPow2.bytes) && decPadPow2.padLen === (4096 - samplePlain.length);
+
+      const nativeWireFiles = [
+        ['apps/explorer/scripts/explorer-transfers.js', 'encryptBlobForPath'],
+        ['apps/explorer/scripts/explorer-operations.js', 'encryptBlobForPath'],
+        ['apps/explorer/scripts/explorer-context-menu.js', 'downloadDecryptedFile'],
+        ['apps/explorer/scripts/explorer-quicklook.js', 'resolveFileObjectUrl'],
+        ['apps/explorer/explorer.js', '_hydrateE2eeThumbnails'],
+        ['apps/image-viewer/viewer.js', 'resolveFileObjectUrl'],
+        ['apps/doc-viewer/viewer.js', 'saveEncryptedTextFile'],
+        ['apps/doc-viewer/viewer.js', 'fetchDecryptedText'],
+        ['apps/audio-player/player.js', 'resolveFileObjectUrl'],
+        ['apps/video-player/player.js', 'resolveFileObjectUrl'],
+        ['apps/taskbar/template.php', 'taskbarE2eeBtn'],
+        ['apps/taskbar/app.js', 'syncE2eeVaultPill']
+      ];
+      const nativeWireOk = nativeWireFiles.every(([rel, needle]) => fs.readFileSync(path.join(rootDir, rel), 'utf8').includes(needle));
+      const lot2UiOk = superContainer.innerHTML.includes('cryptoPaddingMode')
+        && superContainer.innerHTML.includes('cryptoBlockCloudAiChk')
+        && superContainer.innerHTML.includes('cryptoSovereignDomains')
+        && superContainer.innerHTML.includes('cryptoPseudonymizeLogsChk')
+        && superContainer.innerHTML.includes('cryptoOpenVaultMgrBtn')
+        && typeof e2ee.service.decryptExistingHomeFiles === 'function'
+        && typeof e2ee.service.generateClientThumbnailUrl === 'function'
+        && typeof e2ee.service.openVaultManagerModal === 'function';
+
+      assert("Phase J Lot 1.5 & Lot 2: Padding ATE2 (64K/pow2), Raccordement Explorer/Viewers natifs/Taskbar, Rollback & IHM Lot 2",
+        paddingOk && nativeWireOk && lot2UiOk,
+        `pad=${paddingOk},nativeWire=${nativeWireOk},lot2Ui=${lot2UiOk}`
+      );
     }
   }
 } catch (e) {

@@ -55,6 +55,8 @@
       const playlist = allAudio.length > 0 ? allAudio : [file];
       const currentIndex = Math.max(0, playlist.findIndex((f) => f && f.path === file.path));
 
+      const isE2eeAudio = Boolean(window.sys && window.sys.e2ee && typeof window.sys.e2ee.resolveFileObjectUrl === 'function' && window.sys.e2ee.isUserSpacePath(file.path));
+      const initialAudSrc = (isE2eeAudio && window.sys.e2ee.isE2eeActive()) ? '' : file.file_url;
       const canDownloadItem = effectiveCtx.state.isAdmin || (effectiveCtx.state.userRights ? effectiveCtx.state.userRights.can_download_item !== false : true);
       const controlsListAttr = canDownloadItem ? '' : 'controlsList="nodownload"';
       const cleanPathId = encodeURIComponent(file.path).replace(/%/g, '_');
@@ -79,7 +81,7 @@
             <div class="webos-audio-card" id="audioCard-${cleanPathId}" style="padding:1.5rem;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1rem;height:100%;background:var(--window-bg, var(--bg-main));color:var(--text-main);position:relative;">
               <div style="font-size:2.5rem;animation:pulse 2s infinite ease-in-out;">🎵</div>
               <div id="audioTitle-${cleanPathId}" style="font-weight:600;color:var(--text-main);text-align:center;max-width:90%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${effectiveCtx.escapeHtml(file.comment || file.name)}</div>
-              <audio id="audio-${cleanPathId}" src="${file.file_url}" controls ${controlsListAttr} autoplay style="width:100%;max-width:380px;"></audio>
+              <audio id="audio-${cleanPathId}" src="${initialAudSrc}" controls ${controlsListAttr} autoplay style="width:100%;max-width:380px;"></audio>
             </div>
           `,
           onClose: () => {
@@ -128,6 +130,16 @@
           shuffle: false,
           getAudio: () => document.getElementById(`audio-${cleanPathId}`)
         });
+
+        if (isE2eeAudio) {
+          window.sys.e2ee.resolveFileObjectUrl(file.file_url, file.path).then((resolvedUrl) => {
+            const aud = document.getElementById(`audio-${cleanPathId}`);
+            if (aud && resolvedUrl) {
+              aud.src = resolvedUrl;
+              try { const p = aud.play(); if (p && p.catch) p.catch(() => {}); } catch (_e) {}
+            }
+          }).catch(() => {});
+        }
 
         // Shortcut I
         const keyHandler = (e) => {
@@ -215,9 +227,16 @@
       inst.file = track;
       const aud = typeof inst.getAudio === 'function' ? inst.getAudio() : null;
       if (aud) {
-        aud.src = track.file_url;
-        if (typeof aud.play === 'function') {
-          try { const p = aud.play(); if (p && typeof p.catch === 'function') p.catch(() => {}); } catch (_e) {}
+        const assignAndPlay = (srcUrl) => {
+          aud.src = srcUrl;
+          if (typeof aud.play === 'function') {
+            try { const p = aud.play(); if (p && typeof p.catch === 'function') p.catch(() => {}); } catch (_e) {}
+          }
+        };
+        if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.resolveFileObjectUrl === 'function' && window.sys.e2ee.isUserSpacePath(track.path)) {
+          window.sys.e2ee.resolveFileObjectUrl(track.file_url, track.path).then(assignAndPlay).catch(() => {});
+        } else {
+          assignAndPlay(track.file_url);
         }
       }
       const titleEl = inst.cleanPathId && document.getElementById(`audioTitle-${inst.cleanPathId}`);

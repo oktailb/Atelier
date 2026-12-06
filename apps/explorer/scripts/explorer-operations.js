@@ -350,8 +350,17 @@
       const destination = (targetDir !== null && typeof targetDir === 'string') ? targetDir : this.inst.state.currentPath;
       const formData = new FormData();
       formData.append('dir', destination);
+      const shouldEncrypt = Boolean(
+        window.sys && window.sys.e2ee && typeof window.sys.e2ee.encryptBlobForPath === 'function'
+        && window.sys.e2ee.isE2eeActive() && window.sys.e2ee.isUserSpacePath(destination)
+      );
       for (let i = 0; i < files.length; i++) {
-        formData.append('files[]', files[i]);
+        if (shouldEncrypt) {
+          const encRes = await window.sys.e2ee.encryptBlobForPath(files[i], destination, files[i].name);
+          formData.append('files[]', encRes.blob, files[i].name);
+        } else {
+          formData.append('files[]', files[i]);
+        }
       }
 
       try {

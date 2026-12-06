@@ -231,9 +231,17 @@
       if (counterEl) counterEl.textContent = `${this.currentIndex + 1} / ${files.length}`;
       if (openBtn) openBtn.textContent = `▶️ ${this.inst.t('explorer.open')}`;
       if (dlBtn) {
-        dlBtn.href = file.download_url || `system/endpoints/thumb.php?file=${encodeURIComponent(file.path)}&download=1`;
+        const dlFallback = file.download_url || `system/endpoints/thumb.php?file=${encodeURIComponent(file.path)}&download=1`;
+        dlBtn.href = dlFallback;
         dlBtn.download = file.name || '';
         dlBtn.title = this.inst.t('explorer.ctx_download');
+        dlBtn.onclick = (ev) => {
+          if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.downloadDecryptedFile === 'function'
+              && window.sys.e2ee.isUserSpacePath(file.path)) {
+            ev.preventDefault();
+            window.sys.e2ee.downloadDecryptedFile(file.path, file.name || '', dlFallback).catch(() => {});
+          }
+        };
       }
       if (prevBtn) {
         prevBtn.disabled = this.currentIndex <= 0;
@@ -258,33 +266,48 @@
       if (footerEl) footerEl.textContent = metaParts.join('  ·  ');
 
       const rawUrl = file.file_url || `system/endpoints/thumb.php?file=${encodeURIComponent(file.path)}&raw=1`;
+      const resolveUrl = async () => {
+        if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.resolveFileObjectUrl === 'function'
+            && window.sys.e2ee.isUserSpacePath(file.path)) {
+          return window.sys.e2ee.resolveFileObjectUrl(rawUrl, file.path);
+        }
+        return rawUrl;
+      };
 
       // 1. Image preview
       if (file.category === 'image' && ext !== 'svg') {
-        bodyEl.innerHTML = `<img class="ql-image" src="${this.inst.escapeHtml(rawUrl)}" alt="${this.inst.escapeHtml(file.name)}" draggable="false" />`;
+        const effectiveUrl = await resolveUrl();
+        if (token !== this._loadToken) return;
+        bodyEl.innerHTML = `<img class="ql-image" src="${this.inst.escapeHtml(effectiveUrl)}" alt="${this.inst.escapeHtml(file.name)}" draggable="false" />`;
         return;
       }
 
       // 2. Video preview
       if (file.category === 'video') {
-        bodyEl.innerHTML = `<video class="ql-video" src="${this.inst.escapeHtml(rawUrl)}" controls autoplay playsinline></video>`;
+        const effectiveUrl = await resolveUrl();
+        if (token !== this._loadToken) return;
+        bodyEl.innerHTML = `<video class="ql-video" src="${this.inst.escapeHtml(effectiveUrl)}" controls autoplay playsinline></video>`;
         return;
       }
 
       // 3. Audio preview
       if (file.category === 'audio') {
+        const effectiveUrl = await resolveUrl();
+        if (token !== this._loadToken) return;
         bodyEl.innerHTML = `
           <div class="ql-audio-card">
             <div class="ql-audio-icon">🎵</div>
             <div class="ql-audio-title">${this.inst.escapeHtml(file.name)}</div>
-            <audio class="ql-audio" src="${this.inst.escapeHtml(rawUrl)}" controls autoplay></audio>
+            <audio class="ql-audio" src="${this.inst.escapeHtml(effectiveUrl)}" controls autoplay></audio>
           </div>`;
         return;
       }
 
       // 4. PDF preview
       if (ext === 'pdf') {
-        bodyEl.innerHTML = `<iframe class="ql-pdf-frame" src="${this.inst.escapeHtml(rawUrl)}" title="${this.inst.escapeHtml(file.name)}"></iframe>`;
+        const effectiveUrl = await resolveUrl();
+        if (token !== this._loadToken) return;
+        bodyEl.innerHTML = `<iframe class="ql-pdf-frame" src="${this.inst.escapeHtml(effectiveUrl)}" title="${this.inst.escapeHtml(file.name)}"></iframe>`;
         return;
       }
 
@@ -292,7 +315,9 @@
       if (TEXT_EXTENSIONS.has(ext)) {
         bodyEl.innerHTML = `<div class="ql-status">${this.inst.escapeHtml(this.inst.t('explorer.ql_loading'))}</div>`;
         try {
-          const text = await window.sys.api.getText(rawUrl, { cache: 'no-store' });
+          const text = (window.sys && window.sys.e2ee && typeof window.sys.e2ee.fetchDecryptedText === 'function' && window.sys.e2ee.isUserSpacePath(file.path))
+            ? await window.sys.e2ee.fetchDecryptedText(rawUrl, file.path)
+            : await window.sys.api.getText(rawUrl, { cache: 'no-store' });
           if (token !== this._loadToken) return;
           const truncated = text.length > MAX_TEXT_PREVIEW_CHARS;
           const slice = truncated ? text.slice(0, MAX_TEXT_PREVIEW_CHARS) : text;

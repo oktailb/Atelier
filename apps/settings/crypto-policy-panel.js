@@ -101,6 +101,11 @@
     const parInp = container.querySelector('#cryptoArgonPar');
     const chunkInp = container.querySelector('#cryptoChunkMb');
     const recChk = container.querySelector('#cryptoRequireRecoveryChk');
+    const padSel = container.querySelector('#cryptoPaddingMode');
+    const cloudAiChk = container.querySelector('#cryptoBlockCloudAiChk');
+    const sovDomInp = container.querySelector('#cryptoSovereignDomains');
+    const pseudoChk = container.querySelector('#cryptoPseudonymizeLogsChk');
+    const retInp = container.querySelector('#cryptoLogRetentionDays');
 
     const policy = {
       user_storage_mode: mode,
@@ -109,7 +114,12 @@
       argon2_iterations: iterInp ? Number(iterInp.value) : 3,
       argon2_parallelism: parInp ? Number(parInp.value) : 1,
       chunk_size_mb: chunkInp ? Number(chunkInp.value) : 2,
-      require_recovery_key_confirm: recChk ? recChk.checked : true
+      require_recovery_key_confirm: recChk ? recChk.checked : true,
+      padding_mode: padSel ? padSel.value : 'none',
+      block_third_party_cloud_ai: cloudAiChk ? cloudAiChk.checked : true,
+      sovereign_ai_domains: sovDomInp ? sovDomInp.value : '',
+      pseudonymize_logs: pseudoChk ? pseudoChk.checked : false,
+      log_retention_days: retInp ? Number(retInp.value) : 90
     };
 
     state.saving = true;
@@ -312,11 +322,47 @@
             <input type="checkbox" id="cryptoRequireRecoveryChk" ${pol.require_recovery_key_confirm ? 'checked' : ''} />
             <span>${esc(t(settingsApp, 'crypto_admin.require_recovery_label'))}</span>
           </label>
+        </div>
+
+        <!-- Lot 2: Blob Padding, Sovereign AI Isolation & Log Minimization -->
+        <div class="settings-card" style="${cardStyle}">
+          <h4 style="margin:0 0 10px 0;font-size:0.93rem;">🛡️ ${esc(t(settingsApp, 'crypto_admin.lot2_title'))}</h4>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;">
+            <label style="display:flex;flex-direction:column;gap:4px;font-size:0.8rem;">
+              <span>${esc(t(settingsApp, 'crypto_admin.padding_label'))}</span>
+              <select id="cryptoPaddingMode" style="${inputStyle}">
+                <option value="none" ${(pol.padding_mode || 'none') === 'none' ? 'selected' : ''}>${esc(t(settingsApp, 'crypto_admin.padding_none'))}</option>
+                <option value="block_64k" ${pol.padding_mode === 'block_64k' ? 'selected' : ''}>${esc(t(settingsApp, 'crypto_admin.padding_64k'))}</option>
+                <option value="pow2" ${pol.padding_mode === 'pow2' ? 'selected' : ''}>${esc(t(settingsApp, 'crypto_admin.padding_pow2'))}</option>
+              </select>
+            </label>
+            <label style="display:flex;flex-direction:column;gap:4px;font-size:0.8rem;">
+              <span>${esc(t(settingsApp, 'crypto_admin.log_retention_label'))}</span>
+              <input type="number" id="cryptoLogRetentionDays" min="7" max="3650" step="1" value="${esc(pol.log_retention_days || 90)}" style="${inputStyle}" />
+            </label>
+            <label style="display:flex;flex-direction:column;gap:4px;font-size:0.8rem;grid-column:1 / -1;">
+              <span>${esc(t(settingsApp, 'crypto_admin.sovereign_domains_label'))}</span>
+              <input type="text" id="cryptoSovereignDomains" value="${esc(Array.isArray(pol.sovereign_ai_domains) ? pol.sovereign_ai_domains.join(', ') : '')}" placeholder="llm.mon-domaine.fr, tee.enclave.local" style="${inputStyle}" />
+            </label>
+          </div>
+          <label style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:0.82rem;cursor:pointer;">
+            <input type="checkbox" id="cryptoBlockCloudAiChk" ${pol.block_third_party_cloud_ai !== false ? 'checked' : ''} />
+            <span>${esc(t(settingsApp, 'crypto_admin.block_cloud_ai_label'))}</span>
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:0.82rem;cursor:pointer;">
+            <input type="checkbox" id="cryptoPseudonymizeLogsChk" ${pol.pseudonymize_logs ? 'checked' : ''} />
+            <span>${esc(t(settingsApp, 'crypto_admin.pseudonymize_logs_label'))}</span>
+          </label>
 
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-top:14px;padding-top:12px;border-top:1px solid var(--border-color);">
-            <button type="button" id="cryptoRewrapBtn" class="sysmon-action-btn" ${state.rewrapping ? 'disabled' : ''} style="padding:7px 14px;font-size:0.8rem;">
-              🔁 ${esc(t(settingsApp, 'crypto_admin.rewrap_btn'))} (gen ${esc(pol.suite_generation || 1)})
-            </button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" id="cryptoRewrapBtn" class="sysmon-action-btn" ${state.rewrapping ? 'disabled' : ''} style="padding:7px 14px;font-size:0.8rem;">
+                🔁 ${esc(t(settingsApp, 'crypto_admin.rewrap_btn'))} (gen ${esc(pol.suite_generation || 1)})
+              </button>
+              <button type="button" id="cryptoOpenVaultMgrBtn" class="sysmon-action-btn" style="padding:7px 14px;font-size:0.8rem;">
+                🔐 ${esc(t(settingsApp, 'crypto_admin.open_vault_mgr_btn'))}
+              </button>
+            </div>
             <button type="button" id="cryptoSavePolicyBtn" class="sysmon-action-btn" ${state.saving ? 'disabled' : ''} style="padding:8px 18px;font-size:0.83rem;background:var(--accent-primary);color:#fff;border:none;font-weight:600;">
               💾 ${esc(state.saving ? t(settingsApp, 'crypto_admin.saving') : t(settingsApp, 'crypto_admin.save_btn'))}
             </button>
@@ -351,6 +397,12 @@
     if (saveBtn) saveBtn.addEventListener('click', () => handleSavePolicy(container, settingsApp));
     const rewrapBtn = container.querySelector('#cryptoRewrapBtn');
     if (rewrapBtn) rewrapBtn.addEventListener('click', () => handleTriggerRewrap(container, settingsApp));
+    const vaultMgrBtn = container.querySelector('#cryptoOpenVaultMgrBtn');
+    if (vaultMgrBtn) vaultMgrBtn.addEventListener('click', () => {
+      if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.openVaultManagerModal === 'function') {
+        window.sys.e2ee.openVaultManagerModal();
+      }
+    });
     const refBtn = container.querySelector('#cryptoRefreshBtn');
     if (refBtn) refBtn.addEventListener('click', () => loadOverview(container, settingsApp));
   }

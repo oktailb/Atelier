@@ -380,14 +380,26 @@ class FileActions {
                     $dest_path = $target_dir . '/' . $target_file_name;
                 }
 
+                $isIncomingE2ee = false;
+                $tmpMagic = @file_get_contents($tmp_name, false, null, 0, 4);
+                if ($tmpMagic === 'ATE2') {
+                    $isIncomingE2ee = true;
+                }
+
                 if (file_exists($dest_path) && $overwrite) {
                     $rel_existing = PathValidator::getRelativePath($dest_path, $base_dir);
-                    \Atelier\Kernel\FS\TrashAndVersioningManager::snapshotBeforeOverwrite($project_root, $dest_path, $rel_existing);
+                    $existingMagic = @file_get_contents($dest_path, false, null, 0, 4);
+                    // Avoid archiving a leftover plaintext snapshot in Time Machine when overwriting with an E2EE ciphertext blob
+                    $skipPlaintextSnapshot = $isIncomingE2ee && $existingMagic !== 'ATE2'
+                        && \Atelier\Kernel\Security\CryptoPolicyService::isUserE2eeEnabled($project_root);
+                    if (!$skipPlaintextSnapshot) {
+                        \Atelier\Kernel\FS\TrashAndVersioningManager::snapshotBeforeOverwrite($project_root, $dest_path, $rel_existing);
+                    }
                 }
 
                 if (@move_uploaded_file($tmp_name, $dest_path)) {
                     @chmod($dest_path, 0644);
-                    if ($ext === 'svg') {
+                    if ($ext === 'svg' && !$isIncomingE2ee) {
                         SecurityManager::sanitizeSvgContent($dest_path);
                     }
                     \Atelier\Kernel\FS\FileIndexManager::upsertFile($project_root, $base_dir, $dest_path, $media_types);

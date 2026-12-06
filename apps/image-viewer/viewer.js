@@ -83,10 +83,12 @@
       this.currentIndex = index;
 
 
-      const isEditableImage = effectiveCtx.state.isAdmin && (file.category === 'image' || !file.category) && file.extension !== 'svg';
+      const isE2eeUserFile = Boolean(window.sys && window.sys.e2ee && typeof window.sys.e2ee.resolveFileObjectUrl === 'function' && window.sys.e2ee.isUserSpacePath(file.path));
+      const isEditableImage = effectiveCtx.state.isAdmin && (file.category === 'image' || !file.category) && file.extension !== 'svg' && !(isE2eeUserFile && window.sys.e2ee.isE2eeActive());
       const canDownloadItem = effectiveCtx.state.isAdmin || (effectiveCtx.state.userRights ? effectiveCtx.state.userRights.can_download_item !== false : true);
       const cleanPathId = encodeURIComponent(file.path).replace(/%/g, '_');
       const winId = `image-${cleanPathId}`;
+      const initialImgSrc = (isE2eeUserFile && window.sys.e2ee.isE2eeActive()) ? '' : file.file_url;
 
       // Reset zoom state for this view
       this.resetZoom();
@@ -112,7 +114,7 @@
           content: `
             <div class="webos-image-window-content" id="imgWinContent-${cleanPathId}" style="width:100%;height:100%;display:flex;flex-direction:column;position:relative;overflow:hidden;background:var(--window-bg, var(--bg-main, #090a0f));">
               <div class="image-viewer-container" id="imageViewerContainer-${cleanPathId}" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden;cursor:grab;">
-                <img id="imgExplorer-${cleanPathId}" src="${file.file_url}" alt="${effectiveCtx.escapeHtml(file.name)}" class="explorer-img" style="max-width:100%;max-height:100%;object-fit:contain;user-select:none;transition:transform 0.15s cubic-bezier(0.2,0,0,1);" draggable="false" ${canDownloadItem ? '' : 'oncontextmenu="return false;"'} />
+                <img id="imgExplorer-${cleanPathId}" src="${initialImgSrc}" alt="${effectiveCtx.escapeHtml(file.name)}" class="explorer-img" style="max-width:100%;max-height:100%;object-fit:contain;user-select:none;transition:transform 0.15s cubic-bezier(0.2,0,0,1);" draggable="false" ${canDownloadItem ? '' : 'oncontextmenu="return false;"'} />
               </div>
               <div class="image-floating-toolbar" style="position:absolute;bottom:14px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:6px;background:var(--menu-bar-bg, var(--bg-card, rgba(15,23,42,0.85)));backdrop-filter:blur(16px);padding:4px 10px;border-radius:9999px;border:1px solid var(--border-color, rgba(255,255,255,0.15));box-shadow:0 10px 25px rgba(0,0,0,0.5);z-index:10;">
                 <button type="button" class="image-explorer-btn" id="imgZoomIn-${cleanPathId}" data-i18n-title="lightbox.zoom_in" title="${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.zoom_in'))}">➕</button>
@@ -173,6 +175,12 @@
 
         this.instances.set(winId, { winId, win, cleanPathId, file, filesList, index, ctx: effectiveCtx });
         this.bindWindowImageEvents(win, file, cleanPathId, effectiveCtx);
+        if (isE2eeUserFile) {
+          window.sys.e2ee.resolveFileObjectUrl(file.file_url, file.path).then((resolvedUrl) => {
+            const imgEl = document.getElementById(`imgExplorer-${cleanPathId}`);
+            if (imgEl && resolvedUrl) imgEl.src = resolvedUrl;
+          }).catch(() => {});
+        }
         return true;
       }
 
