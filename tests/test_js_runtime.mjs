@@ -5782,6 +5782,177 @@ try {
       scAutoInitOk && scThrowSuggestOk && scSaveVfsOk && scPromptOk,
       `autoInit=${scAutoInitOk},throwSugg=${scThrowSuggestOk},saveVfs=${scSaveVfsOk},prompt=${scPromptOk},log=${scExecLog.join('>')}`
     );
+
+    // Phase J Lot 1: FIPS 203 ML-KEM-1024, Level-5 E2eeCryptoService, VFS Bridge & SuperAdmin Crypto Policy Panel
+    {
+      const mlKemCode = fs.readFileSync(path.join(rootDir, 'system/userland/crypto/MlKem1024.js'), 'utf8');
+      const e2eeCode = fs.readFileSync(path.join(rootDir, 'system/userland/services/E2eeCryptoService.js'), 'utf8');
+      const cryptoPanelCode = fs.readFileSync(path.join(rootDir, 'apps/settings/crypto-policy-panel.js'), 'utf8');
+      const pjSettingsManifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/manifest.json'), 'utf8'));
+      const pjSettingsJsSrc = fs.readFileSync(path.join(rootDir, 'apps/settings/settings.js'), 'utf8');
+      const pjVfsBridgeSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppVfsBridge.js'), 'utf8');
+      const pjIndexPhpSrc = fs.readFileSync(path.join(rootDir, 'index.php'), 'utf8');
+
+      const pjWin = {
+        crypto: globalThis.crypto,
+        addEventListener: () => {},
+        ATELIER_CRYPTO_POLICY: {
+          user_storage_mode: 'e2ee_encrypted',
+          active_suite_id: 'p384-mlkem1024-aes256gcm-sha384',
+          chunk_size_mb: 1,
+          suite_generation: 1
+        },
+        sys: { events: { on: () => {}, emit: () => {} } }
+      };
+      new Function('window', mlKemCode)(pjWin);
+      new Function('window', 'document', e2eeCode)(pjWin, null);
+
+      // 1. ML-KEM-1024 FIPS 203 keygen/encapsulate/decapsulate + FO implicit rejection
+      const kem = pjWin.AtelierMlKem1024;
+      const kemKp = kem.keygen();
+      const kemEnc = kem.encapsulate(kemKp.ek);
+      const kemSs2 = kem.decapsulate(kemKp.dk, kemEnc.ct);
+      const kemTamperedCt = new Uint8Array(kemEnc.ct);
+      kemTamperedCt[0] ^= 0xff;
+      const kemSsBad = kem.decapsulate(kemKp.dk, kemTamperedCt);
+      const eqU8 = (a, b) => a && b && a.length === b.length && a.every((v, i) => v === b[i]);
+      const mlKemOk = kemKp.ek.length === 1568
+        && kemKp.dk.length === 3168
+        && kemEnc.ct.length === 1568
+        && kemEnc.ss.length === 32
+        && eqU8(kemEnc.ss, kemSs2)
+        && !eqU8(kemEnc.ss, kemSsBad);
+
+      // 2. E2eeCryptoService: reject <=256-bit curves, hybrid P-384+ML-KEM-1024 & pure ML-KEM-1024 round-trip, ATE2 envelope & recovery key
+      const e2ee = pjWin.AtelierE2ee;
+      let weakRejected = false;
+      try {
+        await e2ee.generateIdentityKeys('p256-mlkem768-aes256gcm');
+      } catch (err) {
+        weakRejected = true;
+      }
+      const hybridId = await e2ee.generateIdentityKeys('p384-mlkem1024-aes256gcm-sha384');
+      const secretFolderKey = globalThis.crypto.getRandomValues(new Uint8Array(32));
+      const wrappedHybrid = await e2ee.encapsulateKeyForRecipient(secretFolderKey, hybridId.publicKey, 'p384-mlkem1024-aes256gcm-sha384');
+      const unwrappedHybrid = await e2ee.decapsulateKeyWithIdentity(wrappedHybrid, hybridId.privateKey);
+
+      const pureId = await e2ee.generateIdentityKeys('mlkem1024-pure-aes256gcm-sha512');
+      const wrappedPure = await e2ee.encapsulateKeyForRecipient(secretFolderKey, pureId.publicKey, 'mlkem1024-pure-aes256gcm-sha512');
+      const unwrappedPure = await e2ee.decapsulateKeyWithIdentity(wrappedPure, pureId.privateKey);
+
+      const samplePlain = new TextEncoder().encode('Atelier Phase J Lot 1 — Zero-Knowledge Post-Quantum Payload ⚛️');
+      const envBytes = await e2ee.encryptFileBytes(samplePlain, secretFolderKey, { orig_name: 'secret.docx', orig_mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }, { active_suite_id: 'p384-mlkem1024-aes256gcm-sha384', chunk_size_mb: 1 });
+      const decEnv = await e2ee.decryptFileBytes(envBytes, secretFolderKey);
+      const tamperedEnv = new Uint8Array(envBytes);
+      tamperedEnv[tamperedEnv.length - 1] ^= 0x01;
+      let tamperDetected = false;
+      try {
+        await e2ee.decryptFileBytes(tamperedEnv, secretFolderKey);
+      } catch (err) {
+        tamperDetected = true;
+      }
+
+      const recObj = e2ee.generateRecoveryKey();
+      const recParsed = e2ee.parseRecoveryKey(recObj.formatted);
+      const pathScopeOk = e2ee.service.isUserSpacePath('users/alice/Documents/test.txt') === true
+        && e2ee.service.isUserSpacePath('albums/public.jpg') === false;
+
+      const e2eeEngineOk = weakRejected
+        && eqU8(secretFolderKey, unwrappedHybrid)
+        && eqU8(secretFolderKey, unwrappedPure)
+        && e2ee.isEncryptedEnvelope(envBytes)
+        && eqU8(samplePlain, decEnv.bytes)
+        && decEnv.origName === 'secret.docx'
+        && tamperDetected
+        && eqU8(recObj.rawBytes, recParsed)
+        && pathScopeOk;
+
+      assert("Phase J Lot 1 Moteur Crypto Post-Quantique (FIPS 203 ML-KEM-1024 + Hybride P-384 + PQC Pur + Enveloppe ATE2 + Clé de Secours)",
+        mlKemOk && e2eeEngineOk,
+        `mlKem=${mlKemOk},weakRej=${weakRejected},hyb=${eqU8(secretFolderKey, unwrappedHybrid)},pure=${eqU8(secretFolderKey, unwrappedPure)},env=${eqU8(samplePlain, decEnv.bytes)},tamper=${tamperDetected},rec=${eqU8(recObj.rawBytes, recParsed)},scope=${pathScopeOk}`
+      );
+
+      // 3. SuperAdmin Crypto Policy Panel, Locale Parity & Strict Project Rules
+      const panelWin = {
+        ATELIER_CURRENT_USER: { id: 2, username: 'bob', role: 'user' },
+        sys: {}
+      };
+      new Function('window', cryptoPanelCode)(panelWin);
+      const mockPanelDom = () => ({
+        innerHTML: '',
+        querySelector: () => null,
+        querySelectorAll: () => []
+      });
+      const fakeSettingsApp = {
+        t: (k) => k,
+        api: {
+          get: async () => ({
+            success: true,
+            policy: {
+              user_storage_mode: 'standard_webdav',
+              active_suite_id: 'p384-mlkem1024-aes256gcm-sha384',
+              argon2_memory_kb: 65536,
+              argon2_iterations: 3,
+              argon2_parallelism: 1,
+              chunk_size_mb: 2,
+              require_recovery_key_confirm: true,
+              suite_generation: 1,
+              suites: [
+                { id: 'p384-mlkem1024-aes256gcm-sha384', label: 'P-384 + ML-KEM-1024' },
+                { id: 'p521-mlkem1024-aes256gcm-sha512', label: 'P-521 + ML-KEM-1024' },
+                { id: 'mlkem1024-pure-aes256gcm-sha512', label: 'Pure ML-KEM-1024' }
+              ]
+            },
+            summary: { total_users: 2, initialized: 1, migrated: 1, needs_rewrap: 0 },
+            diagnostics: { webdav_users_disabled: false, public_media_plaintext: true, user_thumbs_plaintext_count: 0 },
+            users: [{ username: 'alice', initialized: true, suite_id: 'p384-mlkem1024-aes256gcm-sha384', suite_generation: 1, needs_rewrap: false, migration: { status: 'completed', encrypted_files: 4, total_files: 4 } }]
+          })
+        }
+      };
+      const nonAdminContainer = mockPanelDom();
+      panelWin.AtelierCryptoPolicyPanel.render(nonAdminContainer, fakeSettingsApp);
+      const nonAdminBlockedOk = nonAdminContainer.innerHTML.includes('crypto_admin.superadmin_only');
+
+      panelWin.ATELIER_CURRENT_USER = { id: 1, username: 'root', role: 'superadmin' };
+      const superContainer = mockPanelDom();
+      panelWin.AtelierCryptoPolicyPanel.render(superContainer, fakeSettingsApp);
+      await new Promise(r => setTimeout(r, 15));
+      const superRenderedOk = superContainer.innerHTML.includes('value="standard_webdav"')
+        && superContainer.innerHTML.includes('value="e2ee_encrypted"')
+        && superContainer.innerHTML.includes('crypto_admin.public_media_notice')
+        && superContainer.innerHTML.includes('cryptoSuiteSelect')
+        && superContainer.innerHTML.includes('cryptoRewrapBtn');
+
+      // Rules compliance: no raw fetch(), no hardcoded t() fallbacks, no --bg-panel, strict FR/EN/JA key parity
+      const stripComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+      const noRawFetchOk = !/\bfetch\s*\(/.test(stripComments(cryptoPanelCode)) && !/\bfetch\s*\(/.test(stripComments(e2eeCode));
+      const noHardcodedT = !/\bt\([^)]+\)\s*\|\|\s*['"`]/.test(cryptoPanelCode) && !/\bt\([^)]+\)\s*\|\|\s*['"`]/.test(e2eeCode);
+      const noBgPanelOk = !cryptoPanelCode.includes('--bg-panel') && !e2eeCode.includes('--bg-panel');
+      const wiringOk = Array.isArray(pjSettingsManifest.scripts) && pjSettingsManifest.scripts.includes('crypto-policy-panel.js')
+        && pjSettingsJsSrc.includes("id: 'crypto_policy'")
+        && pjVfsBridgeSrc.includes('decryptBytesForPath') && pjVfsBridgeSrc.includes('encryptBlobForPath')
+        && pjIndexPhpSrc.includes('MlKem1024.js') && pjIndexPhpSrc.includes('E2eeCryptoService.js') && pjIndexPhpSrc.includes('ATELIER_CRYPTO_POLICY');
+
+      const rootFr = JSON.parse(fs.readFileSync(path.join(rootDir, 'locales/fr.json'), 'utf8'));
+      const rootEn = JSON.parse(fs.readFileSync(path.join(rootDir, 'locales/en.json'), 'utf8'));
+      const rootJa = JSON.parse(fs.readFileSync(path.join(rootDir, 'locales/ja.json'), 'utf8'));
+      const setFr = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/locales/fr.json'), 'utf8'));
+      const setEn = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/locales/en.json'), 'utf8'));
+      const setJa = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/locales/ja.json'), 'utf8'));
+      const rootCryptoKeys = Object.keys(rootFr.translations || {}).filter(k => k.startsWith('crypto.')).sort();
+      const setCryptoKeys = Object.keys(setFr).filter(k => k.startsWith('crypto_admin.') || k === 'settings.tab_crypto_policy').sort();
+      const localesParityOk = rootCryptoKeys.length >= 15
+        && setCryptoKeys.length >= 35
+        && JSON.stringify(rootCryptoKeys) === JSON.stringify(Object.keys(rootEn.translations || {}).filter(k => k.startsWith('crypto.')).sort())
+        && JSON.stringify(rootCryptoKeys) === JSON.stringify(Object.keys(rootJa.translations || {}).filter(k => k.startsWith('crypto.')).sort())
+        && JSON.stringify(setCryptoKeys) === JSON.stringify(Object.keys(setEn).filter(k => k.startsWith('crypto_admin.') || k === 'settings.tab_crypto_policy').sort())
+        && JSON.stringify(setCryptoKeys) === JSON.stringify(Object.keys(setJa).filter(k => k.startsWith('crypto_admin.') || k === 'settings.tab_crypto_policy').sort());
+
+      assert("Phase J Lot 1 IHM SuperAdmin, Intégration VFS/Boot & Conformité Règles (zéro fetch brut, zéro fallback t(), zéro --bg-panel, parité FR/EN/JA)",
+        nonAdminBlockedOk && superRenderedOk && noRawFetchOk && noHardcodedT && noBgPanelOk && wiringOk && localesParityOk,
+        `nonAdmin=${nonAdminBlockedOk},super=${superRenderedOk},noFetch=${noRawFetchOk},noT=${noHardcodedT},noBg=${noBgPanelOk},wire=${wiringOk},i18n=${localesParityOk}`
+      );
+    }
   }
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);

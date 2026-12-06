@@ -585,9 +585,21 @@ $is_restricted = !empty($effective_access['requires_auth'])
     || !empty($effective_access['is_protected'])
     || !empty($effective_access['granted_via_share']);
 
+$is_user_space_file = \Atelier\Kernel\FS\CacheManager::isUserSpaceFile($file_path, $real_base_dir);
+$is_e2ee_user_file = $is_user_space_file && \Atelier\Kernel\Security\CryptoPolicyService::isUserE2eeEnabled($project_root);
+
 // Direct original raw media delivery: Inline View/Stream (raw=1) vs Attachment Download (download=1)
 $is_download_req = !empty($_GET['download']) || !empty($_GET['attachment']);
 $is_raw_req = !empty($_GET['raw']);
+
+if ($is_e2ee_user_file && !$is_download_req && !$is_raw_req) {
+    // Phase J (Lot 1): NEVER generate or serve plaintext server thumbnails for E2EE user spaces
+    header('X-Atelier-E2EE: locked');
+    header('Cache-Control: private, no-store, max-age=0');
+    http_response_code(403);
+    echo "403 Forbidden: Server-side thumbnails are disabled for E2EE user spaces.";
+    exit;
+}
 
 if ($is_download_req || $is_raw_req) {
     // Check if direct download (saving as attachment) is permitted
@@ -609,11 +621,11 @@ if ($is_download_req || $is_raw_req) {
     }
 
     // Serve raw media: as attachment if downloading, or inline if streaming/viewing
-    serve_raw_file($file_path, $ext, $is_download_req, $is_restricted);
+    serve_raw_file($file_path, $ext, $is_download_req, $is_restricted || $is_e2ee_user_file);
 }
 
-// Setup thumbnail cache directory with fallback to sys_get_temp_dir()
-$cache_dir = get_cache_storage_dir($real_base_dir, $thumbnail_dir ?? '.thumbnails');
+// Physically separate public gallery thumbnails (`storage/.thumbnails/media/`) from user thumbnails (`storage/.thumbnails/users/<user>/`)
+$cache_dir = \Atelier\Kernel\FS\CacheManager::getScopedThumbnailDir($project_root, $real_base_dir, $file_path, $thumbnail_dir ?? '.thumbnails');
 
 // -------------------------------------------------------------
 // 1. VIDEO THUMBNAIL HANDLING (5-Stage Extraction Chain)

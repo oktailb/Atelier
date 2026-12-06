@@ -1207,6 +1207,24 @@
     "notif.filter_all": "All",
     "notif.cat_calendar": "Calendar",
     "notif.cat_system": "System",
-    "notif.empty": "No recent notifications."
+    "notif.empty": "No recent notifications.",
+    "crypto.modal_setup_title": "Initialize Your E2EE Encrypted Space",
+    "crypto.modal_setup_desc": "Your personal space uses Zero-Knowledge end-to-end encryption ({suite}). Choose a dedicated vault passphrase (never sent to the server) and store your offline recovery key safely.",
+    "crypto.modal_passphrase_label": "Vault passphrase (min. 10 characters)",
+    "crypto.modal_passphrase_confirm_label": "Confirm passphrase",
+    "crypto.modal_recovery_title": "Offline Recovery Key (256-bit)",
+    "crypto.modal_copy_recovery": "Copy recovery key",
+    "crypto.modal_recovery_confirm_chk": "I have safely backed up my recovery key (it cannot be shown again).",
+    "crypto.modal_cancel": "Cancel",
+    "crypto.modal_init_btn": "Activate E2EE Vault",
+    "crypto.modal_unlock_title": "Unlock Your Encrypted Space",
+    "crypto.modal_unlock_desc": "Enter your vault passphrase to decrypt your files in local memory only.",
+    "crypto.modal_use_recovery_btn": "Use my offline recovery key",
+    "crypto.modal_unlock_btn": "Unlock",
+    "crypto.err_passphrase_short": "Passphrase must be at least 10 characters long.",
+    "crypto.err_passphrase_mismatch": "Passphrases do not match.",
+    "crypto.err_recovery_required": "You must confirm that you have saved your recovery key.",
+    "crypto.err_init_failed": "Failed to initialize encrypted vault.",
+    "crypto.err_unlock_failed": "Invalid passphrase or recovery key."
   }
 }

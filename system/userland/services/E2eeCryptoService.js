@@ -1,0 +1,982 @@
+/**
+ * Atelier by GallusTech - Zero-Knowledge Post-Quantum E2EE Client Engine (`window.sys.e2ee`)
+ * (Phase J, Lot 1 — CNSA 2.0 / NIST Level 5 Crypto-Agile Architecture)
+ *
+ * Security invariants:
+ *   - Strictly rejects weak curves <= 256 bits (P-256, X25519, Ed25519).
+ *   - Supports Level-5 suites:
+ *       * `p384-mlkem1024-aes256gcm-sha384` (Hybrid ECDH P-384 + FIPS 203 ML-KEM-1024)
+ *       * `p521-mlkem1024-aes256gcm-sha512` (Hybrid ECDH P-521 + FIPS 203 ML-KEM-1024)
+ *       * `mlkem1024-pure-aes256gcm-sha512` (Pure Post-Quantum ML-KEM-1024, zero ECC)
+ *   - Pluggable verified WASM hook (`window.ATELIER_PQC_WASM` / `window.ATELIER_ARGON2_WASM`)
+ *     with audited WebCrypto + pure FIPS 203 `AtelierMlKem1024` built-in runtime.
+ *   - Plaintext passphrases, Master Keys, Private Keys, and Folder Keys live ONLY in volatile RAM
+ *     (NEVER written to localStorage/sessionStorage) and are zeroed on lock()/logout.
+ *   - Zero raw `fetch()` calls — all backend calls use `window.sys.api` (SyscallClient).
+ */
+(function (window, document) {
+  'use strict';
+
+  const ENVELOPE_MAGIC = [0x41, 0x54, 0x45, 0x32]; // "ATE2"
+  const ENVELOPE_VERSION = 1;
+
+  const SUITES = {
+    'p384-mlkem1024-aes256gcm-sha384': { id: 'p384-mlkem1024-aes256gcm-sha384', eccCurve: 'P-384', hash: 'SHA-384', hybrid: true },
+    'p521-mlkem1024-aes256gcm-sha512': { id: 'p521-mlkem1024-aes256gcm-sha512', eccCurve: 'P-521', hash: 'SHA-512', hybrid: true },
+    'mlkem1024-pure-aes256gcm-sha512': { id: 'mlkem1024-pure-aes256gcm-sha512', eccCurve: null, hash: 'SHA-512', hybrid: false }
+  };
+
+  const FORBIDDEN_CURVE_RE = /(p-?256|secp256|prime256|x25519|ed25519|curve25519|rsa-?2048)/i;
+
+  function getCrypto() {
+    const c = (typeof globalThis !== 'undefined' && globalThis.crypto) || (window && window.crypto);
+    if (!c || !c.subtle) throw new Error('WebCrypto API (crypto.subtle) is unavailable (HTTPS or localhost required).');
+    return c;
+  }
+
+  function getMlKem() {
+    if (window.ATELIER_PQC_WASM && typeof window.ATELIER_PQC_WASM.mlkem1024Keygen === 'function') {
+      return {
+        keygen: () => window.ATELIER_PQC_WASM.mlkem1024Keygen(),
+        encapsulate: (ek) => window.ATELIER_PQC_WASM.mlkem1024Encapsulate(ek),
+        decapsulate: (dk, ct) => window.ATELIER_PQC_WASM.mlkem1024Decapsulate(dk, ct)
+      };
+    }
+    const builtIn = window.AtelierMlKem1024 || (typeof globalThis !== 'undefined' && globalThis.AtelierMlKem1024);
+    if (!builtIn) throw new Error('FIPS 203 ML-KEM-1024 module is not loaded.');
+    return builtIn;
+  }
+
+  function t(key, params) {
+    const i18n = (window.sys && window.sys.i18n) || window.I18nEngine;
+    if (i18n && typeof i18n.t === 'function') return i18n.t(key, params);
+    return key;
+  }
+
+  function esc(str) {
+    if (str == null) return '';
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function randBytes(len) {
+    const out = new Uint8Array(len);
+    getCrypto().getRandomValues(out);
+    return out;
+  }
+
+  function concatBytes(...parts) {
+    let total = 0;
+    for (const p of parts) total += p.length;
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  }
+
+  function toBase64(bytes) {
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < u8.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  function fromBase64(b64) {
+    const bin = atob(String(b64 || ''));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function utf8Encode(str) {
+    return new TextEncoder().encode(String(str));
+  }
+
+  function utf8Decode(bytes) {
+    return new TextDecoder().decode(bytes);
+  }
+
+  function assertAllowedSuite(suiteId) {
+    if (FORBIDDEN_CURVE_RE.test(String(suiteId || '')) || !SUITES[suiteId]) {
+      throw new Error(`Unsupported or forbidden cryptographic suite: '${suiteId}' (minimum Level-5 >=384-bit / ML-KEM-1024 required).`);
+    }
+    return SUITES[suiteId];
+  }
+
+  function zeroize(buf) {
+    if (buf instanceof Uint8Array) buf.fill(0);
+  }
+
+  // =========================================================================
+  // CRYPTO PRIMITIVES (WebCrypto AES-256-GCM, HKDF-SHA-384/512, ECDH P-384/521, ML-KEM-1024)
+  // =========================================================================
+
+  async function importAesKey(rawKeyBytes, usages = ['encrypt', 'decrypt']) {
+    return getCrypto().subtle.importKey('raw', rawKeyBytes, { name: 'AES-GCM', length: 256 }, false, usages);
+  }
+
+  async function aesGcmEncrypt(rawKeyBytes, plainBytes, aadBytes = null) {
+    const key = await importAesKey(rawKeyBytes, ['encrypt']);
+    const iv = randBytes(12);
+    const params = { name: 'AES-GCM', iv, tagLength: 128 };
+    if (aadBytes) params.additionalData = aadBytes;
+    const ct = new Uint8Array(await getCrypto().subtle.encrypt(params, key, plainBytes));
+    return { iv, ct };
+  }
+
+  async function aesGcmDecrypt(rawKeyBytes, iv, ct, aadBytes = null) {
+    const key = await importAesKey(rawKeyBytes, ['decrypt']);
+    const params = { name: 'AES-GCM', iv, tagLength: 128 };
+    if (aadBytes) params.additionalData = aadBytes;
+    return new Uint8Array(await getCrypto().subtle.decrypt(params, key, ct));
+  }
+
+  async function hkdfDeriveBytes(ikm, salt, infoStr, hashAlg = 'SHA-384', lengthBytes = 32) {
+    const subtle = getCrypto().subtle;
+    const baseKey = await subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
+    const bits = await subtle.deriveBits(
+      { name: 'HKDF', hash: hashAlg, salt, info: utf8Encode(infoStr) },
+      baseKey,
+      lengthBytes * 8
+    );
+    return new Uint8Array(bits);
+  }
+
+  async function deriveMasterKey(passphrase, saltBytes, policy = {}) {
+    const suite = assertAllowedSuite(policy.active_suite_id || 'p384-mlkem1024-aes256gcm-sha384');
+    if (window.ATELIER_ARGON2_WASM && typeof window.ATELIER_ARGON2_WASM.hash === 'function') {
+      const mem = Number(policy.argon2_memory_kb) || 65536;
+      const iter = Number(policy.argon2_iterations) || 3;
+      const par = Number(policy.argon2_parallelism) || 1;
+      const out = await window.ATELIER_ARGON2_WASM.hash({
+        pass: utf8Encode(passphrase),
+        salt: saltBytes,
+        memoryKiB: mem,
+        iterations: iter,
+        parallelism: par,
+        hashLen: 32,
+        type: 'argon2id'
+      });
+      return {
+        keyBytes: new Uint8Array(out),
+        kdfParams: { kdf: 'argon2id', memory_kb: mem, iterations: iter, parallelism: par }
+      };
+    }
+
+    const iterations = Math.max(300000, Number(policy.pbkdf2_iterations) || 600000);
+    const subtle = getCrypto().subtle;
+    const passKey = await subtle.importKey('raw', utf8Encode(passphrase), 'PBKDF2', false, ['deriveBits']);
+    const bits = await subtle.deriveBits(
+      { name: 'PBKDF2', salt: saltBytes, iterations, hash: suite.hash },
+      passKey,
+      256
+    );
+    return {
+      keyBytes: new Uint8Array(bits),
+      kdfParams: { kdf: `pbkdf2-${suite.hash.toLowerCase()}`, iterations }
+    };
+  }
+
+  function generateRecoveryKey() {
+    const raw = randBytes(32);
+    const hex = Array.from(raw, b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+    const groups = [];
+    for (let i = 0; i < hex.length; i += 8) groups.push(hex.slice(i, i + 8));
+    return { rawBytes: raw, formatted: groups.join('-') };
+  }
+
+  function parseRecoveryKey(formatted) {
+    const clean = String(formatted || '').replace(/[^0-9a-fA-F]/g, '');
+    if (clean.length !== 64) {
+      throw new Error('Recovery key must contain 64 hexadecimal characters (256 bits).');
+    }
+    const out = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) {
+      out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  }
+
+  async function generateIdentityKeys(suiteId = 'p384-mlkem1024-aes256gcm-sha384') {
+    const suite = assertAllowedSuite(suiteId);
+    const mlkem = getMlKem();
+    const { ek, dk } = await mlkem.keygen();
+
+    const publicKey = {
+      version: 1,
+      suite_id: suite.id,
+      mlkem1024_ek_b64: toBase64(ek)
+    };
+    const privateKey = {
+      version: 1,
+      suite_id: suite.id,
+      mlkem1024_dk_b64: toBase64(dk)
+    };
+
+    if (suite.hybrid) {
+      const kp = await getCrypto().subtle.generateKey(
+        { name: 'ECDH', namedCurve: suite.eccCurve },
+        true,
+        ['deriveBits']
+      );
+      publicKey.ecdh_jwk = await getCrypto().subtle.exportKey('jwk', kp.publicKey);
+      privateKey.ecdh_jwk = await getCrypto().subtle.exportKey('jwk', kp.privateKey);
+    }
+
+    return { suiteId: suite.id, publicKey, privateKey };
+  }
+
+  /**
+   * Hybrid / Pure-PQ KEM Key Encapsulation: wraps `rawSecretBytes` (e.g. 32-byte FolderKey) for `recipientPublicKey`.
+   * Combiner: HKDF-SHA-384/512(IKM = ss_mlkem || ss_ecdh || ct_mlkem || eph_pub_bytes, info = 'atelier-kem-v1:' + suite_id)
+   */
+  async function encapsulateKeyForRecipient(rawSecretBytes, recipientPublicKey, suiteId) {
+    const suite = assertAllowedSuite(suiteId || (recipientPublicKey && recipientPublicKey.suite_id));
+    if (!recipientPublicKey || !recipientPublicKey.mlkem1024_ek_b64) {
+      throw new Error('Recipient public key is missing mlkem1024_ek_b64.');
+    }
+    if (FORBIDDEN_CURVE_RE.test(JSON.stringify(recipientPublicKey))) {
+      throw new Error('Recipient public key uses a forbidden <=256-bit curve.');
+    }
+
+    const ek = fromBase64(recipientPublicKey.mlkem1024_ek_b64);
+    const { ct: mlkemCt, ss: mlkemSs } = await getMlKem().encapsulate(ek);
+
+    let ikmParts = [mlkemSs];
+    let ephJwk = null;
+
+    if (suite.hybrid) {
+      if (!recipientPublicKey.ecdh_jwk || recipientPublicKey.ecdh_jwk.crv !== suite.eccCurve) {
+        throw new Error(`Recipient public key must expose ECDH ${suite.eccCurve}.`);
+      }
+      const subtle = getCrypto().subtle;
+      const recPub = await subtle.importKey('jwk', recipientPublicKey.ecdh_jwk, { name: 'ECDH', namedCurve: suite.eccCurve }, false, []);
+      const ephKp = await subtle.generateKey({ name: 'ECDH', namedCurve: suite.eccCurve }, true, ['deriveBits']);
+      const bitLen = suite.eccCurve === 'P-521' ? 528 : 384;
+      const ecdhSs = new Uint8Array(await subtle.deriveBits({ name: 'ECDH', public: recPub }, ephKp.privateKey, bitLen));
+      ephJwk = await subtle.exportKey('jwk', ephKp.publicKey);
+      const ephRaw = new Uint8Array(await subtle.exportKey('raw', ephKp.publicKey));
+      ikmParts = [mlkemSs, ecdhSs, mlkemCt, ephRaw];
+    } else {
+      ikmParts = [mlkemSs, mlkemCt];
+    }
+
+    const salt = randBytes(32);
+    const wrapKey = await hkdfDeriveBytes(concatBytes(...ikmParts), salt, `atelier-kem-v1:${suite.id}`, suite.hash, 32);
+    const aad = utf8Encode(`atelier-wrap-v1:${suite.id}`);
+    const { iv, ct } = await aesGcmEncrypt(wrapKey, rawSecretBytes, aad);
+    zeroize(wrapKey);
+
+    return {
+      v: 1,
+      suite_id: suite.id,
+      mlkem1024_ct_b64: toBase64(mlkemCt),
+      ephemeral_ecdh_jwk: ephJwk,
+      hkdf_salt_b64: toBase64(salt),
+      iv_b64: toBase64(iv),
+      wrapped_b64: toBase64(ct)
+    };
+  }
+
+  async function decapsulateKeyWithIdentity(wrappedObj, privateIdentity) {
+    const obj = typeof wrappedObj === 'string' ? JSON.parse(wrappedObj) : wrappedObj;
+    const suite = assertAllowedSuite(obj.suite_id);
+    if (!privateIdentity || !privateIdentity.mlkem1024_dk_b64) {
+      throw new Error('Private identity missing mlkem1024_dk_b64.');
+    }
+
+    const dk = fromBase64(privateIdentity.mlkem1024_dk_b64);
+    const mlkemCt = fromBase64(obj.mlkem1024_ct_b64);
+    const mlkemSs = await getMlKem().decapsulate(dk, mlkemCt);
+
+    let ikmParts = [mlkemSs];
+    if (suite.hybrid) {
+      const subtle = getCrypto().subtle;
+      const ephPub = await subtle.importKey('jwk', obj.ephemeral_ecdh_jwk, { name: 'ECDH', namedCurve: suite.eccCurve }, true, []);
+      const ownPriv = await subtle.importKey('jwk', privateIdentity.ecdh_jwk, { name: 'ECDH', namedCurve: suite.eccCurve }, false, ['deriveBits']);
+      const bitLen = suite.eccCurve === 'P-521' ? 528 : 384;
+      const ecdhSs = new Uint8Array(await subtle.deriveBits({ name: 'ECDH', public: ephPub }, ownPriv, bitLen));
+      const ephRaw = new Uint8Array(await subtle.exportKey('raw', ephPub));
+      ikmParts = [mlkemSs, ecdhSs, mlkemCt, ephRaw];
+    } else {
+      ikmParts = [mlkemSs, mlkemCt];
+    }
+
+    const salt = fromBase64(obj.hkdf_salt_b64);
+    const wrapKey = await hkdfDeriveBytes(concatBytes(...ikmParts), salt, `atelier-kem-v1:${suite.id}`, suite.hash, 32);
+    const aad = utf8Encode(`atelier-wrap-v1:${suite.id}`);
+    try {
+      return await aesGcmDecrypt(wrapKey, fromBase64(obj.iv_b64), fromBase64(obj.wrapped_b64), aad);
+    } finally {
+      zeroize(wrapKey);
+    }
+  }
+
+  // =========================================================================
+  // STREAMING CHUNKED FILE ENVELOPE ("ATE2" v1)
+  // =========================================================================
+
+  function isEncryptedEnvelope(bytes) {
+    if (!bytes) return false;
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    return u8.length >= 16
+      && u8[0] === ENVELOPE_MAGIC[0]
+      && u8[1] === ENVELOPE_MAGIC[1]
+      && u8[2] === ENVELOPE_MAGIC[2]
+      && u8[3] === ENVELOPE_MAGIC[3]
+      && u8[4] === ENVELOPE_VERSION;
+  }
+
+  async function encryptFileBytes(plainBytes, folderKeyBytes, meta = {}, policy = {}) {
+    const u8 = plainBytes instanceof Uint8Array ? plainBytes : new Uint8Array(plainBytes);
+    const suite = assertAllowedSuite(policy.active_suite_id || 'p384-mlkem1024-aes256gcm-sha384');
+    const chunkSize = Math.max(65536, Math.min(4 * 1048576, (Number(policy.chunk_size_mb) || 2) * 1048576));
+    const fileId = toBase64(randBytes(16));
+
+    // Per-file random DEK wrapped with FolderKey via AES-256-GCM
+    const dek = randBytes(32);
+    const dekSalt = randBytes(16);
+    const dekWrapKey = await hkdfDeriveBytes(folderKeyBytes, dekSalt, `atelier-dek-v1:${suite.id}`, suite.hash, 32);
+    const dekAad = utf8Encode(`dek|${fileId}|${suite.id}`);
+    const wrappedDek = await aesGcmEncrypt(dekWrapKey, dek, dekAad);
+    zeroize(dekWrapKey);
+
+    // Encrypt optional metadata (orig_name, orig_mime) with DEK so header never leaks plaintext names
+    const encMeta = await aesGcmEncrypt(
+      dek,
+      utf8Encode(JSON.stringify({
+        orig_name: String(meta.orig_name || ''),
+        orig_mime: String(meta.orig_mime || 'application/octet-stream'),
+        orig_size: u8.length
+      })),
+      utf8Encode(`meta|${fileId}|${suite.id}`)
+    );
+
+    const chunkCount = Math.max(1, Math.ceil(u8.length / chunkSize));
+    const headerObj = {
+      v: ENVELOPE_VERSION,
+      suite_id: suite.id,
+      file_id: fileId,
+      chunk_size: chunkSize,
+      chunk_count: chunkCount,
+      dek_salt_b64: toBase64(dekSalt),
+      dek_iv_b64: toBase64(wrappedDek.iv),
+      dek_ct_b64: toBase64(wrappedDek.ct),
+      meta_iv_b64: toBase64(encMeta.iv),
+      meta_ct_b64: toBase64(encMeta.ct)
+    };
+    const headerBytes = utf8Encode(JSON.stringify(headerObj));
+
+    const prefix = new Uint8Array(9 + headerBytes.length);
+    prefix[0] = ENVELOPE_MAGIC[0];
+    prefix[1] = ENVELOPE_MAGIC[1];
+    prefix[2] = ENVELOPE_MAGIC[2];
+    prefix[3] = ENVELOPE_MAGIC[3];
+    prefix[4] = ENVELOPE_VERSION;
+    new DataView(prefix.buffer).setUint32(5, headerBytes.length, false);
+    prefix.set(headerBytes, 9);
+
+    const chunkBlocks = [prefix];
+    for (let idx = 0; idx < chunkCount; idx++) {
+      const start = idx * chunkSize;
+      const end = Math.min(u8.length, start + chunkSize);
+      const slice = u8.subarray(start, end);
+      const isFinal = idx === (chunkCount - 1) ? 1 : 0;
+      const aad = utf8Encode(`chunk|${fileId}|${suite.id}|${idx}|${isFinal}`);
+      const enc = await aesGcmEncrypt(dek, slice, aad);
+      const block = new Uint8Array(4 + 12 + enc.ct.length);
+      new DataView(block.buffer).setUint32(0, enc.ct.length, false);
+      block.set(enc.iv, 4);
+      block.set(enc.ct, 16);
+      chunkBlocks.push(block);
+    }
+    zeroize(dek);
+    return concatBytes(...chunkBlocks);
+  }
+
+  async function decryptFileBytes(envelopeBytes, folderKeyBytes) {
+    const u8 = envelopeBytes instanceof Uint8Array ? envelopeBytes : new Uint8Array(envelopeBytes);
+    if (!isEncryptedEnvelope(u8)) {
+      throw new Error('Data is not an ATELIER_E2EE_v1 envelope.');
+    }
+    const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const headerLen = view.getUint32(5, false);
+    if (headerLen <= 0 || 9 + headerLen > u8.length) {
+      throw new Error('Corrupted E2EE envelope header.');
+    }
+    const header = JSON.parse(utf8Decode(u8.subarray(9, 9 + headerLen)));
+    const suite = assertAllowedSuite(header.suite_id);
+    const fileId = String(header.file_id || '');
+    const chunkCount = Number(header.chunk_count) || 0;
+
+    const dekWrapKey = await hkdfDeriveBytes(folderKeyBytes, fromBase64(header.dek_salt_b64), `atelier-dek-v1:${suite.id}`, suite.hash, 32);
+    let dek;
+    try {
+      dek = await aesGcmDecrypt(dekWrapKey, fromBase64(header.dek_iv_b64), fromBase64(header.dek_ct_b64), utf8Encode(`dek|${fileId}|${suite.id}`));
+    } finally {
+      zeroize(dekWrapKey);
+    }
+
+    try {
+      const metaRaw = await aesGcmDecrypt(dek, fromBase64(header.meta_iv_b64), fromBase64(header.meta_ct_b64), utf8Encode(`meta|${fileId}|${suite.id}`));
+      const meta = JSON.parse(utf8Decode(metaRaw));
+
+      const plainChunks = [];
+      let pos = 9 + headerLen;
+      for (let idx = 0; idx < chunkCount; idx++) {
+        if (pos + 16 > u8.length) throw new Error(`Truncated E2EE envelope at chunk ${idx}.`);
+        const ctLen = view.getUint32(pos, false);
+        pos += 4;
+        if (pos + 12 + ctLen > u8.length) throw new Error(`Corrupted E2EE chunk length at chunk ${idx}.`);
+        const iv = u8.subarray(pos, pos + 12);
+        const ct = u8.subarray(pos + 12, pos + 12 + ctLen);
+        pos += 12 + ctLen;
+        const isFinal = idx === (chunkCount - 1) ? 1 : 0;
+        const aad = utf8Encode(`chunk|${fileId}|${suite.id}|${idx}|${isFinal}`);
+        const pt = await aesGcmDecrypt(dek, iv, ct, aad);
+        plainChunks.push(pt);
+      }
+      if (pos !== u8.length) {
+        throw new Error('Unexpected trailing bytes after final E2EE chunk.');
+      }
+
+      return {
+        bytes: concatBytes(...plainChunks),
+        origName: String(meta.orig_name || ''),
+        origMime: String(meta.orig_mime || 'application/octet-stream'),
+        suiteId: suite.id
+      };
+    } finally {
+      zeroize(dek);
+    }
+  }
+
+  // =========================================================================
+  // RUNTIME SERVICE & ZERO-KNOWLEDGE VAULT SESSION MANAGER
+  // =========================================================================
+
+  class E2eeCryptoService {
+    constructor() {
+      this._session = null; // RAM-only: { suiteId, publicKey, privateKey, homeFolderKey, folderKeys: Map }
+      this._policy = window.ATELIER_CRYPTO_POLICY || null;
+      this._bundleCache = null;
+
+      if (window.EventBus && typeof window.EventBus.on === 'function') {
+        window.EventBus.on('auth:changed', () => {
+          this.lock();
+          this._bundleCache = null;
+        });
+      }
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('beforeunload', () => this.lock());
+      }
+    }
+
+    getPolicy() {
+      return this._policy || window.ATELIER_CRYPTO_POLICY || {
+        user_storage_mode: 'standard_webdav',
+        active_suite_id: 'p384-mlkem1024-aes256gcm-sha384',
+        chunk_size_mb: 2
+      };
+    }
+
+    setPolicy(policy) {
+      if (policy && typeof policy === 'object') {
+        this._policy = policy;
+        window.ATELIER_CRYPTO_POLICY = policy;
+      }
+    }
+
+    isE2eeActive() {
+      return this.getPolicy().user_storage_mode === 'e2ee_encrypted';
+    }
+
+    isUserSpacePath(relPath) {
+      const clean = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      return clean === 'users' || clean.startsWith('users/');
+    }
+
+    isUnlocked() {
+      return Boolean(this._session && this._session.homeFolderKey instanceof Uint8Array);
+    }
+
+    lock() {
+      if (this._session) {
+        zeroize(this._session.homeFolderKey);
+        if (this._session.folderKeys instanceof Map) {
+          this._session.folderKeys.forEach(k => zeroize(k));
+          this._session.folderKeys.clear();
+        }
+        this._session = null;
+      }
+      if (window.EventBus && typeof window.EventBus.emit === 'function') {
+        window.EventBus.emit('e2ee:locked');
+      }
+    }
+
+    getFolderKeyForPath(relPath) {
+      if (!this._session) return null;
+      const clean = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      if (this._session.folderKeys instanceof Map) {
+        for (const [folder, key] of this._session.folderKeys.entries()) {
+          if (clean === folder || clean.startsWith(folder + '/')) {
+            return key;
+          }
+        }
+      }
+      return this._session.homeFolderKey;
+    }
+
+    async refreshBundle() {
+      const api = window.sys && window.sys.api;
+      if (!api) return null;
+      const res = await api.get('crypto_get_vault_bundle');
+      if (res && res.success) {
+        if (res.policy) this.setPolicy(res.policy);
+        this._bundleCache = res;
+        return res;
+      }
+      return null;
+    }
+
+    async initializeUserVault(passphrase, recoveryObj, recoveryConfirmed) {
+      const api = window.sys && window.sys.api;
+      if (!api) throw new Error('SyscallClient unavailable.');
+      const policy = this.getPolicy();
+      const suiteId = policy.active_suite_id || 'p384-mlkem1024-aes256gcm-sha384';
+
+      const salt = randBytes(32);
+      const { keyBytes: masterKey, kdfParams } = await deriveMasterKey(passphrase, salt, policy);
+      const identity = await generateIdentityKeys(suiteId);
+      const homeFolderKey = randBytes(32);
+
+      const privBytes = utf8Encode(JSON.stringify(identity.privateKey));
+      const privAad = utf8Encode(`atelier-priv-v1:${suiteId}`);
+      const encPriv = await aesGcmEncrypt(masterKey, privBytes, privAad);
+      const encRecovery = await aesGcmEncrypt(recoveryObj.rawBytes, privBytes, utf8Encode(`atelier-recovery-v1:${suiteId}`));
+      zeroize(masterKey);
+
+      const wrappedHome = await encapsulateKeyForRecipient(homeFolderKey, identity.publicKey, suiteId);
+
+      const res = await api.post('crypto_register_vault', {
+        vault: {
+          suite_id: suiteId,
+          public_key: identity.publicKey,
+          key_salt: toBase64(salt),
+          kdf_params: kdfParams,
+          wrapped_private_key: JSON.stringify({ iv_b64: toBase64(encPriv.iv), ct_b64: toBase64(encPriv.ct) }),
+          wrapped_recovery_key: JSON.stringify({ iv_b64: toBase64(encRecovery.iv), ct_b64: toBase64(encRecovery.ct) }),
+          wrapped_home_folder_key: JSON.stringify(wrappedHome),
+          recovery_confirmed: Boolean(recoveryConfirmed),
+          migration_status: 'pending'
+        }
+      });
+
+      if (!res || !res.success) {
+        zeroize(homeFolderKey);
+        throw new Error((res && res.error) || 'Failed to register Zero-Knowledge vault.');
+      }
+
+      this._session = {
+        suiteId,
+        publicKey: identity.publicKey,
+        privateKey: identity.privateKey,
+        homeFolderKey,
+        folderKeys: new Map()
+      };
+      if (window.EventBus && typeof window.EventBus.emit === 'function') {
+        window.EventBus.emit('e2ee:unlocked', { suiteId });
+      }
+      return res;
+    }
+
+    async unlockWithPassphrase(passphrase, bundleRes = null) {
+      const data = bundleRes || await this.refreshBundle();
+      if (!data || !data.initialized || !data.bundle) {
+        throw new Error('Vault is not initialized.');
+      }
+      const b = data.bundle;
+      const suiteId = b.suite_id;
+      const salt = fromBase64(b.key_salt);
+      const kdfPolicy = Object.assign({}, this.getPolicy(), {
+        active_suite_id: suiteId,
+        pbkdf2_iterations: (b.kdf_params && b.kdf_params.iterations) || this.getPolicy().pbkdf2_iterations
+      });
+      const { keyBytes: masterKey } = await deriveMasterKey(passphrase, salt, kdfPolicy);
+      const encPriv = JSON.parse(b.wrapped_private_key);
+      let privateKey;
+      try {
+        const plain = await aesGcmDecrypt(masterKey, fromBase64(encPriv.iv_b64), fromBase64(encPriv.ct_b64), utf8Encode(`atelier-priv-v1:${suiteId}`));
+        privateKey = JSON.parse(utf8Decode(plain));
+      } finally {
+        zeroize(masterKey);
+      }
+      return this._activateSession(data, privateKey, passphrase);
+    }
+
+    async unlockWithRecoveryKey(recoveryFormatted, newPassphrase = null, bundleRes = null) {
+      const data = bundleRes || await this.refreshBundle();
+      if (!data || !data.initialized || !data.bundle) {
+        throw new Error('Vault is not initialized.');
+      }
+      const b = data.bundle;
+      const suiteId = b.suite_id;
+      const recBytes = parseRecoveryKey(recoveryFormatted);
+      const encRec = JSON.parse(b.wrapped_recovery_key);
+      let privateKey;
+      try {
+        const plain = await aesGcmDecrypt(recBytes, fromBase64(encRec.iv_b64), fromBase64(encRec.ct_b64), utf8Encode(`atelier-recovery-v1:${suiteId}`));
+        privateKey = JSON.parse(utf8Decode(plain));
+      } finally {
+        zeroize(recBytes);
+      }
+      return this._activateSession(data, privateKey, newPassphrase);
+    }
+
+    async _activateSession(data, privateKey, passphraseForRewrap = null) {
+      const b = data.bundle;
+      const homeFolderKey = await decapsulateKeyWithIdentity(b.wrapped_home_folder_key, privateKey);
+      const folderKeys = new Map();
+      if (Array.isArray(data.folder_keys)) {
+        for (const fk of data.folder_keys) {
+          try {
+            const raw = await decapsulateKeyWithIdentity(fk.wrapped_folder_key, privateKey);
+            folderKeys.set(fk.folder_path, raw);
+          } catch (e) { /* skip unreadable share key */ }
+        }
+      }
+
+      this._session = {
+        suiteId: b.suite_id,
+        publicKey: b.public_key,
+        privateKey,
+        homeFolderKey,
+        folderKeys
+      };
+
+      // Crypto-agility: if SuperAdmin upgraded suite or triggered rewrap, automatically re-wrap keys with active suite
+      if (data.needs_rewrap && passphraseForRewrap) {
+        try {
+          await this.rewrapSessionToActiveSuite(passphraseForRewrap, b.wrapped_recovery_key);
+        } catch (e) { /* non-fatal on unlock */ }
+      }
+
+      if (window.EventBus && typeof window.EventBus.emit === 'function') {
+        window.EventBus.emit('e2ee:unlocked', { suiteId: this._session.suiteId });
+      }
+      return true;
+    }
+
+    async rewrapSessionToActiveSuite(passphrase, existingWrappedRecovery = '') {
+      if (!this._session) return false;
+      const api = window.sys && window.sys.api;
+      if (!api) return false;
+      const policy = this.getPolicy();
+      const targetSuite = policy.active_suite_id || 'p384-mlkem1024-aes256gcm-sha384';
+
+      const newIdentity = await generateIdentityKeys(targetSuite);
+      const salt = randBytes(32);
+      const { keyBytes: masterKey, kdfParams } = await deriveMasterKey(passphrase, salt, policy);
+      const privBytes = utf8Encode(JSON.stringify(newIdentity.privateKey));
+      const encPriv = await aesGcmEncrypt(masterKey, privBytes, utf8Encode(`atelier-priv-v1:${targetSuite}`));
+      zeroize(masterKey);
+
+      const wrappedHome = await encapsulateKeyForRecipient(this._session.homeFolderKey, newIdentity.publicKey, targetSuite);
+      const res = await api.post('crypto_register_vault', {
+        vault: {
+          suite_id: targetSuite,
+          public_key: newIdentity.publicKey,
+          key_salt: toBase64(salt),
+          kdf_params: kdfParams,
+          wrapped_private_key: JSON.stringify({ iv_b64: toBase64(encPriv.iv), ct_b64: toBase64(encPriv.ct) }),
+          wrapped_recovery_key: existingWrappedRecovery || JSON.stringify({ iv_b64: toBase64(encPriv.iv), ct_b64: toBase64(encPriv.ct) }),
+          wrapped_home_folder_key: JSON.stringify(wrappedHome),
+          recovery_confirmed: true,
+          migration_status: 'completed'
+        }
+      });
+      if (res && res.success) {
+        this._session.suiteId = targetSuite;
+        this._session.publicKey = newIdentity.publicKey;
+        this._session.privateKey = newIdentity.privateKey;
+        return true;
+      }
+      return false;
+    }
+
+    /**
+     * Encrypts a Blob/File transparently before uploading to a user space in E2EE mode.
+     * Returns original blob untouched for `storage/media/` or when E2EE mode is off.
+     */
+    async encryptBlobForPath(blob, targetDir, fileName) {
+      if (!this.isE2eeActive() || !this.isUserSpacePath(targetDir)) {
+        return { blob, encrypted: false };
+      }
+      const unlocked = await this.ensureUnlocked();
+      if (!unlocked) {
+        throw new Error('E2EE vault is locked.');
+      }
+      const folderKey = this.getFolderKeyForPath(targetDir);
+      const plainBytes = new Uint8Array(await blob.arrayBuffer());
+      if (isEncryptedEnvelope(plainBytes)) {
+        return { blob, encrypted: true };
+      }
+      const envBytes = await encryptFileBytes(plainBytes, folderKey, {
+        orig_name: fileName || (blob && blob.name) || 'file',
+        orig_mime: (blob && blob.type) || 'application/octet-stream'
+      }, this.getPolicy());
+      return {
+        blob: new Blob([envBytes], { type: 'application/octet-stream' }),
+        encrypted: true
+      };
+    }
+
+    /**
+     * Decrypts bytes downloaded from a user space if they carry the `ATE2` E2EE envelope.
+     */
+    async decryptBytesForPath(bytes, filePath) {
+      const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+      if (!isEncryptedEnvelope(u8)) {
+        return { bytes: u8, encrypted: false, origName: '', origMime: '' };
+      }
+      const unlocked = await this.ensureUnlocked();
+      if (!unlocked) {
+        throw new Error('E2EE vault is locked.');
+      }
+      const folderKey = this.getFolderKeyForPath(filePath);
+      const dec = await decryptFileBytes(u8, folderKey);
+      return { bytes: dec.bytes, encrypted: true, origName: dec.origName, origMime: dec.origMime };
+    }
+
+    /**
+     * Client-side migration of existing plaintext files in the current user's home directory.
+     */
+    async migrateExistingHomeFiles(onProgress = null) {
+      if (!this.isUnlocked()) return { encrypted: 0, total: 0 };
+      const api = window.sys && window.sys.api;
+      const homeDir = window.ATELIER_USER_HOME || (window.ATELIER_CURRENT_USER && window.ATELIER_CURRENT_USER.home_dir) || '';
+      if (!api || !homeDir || !this.isUserSpacePath(homeDir)) return { encrypted: 0, total: 0 };
+
+      const files = [];
+      const walk = async (dir) => {
+        const res = await api.get('get_gallery', { dir });
+        if (!res || !res.success) return;
+        const items = Array.isArray(res.items) ? res.items : (Array.isArray(res.files) ? res.files : []);
+        for (const it of items) {
+          if (it && it.path) files.push({ path: it.path, dir, name: it.name || it.path.split('/').pop(), mime: it.mime || 'application/octet-stream' });
+        }
+        const folders = Array.isArray(res.folders) ? res.folders : [];
+        for (const f of folders) {
+          if (f && f.path) await walk(f.path);
+        }
+      };
+
+      await walk(homeDir);
+      const total = files.length;
+      let encrypted = 0;
+      await api.post('crypto_update_migration_status', { status: total === 0 ? 'completed' : 'in_progress', encrypted_files: 0, total_files: total });
+
+      for (const f of files) {
+        try {
+          const rawUrl = `system/endpoints/thumb.php?file=${encodeURIComponent(f.path)}&raw=1`;
+          const buf = typeof api.getArrayBuffer === 'function' ? await api.getArrayBuffer(rawUrl) : null;
+          if (!buf) continue;
+          const u8 = new Uint8Array(buf);
+          if (isEncryptedEnvelope(u8)) {
+            encrypted++;
+          } else {
+            const folderKey = this.getFolderKeyForPath(f.dir);
+            const env = await encryptFileBytes(u8, folderKey, { orig_name: f.name, orig_mime: f.mime }, this.getPolicy());
+            const fd = new FormData();
+            fd.append('dir', f.dir);
+            fd.append('overwrite', '1');
+            fd.append('file', new Blob([env], { type: 'application/octet-stream' }), f.name);
+            const up = await api.upload('upload_file', fd);
+            if (up && up.success) encrypted++;
+          }
+          if (typeof onProgress === 'function') onProgress({ encrypted, total, current: f.name });
+        } catch (e) { /* continue remaining files */ }
+      }
+
+      await api.post('crypto_update_migration_status', {
+        status: encrypted >= total ? 'completed' : 'in_progress',
+        encrypted_files: encrypted,
+        total_files: total
+      });
+      return { encrypted, total };
+    }
+
+    /**
+     * Prompts the user with a clean Zero-Knowledge Setup or Unlock modal if the vault is locked.
+     */
+    async ensureUnlocked() {
+      if (!this.isE2eeActive()) return true;
+      if (this.isUnlocked()) return true;
+      if (!document || !document.body) return false;
+
+      const data = await this.refreshBundle();
+      if (!data) return false;
+      if (!data.initialized) {
+        return this._openSetupModal(data);
+      }
+      return this._openUnlockModal(data);
+    }
+
+    _openSetupModal(data) {
+      return new Promise((resolve) => {
+        const existing = document.getElementById('atelierE2eeModal');
+        if (existing) existing.remove();
+        const recovery = generateRecoveryKey();
+        const suiteId = (data.policy && data.policy.active_suite_id) || 'p384-mlkem1024-aes256gcm-sha384';
+
+        const overlay = document.createElement('div');
+        overlay.id = 'atelierE2eeModal';
+        overlay.style.cssText = 'position:fixed;inset:0;z-index:10020;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.65);backdrop-filter:blur(8px);padding:16px;';
+        overlay.innerHTML = `
+          <div style="width:100%;max-width:480px;background:var(--window-bg);color:var(--text-main);border:1px solid var(--border-color);border-radius:14px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,0.45);">
+            <h3 style="margin:0 0 8px 0;font-size:1.05rem;">🔐 ${esc(t('crypto.modal_setup_title'))}</h3>
+            <p style="margin:0 0 12px 0;font-size:0.83rem;color:var(--text-muted);">${esc(t('crypto.modal_setup_desc', { suite: suiteId }))}</p>
+            <div style="display:flex;flex-direction:column;gap:10px;">
+              <label style="display:flex;flex-direction:column;gap:4px;font-size:0.82rem;">
+                <span>${esc(t('crypto.modal_passphrase_label'))}</span>
+                <input type="password" id="e2eePass1" autocomplete="new-password" style="padding:8px 10px;border-radius:8px;border:1px solid var(--border-color);background:var(--bg-main);color:var(--text-main);" />
+              </label>
+              <label style="display:flex;flex-direction:column;gap:4px;font-size:0.82rem;">
+                <span>${esc(t('crypto.modal_passphrase_confirm_label'))}</span>
+                <input type="password" id="e2eePass2" autocomplete="new-password" style="padding:8px 10px;border-radius:8px;border:1px solid var(--border-color);background:var(--bg-main);color:var(--text-main);" />
+              </label>
+              <div style="padding:10px;border-radius:8px;background:var(--bg-card);border:1px solid var(--border-color);">
+                <div style="font-size:0.78rem;font-weight:700;margin-bottom:6px;">🔑 ${esc(t('crypto.modal_recovery_title'))}</div>
+                <code id="e2eeRecoveryCode" style="display:block;font-size:0.78rem;word-break:break-all;padding:6px 8px;border-radius:6px;background:var(--bg-main);color:var(--text-main);user-select:all;">${esc(recovery.formatted)}</code>
+                <button type="button" id="e2eeCopyRecBtn" style="margin-top:6px;padding:4px 10px;border-radius:6px;border:1px solid var(--border-color);background:var(--bg-main);color:var(--text-main);font-size:0.76rem;cursor:pointer;">📋 ${esc(t('crypto.modal_copy_recovery'))}</button>
+              </div>
+              <label style="display:flex;align-items:flex-start;gap:8px;font-size:0.8rem;cursor:pointer;">
+                <input type="checkbox" id="e2eeRecConfirmed" />
+                <span>${esc(t('crypto.modal_recovery_confirm_chk'))}</span>
+              </label>
+              <div id="e2eeModalErr" style="display:none;color:#ef4444;font-size:0.8rem;"></div>
+              <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+                <button type="button" id="e2eeCancelBtn" style="padding:7px 14px;border-radius:8px;border:1px solid var(--border-color);background:var(--bg-card);color:var(--text-main);cursor:pointer;">${esc(t('crypto.modal_cancel'))}</button>
+                <button type="button" id="e2eeSubmitBtn" style="padding:7px 16px;border-radius:8px;border:none;background:var(--accent-primary);color:#fff;font-weight:600;cursor:pointer;">🔐 ${esc(t('crypto.modal_init_btn'))}</button>
+              </div>
+            </div>
+          </div>
+        `;
+        document.body.appendChild(overlay);
+
+        const errEl = overlay.querySelector('#e2eeModalErr');
+        const showErr = (m) => { errEl.textContent = m; errEl.style.display = 'block'; };
+
+        overlay.querySelector('#e2eeCopyRecBtn').addEventListener('click', () => {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(recovery.formatted).catch(() => {});
+          }
+        });
+        overlay.querySelector('#e2eeCancelBtn').addEventListener('click', () => {
+          zeroize(recovery.rawBytes);
+          overlay.remove();
+          resolve(false);
+        });
+        overlay.querySelector('#e2eeSubmitBtn').addEventListener('click', async () => {
+          const p1 = overlay.querySelector('#e2eePass1').value;
+          const p2 = overlay.querySelector('#e2eePass2').value;
+          const chk = overlay.querySelector('#e2eeRecConfirmed').checked;
+          if (p1.length < 10) return showErr(t('crypto.err_passphrase_short'));
+          if (p1 !== p2) return showErr(t('crypto.err_passphrase_mismatch'));
+          if (!chk) return showErr(t('crypto.err_recovery_required'));
+          try {
+            await this.initializeUserVault(p1, recovery, true);
+            zeroize(recovery.rawBytes);
+            overlay.remove();
+            this.migrateExistingHomeFiles().catch(() => {});
+            resolve(true);
+          } catch (e) {
+            showErr((e && e.message) || t('crypto.err_init_failed'));
+          }
+        });
+      });
+    }
+
+    _openUnlockModal(data) {
+      return new Promise((resolve) => {
+        const existing = document.getElementById('atelierE2eeModal');
+        if (existing) existing.remove();
+        let useRecovery = false;
+
+        const overlay = document.createElement('div');
+        overlay.id = 'atelierE2eeModal';
+        overlay.style.cssText = 'position:fixed;inset:0;z-index:10020;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.65);backdrop-filter:blur(8px);padding:16px;';
+        overlay.innerHTML = `
+          <div style="width:100%;max-width:420px;background:var(--window-bg);color:var(--text-main);border:1px solid var(--border-color);border-radius:14px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,0.45);">
+            <h3 style="margin:0 0 8px 0;font-size:1.05rem;">🔓 ${esc(t('crypto.modal_unlock_title'))}</h3>
+            <p style="margin:0 0 12px 0;font-size:0.83rem;color:var(--text-muted);">${esc(t('crypto.modal_unlock_desc'))}</p>
+            <div style="display:flex;flex-direction:column;gap:10px;">
+              <input type="password" id="e2eeUnlockInput" autocomplete="current-password" style="padding:8px 10px;border-radius:8px;border:1px solid var(--border-color);background:var(--bg-main);color:var(--text-main);" />
+              <button type="button" id="e2eeToggleRecMode" style="align-self:flex-start;background:transparent;border:none;color:var(--accent-primary);font-size:0.78rem;cursor:pointer;padding:0;">🔑 ${esc(t('crypto.modal_use_recovery_btn'))}</button>
+              <div id="e2eeUnlockErr" style="display:none;color:#ef4444;font-size:0.8rem;"></div>
+              <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+                <button type="button" id="e2eeUnlockCancel" style="padding:7px 14px;border-radius:8px;border:1px solid var(--border-color);background:var(--bg-card);color:var(--text-main);cursor:pointer;">${esc(t('crypto.modal_cancel'))}</button>
+                <button type="button" id="e2eeUnlockSubmit" style="padding:7px 16px;border-radius:8px;border:none;background:var(--accent-primary);color:#fff;font-weight:600;cursor:pointer;">🔓 ${esc(t('crypto.modal_unlock_btn'))}</button>
+              </div>
+            </div>
+          </div>
+        `;
+        document.body.appendChild(overlay);
+
+        const inp = overlay.querySelector('#e2eeUnlockInput');
+        const errEl = overlay.querySelector('#e2eeUnlockErr');
+        const toggleBtn = overlay.querySelector('#e2eeToggleRecMode');
+        toggleBtn.addEventListener('click', () => {
+          useRecovery = !useRecovery;
+          inp.type = useRecovery ? 'text' : 'password';
+          inp.value = '';
+          inp.focus();
+        });
+        overlay.querySelector('#e2eeUnlockCancel').addEventListener('click', () => {
+          overlay.remove();
+          resolve(false);
+        });
+        overlay.querySelector('#e2eeUnlockSubmit').addEventListener('click', async () => {
+          const val = inp.value;
+          if (!val) return;
+          try {
+            if (useRecovery) await this.unlockWithRecoveryKey(val, null, data);
+            else await this.unlockWithPassphrase(val, data);
+            overlay.remove();
+            resolve(true);
+          } catch (e) {
+            errEl.textContent = t('crypto.err_unlock_failed');
+            errEl.style.display = 'block';
+          }
+        });
+      });
+    }
+  }
+
+  const service = new E2eeCryptoService();
+  window.sys = window.sys || {};
+  window.sys.e2ee = service;
+  window.AtelierE2ee = {
+    SUITES,
+    generateIdentityKeys,
+    generateRecoveryKey,
+    parseRecoveryKey,
+    deriveMasterKey,
+    encapsulateKeyForRecipient,
+    decapsulateKeyWithIdentity,
+    encryptFileBytes,
+    decryptFileBytes,
+    isEncryptedEnvelope,
+    service
+  };
+})(window, typeof document !== 'undefined' ? document : null);

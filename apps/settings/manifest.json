@@ -24,6 +24,7 @@
   },
   "scripts": [
     "users-panel.js",
+    "crypto-policy-panel.js",
     "ai-panel.js",
     "automations-panel.js",
     "explorer-panel.js",

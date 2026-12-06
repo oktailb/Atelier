@@ -126,6 +126,12 @@ class ActionRouter {
         'dismiss_system_update',
         'apply_system_update',
         'rollback_system_update',
+        // Phase J (Lot 1): Cryptographic Policy & Zero-Knowledge E2EE Vault
+        'crypto_save_policy',
+        'crypto_trigger_rewrap',
+        'crypto_register_vault',
+        'crypto_save_folder_key',
+        'crypto_update_migration_status',
         // Phase I (Lot 2): Unified Package Manager (Admin Only)
         'pkg_save_policy',
         'pkg_install_from_catalog',
@@ -323,6 +329,16 @@ class ActionRouter {
         'dismiss_system_update'       => SystemActions::class,
         'apply_system_update'         => SystemActions::class,
         'rollback_system_update'      => SystemActions::class,
+        // Phase J (Lot 1): Cryptographic Policy & Zero-Knowledge E2EE Vault
+        'crypto_get_policy'              => CryptoActions::class,
+        'crypto_save_policy'             => CryptoActions::class,
+        'crypto_trigger_rewrap'          => CryptoActions::class,
+        'crypto_get_admin_overview'      => CryptoActions::class,
+        'crypto_get_vault_bundle'        => CryptoActions::class,
+        'crypto_register_vault'          => CryptoActions::class,
+        'crypto_save_folder_key'         => CryptoActions::class,
+        'crypto_update_migration_status' => CryptoActions::class,
+        'crypto_list_user_public_keys'   => CryptoActions::class,
         // Phase I (Lot 2): Unified Package Manager (Admin Only)
         'pkg_get_overview'            => SystemActions::class,
         'pkg_list_catalog'            => SystemActions::class,

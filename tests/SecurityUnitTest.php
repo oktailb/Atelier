@@ -121,6 +121,7 @@ class SecurityUnitTestSuite {
         $this->testPhaseHLot5CompagnonV2();
         $this->testExternalAppMultiFormatArchives();
         $this->testUserHomeProvisioningAndGalleryCodes();
+        $this->testPhaseJLot1CryptoPolicyAndE2ee();
 
         $_SESSION = $saved_session;
 
@@ -5787,6 +5788,340 @@ HTACCESS;
             && $avatarSecOk
             && $adminEditOk
             && $scopedPermsOk
+        );
+
+        $_SESSION = $saved_sess;
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+    }
+
+    /**
+     * Phase J, Lot 1: Binary Instance Policy (WebDAV vs Full User E2EE Post-Quantum),
+     * >=384-bit / ML-KEM-1024 Floor, Physical Thumbnail Isolation, WebDAV Gate & ZK Vault Registry
+     */
+    private function testPhaseJLot1CryptoPolicyAndE2ee(): void {
+        echo "\n⚛️ [Phase J Lot 1] Tests Politique Binaire E2EE Post-Quantique, Cloisonnement Miniatures & Coffre ZK...\n";
+
+        $saved_sess = $_SESSION ?? [];
+        $pjRoot = $this->temp_test_dir . '/phase_j_lot1_' . bin2hex(random_bytes(3));
+        $pjMedia = $pjRoot . '/storage/media';
+        @mkdir($pjMedia, 0755, true);
+        @mkdir($pjRoot . '/storage/users', 0755, true);
+        @mkdir($pjRoot . '/storage/backups', 0755, true);
+        @mkdir($pjRoot . '/config', 0755, true);
+        file_put_contents($pjRoot . '/config/storage.php', "<?php return ['storage_mode' => 'sqlite'];\n");
+        file_put_contents($pjMedia . '/public_photo.jpg', 'public-media-bytes');
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+
+        // 1. CSRF mutating actions registration
+        $mutatingCrypto = [
+            'crypto_save_policy',
+            'crypto_trigger_rewrap',
+            'crypto_register_vault',
+            'crypto_save_folder_key',
+            'crypto_update_migration_status'
+        ];
+        $csrfAllRegistered = true;
+        foreach ($mutatingCrypto as $act) {
+            if (!in_array($act, \Atelier\Kernel\Actions\ActionRouter::MUTATING_ACTIONS, true)) {
+                $csrfAllRegistered = false;
+            }
+        }
+        $this->assert(
+            "Phase J Lot 1 CSRF: toutes les 5 actions mutantes crypto_* sont enregistrées dans MUTATING_ACTIONS",
+            $csrfAllRegistered
+        );
+
+        // Provision superadmin, regular admin, alice & bob
+        $uSuper = \Atelier\Kernel\Auth\UserManager::createUser($pjRoot, $pjMedia, [
+            'username' => 'pj_super', 'display_name' => 'PJ Super', 'email' => 'pjs@atelier.test',
+            'password' => 'SuperPass123!', 'role' => 'superadmin'
+        ]);
+        $uAdmin = \Atelier\Kernel\Auth\UserManager::createUser($pjRoot, $pjMedia, [
+            'username' => 'pj_admin', 'display_name' => 'PJ Admin', 'email' => 'pja@atelier.test',
+            'password' => 'AdminPass123!', 'role' => 'admin'
+        ]);
+        $uAlice = \Atelier\Kernel\Auth\UserManager::createUser($pjRoot, $pjMedia, [
+            'username' => 'pj_alice', 'display_name' => 'PJ Alice', 'email' => 'alice@atelier.test',
+            'password' => 'AlicePass123!', 'role' => 'user'
+        ]);
+        $uBob = \Atelier\Kernel\Auth\UserManager::createUser($pjRoot, $pjMedia, [
+            'username' => 'pj_bob', 'display_name' => 'PJ Bob', 'email' => 'bob@atelier.test',
+            'password' => 'BobPass123!', 'role' => 'user'
+        ]);
+        $aliceId = (int)($uAlice['user']['id'] ?? 0);
+        $bobId = (int)($uBob['user']['id'] ?? 0);
+
+        // 2. RBAC: SuperAdmin-only enforcement on crypto_save_policy, crypto_trigger_rewrap & crypto_get_admin_overview
+        $_SESSION = [];
+        $guestSave = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_save_policy', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot, 'raw_body' => ['user_storage_mode' => 'e2ee_encrypted']
+        ]);
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uAlice['user'], $pjRoot);
+        $userSave = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_save_policy', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot, 'raw_body' => ['user_storage_mode' => 'e2ee_encrypted']
+        ]);
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uAdmin['user'], $pjRoot);
+        $adminSave = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_save_policy', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot, 'raw_body' => ['user_storage_mode' => 'e2ee_encrypted']
+        ]);
+        $adminOverview = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_get_admin_overview', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+        $adminRewrap = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_trigger_rewrap', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+        $this->assert(
+            "Phase J Lot 1 RBAC: invité, utilisateur et admin standard reçoivent 403 sur la politique crypto SuperAdmin",
+            ($guestSave['status'] ?? 0) === 403
+            && ($userSave['status'] ?? 0) === 403
+            && ($adminSave['status'] ?? 0) === 403
+            && ($adminOverview['status'] ?? 0) === 403
+            && ($adminRewrap['status'] ?? 0) === 403
+        );
+
+        // 3. Rejection of weak curves <= 256 bits in policy & user key registration
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $pjRoot);
+        $rejP256 = \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($pjRoot, $pjMedia, [
+            'active_suite_id' => 'p256-mlkem768-aes256gcm'
+        ]);
+        $rejX25519 = \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($pjRoot, $pjMedia, [
+            'active_suite_id' => 'x25519-mlkem1024-aes256gcm'
+        ]);
+        $rejEd25519 = \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($pjRoot, $pjMedia, [
+            'active_suite_id' => 'ed25519-sha256'
+        ]);
+
+        $validEkB64 = base64_encode(random_bytes(1568));
+        $badEkB64 = base64_encode(random_bytes(1184)); // ML-KEM-768 size, must be rejected
+        $rejUserWeakCurve = \Atelier\Kernel\Security\CryptoPolicyService::registerUserVaultIdentity($pjRoot, $aliceId, [
+            'suite_id' => 'p384-mlkem1024-aes256gcm-sha384',
+            'public_key' => ['suite_id' => 'p384-mlkem1024-aes256gcm-sha384', 'mlkem1024_ek_b64' => $validEkB64, 'ecdh_jwk' => ['kty' => 'EC', 'crv' => 'P-256', 'x' => 'aa', 'y' => 'bb']],
+            'wrapped_private_key' => 'enc-priv', 'wrapped_recovery_key' => 'enc-rec', 'wrapped_home_folder_key' => 'enc-home', 'key_salt' => 'salt123', 'recovery_confirmed' => true
+        ]);
+        $rejUserPrivLeak = \Atelier\Kernel\Security\CryptoPolicyService::registerUserVaultIdentity($pjRoot, $aliceId, [
+            'suite_id' => 'p384-mlkem1024-aes256gcm-sha384',
+            'public_key' => ['suite_id' => 'p384-mlkem1024-aes256gcm-sha384', 'mlkem1024_ek_b64' => $validEkB64, 'ecdh_jwk' => ['kty' => 'EC', 'crv' => 'P-384', 'x' => 'aa', 'y' => 'bb', 'd' => 'LEAKED_PRIVATE_D']],
+            'wrapped_private_key' => 'enc-priv', 'wrapped_recovery_key' => 'enc-rec', 'wrapped_home_folder_key' => 'enc-home', 'key_salt' => 'salt123', 'recovery_confirmed' => true
+        ]);
+        $rejUserShortEk = \Atelier\Kernel\Security\CryptoPolicyService::registerUserVaultIdentity($pjRoot, $aliceId, [
+            'suite_id' => 'p384-mlkem1024-aes256gcm-sha384',
+            'public_key' => ['suite_id' => 'p384-mlkem1024-aes256gcm-sha384', 'mlkem1024_ek_b64' => $badEkB64, 'ecdh_jwk' => ['kty' => 'EC', 'crv' => 'P-384', 'x' => 'aa', 'y' => 'bb']],
+            'wrapped_private_key' => 'enc-priv', 'wrapped_recovery_key' => 'enc-rec', 'wrapped_home_folder_key' => 'enc-home', 'key_salt' => 'salt123', 'recovery_confirmed' => true
+        ]);
+        $rejNoRecovery = \Atelier\Kernel\Security\CryptoPolicyService::registerUserVaultIdentity($pjRoot, $aliceId, [
+            'suite_id' => 'p384-mlkem1024-aes256gcm-sha384',
+            'public_key' => ['suite_id' => 'p384-mlkem1024-aes256gcm-sha384', 'mlkem1024_ek_b64' => $validEkB64, 'ecdh_jwk' => ['kty' => 'EC', 'crv' => 'P-384', 'x' => 'aa', 'y' => 'bb']],
+            'wrapped_private_key' => 'enc-priv', 'wrapped_recovery_key' => '', 'wrapped_home_folder_key' => 'enc-home', 'key_salt' => 'salt123', 'recovery_confirmed' => false
+        ]);
+
+        $this->assert(
+            "Phase J Lot 1 Plancher >=384 bits / ML-KEM-1024: rejet strict de P-256/X25519/Ed25519, clé EK!=1568o, fuite clé privée 'd' et absence de confirmation clé de secours",
+            ($rejP256['status'] ?? 0) === 400
+            && ($rejX25519['status'] ?? 0) === 400
+            && ($rejEd25519['status'] ?? 0) === 400
+            && ($rejUserWeakCurve['status'] ?? 0) === 400
+            && ($rejUserPrivLeak['status'] ?? 0) === 400
+            && ($rejUserShortEk['status'] ?? 0) === 400
+            && ($rejNoRecovery['status'] ?? 0) === 400
+        );
+
+        // 4. Physical thumbnail isolation + pre-E2EE derived caches setup
+        $aliceHome = \Atelier\Kernel\Security\PathValidator::getUsersRoot($pjMedia) . '/pj_alice';
+        @mkdir($aliceHome . '/Documents', 0755, true);
+        file_put_contents($aliceHome . '/Documents/secret.jpg', 'alice-secret-photo');
+
+        $mediaThumbDir = \Atelier\Kernel\FS\CacheManager::getScopedThumbnailDir($pjRoot, $pjMedia, $pjMedia . '/public_photo.jpg');
+        $aliceThumbDir = \Atelier\Kernel\FS\CacheManager::getScopedThumbnailDir($pjRoot, $pjMedia, $aliceHome . '/Documents/secret.jpg');
+        file_put_contents($mediaThumbDir . '/pub_thumb.webp', 'pub-thumb');
+        file_put_contents($aliceThumbDir . '/alice_thumb.webp', 'alice-thumb');
+
+        // Seed plaintext file_index rows for both public media & user space (before E2EE)
+        \Atelier\Kernel\FS\FileIndexManager::upsertFile($pjRoot, $pjMedia, $pjMedia . '/public_photo.jpg');
+        \Atelier\Kernel\FS\FileIndexManager::upsertFile($pjRoot, $pjMedia, $aliceHome . '/Documents/secret.jpg');
+
+        $thumbSplitOk = strpos(str_replace('\\', '/', $mediaThumbDir), '/.thumbnails/media') !== false
+            && strpos(str_replace('\\', '/', $aliceThumbDir), '/.thumbnails/users/pj_alice') !== false
+            && $mediaThumbDir !== $aliceThumbDir
+            && file_exists(\Atelier\Kernel\FS\CacheManager::getUsersThumbnailRoot($pjRoot, $pjMedia) . '/.htaccess');
+
+        // 5. WebDAV works on /dav/home in standard_webdav mode
+        $apAlice = \Atelier\Kernel\Auth\AppPasswordManager::createForUser($pjRoot, $aliceId, 'PJ Finder', 'write');
+        $aliceDavSecret = (string)($apAlice['app_password']['secret'] ?? '');
+        $davHomeBefore = \Atelier\Kernel\Dav\WebDavServer::handleRequest($pjRoot, $pjMedia, [
+            'method' => 'PROPFIND', 'dav_path' => 'home', 'depth' => '1',
+            'auth_user' => 'pj_alice', 'auth_pass' => $aliceDavSecret
+        ]);
+
+        // Share Bob's folder to Alice so we can verify user-rooted shares are also hidden in WebDAV under E2EE
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uBob['user'], $pjRoot);
+        \Atelier\Kernel\Auth\ShareManager::createUserShare($pjRoot, $pjMedia, [
+            'source_path' => 'users/pj_bob/Documents',
+            'mount_name'  => 'Bob Secret Share',
+            'target_type' => 'user',
+            'target_id'   => $aliceId,
+            'permission'  => 'read'
+        ]);
+
+        // 6. Switch instance to e2ee_encrypted via SuperAdmin API
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $pjRoot);
+        $switchRes = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_save_policy', [], [
+            'base_dir'     => $pjMedia,
+            'project_root' => $pjRoot,
+            'raw_body'     => [
+                'user_storage_mode' => 'e2ee_encrypted',
+                'active_suite_id'   => 'p521-mlkem1024-aes256gcm-sha512',
+                'chunk_size_mb'     => 2
+            ]
+        ]);
+        $switchData = $switchRes['data'] ?? [];
+        $backupOk = !class_exists('\ZipArchive')
+            || (!empty($switchData['backup_filename']) && strpos((string)$switchData['backup_filename'], 'pre-e2ee') !== false);
+        $aliceThumbPurged = !file_exists($aliceThumbDir . '/alice_thumb.webp');
+        $mediaThumbPreserved = file_exists($mediaThumbDir . '/pub_thumb.webp');
+
+        // Check SQLite file_index purge & E2EE indexing block on users/
+        $storeCheck = \Atelier\Kernel\Data\AtelierStore::forRoot($pjRoot);
+        $userRowsAfterPurge = array_filter($storeCheck->select('file_index', []), function ($r) {
+            return strpos((string)($r['path'] ?? ''), 'users/') === 0;
+        });
+        // Attempt to re-index user file vs public file while E2EE is active
+        \Atelier\Kernel\FS\FileIndexManager::upsertFile($pjRoot, $pjMedia, $aliceHome . '/Documents/secret.jpg');
+        \Atelier\Kernel\FS\FileIndexManager::upsertFile($pjRoot, $pjMedia, $pjMedia . '/public_photo.jpg');
+        $userRowsAfterAttempt = array_filter($storeCheck->select('file_index', []), function ($r) {
+            return strpos((string)($r['path'] ?? ''), 'users/') === 0;
+        });
+        $pubRowsAfterAttempt = array_filter($storeCheck->select('file_index', []), function ($r) {
+            return (string)($r['path'] ?? '') === 'public_photo.jpg';
+        });
+
+        $this->assert(
+            "Phase J Lot 1 Cloisonnement Miniatures & Transition E2EE: séparation physique media/users, backup pre-e2ee, purge miniatures+file_index users, préservation galerie publique",
+            $thumbSplitOk
+            && ($switchRes['status'] ?? 0) === 200
+            && $backupOk
+            && $aliceThumbPurged
+            && $mediaThumbPreserved
+            && count($userRowsAfterPurge) === 0
+            && count($userRowsAfterAttempt) === 0
+            && count($pubRowsAfterAttempt) >= 1
+        );
+
+        // 7. WebDAV gate in E2EE mode: /dav/home -> 403, root PROPFIND omits home & user shares, /dav/public -> 207
+        $davHomeAfter = \Atelier\Kernel\Dav\WebDavServer::handleRequest($pjRoot, $pjMedia, [
+            'method' => 'PROPFIND', 'dav_path' => 'home', 'depth' => '1',
+            'auth_user' => 'pj_alice', 'auth_pass' => $aliceDavSecret
+        ]);
+        $davSubAfter = \Atelier\Kernel\Dav\WebDavServer::handleRequest($pjRoot, $pjMedia, [
+            'method' => 'GET', 'dav_path' => 'home/Documents/secret.jpg',
+            'auth_user' => 'pj_alice', 'auth_pass' => $aliceDavSecret
+        ]);
+        $davRootAfter = \Atelier\Kernel\Dav\WebDavServer::handleRequest($pjRoot, $pjMedia, [
+            'method' => 'PROPFIND', 'dav_path' => '', 'depth' => '1',
+            'auth_user' => 'pj_alice', 'auth_pass' => $aliceDavSecret
+        ]);
+        $davPublicAfter = \Atelier\Kernel\Dav\WebDavServer::handleRequest($pjRoot, $pjMedia, [
+            'method' => 'PROPFIND', 'dav_path' => 'public', 'depth' => '1',
+            'auth_user' => 'pj_alice', 'auth_pass' => $aliceDavSecret
+        ]);
+        $thumbPhpSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/thumb.php');
+        $thumbGateOk = strpos($thumbPhpSrc, 'isUserE2eeEnabled') !== false
+            && strpos($thumbPhpSrc, 'X-Atelier-E2EE: locked') !== false
+            && strpos($thumbPhpSrc, 'getScopedThumbnailDir') !== false;
+
+        $this->assert(
+            "Phase J Lot 1 Garde-fous WebDAV & thumb.php: /dav/home bloqué (403) et masqué en E2EE, /dav/public maintenu (207), garde X-Atelier-E2EE: locked dans thumb.php",
+            ($davHomeBefore['status'] ?? 0) === 207
+            && ($davHomeAfter['status'] ?? 0) === 403
+            && ($davSubAfter['status'] ?? 0) === 403
+            && ($davRootAfter['status'] ?? 0) === 207
+            && strpos((string)($davRootAfter['body'] ?? ''), '/home/') === false
+            && strpos((string)($davRootAfter['body'] ?? ''), 'Bob Secret Share') === false
+            && ($davPublicAfter['status'] ?? 0) === 207
+            && $thumbGateOk
+        );
+
+        // 8. Zero-Knowledge vault registration, FolderKey ACL, migration status, suite re-wrap & admin overview
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uAlice['user'], $pjRoot);
+        $regOk = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_register_vault', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot,
+            'raw_body' => [
+                'suite_id' => 'p521-mlkem1024-aes256gcm-sha512',
+                'public_key' => [
+                    'suite_id' => 'p521-mlkem1024-aes256gcm-sha512',
+                    'mlkem1024_ek_b64' => $validEkB64,
+                    'ecdh_jwk' => ['kty' => 'EC', 'crv' => 'P-521', 'x' => 'abc123', 'y' => 'def456']
+                ],
+                'wrapped_private_key' => '{"ct":"opaque-priv"}',
+                'wrapped_recovery_key' => '{"ct":"opaque-rec"}',
+                'wrapped_home_folder_key' => '{"ct":"opaque-home"}',
+                'key_salt' => 'b64saltvalue',
+                'kdf_params' => ['kdf' => 'PBKDF2-SHA-512', 'iterations' => 600000],
+                'recovery_confirmed' => true
+            ]
+        ]);
+        $bundleBeforeRewrap = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_get_vault_bundle', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+        $fkOwnerOk = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_save_folder_key', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot,
+            'raw_body' => [
+                'target_user_id' => $bobId,
+                'folder_path' => 'users/pj_alice/Documents',
+                'wrapped_folder_key' => '{"ct":"opaque-fk-for-bob"}',
+                'suite_id' => 'p521-mlkem1024-aes256gcm-sha512'
+            ]
+        ]);
+        $migUpd = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_update_migration_status', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot,
+            'raw_body' => ['status' => 'completed', 'encrypted_files' => 12, 'total_files' => 12]
+        ]);
+        $pubList = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_list_user_public_keys', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+
+        // Bob tries to overwrite a FolderKey inside Alice's home -> 403
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uBob['user'], $pjRoot);
+        $fkHijackDenied = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_save_folder_key', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot,
+            'raw_body' => [
+                'target_user_id' => $bobId,
+                'folder_path' => 'users/pj_alice/Documents',
+                'wrapped_folder_key' => '{"ct":"hijack"}',
+                'suite_id' => 'p521-mlkem1024-aes256gcm-sha512'
+            ]
+        ]);
+
+        // SuperAdmin triggers suite re-wrap -> Alice's bundle reports needs_rewrap === true
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $pjRoot);
+        $rewrapRes = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_trigger_rewrap', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+        $overviewRes = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_get_admin_overview', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uAlice['user'], $pjRoot);
+        $bundleAfterRewrap = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_get_vault_bundle', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+
+        $ov = $overviewRes['data'] ?? [];
+        $this->assert(
+            "Phase J Lot 1 Coffre Zero-Knowledge: enregistrement P-521+ML-KEM-1024, FolderKey propriétaire/anti-hijack (403), suivi migration, orchestration re-wrap & tableau de bord SuperAdmin",
+            ($regOk['status'] ?? 0) === 200
+            && !empty($bundleBeforeRewrap['data']['initialized'])
+            && empty($bundleBeforeRewrap['data']['needs_rewrap'])
+            && ($fkOwnerOk['status'] ?? 0) === 200
+            && ($fkHijackDenied['status'] ?? 0) === 403
+            && ($migUpd['status'] ?? 0) === 200
+            && ($migUpd['data']['migration']['status'] ?? '') === 'completed'
+            && count($pubList['data']['users'] ?? []) === 1
+            && ($rewrapRes['status'] ?? 0) === 200
+            && !empty($bundleAfterRewrap['data']['needs_rewrap'])
+            && ($overviewRes['status'] ?? 0) === 200
+            && (int)($ov['summary']['initialized'] ?? 0) === 1
+            && (int)($ov['summary']['migrated'] ?? 0) === 1
+            && (int)($ov['summary']['needs_rewrap'] ?? 0) === 1
+            && (int)($ov['diagnostics']['user_thumbs_plaintext_count'] ?? -1) === 0
         );
 
         $_SESSION = $saved_sess;

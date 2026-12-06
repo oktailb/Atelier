@@ -147,11 +147,25 @@
     const fetchFn = (window && typeof window.fetch === 'function') ? window.fetch.bind(window) : fetch;
     const resp = await fetchFn(fileUrl, { credentials: 'same-origin' });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const blob = await resp.blob();
-    const mime = (appInstance && typeof appInstance.guessMimeType === 'function' && appInstance.guessMimeType(file))
+    let blob = await resp.blob();
+    let mime = (appInstance && typeof appInstance.guessMimeType === 'function' && appInstance.guessMimeType(file))
       || blob.type
       || 'application/octet-stream';
-    const fileName = file.name || (file.path ? file.path.split('/').pop() : 'document');
+    let fileName = file.name || (file.path ? file.path.split('/').pop() : 'document');
+
+    // Phase J (Lot 1): Transparent in-memory E2EE decryption before handing bytes to client-side WASM Craft apps
+    if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.decryptBytesForPath === 'function') {
+      const rawBytes = new Uint8Array(await blob.arrayBuffer());
+      if (window.AtelierE2ee && window.AtelierE2ee.isEncryptedEnvelope(rawBytes)) {
+        const dec = await window.sys.e2ee.decryptBytesForPath(rawBytes, file.path || '');
+        if (dec && dec.encrypted) {
+          mime = dec.origMime || mime;
+          fileName = dec.origName || fileName;
+          const BlobCtor = (window && window.Blob) || Blob;
+          blob = new BlobCtor([dec.bytes], { type: mime });
+        }
+      }
+    }
     return { blob, mime, fileName, fileUrl };
   }
 
@@ -160,11 +174,21 @@
     if (!api || typeof api.upload !== 'function') {
       return { success: false, error: translate('vfs.upload_unavailable') };
     }
+
+    // Phase J (Lot 1): Transparent in-memory E2EE encryption before saving back to an encrypted user space
+    let finalBlob = blob;
+    if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.encryptBlobForPath === 'function') {
+      const encRes = await window.sys.e2ee.encryptBlobForPath(blob, dir || '', filename);
+      if (encRes && encRes.blob) {
+        finalBlob = encRes.blob;
+      }
+    }
+
     const FormDataCtor = (window && window.FormData) || FormData;
     const fd = new FormDataCtor();
     fd.append('dir', dir || '');
     fd.append('overwrite', overwrite ? '1' : '0');
-    fd.append('file', blob, filename);
+    fd.append('file', finalBlob, filename);
 
     const res = await api.upload('upload_file', fd);
     if (res && res.success) {

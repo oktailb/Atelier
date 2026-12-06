@@ -26,6 +26,12 @@ class FileIndexManager {
         $rel = PathValidator::getRelativePath($absFilePath, $mediaDir);
         if ($rel === '') return false;
 
+        // Phase J (Lot 1): Never index plaintext metadata of user spaces when E2EE mode is active
+        if (($rel === 'users' || strpos($rel, 'users/') === 0)
+            && \Atelier\Kernel\Security\CryptoPolicyService::isUserE2eeEnabled($projectRoot)) {
+            return false;
+        }
+
         $store = AtelierStore::forRoot($projectRoot);
         $size = (int)@filesize($absFilePath);
         $mtime = (int)@filemtime($absFilePath);

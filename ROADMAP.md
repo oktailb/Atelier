@@ -172,32 +172,50 @@ flowchart TB
 
 > **Atout structurel d'Atelier** : chaîne d'approvisionnement quasi-nulle (zéro `node_modules`, zéro `vendor/` Composer → SBOM trivial pour un auditeur CESTI) et exécution des applications bureautiques/créatives *Craft* en **WASM 100 % côté client** (permettant d'éditer un document déchiffré en mémoire navigateur puis rechiffré avant envoi, sans qu'aucun serveur ne voie jamais le contenu en clair).
 
-#### Architecture Cryptographique Cible (Hybride Classique + Post-Quantique — NIST / ANSSI / BSI)
+#### Architecture Cryptographique Cible (Profil CNSA 2.0 / NIST Catégorie 5 — ECC ≥ 384 bits strict minimum + Post-Quantique + Crypto-Agilité)
 
-| Usage | Primitives cibles | Standard / Référence |
+> **Principe de précaution (retrait des courbes ≤ 256 bits)** : au vu des signaux récents sur la fragilisation accélérée des courbes elliptiques ≤ 256 bits (attaques assistées par IA / progrès sur le logarithme discret et menace *Harvest Now, Decrypt Later*), Atelier **exclut les courbes 256 bits (`P-256`, `X25519`, `Ed25519`) pour toute nouvelle brique de haute sécurité**. Toute hybridation impose **ECC ≥ 384 bits (`P-384` / `X448` / `P-521`) au strict minimum**, systématiquement couplée à des primitives **Post-Quantiques Niveau 5 (réseaux euclidiens & hash-based, sans aucune dépendance aux courbes elliptiques)**, avec **crypto-agilité native** (versioning d'algorithme dans chaque enveloppe chiffrée et chaque signature pour migrer en un clic si un seuil de 384 bits devenait insuffisant).
+
+| Usage | Primitives cibles (Profil CNSA 2.0 / Niveau 5) | Standard / Référence |
 |---|---|---|
-| **Chiffrement fichiers, blocs & manifestes** | `AES-256-GCM` ou `XChaCha20-Poly1305` (chunks 1–4 Mo, 128 bits post-quantiques face à Grover) | NIST SP 800-38D / RFC 8439 |
-| **Dérivation de clé maître utilisateur** | `Argon2id` (memory-hard) + clé de récupération 256 bits hors-ligne (24 mots) | RFC 9106 / OWASP |
-| **Partage & encapsulation de clés (KEM)** | **Hybride `X25519 + ML-KEM-768`** (ou `ML-KEM-1024`, schéma *X-Wing*) via brique WASM auditée (`libcrux`) | FIPS 203 (ex-Kyber) |
-| **Signatures (identité, catalogues, audit)** | **Hybride `Ed25519 + ML-DSA-65/87`** (et `SLH-DSA` pour clés racines long terme) | FIPS 204 / FIPS 205 |
-| **Transport réseau** | **TLS 1.3 hybride `X25519MLKEM768`** sur reverse proxy (Nginx / Traefik / OpenSSL 3.5+) | IETF / NIST |
+| **Chiffrement fichiers, blocs & manifestes** | `AES-256-GCM` ou `XChaCha20-Poly1305` (chunks 1–4 Mo, zéro courbe elliptique, 128 bits PQ face à Grover) | NIST SP 800-38D / CNSA 2.0 |
+| **Hachage, KDF & dérivation maître** | `SHA-384` / `SHA-512` (ou `SHA3-512`), `HKDF-SHA-384/512`, `Argon2id` (memory-hard) + clé de récupération 256/512 bits hors-ligne | RFC 9106 / FIPS 180-4 / CNSA 2.0 |
+| **Partage & encapsulation de clés (KEM)** | **Hybride `P-384` / `X448` (ou `P-521`) + `ML-KEM-1024`** *(avec option **PQC pur `ML-KEM-1024`** sans ECC)* via brique WASM vérifiée (`libcrux`) | FIPS 203 (Niveau 5) / CNSA 2.0 |
+| **Signatures (identité, catalogues, audit)** | **Hybride `ECDSA P-384` / `Ed448` (ou `P-521`) + `ML-DSA-87`** ; **`SLH-DSA-256`** *(100 % basé sur le hachage, zéro hypothèse algébrique/ECC)* pour clés racines et journaux long terme | FIPS 204 / FIPS 205 (Niveau 5) / CNSA 2.0 |
+| **Transport réseau (Reverse Proxy)** | **TLS 1.3 hybride `SecP384r1MLKEM1024`** (ou `MLKEM1024` + `P-384`/`P-521`, désactivation des courbes ≤ 256 bits en profil durci) sur Nginx / Traefik / OpenSSL 3.5+ | IETF / CNSA 2.0 |
 
-- [ ] **Lot 1 — Architecture Deux Zones & Coffre-Fort E2EE Zero-Knowledge Post-Quantique** *(effort `L`)* :
-  - **Modèle à deux zones** : conserver des *Espaces Standards* (WebDAV OS natif, Workflow Studio serveur, vignettes FFmpeg, partage `/s/<token>`) tout en introduisant des **Coffres / Espaces « Haute Confidentialité » (E2EE Zero-Knowledge + PQC)**.
-  - **Hiérarchie de clés 100 % côté client (Web Worker dédié)** :
-    - Mot de passe → `Argon2id` → Clé Maître (jamais transmise au serveur) → déchiffrement de la biclé hybride utilisateur (`X25519 + ML-KEM-768`, clé publique stockée dans `users.public_key`).
-    - Clé symétrique par coffre/dossier partagé (`FolderKey`) encapsulée individuellement pour chaque destinataire autorisé.
-    - Clé aléatoire unique par fichier (`DEK`, `HKDF-SHA-256`) + chiffrement en streaming par **chunks de 1–4 Mo** (compatible `ChunkedUploadManager` sans saturer la RAM).
-    - Mécanisme de **récupération hors-ligne** (phrase/clé 256 bits imprimable) et **rotation de clés** lors de la révocation d'un membre sur un coffre partagé.
+- [x] **Lot 1 — Politique Binaire d'Instance & Chiffrement Intégral E2EE Post-Quantique des Espaces Utilisateurs (Niveau 5 / Crypto-Agile)** *(livré & testé — `CryptoPolicyService`, `CryptoActions`, `MlKem1024.js`, `E2eeCryptoService.js`, cloisonnement physique des miniatures `media/` vs `users/`, garde-fous WebDAV/`thumb.php`/`FileIndexManager`, bridge WASM Craft `WebAppVfsBridge` & IHM SuperAdmin `apps/settings/crypto-policy-panel.js` FR/EN/JA)* :
+  - **Séparation claire des périmètres (modèle simple et sans ambiguïté pour l'utilisateur)** :
+    - **Galerie / Médias communs & publics (`storage/media/`)** : restent **toujours en clair** côté serveur (vignettes GD/FFmpeg, streaming HTTP Range, liens publics `/s/<token>`, galeries de livraison client).
+    - **Tous les espaces utilisateurs (`storage/users/<user>/`)** : pilotés par un **choix binaire global au niveau de l'instance** décidé par le SuperAdmin :
+      1. **Mode Standard (WebDAV OS natif)** : espaces utilisateurs en clair côté serveur avec passerelle WebDAV `/dav/`, miniatures FFmpeg/GD, recherche SQLite serveur et Workflow Studio serveur complets.
+      2. **Mode Confidentialité Maximale (Espaces Utilisateurs Intégralement Chiffrés E2EE + PQC)** : **100 %** des espaces utilisateurs (fichiers, sous-dossiers, métadonnées, partages inter-utilisateurs) sont chiffrés de bout en bout côté client (*Zero-Knowledge*). La passerelle **WebDAV `/dav/` est automatiquement désactivée** sur les espaces utilisateurs (zéro exposition de blobs opaques et garantie Zero-Knowledge sans exception), tandis que l'édition dans le navigateur via les apps WASM *Craft* reste totalement fluide.
+  - **Hiérarchie de clés 100 % côté client (Web Worker dédié, crypto-agile)** :
+    - Enveloppes chiffrées auto-décrites (`suite_id`, ex. `p384-mlkem1024-aes256gcm-sha384` ou `mlkem1024-pure-aes256gcm-sha512`) permettant le **re-wrapping / rotation de suite** sans casser les espaces existants si une courbe (même 384 bits) devait être dépréciée.
+    - Mot de passe → `Argon2id` → Clé Maître (jamais transmise au serveur) → déchiffrement de la biclé hybride utilisateur (**`P-384`/`X448` + `ML-KEM-1024`**, ou `P-521 + ML-KEM-1024`, clé publique stockée dans `users.public_key`).
+    - Clé symétrique par espace/dossier partagé (`FolderKey`, 256 bits) encapsulée individuellement pour chaque destinataire autorisé.
+    - Clé aléatoire unique par fichier (`DEK`, `HKDF-SHA-384/512`) + chiffrement en streaming par **chunks de 1–4 Mo** (compatible `ChunkedUploadManager` sans saturer la RAM).
+    - Mécanisme de **récupération hors-ligne obligatoire** (phrase/clé ≥ 256 bits imprimable à la première ouverture en mode E2EE) et **rotation de clés** lors de la révocation d'un membre sur un dossier partagé.
+  - **Transition sur instance existante** : sauvegarde pré-vol obligatoire (`InstanceBackupService`) avant bascule vers le mode E2EE, **purge sécurisée immédiate des caches dérivés en clair** (miniatures, entrées d'index SQLite et caches métadonnées liés aux `storage/users/`), puis migration chiffrée progressive **côté client** de l'espace de chaque utilisateur lors de sa prochaine connexion (après confirmation de sa clé de secours).
   - **Intégration native avec la suite WASM (*Craft*)** : déchiffrement en mémoire dans `WebAppVfsBridge` → édition locale dans WordCraft / GridCraft / DeckCraft / CADCraft / PhotoCraft → rechiffrement transparent avant sauvegarde VFS (zéro octet en clair côté serveur).
-  - **Atténuation du risque « serveur JS malveillant » (TOFU Web E2EE)** : SRI strict sur tous les scripts noyau, builds reproductibles signés, et à terme extension navigateur de vérification d'empreinte (*Code Verify*) ou **client léger encapsulé signé** (Tauri / PWA vérifiée) contrôlant le hash du frontend avant de déverrouiller les clés.
+  - **Atténuation du risque « serveur JS malveillant » (TOFU Web E2EE)** : SRI strict (`SHA-384` / `SHA-512`) sur tous les scripts noyau, builds reproductibles signés, et à terme extension navigateur de vérification d'empreinte (*Code Verify*) ou **client léger encapsulé signé** (Tauri / PWA vérifiée) contrôlant le hash du frontend avant de déverrouiller les clés.
+  - **IHM Admin — Politique Crypto & Choix Binaire WebDAV vs Espaces Utilisateurs Chiffrés (`apps/settings/crypto-policy-panel.js`, SuperAdmin, FR/EN/JA)** :
+    - **Sélecteur binaire explicite** (2 cartes radio avec encart pédagogique intégré expliquant clairement le compromis : *WebDAV natif + traitements serveur* **vs** *chiffrement E2EE intégral de tous les espaces utilisateurs + désactivation automatique de WebDAV sur les homes + maintien en clair de la galerie commune/publique*).
+    - Sélecteur de **suite cryptographique active** (`P-384 + ML-KEM-1024`, `P-521 + ML-KEM-1024`, ou `PQC Pur ML-KEM-1024 + ML-DSA-87 / SLH-DSA-256`) avec verrou explicite bloquant toute courbe ≤ 256 bits (`P-256`, `X25519`, `Ed25519`).
+    - Réglage des paramètres `Argon2id` (mémoire, itérations, parallélisme), taille des chunks E2EE (1–4 Mo), suivi de progression de la migration chiffrée des comptes existants, et bouton d'orchestration de **re-wrapping / migration de suite**.
 - [ ] **Lot 2 — Confidentialité des Métadonnées, des Actions & de l'IA Souveraine** *(effort `M–L`)* :
   - **Chiffrement des métadonnées** dans les espaces E2EE : noms de fichiers, arborescence, tags, commentaires, tâches et événements stockés dans un **manifeste chiffré côté client** ; le serveur ne stocke que des blobs UUID opaques avec **padding de taille** (paliers de puissance de 2 / blocs fixes pour limiter la corrélation de trafic).
-  - **Génération & recherche 100 % client-side** pour les espaces E2EE : miniatures générées dans le navigateur (Canvas / WebCodecs / WASM) puis chiffrées avant upload ; **index inversé chiffré** synchronisé en IndexedDB local pour recherche instantanée en RAM sans exposer les requêtes au serveur.
+  - **Cloisonnement strict des miniatures & génération/recherche 100 % client-side** :
+    - **Séparation physique obligatoire des miniatures** entre la galerie commune (`storage/.thumbnails/media/`) et les espaces utilisateurs (jamais de mélange dans un cache commun ; en mode E2EE, **aucune miniature en clair** n'est générée ni stockée par `thumb.php`/GD/FFmpeg côté serveur, et les miniatures résiduelles sont purgées à la bascule).
+    - Miniatures des espaces E2EE générées dans le navigateur (Canvas / WebCodecs / WASM) puis **chiffrées avec la clé de l'espace utilisateur** avant upload dans son espace chiffré dédié ; **index inversé chiffré** synchronisé en IndexedDB local pour recherche instantanée en RAM sans exposer les requêtes au serveur.
   - **Confidentialité Compagnon IA (Zéro fuite vers tiers)** :
     - Blocage strict et explicite de l'envoi de fichiers/contextes issus d'espaces E2EE vers des fournisseurs LLM cloud tiers (`OpenAI`, `Anthropic`, `Gemini`, etc.) avec indicateur visuel clair.
     - Support des modes **IA 100 % Souveraine** : LLM local auto-hébergé sur LAN (Ollama / vLLM), **inférence 100 % navigateur via WebGPU**, ou **Confidential Computing GPU** (NVIDIA H100/B200 TEE + AMD SEV-SNP / Intel TDX avec attestation distante vérifiée côté client).
   - **Minimisation & pseudonymisation des logs** : zéro donnée métier, chemin en clair ou contenu dans les logs applicatifs/HTTP ; identifiants pseudonymisés.
+  - **IHM Admin — Confidentialité, Métadonnées & Garde-fous IA Souveraine (Control Panel)** :
+    - Politique de **padding de taille** des blobs chiffrés (désactivé / blocs 64 Ko / paliers puissance de 2) avec estimation du surcoût stockage.
+    - Interrupteur de **cloisonnement IA E2EE** (interdiction stricte d'envoi vers LLM cloud tiers), liste blanche des moteurs IA souverains autorisés (Ollama LAN, vLLM, WebGPU, enclaves GPU TEE) et vérification visuelle d'attestation distante.
+    - Contrôles de **minimisation/pseudonymisation des journaux** (masquage des chemins, noms de fichiers et IP, durée de rétention RGPD configurable).
 - [ ] **Lot 3 — Durcissement Noyau « Certification-Ready » (TOE Isolée & Zéro Crypto Artisanale)** *(effort `M–L`)* :
   - **Découpage d'une *Target of Evaluation (TOE)* minimale et hermétique** : isoler le périmètre certifiable (*Noyau Auth/RBAC + Gestion des clés + Coffre E2EE*) du reste des applications et jeux ; servir les apps externes (`apps/external/`) sur une **origine/sous-domaine dédié** (isolation SOP totale protégeant cookies, DOM et IndexedDB du coffre).
   - **CSP stricte sans `unsafe-inline`** : migration progressive vers une Content-Security-Policy à **`nonce` cryptographique par requête** (suppression des `style="..."`, `onclick="..."` et scripts inline non-noncés) + activation de **`Trusted Types`** sur le DOM critique.
@@ -205,11 +223,19 @@ flowchart TB
   - **Authentification résistante au phishing & gestion HSM/KMS** :
     - Support natif **Passkeys / WebAuthn (FIDO2)** en complément du TOTP 2FA, avec rotation courte et liaison de session durcie.
     - Remplacement du fichier `.vault_master.key` sur disque par un connecteur **KMS / HSM** (PKCS#11, HashiCorp Vault ou enveloppe matérielle cloud souverain) pour les secrets côté serveur.
-  - **Journaux d'audit infalsifiables (`AuditLogger` v2)** : chaînage cryptographique (hash-chain SHA-256 + signature hybride périodique) et export temps réel vers un **SIEM externe immuable (WORM)** via Syslog TLS / CEF / OpenTelemetry.
+  - **Journaux d'audit infalsifiables (`AuditLogger` v2) & migration signatures paquets** : chaînage cryptographique (`SHA-384`/`SHA-512` hash-chain + signature hybride `P-384/Ed448 + ML-DSA-87` ou `SLH-DSA-256`), migration de la vérification des catalogues/paquets (`PackageManagerService`) au-delà d'`Ed25519` seul, et export temps réel vers un **SIEM externe immuable (WORM)** via Syslog TLS / CEF / OpenTelemetry.
+  - **IHM Admin — Durcissement Noyau, HSM/KMS, FIDO2 & SIEM (Control Panel)** :
+    - Panneau **Passkeys / WebAuthn FIDO2** : politique par rôle (optionnel / obligatoire), exigence d'attestation matérielle et gestion/révocation des clés enregistrées.
+    - Panneau **Isolation & CSP** : bascule `Report-Only` → `Enforce` (avec journal des violations CSP détectées) et configuration de l'origine/sous-domaine dédié aux apps externes (`apps/external/`).
+    - Panneau **KMS / HSM & Modules Crypto** : sélection du fournisseur de clé maître (PKCS#11 / HashiCorp Vault / KMS cloud), bouton **« Tester la connexion & rotation »**, et indicateurs temps réel des versions `OpenSSL` / `libsodium` / mode *fail-closed*.
+    - Panneau **Audit Chaîné & SIEM** : configuration du collecteur WORM (Syslog TLS / CEF / OpenTelemetry + test d'envoi) et bouton **« Vérifier l'intégrité cryptographique de la chaîne d'audit »** avec rapport visuel.
 - [ ] **Lot 4 — Gouvernance SDLC, Conformité & Trajectoire de Certifications** *(effort `L` — organisationnel & audits externes)* :
   - **Chaîne de livraison vérifiable (SDLC / Supply Chain)** :
     - `SECURITY.md` (politique de divulgation coordonnée), **Modèle de Menace & Architecture Sécurité** formels (`docs/threat-model.md`), matrice cryptographique documentée.
-    - CI sécurisée : **SAST continu** (PHPStan niveau max, Semgrep, CodeQL), génération automatique de **SBOM CycloneDX / SPDX**, builds Docker reproductibles et signés (**Cosign / SLSA / Ed25519+ML-DSA**).
+    - CI sécurisée : **SAST continu** (PHPStan niveau max, Semgrep, CodeQL), génération automatique de **SBOM CycloneDX / SPDX**, builds Docker reproductibles et signés (**Cosign / SLSA / `P-384/Ed448 + ML-DSA-87` ou `SLH-DSA-256`**).
+  - **IHM Admin — Tableau de Bord « Conformité & Dossier d'Audit » (Control Panel SuperAdmin)** :
+    - Checklist automatisée en temps réel (score de préparation : TLS hybride PQ actif, zéro courbe ≤ 256 bits, CSP stricte en mode `Enforce`, KMS/HSM actif, 2FA/FIDO2 imposé aux admins, intégrité de la chaîne d'audit, vérification des signatures SBOM/releases).
+    - Export en 1 clic d'un **dossier de preuves techniques** (JSON / Markdown / archive signée) prêt à remettre aux auditeurs **PASSI / ISO 27001 / CSPN**.
   - **Trajectoire progressive vers les référentiels les plus exigeants** :
     1. **Palier 1 — Hygiène & Entreprise** : Audit indépendant **PASSI** (qualifié ANSSI : pentest boîte grise + revue de code + architecture), **ISO/IEC 27001** (SMSI de l'opérateur), **HDS** (santé France) et **SOC 2 Type II**.
     2. **Palier 2 — Certification Produit Logiciel** :
@@ -237,7 +263,7 @@ flowchart TB
 ## 4. Ordre de Priorité Recommandé
 
 1. **Phase D (fin)** : Galeries de Livraison Client (proofing, filigrane, sélection) + Marque Blanche *(effort `M` — différenciateur commercial immédiat ; Phases H & I déjà livrées)*.
-2. **Phase J (Lots 1 → 3)** : **Cybersécurité Haute Exigence** — Passkeys/WebAuthn, **Coffre E2EE Zero-Knowledge Post-Quantique** (`Argon2id` + `AES-256-GCM` + `X25519/ML-KEM-768`) compatible WASM *Craft*, confidentialité des métadonnées/IA souveraine, isolation d'origine des apps externes, CSP sans `unsafe-inline` et `AuditLogger` chaîné *(effort `M–L` — avantage concurrentiel souverain majeur)*.
+2. **Phase J (Lots 1 → 3)** : **Cybersécurité Haute Exigence (Profil CNSA 2.0 / Niveau 5)** — Passkeys/WebAuthn (`P-384+`), **Coffre E2EE Zero-Knowledge Post-Quantique crypto-agile** (`Argon2id` + `AES-256-GCM` + `P-384/X448/P-521 + ML-KEM-1024`, option PQC pur & signatures `ML-DSA-87`/`SLH-DSA-256`, retrait des courbes ≤ 256 bits) compatible WASM *Craft*, confidentialité des métadonnées/IA souveraine, isolation d'origine des apps externes, CSP sans `unsafe-inline` et `AuditLogger` chaîné `SHA-384/512` *(effort `M–L` — avantage concurrentiel souverain majeur)*.
 3. **Phase F** : Démo live publique + Control Plane SaaS (« Atelier Cloud ») en silos isolés *(effort `L` — monétisation récurrente)*.
 4. **Phase J (Lot 4)** : Documentation *Threat Model*, CI SBOM/SAST/Cosign, audit **PASSI** puis trajectoire **CSPN / ISO 27001 / SecNumCloud** *(effort `L` — jalon commercial B2B/secteur public)*.
 5. **Phase B (extensions)** : Connecteurs cloud additionnels (OneDrive/Dropbox/iCloud/Google Picker/Takeout) selon la demande terrain.

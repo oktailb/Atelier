@@ -96,6 +96,8 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
   <script src="system/userland/desktop/DesktopShortcuts.js?v=<?php echo filemtime(__DIR__ . '/system/userland/desktop/DesktopShortcuts.js'); ?>" defer></script>
   <script src="system/userland/desktop/DesktopWidgets.js?v=<?php echo filemtime(__DIR__ . '/system/userland/desktop/DesktopWidgets.js'); ?>" defer></script>
   <script src="system/userland/core/WebOSApp.js?v=<?php echo filemtime(__DIR__ . '/system/userland/core/WebOSApp.js'); ?>" defer></script>
+  <script src="system/userland/crypto/MlKem1024.js?v=<?php echo filemtime(__DIR__ . '/system/userland/crypto/MlKem1024.js'); ?>" defer></script>
+  <script src="system/userland/services/E2eeCryptoService.js?v=<?php echo filemtime(__DIR__ . '/system/userland/services/E2eeCryptoService.js'); ?>" defer></script>
   <script src="system/userland/core/WebAppVfsBridge.js?v=<?php echo filemtime(__DIR__ . '/system/userland/core/WebAppVfsBridge.js'); ?>" defer></script>
   <script src="system/userland/core/WebAppHost.js?v=<?php echo filemtime(__DIR__ . '/system/userland/core/WebAppHost.js'); ?>" defer></script>
   <script src="system/userland/services/AgentToolRegistry.js?v=<?php echo filemtime(__DIR__ . '/system/userland/services/AgentToolRegistry.js'); ?>" defer></script>
@@ -218,6 +220,7 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
     window.IS_ADMIN = <?php echo is_admin_logged_in() ? 'true' : 'false'; ?>;
     window.ATELIER_CURRENT_USER = <?php echo json_encode($atelier_boot_user, JSON_HEX_TAG | JSON_HEX_AMP); ?>;
     window.ATELIER_USER_HOME = <?php echo json_encode($atelier_boot_home, JSON_HEX_TAG | JSON_HEX_AMP); ?>;
+    window.ATELIER_CRYPTO_POLICY = <?php echo json_encode(\Atelier\Kernel\Security\CryptoPolicyService::getPublicPolicy(__DIR__), JSON_HEX_TAG | JSON_HEX_AMP); ?>;
     window.ATELIER_USER_QUOTA = <?php echo json_encode($atelier_boot_quota, JSON_HEX_TAG | JSON_HEX_AMP); ?>;
     window.ATELIER_USER_PREFERENCES = <?php echo json_encode($atelier_boot_prefs, JSON_HEX_TAG | JSON_HEX_AMP); ?>;
     window.ATELIER_MOUNTED_VOLUMES = <?php echo json_encode(\Atelier\Kernel\Auth\ShareManager::getMountedVolumesForCurrentUser($real_base_dir), JSON_HEX_TAG | JSON_HEX_AMP); ?>;

@@ -106,7 +106,12 @@ class WebDavServer {
                 return self::textResponse(400, 'Invalid WebDAV path.');
             }
 
-            $mounts = self::buildVirtualMounts($projectRoot, $mediaDir, $user, $isAdmin, $tokenCanWrite);
+            $e2eeUsersEnabled = \Atelier\Kernel\Security\CryptoPolicyService::isUserE2eeEnabled($projectRoot);
+            if ($e2eeUsersEnabled && ($davPath === 'home' || strpos($davPath, 'home/') === 0)) {
+                return self::textResponse(403, 'WebDAV access to user spaces is disabled while instance E2EE encryption is active.');
+            }
+
+            $mounts = self::buildVirtualMounts($projectRoot, $mediaDir, $user, $isAdmin, $tokenCanWrite, $e2eeUsersEnabled);
 
             switch ($method) {
                 case 'PROPFIND':
@@ -194,20 +199,22 @@ class WebDavServer {
      *   - 'public'       => public gallery (storage/media)
      *   - 'shared/<key>' => shared folders granted to user or user's groups
      */
-    private static function buildVirtualMounts(string $projectRoot, string $mediaDir, array $user, bool $isAdmin, bool $tokenCanWrite): array {
+    private static function buildVirtualMounts(string $projectRoot, string $mediaDir, array $user, bool $isAdmin, bool $tokenCanWrite, bool $e2eeUsersEnabled = false): array {
         $mounts = [];
-        $homeRel = trim(str_replace('\\', '/', (string)($user['home_dir'] ?? ('users/' . $user['username']))), '/');
-        $homeAbs = PathValidator::sanitizeDirectory($homeRel, $mediaDir);
-        if ($homeAbs !== null && is_dir($homeAbs)) {
-            $mounts['home'] = [
-                'name'      => 'home',
-                'label'     => 'Home (' . $user['username'] . ')',
-                'rel_root'  => $homeRel,
-                'abs_root'  => $homeAbs,
-                'can_write' => $tokenCanWrite,
-                'is_home'   => true,
-                'is_public' => false
-            ];
+        if (!$e2eeUsersEnabled) {
+            $homeRel = trim(str_replace('\\', '/', (string)($user['home_dir'] ?? ('users/' . $user['username']))), '/');
+            $homeAbs = PathValidator::sanitizeDirectory($homeRel, $mediaDir);
+            if ($homeAbs !== null && is_dir($homeAbs)) {
+                $mounts['home'] = [
+                    'name'      => 'home',
+                    'label'     => 'Home (' . $user['username'] . ')',
+                    'rel_root'  => $homeRel,
+                    'abs_root'  => $homeAbs,
+                    'can_write' => $tokenCanWrite,
+                    'is_home'   => true,
+                    'is_public' => false
+                ];
+            }
         }
 
         $pubAbs = realpath($mediaDir);
@@ -238,6 +245,8 @@ class WebDavServer {
             if (($vol['kind'] ?? '') !== 'shared') continue;
             $srcRel = trim(str_replace('\\', '/', (string)($vol['path'] ?? '')), '/');
             if ($srcRel === '') continue;
+            // In E2EE mode, exclude shared folders rooted under users/ from WebDAV
+            if ($e2eeUsersEnabled && ($srcRel === 'users' || strpos($srcRel, 'users/') === 0)) continue;
             $abs = PathValidator::sanitizeDirectory($srcRel, $mediaDir);
             if ($abs === null || !is_dir($abs)) continue;
 
