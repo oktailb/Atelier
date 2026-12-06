@@ -1,0 +1,108 @@
+name: Security SDLC — SAST, SBOM & Verification
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*.*.*']
+  pull_request:
+    branches: [main, master]
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  security-tests:
+    name: Full Security, Functional & JS Runtime Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP 8.3
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: gd, exif, zip, pdo_sqlite, curl, mbstring, intl, openssl, sodium
+          coverage: none
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: PHP Lint (Syntax Check)
+        run: |
+          find system apps bin index.php dav.php share.php -name '*.php' -print0 | xargs -0 -n1 php -l
+
+      - name: Run Full Atelier Test Suite
+        run: php tests/run_tests.php
+
+  phpstan-sast:
+    name: SAST — PHPStan Static Analysis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP 8.3 & PHPStan
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: gd, exif, zip, pdo_sqlite, curl, mbstring, intl, openssl, sodium
+          tools: phpstan
+          coverage: none
+
+      - name: Run PHPStan on Kernel TOE
+        run: phpstan analyse --level=6 --no-progress system/kernel/Security system/kernel/Auth system/kernel/Storage/CredentialVault.php
+
+  semgrep-sast:
+    name: SAST — Semgrep (PHP, JS, OWASP Top 10)
+    runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Semgrep Security Audit
+        run: semgrep scan --config p/php --config p/javascript --config p/owasp-top-ten --severity ERROR --error system/kernel system/userland/core system/userland/services
+
+  codeql-sast:
+    name: SAST — GitHub CodeQL (JavaScript)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+          queries: security-extended
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+
+  sbom-supply-chain:
+    name: Generate CycloneDX 1.5 & SPDX 2.3 SBOM + SHA-384 Checksums
+    runs-on: ubuntu-latest
+    needs: security-tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP 8.3
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: openssl, sodium, pdo_sqlite, zip, gd, curl, mbstring
+          coverage: none
+
+      - name: Generate CycloneDX 1.5 & SPDX 2.3 SBOMs
+        run: |
+          php bin/generate_sbom.php --out-dir=dist-sbom --format=both
+          sha384sum dist-sbom/sbom.cdx.json dist-sbom/sbom.spdx.json > dist-sbom/SHA384SUMS.txt
+          cat dist-sbom/SHA384SUMS.txt
+
+      - name: Upload SBOM Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: atelier-sbom-${{ github.sha }}
+          path: dist-sbom/
+          retention-days: 90

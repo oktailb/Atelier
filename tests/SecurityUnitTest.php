@@ -123,6 +123,7 @@ class SecurityUnitTestSuite {
         $this->testUserHomeProvisioningAndGalleryCodes();
         $this->testPhaseJLot1CryptoPolicyAndE2ee();
         $this->testPhaseJLot3HardeningAndWebAuthn();
+        $this->testPhaseJLot4ComplianceAndSdlc();
 
         $_SESSION = $saved_session;
 
@@ -6642,6 +6643,184 @@ HTACCESS;
         $this->assert(
             "Phase J Lot 3 WebAuthn FIDO2: Enrôlement P-384 (200), rejet P-256 sous politique ≥384b (400), authentification ECDSA-SHA384 (200), rejet signature falsifiée (400), anti-clonage signCount (403) & révocation RBAC",
             $webauthnOk
+        );
+
+        $_SESSION = $saved_sess;
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+    }
+
+    /**
+     * 18. Phase J Lot 4: SDLC Governance (SECURITY.md, Threat Model, SAST/Cosign CI, SBOM CycloneDX/SPDX),
+     *     Compliance Readiness Engine, Sealed Audit Evidence Dossier (SHA-384 + HMAC-SHA-384) & Zero Secret Leakage.
+     */
+    private function testPhaseJLot4ComplianceAndSdlc(): void {
+        echo "\n[Test 18] Phase J Lot 4 : Gouvernance SDLC, SBOM CycloneDX/SPDX & Dossier de Conformité Scellé SHA-384\n";
+
+        $saved_sess = $_SESSION ?? [];
+        $_SESSION = [];
+
+        $l4Root = $this->temp_test_dir . '/phase_j_lot4_root';
+        $l4Media = $l4Root . '/storage/media';
+        @mkdir($l4Media, 0755, true);
+        @mkdir($l4Root . '/storage', 0755, true);
+        @mkdir($l4Root . '/config', 0755, true);
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+
+        // 1. CSRF MUTATING_ACTIONS check
+        $csrfOk = \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('compliance_export_dossier', $l4Root)
+            && \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('compliance_generate_sbom', $l4Root);
+        $this->assert(
+            "Phase J Lot 4 CSRF: compliance_export_dossier & compliance_generate_sbom protégées dans MUTATING_ACTIONS",
+            $csrfOk
+        );
+
+        // 2. SuperAdmin-only RBAC on all compliance_* actions
+        $uSuper = \Atelier\Kernel\Auth\UserManager::createUser($l4Root, $l4Media, [
+            'username' => 'l4_super', 'password' => 'SuperPass123!', 'role' => 'superadmin'
+        ]);
+        $uAdmin = \Atelier\Kernel\Auth\UserManager::createUser($l4Root, $l4Media, [
+            'username' => 'l4_admin', 'password' => 'AdminPass123!', 'role' => 'admin'
+        ]);
+        $uUser = \Atelier\Kernel\Auth\UserManager::createUser($l4Root, $l4Media, [
+            'username' => 'l4_user', 'password' => 'UserPass123!', 'role' => 'user'
+        ]);
+
+        $compActions = ['compliance_get_dashboard', 'compliance_export_dossier', 'compliance_generate_sbom'];
+        $rbac403 = true;
+        foreach ([null, $uUser['user'], $uAdmin['user']] as $actor) {
+            $_SESSION = [];
+            if ($actor !== null) {
+                \Atelier\Kernel\Auth\AuthManager::loginUserSession($actor, $l4Root);
+            }
+            foreach ($compActions as $act) {
+                $res = \Atelier\Kernel\Actions\HardeningActions::handle($act, [], [
+                    'base_dir' => $l4Media, 'project_root' => $l4Root, 'raw_body' => []
+                ]);
+                if (($res['status'] ?? 0) !== 403) {
+                    $rbac403 = false;
+                }
+            }
+        }
+        $this->assert(
+            "Phase J Lot 4 RBAC: Invité, utilisateur & admin simple bloqués (403) sur compliance_*",
+            $rbac403
+        );
+
+        // 3. Readiness score progression (baseline vs hardened) & SDLC artifact checks
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $l4Root);
+        $baseDash = \Atelier\Kernel\Security\ComplianceService::evaluateReadiness($l4Root, ['HTTPS' => 'off']);
+
+        // Configure hardened secrets & policies to verify score increase AND zero secret leakage in exports
+        $secretKms = 'SUPER_SECRET_KMS_TOKEN_DO_NOT_LEAK_999';
+        $secretSiem = 'SUPER_SECRET_SIEM_HMAC_DO_NOT_LEAK_888';
+        \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($l4Root, $l4Media, [
+            'user_storage_mode'          => 'e2ee_encrypted',
+            'padding_mode'               => 'pow2',
+            'block_third_party_cloud_ai' => true,
+            'pseudonymize_logs'          => true
+        ]);
+        \Atelier\Kernel\Security\HardeningService::savePolicy($l4Root, [
+            'csp_mode'              => 'enforce',
+            'external_apps_origin'  => 'https://apps.sovereign.example',
+            'fail_closed_crypto'    => true,
+            'kms_provider'          => 'hashicorp_vault',
+            'kms_endpoint'          => 'https://vault.sovereign.example:8200',
+            'kms_token'             => $secretKms,
+            'siem_enabled'          => true,
+            'siem_format'           => 'otel',
+            'siem_endpoint'         => 'https://siem.sovereign.example/ingest',
+            'siem_secret'           => $secretSiem
+        ]);
+
+        $hardDash = \Atelier\Kernel\Security\ComplianceService::evaluateReadiness($l4Root, [
+            'HTTPS' => 'on',
+            'HTTP_X_TLS_GROUP' => 'SecP384r1MLKEM1024'
+        ]);
+        $sdlcAllTrue = !empty($hardDash['sdlc_files']) && count(array_filter($hardDash['sdlc_files'])) === count($hardDash['sdlc_files']);
+
+        $this->assert(
+            "Phase J Lot 4 Readiness: Score progresse fortement après durcissement (E2EE/CSP Enforce/KMS/SIEM/TLS PQ) et 5/5 artefacts SDLC détectés",
+            ($baseDash['status'] ?? 0) === 200
+            && ($hardDash['status'] ?? 0) === 200
+            && (int)$hardDash['score_pct'] > (int)$baseDash['score_pct']
+            && (int)$hardDash['score_pct'] >= 85
+            && $sdlcAllTrue
+            && isset($hardDash['tiers']['tier1_passi_iso27001'], $hardDash['tiers']['tier2_cspn_eucc'], $hardDash['tiers']['tier3_secnumcloud'])
+        );
+
+        // 4. Sealed Evidence Dossier Export (JSON & Markdown), SHA-384+HMAC verification, tamper detection & ZERO secret leak
+        $badFmt = \Atelier\Kernel\Actions\HardeningActions::handle('compliance_export_dossier', [], [
+            'base_dir' => $l4Media, 'project_root' => $l4Root, 'raw_body' => ['format' => 'xml']
+        ]);
+        $expJson = \Atelier\Kernel\Actions\HardeningActions::handle('compliance_export_dossier', [], [
+            'base_dir' => $l4Media, 'project_root' => $l4Root, 'raw_body' => ['format' => 'json']
+        ]);
+        $expMd = \Atelier\Kernel\Actions\HardeningActions::handle('compliance_export_dossier', [], [
+            'base_dir' => $l4Media, 'project_root' => $l4Root, 'raw_body' => ['format' => 'markdown']
+        ]);
+
+        $jsonContent = (string)($expJson['data']['content'] ?? '');
+        $mdContent = (string)($expMd['data']['content'] ?? '');
+        $decodedEnv = @json_decode($jsonContent, true);
+        $sealValid = is_array($decodedEnv)
+            && \Atelier\Kernel\Security\ComplianceService::verifyDossierSeal($l4Root, (array)$decodedEnv['dossier'], (array)$decodedEnv['seal']);
+        $tamperedDossier = is_array($decodedEnv) ? $decodedEnv['dossier'] : [];
+        $tamperedDossier['readiness']['score_pct'] = 100;
+        $tamperedDossier['atelier_version'] = 'TAMPERED';
+        $sealTamperBlocked = is_array($decodedEnv)
+            && !\Atelier\Kernel\Security\ComplianceService::verifyDossierSeal($l4Root, $tamperedDossier, (array)$decodedEnv['seal']);
+        $zeroSecretLeak = strpos($jsonContent, $secretKms) === false
+            && strpos($jsonContent, $secretSiem) === false
+            && strpos($jsonContent, 'kms_token_enc') === false
+            && strpos($jsonContent, 'siem_secret_enc') === false
+            && strpos($mdContent, $secretKms) === false
+            && strpos($mdContent, $secretSiem) === false;
+
+        $this->assert(
+            "Phase J Lot 4 Dossier de Preuves Scellé (JSON & Markdown): Rejet format invalide (400), sceau SHA-384+HMAC valide, falsification détectée & zéro fuite de secrets KMS/SIEM",
+            ($badFmt['status'] ?? 0) === 400
+            && ($expJson['status'] ?? 0) === 200
+            && ($expMd['status'] ?? 0) === 200
+            && strpos($mdContent, 'Technical Compliance & Audit Evidence Dossier') !== false
+            && $sealValid
+            && $sealTamperBlocked
+            && $zeroSecretLeak
+        );
+
+        // 5. On-demand SBOM Generation (CycloneDX 1.5 & SPDX 2.3) + Governance / CI file content verification
+        $sbomCdx = \Atelier\Kernel\Actions\HardeningActions::handle('compliance_generate_sbom', [], [
+            'base_dir' => $l4Media, 'project_root' => $l4Root, 'raw_body' => ['format' => 'cyclonedx']
+        ]);
+        $sbomSpdx = \Atelier\Kernel\Actions\HardeningActions::handle('compliance_generate_sbom', [], [
+            'base_dir' => $l4Media, 'project_root' => $l4Root, 'raw_body' => ['format' => 'spdx']
+        ]);
+        $sbomBad = \Atelier\Kernel\Actions\HardeningActions::handle('compliance_generate_sbom', [], [
+            'base_dir' => $l4Media, 'project_root' => $l4Root, 'raw_body' => ['format' => 'invalid']
+        ]);
+
+        $secMdSrc = (string)@file_get_contents($this->base_dir . '/SECURITY.md');
+        $tmMdSrc = (string)@file_get_contents($this->base_dir . '/docs/threat-model.md');
+        $ciSdlcSrc = (string)@file_get_contents($this->base_dir . '/.github/workflows/security-sdlc.yml');
+        $ciDockerSrc = (string)@file_get_contents($this->base_dir . '/.github/workflows/docker-publish.yml');
+
+        $this->assert(
+            "Phase J Lot 4 SBOM & SDLC CI: CycloneDX 1.5 & SPDX 2.3 (>50 composants SHA-384), SECURITY.md, docs/threat-model.md, CI SAST (PHPStan/Semgrep/CodeQL) & Cosign/SLSA",
+            ($sbomCdx['status'] ?? 0) === 200
+            && ($sbomCdx['data']['sbom']['bomFormat'] ?? '') === 'CycloneDX'
+            && ($sbomCdx['data']['sbom']['specVersion'] ?? '') === '1.5'
+            && (int)($sbomCdx['data']['components_count'] ?? 0) >= 50
+            && strlen((string)($sbomCdx['data']['sha384'] ?? '')) === 96
+            && ($sbomSpdx['status'] ?? 0) === 200
+            && ($sbomSpdx['data']['sbom']['spdxVersion'] ?? '') === 'SPDX-2.3'
+            && ($sbomBad['status'] ?? 0) === 400
+            && strpos($secMdSrc, 'Coordinated Vulnerability Disclosure') !== false
+            && strpos($tmMdSrc, 'STRIDE Threat Matrix') !== false
+            && strpos($ciSdlcSrc, 'phpstan') !== false
+            && strpos($ciSdlcSrc, 'semgrep') !== false
+            && strpos($ciSdlcSrc, 'codeql-action') !== false
+            && strpos($ciSdlcSrc, 'generate_sbom.php') !== false
+            && strpos($ciDockerSrc, 'cosign sign') !== false
+            && strpos($ciDockerSrc, 'attest-build-provenance') !== false
         );
 
         $_SESSION = $saved_sess;

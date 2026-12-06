@@ -6156,6 +6156,73 @@ try {
         encSearchIndexOk && webauthnClientOk && hardNonAdminOk && hardSuperOk && hardRulesOk && hardLocalesParity && lot3WiringOk,
         `encIdx=${encSearchIndexOk},wa=${webauthnClientOk},nonAdmin=${hardNonAdminOk},super=${hardSuperOk},rules=${hardRulesOk},i18n=${hardLocalesParity},wire=${lot3WiringOk}`
       );
+
+      // 6. Phase J Lot 4: SuperAdmin Compliance & Audit Evidence Panel (RBAC, Readiness Gauge, 3 Tiers, 1-Click Exports, Rules & FR/EN/JA Parity)
+      const compPanelSrc = fs.readFileSync(path.join(rootDir, 'apps/settings/compliance-panel.js'), 'utf8');
+      const compWin = {
+        ATELIER_CURRENT_USER: { id: 2, username: 'mod', role: 'admin' },
+        IS_ADMIN: false,
+        sys: {
+          i18n: { t: (k) => k },
+          api: {
+            get: async (act) => act === 'compliance_get_dashboard' ? {
+              success: true,
+              score_pct: 92,
+              summary: { total: 12, passed: 10, warned: 2, failed: 0 },
+              tiers: {
+                tier1_passi_iso27001: { score_pct: 95, status: 'ready', blockers: [] },
+                tier2_cspn_eucc: { score_pct: 90, status: 'ready', blockers: [] },
+                tier3_secnumcloud: { score_pct: 88, status: 'ready', blockers: [] }
+              },
+              checks: [
+                { id: 'cnsa2_no_weak_curves', category: 'crypto', status: 'pass', weight: 10, score: 10, detail: 'Level-5 PQ suite active', frameworks: ['CSPN', 'SecNumCloud'] },
+                { id: 'csp_nonce_enforce', category: 'toe', status: 'pass', weight: 10, score: 10, detail: 'CSP mode: enforce', frameworks: ['PASSI', 'CSPN'] }
+              ],
+              sdlc_files: { 'SECURITY.md': true, 'docs/threat-model.md': true }
+            } : { success: true },
+            post: async () => ({ success: true, filename: 'atelier-compliance-dossier.json', content: '{}', seal: { sha384: 'abc' } })
+          }
+        }
+      };
+      new Function('window', 'document', compPanelSrc)(compWin, null);
+      const fakeCompApp = { api: compWin.sys.api, t: (k) => k, toast: { success: () => {}, error: () => {} } };
+      const compNonAdminBox = mockPanelDom();
+      compWin.AtelierCompliancePanel.render(compNonAdminBox, fakeCompApp);
+      const compNonAdminOk = compNonAdminBox.innerHTML.includes('compliance.superadmin_only')
+        && !compNonAdminBox.innerHTML.includes('compExportJsonBtn');
+
+      compWin.ATELIER_CURRENT_USER = { id: 1, username: 'root', role: 'superadmin' };
+      const compSuperBox = mockPanelDom();
+      compWin.AtelierCompliancePanel.render(compSuperBox, fakeCompApp);
+      await new Promise(r => setTimeout(r, 15));
+      const compSuperOk = compSuperBox.innerHTML.includes('92%')
+        && compSuperBox.innerHTML.includes('compExportJsonBtn')
+        && compSuperBox.innerHTML.includes('compExportMdBtn')
+        && compSuperBox.innerHTML.includes('compExportCdxBtn')
+        && compSuperBox.innerHTML.includes('compExportSpdxBtn')
+        && compSuperBox.innerHTML.includes('compliance.tier1_title')
+        && compSuperBox.innerHTML.includes('compliance.chk_cnsa2_no_weak_curves')
+        && compSuperBox.innerHTML.includes('SECURITY.md');
+
+      const compRulesOk = !/\bfetch\s*\(/.test(stripComments(compPanelSrc))
+        && !/\bt\([^)]+\)\s*\|\|\s*['"`]/.test(compPanelSrc)
+        && !compPanelSrc.includes('--bg-panel');
+
+      const setCompFr = Object.keys(setFr).filter(k => k.startsWith('compliance.') || k === 'settings.tab_compliance').sort();
+      const setCompEn = Object.keys(setEn).filter(k => k.startsWith('compliance.') || k === 'settings.tab_compliance').sort();
+      const setCompJa = Object.keys(setJa).filter(k => k.startsWith('compliance.') || k === 'settings.tab_compliance').sort();
+      const compLocalesParity = setCompFr.length >= 40
+        && JSON.stringify(setCompFr) === JSON.stringify(setCompEn)
+        && JSON.stringify(setCompFr) === JSON.stringify(setCompJa);
+
+      const compWiringOk = Array.isArray(pjSettingsManifest.scripts) && pjSettingsManifest.scripts.includes('compliance-panel.js')
+        && pjSettingsJsSrc.includes("id: 'compliance'")
+        && pjSettingsJsSrc.includes('AtelierCompliancePanel');
+
+      assert("Phase J Lot 4: Panneau Conformité & Dossier d'Audit SuperAdmin (score, 3 paliers, exports JSON/MD/SBOM, RBAC, zéro fetch/fallback/--bg-panel & parité FR/EN/JA)",
+        compNonAdminOk && compSuperOk && compRulesOk && compLocalesParity && compWiringOk,
+        `nonAdmin=${compNonAdminOk},super=${compSuperOk},rules=${compRulesOk},i18n=${compLocalesParity},wire=${compWiringOk}`
+      );
     }
   }
 } catch (e) {

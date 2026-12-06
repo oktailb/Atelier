@@ -37,6 +37,7 @@
           { id: 'security', label: 'settings.tab_security', icon: '🛡️', group: 'settings.group_access' },
           { id: 'crypto_policy', label: 'settings.tab_crypto_policy', icon: '⚛️', group: 'settings.group_access' },
           { id: 'hardening', label: 'settings.tab_hardening', icon: '🏛️', group: 'settings.group_access' },
+          { id: 'compliance', label: 'settings.tab_compliance', icon: '📋', group: 'settings.group_access' },
           { id: 'users', label: 'settings.tab_users_accounts', icon: '👤', group: 'settings.group_access' },
           { id: 'registration', label: 'settings.tab_registration', icon: '🔐', group: 'settings.group_access' },
           { id: 'mail', label: 'settings.tab_mail', icon: '✉️', group: 'settings.group_access' },
@@ -164,6 +165,7 @@
         case 'security': return this.renderSecurityTab();
         case 'crypto_policy':
         case 'hardening':
+        case 'compliance':
         case 'users':
         case 'registration':
         case 'mail':
@@ -265,6 +267,11 @@
         const panelArea = container.querySelector('#settingsCustomSection_hardening');
         if (panelArea) {
           window.AtelierHardeningPanel.render(panelArea, this);
+        }
+      } else if (this.currentTab === 'compliance' && window.AtelierCompliancePanel && typeof window.AtelierCompliancePanel.render === 'function') {
+        const panelArea = container.querySelector('#settingsCustomSection_compliance');
+        if (panelArea) {
+          window.AtelierCompliancePanel.render(panelArea, this);
         }
       } else if (this.currentTab === 'ai_agent' && window.AtelierAiPanel && typeof window.AtelierAiPanel.render === 'function') {
         const panelArea = container.querySelector('#settingsCustomSection_ai_agent');

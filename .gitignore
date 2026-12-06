@@ -38,6 +38,7 @@
 /storage/crypto_policy.json
 /storage/hardening_policy.json
 /storage/csp_violations.json
+/storage/sbom/
 /storage/update_settings.json
 /storage/maintenance.json
 /storage/schema_state.json

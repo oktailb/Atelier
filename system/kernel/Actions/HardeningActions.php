@@ -9,6 +9,7 @@ use Atelier\Kernel\Auth\AuditLogger;
 use Atelier\Kernel\Auth\AuthManager;
 use Atelier\Kernel\Auth\WebAuthnService;
 use Atelier\Kernel\Config\ConfigStore;
+use Atelier\Kernel\Security\ComplianceService;
 use Atelier\Kernel\Security\CryptoPolicyService;
 use Atelier\Kernel\Security\HardeningService;
 use Atelier\Kernel\Security\KmsConnector;
@@ -148,6 +149,33 @@ class HardeningActions {
             }
             RateLimiter::increment($rlKey);
             $res = WebAuthnService::finishAuthentication($project_root, $in);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        // 4. Phase J (Lot 4): Compliance Readiness Dashboard, Evidence Dossier & SBOM (SuperAdmin Only)
+        if ($action === 'compliance_get_dashboard') {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $res = ComplianceService::evaluateReadiness($project_root);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'compliance_export_dossier') {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $fmt = (string)($in['format'] ?? 'json');
+            $res = ComplianceService::generateEvidenceDossier($project_root, $fmt);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'compliance_generate_sbom') {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $fmt = (string)($in['format'] ?? 'cyclonedx');
+            $res = ComplianceService::generateSbom($project_root, $fmt);
             return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
         }
 

@@ -140,6 +140,8 @@ class ActionRouter {
         'webauthn_reg_begin',
         'webauthn_reg_finish',
         'webauthn_revoke_credential',
+        'compliance_export_dossier',
+        'compliance_generate_sbom',
         // Phase I (Lot 2): Unified Package Manager (Admin Only)
         'pkg_save_policy',
         'pkg_install_from_catalog',
@@ -361,6 +363,9 @@ class ActionRouter {
         'webauthn_revoke_credential'     => HardeningActions::class,
         'webauthn_auth_begin'            => HardeningActions::class,
         'webauthn_auth_finish'           => HardeningActions::class,
+        'compliance_get_dashboard'       => HardeningActions::class,
+        'compliance_export_dossier'      => HardeningActions::class,
+        'compliance_generate_sbom'       => HardeningActions::class,
         // Phase I (Lot 2): Unified Package Manager (Admin Only)
         'pkg_get_overview'            => SystemActions::class,
         'pkg_list_catalog'            => SystemActions::class,

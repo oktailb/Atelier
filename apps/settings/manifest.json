@@ -26,6 +26,7 @@
     "users-panel.js",
     "crypto-policy-panel.js",
     "hardening-panel.js",
+    "compliance-panel.js",
     "ai-panel.js",
     "automations-panel.js",
     "explorer-panel.js",
