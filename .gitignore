@@ -36,6 +36,8 @@
 /storage/external_apps_registry.json
 /storage/external_apps_policy.json
 /storage/crypto_policy.json
+/storage/hardening_policy.json
+/storage/csp_violations.json
 /storage/update_settings.json
 /storage/maintenance.json
 /storage/schema_state.json

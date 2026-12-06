@@ -1,6 +1,12 @@
 <?php
 /**
- * Atelier by GallusTech - Security & GDPR Audit Logger
+ * Atelier by GallusTech - Tamper-Evident Security & GDPR Audit Logger v2 (Phase J, Lot 3)
+ *
+ * Features:
+ *   - Cryptographic SHA-384 hash-chain + HMAC-SHA-384 signature per log entry (zero breaking DDL changes)
+ *   - Privacy-preserving path & IP pseudonymization when enabled in CryptoPolicyService
+ *   - Independent chain integrity verification (`verifyChain()`) detecting edits, deletions or injections
+ *   - External SIEM / WORM forwarding in CEF, JSON or OpenTelemetry format (anti-SSRF enforced)
  */
 
 namespace Atelier\Kernel\Auth;
@@ -8,12 +14,17 @@ namespace Atelier\Kernel\Auth;
 use Atelier\Kernel\Config\ConfigStore;
 use Atelier\Kernel\Data\AtelierStore;
 use Atelier\Kernel\Security\CryptoPolicyService;
+use Atelier\Kernel\Security\HardeningService;
 use Atelier\Kernel\Security\RateLimiter;
+use Atelier\Kernel\Security\UrlValidator;
+use Atelier\Kernel\Storage\CredentialVault;
 
 class AuditLogger {
 
+    public const GENESIS_HASH = '000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'; // 96 hex zeros (384 bits)
+
     /**
-     * Masks an IP address for privacy-preserving logging (zeros last IPv4 octet or IPv6 suffix).
+     * Masks an IP address for privacy-preserving logging (zeros last IPv4 octet or hashes IPv6).
      */
     public static function pseudonymizeIp(string $ip): string {
         $clean = trim($ip);
@@ -43,6 +54,29 @@ class AuditLogger {
         return $path;
     }
 
+    /**
+     * Builds the canonical SHA-384 digest input for a single audit log row.
+     */
+    private static function computeEntryHash(string $prevHash, array $row, array $cleanDetails): string {
+        $payload = json_encode([
+            'prev_hash'   => $prevHash,
+            'user_id'     => $row['user_id'] ?? null,
+            'username'    => (string)($row['username'] ?? ''),
+            'action'      => (string)($row['action'] ?? ''),
+            'target_path' => (string)($row['target_path'] ?? ''),
+            'ip_address'  => (string)($row['ip_address'] ?? ''),
+            'status'      => (string)($row['status'] ?? ''),
+            'details'     => $cleanDetails,
+            'created_at'  => (int)($row['created_at'] ?? 0)
+        ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        return hash('sha384', (string)$payload);
+    }
+
+    private static function signEntryHash(string $root, string $entryHash): string {
+        $signKey = CredentialVault::derivePurposeKey($root, 'audit_chain_v2');
+        return hash_hmac('sha384', 'atelier-audit-v2:' . $entryHash, $signKey);
+    }
+
     public static function log(
         string $baseOrRoot,
         string $action,
@@ -62,25 +96,59 @@ class AuditLogger {
 
             $loggedTarget = $pseudo ? self::pseudonymizePath($targetPath) : $targetPath;
             $loggedIp = $pseudo ? self::pseudonymizeIp($rawIp) : $rawIp;
-            $loggedDetails = $details;
-            if ($pseudo && !empty($loggedDetails)) {
-                foreach ($loggedDetails as $k => $v) {
+            $cleanDetails = $details;
+            unset($cleanDetails['_chain']);
+            if ($pseudo && !empty($cleanDetails)) {
+                foreach ($cleanDetails as $k => $v) {
                     if (is_string($v) && (stripos((string)$k, 'path') !== false || stripos((string)$k, 'file') !== false || strpos($v, 'users/') === 0)) {
-                        $loggedDetails[$k] = self::pseudonymizePath($v);
+                        $cleanDetails[$k] = self::pseudonymizePath($v);
                     }
                 }
             }
 
-            $store->insert('audit_logs', [
-                'user_id'      => $user ? (int)$user['id'] : null,
-                'username'     => $rawUsername,
-                'action'       => $action,
-                'target_path'  => $loggedTarget,
-                'ip_address'   => $loggedIp,
-                'status'       => $status,
-                'details_json' => json_encode($loggedDetails, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '{}',
-                'created_at'   => time()
-            ]);
+            // Retrieve previous chain head hash
+            $prevHash = self::GENESIS_HASH;
+            $lastRows = $store->select('audit_logs', [], ['id' => 'DESC'], 1);
+            if (!empty($lastRows) && is_array($lastRows[0])) {
+                $prevDecoded = @json_decode((string)($lastRows[0]['details_json'] ?? '{}'), true);
+                if (is_array($prevDecoded) && !empty($prevDecoded['_chain']['entry_hash'])) {
+                    $prevHash = (string)$prevDecoded['_chain']['entry_hash'];
+                }
+            }
+
+            $now = time();
+            $rowData = [
+                'user_id'     => $user ? (int)$user['id'] : null,
+                'username'    => $rawUsername,
+                'action'      => $action,
+                'target_path' => $loggedTarget,
+                'ip_address'  => $loggedIp,
+                'status'      => $status,
+                'created_at'  => $now
+            ];
+
+            $entryHash = self::computeEntryHash($prevHash, $rowData, $cleanDetails);
+            $sig = self::signEntryHash($root, $entryHash);
+            $storedDetails = $cleanDetails;
+            $storedDetails['_chain'] = [
+                'v'          => 2,
+                'alg'        => 'SHA-384+HMAC-SHA-384',
+                'prev_hash'  => $prevHash,
+                'entry_hash' => $entryHash,
+                'sig'        => $sig
+            ];
+
+            $rowData['details_json'] = json_encode($storedDetails, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '{}';
+            $insertedId = $store->insert('audit_logs', $rowData);
+            $rowData['id'] = $insertedId;
+
+            // Optional real-time SIEM WORM forwarding (non-blocking, short timeout, anti-SSRF)
+            if (class_exists('\Atelier\Kernel\Security\HardeningService')) {
+                $hardPol = HardeningService::getPolicy($root);
+                if (!empty($hardPol['siem_enabled']) && !empty($hardPol['siem_endpoint'])) {
+                    self::forwardToSiem($root, $rowData, $hardPol);
+                }
+            }
         } catch (\Throwable $e) {
             // Never break user flow if audit logging fails
         }
@@ -89,5 +157,213 @@ class AuditLogger {
     public static function recent(string $baseOrRoot, int $limit = 50): array {
         $store = AtelierStore::forRoot($baseOrRoot);
         return $store->select('audit_logs', [], ['created_at' => 'DESC', 'id' => 'DESC'], max(1, min($limit, 200)));
+    }
+
+    /**
+     * Verifies the cryptographic SHA-384 hash-chain & HMAC-SHA-384 signatures of stored audit logs.
+     */
+    public static function verifyChain(string $baseOrRoot, int $limit = 500): array {
+        $root = ConfigStore::resolveRoot($baseOrRoot);
+        $store = AtelierStore::forRoot($baseOrRoot);
+        $rows = $store->select('audit_logs', [], ['id' => 'ASC'], max(1, min($limit, 5000)));
+
+        $checked = 0;
+        $legacyUnhashed = 0;
+        $broken = [];
+        $expectedPrev = null;
+        $headHash = self::GENESIS_HASH;
+        $firstId = null;
+        $lastId = null;
+
+        foreach ($rows as $row) {
+            $id = (int)($row['id'] ?? 0);
+            if ($firstId === null) $firstId = $id;
+            $lastId = $id;
+
+            $decoded = @json_decode((string)($row['details_json'] ?? '{}'), true);
+            if (!is_array($decoded) || empty($decoded['_chain']) || !is_array($decoded['_chain'])) {
+                $legacyUnhashed++;
+                continue;
+            }
+            $chain = $decoded['_chain'];
+            $cleanDetails = $decoded;
+            unset($cleanDetails['_chain']);
+
+            $checked++;
+            $prevHash = (string)($chain['prev_hash'] ?? '');
+            $recordedHash = (string)($chain['entry_hash'] ?? '');
+            $recordedSig = (string)($chain['sig'] ?? '');
+
+            $reasons = [];
+            if ($expectedPrev !== null && !hash_equals($expectedPrev, $prevHash)) {
+                $reasons[] = 'broken_prev_link';
+            }
+            $recomputed = self::computeEntryHash($prevHash, $row, $cleanDetails);
+            if (!hash_equals($recomputed, $recordedHash)) {
+                $reasons[] = 'entry_hash_mismatch';
+            }
+            $expectedSig = self::signEntryHash($root, $recordedHash);
+            if (!hash_equals($expectedSig, $recordedSig)) {
+                $reasons[] = 'hmac_signature_mismatch';
+            }
+            if (!empty($reasons)) {
+                $broken[] = ['id' => $id, 'action' => (string)($row['action'] ?? ''), 'reasons' => $reasons];
+            }
+            $expectedPrev = $recordedHash;
+            $headHash = $recordedHash;
+        }
+
+        return [
+            'success'         => true,
+            'valid'           => empty($broken),
+            'checked'         => $checked,
+            'legacy_unhashed' => $legacyUnhashed,
+            'broken_count'    => count($broken),
+            'broken_entries'  => array_slice($broken, 0, 25),
+            'head_hash'       => $headHash,
+            'first_id'        => $firstId,
+            'last_id'         => $lastId,
+            'algorithm'       => 'SHA-384+HMAC-SHA-384'
+        ];
+    }
+
+    /**
+     * Formats an audit row in Common Event Format (CEF:0) for SIEM ingestion.
+     */
+    public static function formatCef(array $row): string {
+        $esc = static function (string $s): string {
+            return str_replace(['\\', '|', '=', "\r", "\n"], ['\\\\', '\\|', '\\=', ' ', ' '], $s);
+        };
+        $action = $esc((string)($row['action'] ?? 'event'));
+        $status = (string)($row['status'] ?? 'ok');
+        $severity = ($status === 'ok') ? 3 : (($status === 'blocked') ? 7 : 6);
+        $ts = ((int)($row['created_at'] ?? time())) * 1000;
+        $ext = sprintf(
+            'rt=%d suser=%s src=%s fname=%s outcome=%s',
+            $ts,
+            $esc((string)($row['username'] ?? 'guest')),
+            $esc((string)($row['ip_address'] ?? '')),
+            $esc((string)($row['target_path'] ?? '')),
+            $esc($status)
+        );
+        return "CEF:0|GallusTech|Atelier|2.0|{$action}|{$action}|{$severity}|{$ext}";
+    }
+
+    /**
+     * Formats an audit row as an OpenTelemetry LogRecord JSON payload.
+     */
+    public static function formatOtel(array $row): array {
+        $tsNano = (string)(((int)($row['created_at'] ?? time())) * 1000000000);
+        return [
+            'resourceLogs' => [[
+                'resource' => [
+                    'attributes' => [
+                        ['key' => 'service.name', 'value' => ['stringValue' => 'atelier-webos']]
+                    ]
+                ],
+                'scopeLogs' => [[
+                    'logRecords' => [[
+                        'timeUnixNano' => $tsNano,
+                        'severityText' => ((string)($row['status'] ?? 'ok')) === 'ok' ? 'INFO' : 'WARN',
+                        'body'         => ['stringValue' => (string)($row['action'] ?? 'audit')],
+                        'attributes'   => [
+                            ['key' => 'atelier.username', 'value' => ['stringValue' => (string)($row['username'] ?? 'guest')]],
+                            ['key' => 'atelier.target', 'value' => ['stringValue' => (string)($row['target_path'] ?? '')]],
+                            ['key' => 'atelier.status', 'value' => ['stringValue' => (string)($row['status'] ?? 'ok')]],
+                            ['key' => 'client.address', 'value' => ['stringValue' => (string)($row['ip_address'] ?? '')]]
+                        ]
+                    ]]
+                ]]
+            ]]
+        ];
+    }
+
+    /**
+     * Forwards a single audit entry to an external SIEM collector (anti-SSRF enforced).
+     */
+    public static function forwardToSiem(string $projectRoot, array $row, ?array $policy = null): array {
+        $pol = $policy ?: HardeningService::getPolicy($projectRoot);
+        $endpoint = trim((string)($pol['siem_endpoint'] ?? ''));
+        if ($endpoint === '' || !preg_match('#^https?://#i', $endpoint)) {
+            return ['success' => false, 'status' => 400, 'error' => 'Valid HTTP(S) SIEM collector endpoint is required.'];
+        }
+        $allowLan = !empty($pol['siem_allow_lan']);
+        $validated = $allowLan
+            ? UrlValidator::resolveAndValidateLanUrl($endpoint)
+            : UrlValidator::resolveAndValidateUrl($endpoint);
+        if ($validated === null) {
+            return ['success' => false, 'status' => 400, 'error' => 'SIEM endpoint blocked by anti-SSRF validator.'];
+        }
+        if (!function_exists('curl_init')) {
+            return ['success' => false, 'status' => 500, 'error' => 'PHP cURL extension is required for SIEM forwarding.'];
+        }
+
+        $format = strtolower((string)($pol['siem_format'] ?? 'json'));
+        if ($format === 'cef') {
+            $body = self::formatCef($row);
+            $contentType = 'text/plain; charset=utf-8';
+        } elseif ($format === 'otel') {
+            $body = json_encode(self::formatOtel($row), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '{}';
+            $contentType = 'application/json';
+        } else {
+            $body = json_encode($row, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '{}';
+            $contentType = 'application/json';
+        }
+
+        $headers = ['Content-Type: ' . $contentType];
+        if (!empty($pol['siem_secret_enc'])) {
+            $dec = CredentialVault::decryptJson($projectRoot, (string)$pol['siem_secret_enc']);
+            $sec = (string)($dec['secret'] ?? '');
+            if ($sec !== '') {
+                $headers[] = 'X-Atelier-SIEM-Signature: sha384=' . hash_hmac('sha384', $body, $sec);
+            }
+        }
+
+        $ch = curl_init($endpoint);
+        curl_setopt_array($ch, [
+            CURLOPT_POST           => true,
+            CURLOPT_POSTFIELDS     => $body,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_CONNECTTIMEOUT => 2,
+            CURLOPT_TIMEOUT        => 3,
+            CURLOPT_HTTPHEADER     => $headers,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2
+        ]);
+        if (!empty($validated['ips'][0])) {
+            curl_setopt($ch, CURLOPT_RESOLVE, [$validated['host'] . ':' . $validated['port'] . ':' . $validated['ips'][0]]);
+        }
+        $resp = curl_exec($ch);
+        $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $err = curl_error($ch);
+        curl_close($ch);
+
+        $ok = ($resp !== false) && ($code >= 200 && $code < 300);
+        return [
+            'success'   => $ok,
+            'status'    => $ok ? 200 : 502,
+            'http_code' => $code,
+            'error'     => $ok ? null : ($err !== '' ? $err : "SIEM collector returned HTTP {$code}")
+        ];
+    }
+
+    public static function testSiemConnection(string $projectRoot, ?array $override = null): array {
+        $pol = HardeningService::getPolicy($projectRoot);
+        if (is_array($override)) {
+            if (!empty($override['siem_endpoint'])) $pol['siem_endpoint'] = (string)$override['siem_endpoint'];
+            if (!empty($override['siem_format'])) $pol['siem_format'] = (string)$override['siem_format'];
+            if (array_key_exists('siem_allow_lan', $override)) $pol['siem_allow_lan'] = !empty($override['siem_allow_lan']);
+        }
+        $probeRow = [
+            'id'          => 0,
+            'username'    => 'system',
+            'action'      => 'siem_connectivity_test',
+            'target_path' => 'hardening_siem',
+            'ip_address'  => '0.0.0.0',
+            'status'      => 'ok',
+            'created_at'  => time()
+        ];
+        return self::forwardToSiem($projectRoot, $probeRow, $pol);
     }
 }

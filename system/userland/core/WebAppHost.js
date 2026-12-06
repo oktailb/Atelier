@@ -90,9 +90,15 @@
 
     getEffectiveSrc(startupFile = null) {
       if (!this.htmlEntry) return 'about:blank';
-      const baseEntry = (this.manifest && this.manifest.publicBase)
+      let baseEntry = (this.manifest && this.manifest.publicBase)
         ? `system/endpoints/webapp.php?app=${encodeURIComponent(this.id)}`
         : this.htmlEntry;
+
+      // Phase J (Lot 3): Dedicated SOP origin isolation for apps/external/ when configured by SuperAdmin
+      const extOrigin = window.ATELIER_HARDENING_POLICY && window.ATELIER_HARDENING_POLICY.external_apps_origin;
+      if (extOrigin && !/^https?:\/\//i.test(baseEntry) && (String(this.htmlEntry).includes('apps/external/') || (this.manifest && this.manifest.source === 'external'))) {
+        baseEntry = extOrigin.replace(/\/+$/, '') + '/' + String(baseEntry).replace(/^\/+/, '');
+      }
       const params = [];
       if (this.activeRendererFlag) {
         params.push(encodeURIComponent(this.activeRendererFlag));

@@ -122,6 +122,7 @@ class SecurityUnitTestSuite {
         $this->testExternalAppMultiFormatArchives();
         $this->testUserHomeProvisioningAndGalleryCodes();
         $this->testPhaseJLot1CryptoPolicyAndE2ee();
+        $this->testPhaseJLot3HardeningAndWebAuthn();
 
         $_SESSION = $saved_session;
 
@@ -6264,6 +6265,383 @@ HTACCESS;
             && is_string($tildeAliceDoc) && substr($tildeAliceDoc, -strlen('/users/pj_alice/Documents/secret.jpg')) === '/users/pj_alice/Documents/secret.jpg'
             && $tildeTraversal === null
             && is_string($tildeAdmin) && substr($tildeAdmin, -strlen('/users/admin')) === '/users/admin'
+        );
+
+        $_SESSION = $saved_sess;
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+    }
+
+    /**
+     * 17. Phase J Lot 3: Kernel Hardening (TOE / Strict Nonce CSP / Origin Isolation),
+     *     Fail-Closed Crypto + KMS/HSM Connector, Tamper-Evident SHA-384 Audit Chain + SIEM WORM,
+     *     and Zero-Dependency Passkeys / WebAuthn FIDO2 (P-384 / ES384 + Anti-Cloning).
+     */
+    private function testPhaseJLot3HardeningAndWebAuthn(): void {
+        echo "\n[Test 17] Phase J Lot 3 : Durcissement Noyau (CSP Nonce, KMS/HSM, Audit Chaîné SHA-384, SIEM & Passkeys FIDO2)\n";
+
+        $saved_sess = $_SESSION ?? [];
+        $_SESSION = [];
+
+        $l3Root = $this->temp_test_dir . '/phase_j_lot3_root';
+        $l3Media = $l3Root . '/storage/media';
+        @mkdir($l3Media, 0755, true);
+        @mkdir($l3Root . '/storage', 0755, true);
+        @mkdir($l3Root . '/config', 0755, true);
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+
+        // 1. CSRF MUTATING_ACTIONS integrity for all Lot 3 authenticated mutating actions
+        $l3Mutating = [
+            'hardening_save_policy',
+            'hardening_test_kms',
+            'hardening_rotate_vault_key',
+            'hardening_test_siem',
+            'hardening_clear_csp_violations',
+            'webauthn_reg_begin',
+            'webauthn_reg_finish',
+            'webauthn_revoke_credential'
+        ];
+        $allL3Csrf = true;
+        foreach ($l3Mutating as $act) {
+            if (!\Atelier\Kernel\Actions\ActionRouter::isMutatingAction($act, $l3Root)) {
+                $allL3Csrf = false;
+            }
+        }
+        $this->assert(
+            "Phase J Lot 3 CSRF: Les 8 actions mutantes authentifiées (Hardening/KMS/SIEM/WebAuthn) sont dans MUTATING_ACTIONS",
+            $allL3Csrf
+        );
+
+        // Create SuperAdmin, regular Admin, and normal User
+        $uSuper = \Atelier\Kernel\Auth\UserManager::createUser($l3Root, $l3Media, [
+            'username' => 'l3_super', 'password' => 'SuperPass123!', 'role' => 'superadmin'
+        ]);
+        $uAdmin = \Atelier\Kernel\Auth\UserManager::createUser($l3Root, $l3Media, [
+            'username' => 'l3_admin', 'password' => 'AdminPass123!', 'role' => 'admin'
+        ]);
+        $uAlice = \Atelier\Kernel\Auth\UserManager::createUser($l3Root, $l3Media, [
+            'username' => 'l3_alice', 'password' => 'AlicePass123!', 'role' => 'user'
+        ]);
+        $uBob = \Atelier\Kernel\Auth\UserManager::createUser($l3Root, $l3Media, [
+            'username' => 'l3_bob', 'password' => 'BobPass123!', 'role' => 'user'
+        ]);
+
+        // 2. SuperAdmin-only RBAC on all hardening_* actions
+        $adminActions = [
+            'hardening_get_overview',
+            'hardening_save_policy',
+            'hardening_test_kms',
+            'hardening_rotate_vault_key',
+            'hardening_verify_audit_chain',
+            'hardening_test_siem',
+            'hardening_clear_csp_violations'
+        ];
+        $rbacAll403 = true;
+        foreach ([null, $uAlice['user'], $uAdmin['user']] as $actor) {
+            $_SESSION = [];
+            if ($actor !== null) {
+                \Atelier\Kernel\Auth\AuthManager::loginUserSession($actor, $l3Root);
+            }
+            foreach ($adminActions as $act) {
+                $r = \Atelier\Kernel\Actions\HardeningActions::handle($act, [], [
+                    'base_dir' => $l3Media, 'project_root' => $l3Root, 'raw_body' => []
+                ]);
+                if (($r['status'] ?? 0) !== 403) {
+                    $rbacAll403 = false;
+                }
+            }
+        }
+        $this->assert(
+            "Phase J Lot 3 RBAC: Invité, utilisateur & admin simple bloqués (403) sur toutes les actions hardening_*",
+            $rbacAll403
+        );
+
+        // 3. HardeningService: CSP Nonce headers (legacy / report_only / enforce), origin validation & CSP report collector
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $l3Root);
+        $badOrigin1 = \Atelier\Kernel\Actions\HardeningActions::handle('hardening_save_policy', [], [
+            'base_dir' => $l3Media, 'project_root' => $l3Root,
+            'raw_body' => ['policy' => ['external_apps_origin' => 'javascript:alert(1)']]
+        ]);
+        $badOrigin2 = \Atelier\Kernel\Actions\HardeningActions::handle('hardening_save_policy', [], [
+            'base_dir' => $l3Media, 'project_root' => $l3Root,
+            'raw_body' => ['policy' => ['external_apps_origin' => 'https://apps.example.org/with-path']]
+        ]);
+        $saveReport = \Atelier\Kernel\Actions\HardeningActions::handle('hardening_save_policy', [], [
+            'base_dir' => $l3Media, 'project_root' => $l3Root,
+            'raw_body' => ['policy' => [
+                'csp_mode'             => 'report_only',
+                'external_apps_origin' => 'https://apps.example.org',
+                'fail_closed_crypto'   => true,
+                'kms_token'            => 'kms-secret-tok-v1',
+                'siem_secret'          => 'siem-hmac-secret-v1'
+            ]]
+        ]);
+        $cspReportHdrsList = \Atelier\Kernel\Security\HardeningService::buildCspHeaders($l3Root, 'testNonce123');
+        $cspReportHdrs = [];
+        foreach ($cspReportHdrsList as $h) { $cspReportHdrs[$h['name']] = $h['value']; }
+        \Atelier\Kernel\Security\HardeningService::savePolicy($l3Root, ['csp_mode' => 'enforce']);
+        $cspEnforceHdrsList = \Atelier\Kernel\Security\HardeningService::buildCspHeaders($l3Root, 'testNonce456');
+        $cspEnforceHdrs = [];
+        foreach ($cspEnforceHdrsList as $h) { $cspEnforceHdrs[$h['name']] = $h['value']; }
+
+        // CSP report collector + clear
+        $cspRepRes = \Atelier\Kernel\Actions\HardeningActions::handle('csp_report', [], [
+            'base_dir' => $l3Media, 'project_root' => $l3Root,
+            'raw_body' => ['csp-report' => [
+                'violated-directive' => 'script-src',
+                'blocked-uri'        => 'inline',
+                'document-uri'       => 'https://atelier.local/'
+            ]]
+        ]);
+        $cspLogsBefore = \Atelier\Kernel\Security\HardeningService::getRecentCspViolations($l3Root, 10);
+        $cspClearRes = \Atelier\Kernel\Actions\HardeningActions::handle('hardening_clear_csp_violations', [], [
+            'base_dir' => $l3Media, 'project_root' => $l3Root, 'raw_body' => []
+        ]);
+        $cspLogsAfter = \Atelier\Kernel\Security\HardeningService::getRecentCspViolations($l3Root, 10);
+
+        $enforceScriptSrc = '';
+        if (preg_match('/script-src[^;]+/', (string)($cspEnforceHdrs['Content-Security-Policy'] ?? ''), $m)) {
+            $enforceScriptSrc = $m[0];
+        }
+        $this->assert(
+            "Phase J Lot 3 CSP Nonce & Isolation TOE: Origine invalide rejetée (400), Report-Only/Enforce émettent nonce- sans unsafe-inline en Enforce & collecteur csp_report",
+            ($badOrigin1['status'] ?? 0) === 400
+            && ($badOrigin2['status'] ?? 0) === 400
+            && ($saveReport['status'] ?? 0) === 200
+            && strpos((string)($cspReportHdrs['Content-Security-Policy-Report-Only'] ?? ''), "'nonce-testNonce123'") !== false
+            && strpos((string)($cspReportHdrs['Content-Security-Policy-Report-Only'] ?? ''), 'https://apps.example.org') !== false
+            && strpos($enforceScriptSrc, "'nonce-testNonce456'") !== false
+            && strpos($enforceScriptSrc, "'unsafe-inline'") === false
+            && ($cspRepRes['status'] ?? 0) === 200
+            && count($cspLogsBefore) === 1
+            && ($cspClearRes['status'] ?? 0) === 200
+            && count($cspLogsAfter) === 0
+        );
+
+        // 4. KMS/HSM Connector & Fail-Closed CredentialVault (anti-SSRF + local master key rotation preserving secrets)
+        $diag = \Atelier\Kernel\Security\KmsConnector::getCryptoDiagnostics($l3Root);
+        $kmsLocalOk = \Atelier\Kernel\Security\KmsConnector::testConnection($l3Root, ['kms_provider' => 'local_file']);
+        $kmsSsrfBlocked = \Atelier\Kernel\Security\KmsConnector::testConnection($l3Root, [
+            'kms_provider' => 'hashicorp_vault',
+            'kms_endpoint' => 'http://127.0.0.1:8200',
+            'kms_allow_lan' => false
+        ]);
+        $fcBlob = \Atelier\Kernel\Storage\CredentialVault::encryptJson($l3Root, ['secret' => 'fail-closed-ok']);
+        $fcDec = \Atelier\Kernel\Storage\CredentialVault::decryptJson($l3Root, $fcBlob);
+        $rotRes = \Atelier\Kernel\Security\KmsConnector::rotateLocalMasterKey($l3Root);
+        $polAfterRot = \Atelier\Kernel\Security\HardeningService::getPolicy($l3Root);
+        $kmsTokAfter = \Atelier\Kernel\Storage\CredentialVault::decryptJson($l3Root, (string)($polAfterRot['kms_token_enc'] ?? ''));
+        $siemSecAfter = \Atelier\Kernel\Storage\CredentialVault::decryptJson($l3Root, (string)($polAfterRot['siem_secret_enc'] ?? ''));
+
+        $this->assert(
+            "Phase J Lot 3 KMS/HSM & Fail-Closed Crypto: Diagnostic natif, round-trip AEAD fail-closed, anti-SSRF KMS (400) & rotation clé maître re-chiffrant KMS/SIEM sans perte",
+            !empty($diag['fail_closed_ready'])
+            && !empty($diag['fail_closed_crypto'])
+            && ($kmsLocalOk['status'] ?? 0) === 200
+            && ($kmsSsrfBlocked['status'] ?? 0) === 400
+            && ($fcDec['secret'] ?? '') === 'fail-closed-ok'
+            && (strpos($fcBlob, 'v1:gcm:') === 0 || strpos($fcBlob, 'v3:sodium:') === 0)
+            && ($rotRes['status'] ?? 0) === 200
+            && (int)($rotRes['key_generation'] ?? 0) >= 2
+            && ($kmsTokAfter['token'] ?? '') === 'kms-secret-tok-v1'
+            && ($siemSecAfter['secret'] ?? '') === 'siem-hmac-secret-v1'
+        );
+
+        // 5. Tamper-Evident Audit Chain (SHA-384) & SIEM WORM Export (CEF/OTel + anti-SSRF)
+        $auditRoot = $l3Root . '/audit_isolated';
+        @mkdir($auditRoot . '/storage', 0755, true);
+        @mkdir($auditRoot . '/config', 0755, true);
+        \Atelier\Kernel\Auth\AuditLogger::log($auditRoot, 'lot3_evt_1', 'docs/a.txt', 'ok', ['step' => 1]);
+        \Atelier\Kernel\Auth\AuditLogger::log($auditRoot, 'lot3_evt_2', 'docs/b.txt', 'ok', ['step' => 2]);
+        \Atelier\Kernel\Auth\AuditLogger::log($auditRoot, 'lot3_evt_3', 'docs/c.txt', 'ok', ['step' => 3]);
+        $chainOk = \Atelier\Kernel\Auth\AuditLogger::verifyChain($auditRoot, 100);
+
+        // Tamper with middle audit row directly in store -> verifyChain MUST detect the break
+        $auditStore = \Atelier\Kernel\Data\AtelierStore::forRoot($auditRoot);
+        $rows = $auditStore->select('audit_logs', [], ['order_by' => 'id ASC']);
+        $tamperId = isset($rows[1]['id']) ? (int)$rows[1]['id'] : 0;
+        if ($tamperId > 0) {
+            $auditStore->update('audit_logs', ['target_path' => 'docs/TAMPERED.txt'], ['id' => $tamperId]);
+        }
+        $chainBroken = \Atelier\Kernel\Auth\AuditLogger::verifyChain($auditRoot, 100);
+
+        $cefStr = \Atelier\Kernel\Auth\AuditLogger::formatCef([
+            'action' => 'login', 'actor' => 'l3_super', 'target_path' => 'auth', 'status' => 'ok', 'ip_address' => '198.51.100.5'
+        ]);
+        $otelArr = \Atelier\Kernel\Auth\AuditLogger::formatOtel([
+            'action' => 'login', 'actor' => 'l3_super', 'target_path' => 'auth', 'status' => 'ok', 'created_at' => time()
+        ]);
+        $siemSsrfBlocked = \Atelier\Kernel\Auth\AuditLogger::testSiemConnection($l3Root, [
+            'siem_endpoint' => 'http://127.0.0.1:9000/ingest',
+            'siem_allow_lan' => false
+        ]);
+
+        $this->assert(
+            "Phase J Lot 3 Audit Chaîné SHA-384 & SIEM WORM: Chaîne intègre vérifiée, altération d'une ligne détectée (valid=false), formats CEF/OTel & anti-SSRF SIEM (400)",
+            !empty($chainOk['valid'])
+            && (int)($chainOk['checked'] ?? 0) === 3
+            && (int)($chainOk['broken_count'] ?? -1) === 0
+            && empty($chainBroken['valid'])
+            && (int)($chainBroken['broken_count'] ?? 0) >= 1
+            && strpos($cefStr, 'CEF:0|GallusTech|Atelier|') === 0
+            && isset($otelArr['resourceLogs'][0]['scopeLogs'][0]['logRecords'][0])
+            && ($siemSsrfBlocked['status'] ?? 0) === 400
+        );
+
+        // 6. Real Cryptographic Passkeys / WebAuthn FIDO2 Ceremony (P-384 registration, ES256 rejection, ECDSA auth, anti-cloning & RBAC revoke)
+        $cborInt = static function (int $v): string {
+            if ($v >= 0) {
+                if ($v < 24) return chr($v);
+                if ($v < 256) return "\x18" . chr($v);
+                return "\x19" . pack('n', $v);
+            }
+            $n = -1 - $v;
+            if ($n < 24) return chr(0x20 | $n);
+            return "\x38" . chr($n);
+        };
+        $cborBytes = static function (string $b, int $major = 2): string {
+            $len = strlen($b);
+            $m = ($major << 5);
+            if ($len < 24) return chr($m | $len) . $b;
+            if ($len < 256) return chr($m | 24) . chr($len) . $b;
+            return chr($m | 25) . pack('n', $len) . $b;
+        };
+        $buildAttest = static function (string $rpId, string $credIdBin, int $alg, int $crv, string $x, string $y, int $signCount = 1) use ($cborInt, $cborBytes): string {
+            // COSE EC2 map (5 entries): {1:2, 3:alg, -1:crv, -2:x, -3:y}
+            $coseMap = chr(0xa5)
+                . $cborInt(1) . $cborInt(2)
+                . $cborInt(3) . $cborInt($alg)
+                . $cborInt(-1) . $cborInt($crv)
+                . $cborInt(-2) . $cborBytes($x, 2)
+                . $cborInt(-3) . $cborBytes($y, 2);
+            $authData = hash('sha256', $rpId, true)
+                . chr(0x41) // UP (0x01) + AT (0x40)
+                . pack('N', $signCount)
+                . str_repeat("\x00", 16) // aaguid
+                . pack('n', strlen($credIdBin))
+                . $credIdBin
+                . $coseMap;
+            // attestationObject map (3 entries): {"fmt":"none", "attStmt":{}, "authData": bstr}
+            return chr(0xa3)
+                . $cborBytes('fmt', 3) . $cborBytes('none', 3)
+                . $cborBytes('attStmt', 3) . chr(0xa0)
+                . $cborBytes('authData', 3) . $cborBytes($authData, 2);
+        };
+
+        $webauthnOk = false;
+        if (function_exists('openssl_pkey_new') && function_exists('openssl_sign')) {
+            $_SERVER['HTTP_HOST'] = 'atelier.test';
+            $_SERVER['HTTPS'] = 'on';
+
+            // Generate real P-384 keypair for Alice
+            $p384Key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+            $p384Det = openssl_pkey_get_details($p384Key);
+            $p384X = $p384Det['ec']['x'];
+            $p384Y = $p384Det['ec']['y'];
+
+            // Enforce >=384-bit policy first
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $l3Root);
+            \Atelier\Kernel\Security\HardeningService::savePolicy($l3Root, ['webauthn_enforce_p384' => true]);
+
+            // Alice registers P-384 Passkey -> MUST SUCCEED
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($uAlice['user'], $l3Root);
+            $regBeg = \Atelier\Kernel\Auth\WebAuthnService::beginRegistration($l3Root, 'atelier.test', 'https://atelier.test');
+            $credIdBin = random_bytes(16);
+            $credIdB64 = \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($credIdBin);
+            $cdCreate = json_encode([
+                'type'      => 'webauthn.create',
+                'challenge' => $regBeg['options']['challenge'],
+                'origin'    => 'https://atelier.test'
+            ]);
+            $attP384 = $buildAttest('atelier.test', $credIdBin, -35, 2, $p384X, $p384Y, 5);
+            $regFinOk = \Atelier\Kernel\Auth\WebAuthnService::finishRegistration($l3Root, [
+                'label'             => 'YubiKey P-384',
+                'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cdCreate),
+                'attestationObject' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($attP384)
+            ]);
+
+            // Alice tries registering P-256 (ES256) under enforce_p384=true -> MUST BE REJECTED (400)
+            $p256Key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
+            $p256Det = openssl_pkey_get_details($p256Key);
+            $regBeg256 = \Atelier\Kernel\Auth\WebAuthnService::beginRegistration($l3Root, 'atelier.test', 'https://atelier.test');
+            $cd256 = json_encode([
+                'type'      => 'webauthn.create',
+                'challenge' => $regBeg256['options']['challenge'],
+                'origin'    => 'https://atelier.test'
+            ]);
+            $attP256 = $buildAttest('atelier.test', random_bytes(16), -7, 1, $p256Det['ec']['x'], $p256Det['ec']['y'], 1);
+            $regFin256Reject = \Atelier\Kernel\Auth\WebAuthnService::finishRegistration($l3Root, [
+                'label'             => 'Weak P-256',
+                'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cd256),
+                'attestationObject' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($attP256)
+            ]);
+
+            // Authentication ceremony (logged out -> sign with real P-384 key -> logged in as l3_alice!)
+            $_SESSION = [];
+            $authBeg1 = \Atelier\Kernel\Auth\WebAuthnService::beginAuthentication($l3Root, 'l3_alice', 'atelier.test', 'https://atelier.test');
+            $cdGet1 = json_encode([
+                'type'      => 'webauthn.get',
+                'challenge' => $authBeg1['options']['challenge'],
+                'origin'    => 'https://atelier.test'
+            ]);
+            $adGet1 = hash('sha256', 'atelier.test', true) . chr(0x01) . pack('N', 6); // signCount 6 > 5
+            $sig1 = '';
+            openssl_sign($adGet1 . hash('sha256', $cdGet1, true), $sig1, $p384Key, OPENSSL_ALGO_SHA384);
+            $authFinOk = \Atelier\Kernel\Auth\WebAuthnService::finishAuthentication($l3Root, [
+                'credentialId'      => $credIdB64,
+                'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cdGet1),
+                'authenticatorData' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($adGet1),
+                'signature'         => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($sig1)
+            ]);
+            $loggedUserAfterAuth = \Atelier\Kernel\Auth\AuthManager::getCurrentUser();
+
+            // Tampered signature MUST fail (400)
+            $_SESSION = [];
+            $authBegBad = \Atelier\Kernel\Auth\WebAuthnService::beginAuthentication($l3Root, 'l3_alice', 'atelier.test', 'https://atelier.test');
+            $cdBad = json_encode(['type' => 'webauthn.get', 'challenge' => $authBegBad['options']['challenge'], 'origin' => 'https://atelier.test']);
+            $adBad = hash('sha256', 'atelier.test', true) . chr(0x01) . pack('N', 7);
+            $badSig = $sig1;
+            $badSig[strlen($badSig) - 1] = chr(ord($badSig[strlen($badSig) - 1]) ^ 0xff);
+            $authFinBadSig = \Atelier\Kernel\Auth\WebAuthnService::finishAuthentication($l3Root, [
+                'credentialId'      => $credIdB64,
+                'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cdBad),
+                'authenticatorData' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($adBad),
+                'signature'         => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($badSig)
+            ]);
+
+            // Anti-cloning signCount rollback (signCount=4 <= stored 6) MUST fail (403)
+            $authBegClone = \Atelier\Kernel\Auth\WebAuthnService::beginAuthentication($l3Root, 'l3_alice', 'atelier.test', 'https://atelier.test');
+            $cdClone = json_encode(['type' => 'webauthn.get', 'challenge' => $authBegClone['options']['challenge'], 'origin' => 'https://atelier.test']);
+            $adClone = hash('sha256', 'atelier.test', true) . chr(0x01) . pack('N', 4);
+            $sigClone = '';
+            openssl_sign($adClone . hash('sha256', $cdClone, true), $sigClone, $p384Key, OPENSSL_ALGO_SHA384);
+            $authFinClone = \Atelier\Kernel\Auth\WebAuthnService::finishAuthentication($l3Root, [
+                'credentialId'      => $credIdB64,
+                'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cdClone),
+                'authenticatorData' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($adClone),
+                'signature'         => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($sigClone)
+            ]);
+
+            // Revocation RBAC: Bob cannot revoke Alice's passkey (403), Alice can (200)
+            $fp = (string)($regFinOk['credential']['fingerprint'] ?? '');
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($uBob['user'], $l3Root);
+            $revBob403 = \Atelier\Kernel\Auth\WebAuthnService::revokeCredential($l3Root, $fp, (int)$uBob['user']['id'], false);
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($uAlice['user'], $l3Root);
+            $revAlice200 = \Atelier\Kernel\Auth\WebAuthnService::revokeCredential($l3Root, $fp, (int)$uAlice['user']['id'], false);
+
+            $webauthnOk = ($regFinOk['status'] ?? 0) === 200
+                && ($regFinOk['credential']['curve'] ?? '') === 'P-384'
+                && ($regFin256Reject['status'] ?? 0) === 400
+                && ($authFinOk['status'] ?? 0) === 200
+                && ($loggedUserAfterAuth['username'] ?? '') === 'l3_alice'
+                && ($authFinBadSig['status'] ?? 0) === 400
+                && ($authFinClone['status'] ?? 0) === 403
+                && ($revBob403['status'] ?? 0) === 403
+                && ($revAlice200['status'] ?? 0) === 200;
+        }
+
+        $this->assert(
+            "Phase J Lot 3 WebAuthn FIDO2: Enrôlement P-384 (200), rejet P-256 sous politique ≥384b (400), authentification ECDSA-SHA384 (200), rejet signature falsifiée (400), anti-clonage signCount (403) & révocation RBAC",
+            $webauthnOk
         );
 
         $_SESSION = $saved_sess;

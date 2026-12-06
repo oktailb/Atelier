@@ -2,12 +2,15 @@
 require_once __DIR__ . '/system/boot/bootstrap.php';
 require_once __DIR__ . '/system/kernel/functions.php';
 
-// Set HTTP Security Headers (SEC-AUD-19)
+// Set HTTP Security Headers (SEC-AUD-19 + Phase J Lot 3 Dynamic Nonce CSP)
+$atelier_csp_nonce = base64_encode(random_bytes(16));
 header('X-Content-Type-Options: nosniff');
 header('X-Frame-Options: SAMEORIGIN');
 header('Referrer-Policy: strict-origin-when-cross-origin');
 header('Permissions-Policy: camera=(), microphone=(), geolocation=(self), payment=()');
-header("Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data: blob: https: http:; media-src 'self' blob: data:; font-src 'self' data: https://cdn.jsdelivr.net; connect-src 'self' blob: data: https://cdn.jsdelivr.net; worker-src 'self' blob:; frame-src 'self' https: http: blob: data:; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-ancestors 'self';");
+foreach (\Atelier\Kernel\Security\HardeningService::buildCspHeaders(__DIR__, $atelier_csp_nonce) as $_cspHdr) {
+    header($_cspHdr['name'] . ': ' . $_cspHdr['value'], false);
+}
 if ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || ((int)($_SERVER['SERVER_PORT'] ?? 0) === 443)) {
     header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
 }
@@ -98,6 +101,7 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
   <script src="system/userland/core/WebOSApp.js?v=<?php echo filemtime(__DIR__ . '/system/userland/core/WebOSApp.js'); ?>" defer></script>
   <script src="system/userland/crypto/MlKem1024.js?v=<?php echo filemtime(__DIR__ . '/system/userland/crypto/MlKem1024.js'); ?>" defer></script>
   <script src="system/userland/services/E2eeCryptoService.js?v=<?php echo filemtime(__DIR__ . '/system/userland/services/E2eeCryptoService.js'); ?>" defer></script>
+  <script src="system/userland/services/WebAuthnClient.js?v=<?php echo filemtime(__DIR__ . '/system/userland/services/WebAuthnClient.js'); ?>" defer></script>
   <script src="system/userland/core/WebAppVfsBridge.js?v=<?php echo filemtime(__DIR__ . '/system/userland/core/WebAppVfsBridge.js'); ?>" defer></script>
   <script src="system/userland/core/WebAppHost.js?v=<?php echo filemtime(__DIR__ . '/system/userland/core/WebAppHost.js'); ?>" defer></script>
   <script src="system/userland/services/AgentToolRegistry.js?v=<?php echo filemtime(__DIR__ . '/system/userland/services/AgentToolRegistry.js'); ?>" defer></script>
@@ -113,7 +117,7 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
   <script src="system/userland/ui/MetadataInspector.js" defer></script>
 
   <!-- Synchronous theme restore and initial disabled apps payload -->
-  <script>
+  <script nonce="<?php echo htmlspecialchars($atelier_csp_nonce, ENT_QUOTES, 'UTF-8'); ?>">
     (function() {
       try {
         var t = localStorage.getItem('atelier_active_theme') || (document.cookie.match(/(?:^|;\s*)atelier_theme=([^;]+)/) || [])[1];
@@ -157,7 +161,7 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
   $discovered_wm_styles = PluginDiscovery::getDiscoveredWindowStyles(__DIR__);
   $atelier_format_registry = FormatRegistry::resolve(__DIR__, $media_types ?? [], $discovered_apps);
   ?>
-  <script>
+  <script nonce="<?php echo htmlspecialchars($atelier_csp_nonce, ENT_QUOTES, 'UTF-8'); ?>">
     window.ATELIER_DISCOVERED_WM_STYLES = <?php echo json_encode($discovered_wm_styles, JSON_HEX_TAG | JSON_HEX_AMP); ?>;
     window.ATELIER_MIME_MAP = <?php echo json_encode($atelier_format_registry['mime_to_extensions'], JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP); ?>;
     window.ATELIER_ALLOWED_UPLOAD_EXTENSIONS = <?php echo json_encode($atelier_format_registry['allowed_upload_extensions'], JSON_HEX_TAG | JSON_HEX_AMP); ?>;
@@ -206,7 +210,7 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
   $atelier_boot_prefs = $atelier_boot_user ? \Atelier\Kernel\Auth\UserManager::getUserPreferences(__DIR__, (int)$atelier_boot_user['id']) : [];
   $desktop_config = \Atelier\Kernel\Auth\UserManager::getEffectiveDesktopConfig(__DIR__, $atelier_boot_user, is_admin_logged_in());
   ?>
-  <script>
+  <script nonce="<?php echo htmlspecialchars($atelier_csp_nonce, ENT_QUOTES, 'UTF-8'); ?>">
     window.ATELIER_DISCOVERED_APPS = <?php echo json_encode($discovered_apps, JSON_HEX_TAG | JSON_HEX_AMP); ?>;
     window.ATELIER_I18N_CONFIG = <?php echo json_encode([
       'locales'      => $available_locales,
@@ -221,6 +225,7 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
     window.ATELIER_CURRENT_USER = <?php echo json_encode($atelier_boot_user, JSON_HEX_TAG | JSON_HEX_AMP); ?>;
     window.ATELIER_USER_HOME = <?php echo json_encode($atelier_boot_home, JSON_HEX_TAG | JSON_HEX_AMP); ?>;
     window.ATELIER_CRYPTO_POLICY = <?php echo json_encode(\Atelier\Kernel\Security\CryptoPolicyService::getPublicPolicy(__DIR__), JSON_HEX_TAG | JSON_HEX_AMP); ?>;
+    window.ATELIER_HARDENING_POLICY = <?php echo json_encode(\Atelier\Kernel\Security\HardeningService::getPublicPolicy(__DIR__), JSON_HEX_TAG | JSON_HEX_AMP); ?>;
     window.ATELIER_USER_QUOTA = <?php echo json_encode($atelier_boot_quota, JSON_HEX_TAG | JSON_HEX_AMP); ?>;
     window.ATELIER_USER_PREFERENCES = <?php echo json_encode($atelier_boot_prefs, JSON_HEX_TAG | JSON_HEX_AMP); ?>;
     window.ATELIER_MOUNTED_VOLUMES = <?php echo json_encode(\Atelier\Kernel\Auth\ShareManager::getMountedVolumesForCurrentUser($real_base_dir), JSON_HEX_TAG | JSON_HEX_AMP); ?>;

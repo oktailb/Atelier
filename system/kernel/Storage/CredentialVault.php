@@ -47,13 +47,33 @@ class CredentialVault {
         return hash_hmac('sha256', $context, $masterKey, true);
     }
 
-    public static function encryptJson(string $projectRoot, array $payload): string {
+    public static function isFailClosedEnabled(string $projectRoot): bool {
+        if (class_exists('\Atelier\Kernel\Security\HardeningService')) {
+            $pol = \Atelier\Kernel\Security\HardeningService::getPolicy($projectRoot);
+            return !empty($pol['fail_closed_crypto']);
+        }
+        return false;
+    }
+
+    /**
+     * Derives a dedicated 32-byte subkey using HKDF-SHA-384 (or HMAC-SHA-384) for audit chain signing, etc.
+     */
+    public static function derivePurposeKey(string $projectRoot, string $purpose): string {
+        $master = self::getMasterKey($projectRoot);
+        if (function_exists('hash_hkdf')) {
+            return hash_hkdf('sha384', $master, 32, 'atelier-purpose:' . $purpose);
+        }
+        return substr(hash_hmac('sha384', 'atelier-purpose:' . $purpose, $master, true), 0, 32);
+    }
+
+    public static function encryptJson(string $projectRoot, array $payload, bool $forceFailClosed = false): string {
         $plaintext = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         if ($plaintext === false) {
             return '';
         }
         $key = self::getMasterKey($projectRoot);
 
+        // 1. Primary audited AEAD: OpenSSL AES-256-GCM
         if (function_exists('openssl_encrypt') && in_array('aes-256-gcm', openssl_get_cipher_methods(), true)) {
             $iv = random_bytes(12);
             $tag = '';
@@ -63,7 +83,19 @@ class CredentialVault {
             }
         }
 
-        // Pure-PHP authenticated fallback with HKDF-separated encryption & MAC keys (SEC-AUD-27)
+        // 2. Secondary audited AEAD: libsodium XChaCha20-Poly1305 IETF
+        if (function_exists('sodium_crypto_aead_xchacha20poly1305_ietf_encrypt')) {
+            $nonce = random_bytes(defined('SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_NPUBBYTES') ? SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_NPUBBYTES : 24);
+            $ct = sodium_crypto_aead_xchacha20poly1305_ietf_encrypt($plaintext, 'atelier-vault-v3', $nonce, $key);
+            return 'v3:sodium:' . base64_encode($nonce . $ct);
+        }
+
+        // 3. Phase J (Lot 3): Fail-closed mode strictly forbids any pure-PHP fallback crypto
+        if ($forceFailClosed || self::isFailClosedEnabled($projectRoot)) {
+            throw new \RuntimeException('Fail-closed crypto policy active: OpenSSL AES-256-GCM or libsodium XChaCha20-Poly1305 is required.');
+        }
+
+        // Legacy pure-PHP authenticated fallback when fail-closed is disabled
         $encKey = self::deriveSubKey($key, 'atelier-vault-v2-enc');
         $macKey = self::deriveSubKey($key, 'atelier-vault-v2-mac');
         $iv = random_bytes(16);
@@ -82,6 +114,22 @@ class CredentialVault {
             return [];
         }
         $key = self::getMasterKey($projectRoot);
+
+        if (strpos($encoded, 'v3:sodium:') === 0 && function_exists('sodium_crypto_aead_xchacha20poly1305_ietf_decrypt')) {
+            $raw = base64_decode(substr($encoded, 10), true);
+            $nLen = defined('SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_NPUBBYTES') ? SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_NPUBBYTES : 24;
+            if ($raw === false || strlen($raw) <= $nLen) {
+                return [];
+            }
+            $nonce = substr($raw, 0, $nLen);
+            $ct = substr($raw, $nLen);
+            $plain = @sodium_crypto_aead_xchacha20poly1305_ietf_decrypt($ct, 'atelier-vault-v3', $nonce, $key);
+            if ($plain === false) {
+                return [];
+            }
+            $decoded = @json_decode($plain, true);
+            return is_array($decoded) ? $decoded : [];
+        }
 
         if (strpos($encoded, 'v1:gcm:') === 0 && function_exists('openssl_decrypt')) {
             $raw = base64_decode(substr($encoded, 7), true);

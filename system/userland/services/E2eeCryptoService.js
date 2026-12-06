@@ -559,6 +559,7 @@
       }
       this._objectUrls.clear();
       this._thumbUrls.clear();
+      this._searchIndexMem = null;
       if (window.EventBus && typeof window.EventBus.emit === 'function') {
         window.EventBus.emit('e2ee:locked');
       }
@@ -1297,6 +1298,111 @@
           if (window.EventBus) window.EventBus.emit('fs:changed', { action: 'e2ee_decrypted' });
         });
       }
+    }
+
+    // -------------------------------------------------------------------------
+    // Encrypted Local Search Index in IndexedDB (Phase J, Lot 2)
+    // Index payload is AES-256-GCM encrypted with a key derived from `homeFolderKey`.
+    // -------------------------------------------------------------------------
+
+    async _openSearchDb() {
+      if (typeof indexedDB === 'undefined') return null;
+      return new Promise((resolve) => {
+        try {
+          const req = indexedDB.open('atelier_e2ee_search_v1', 1);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains('indices')) {
+              db.createObjectStore('indices', { keyPath: 'scope' });
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
+        } catch (e) { resolve(null); }
+      });
+    }
+
+    async saveEncryptedSearchIndex(entries) {
+      if (!this.isUnlocked()) return false;
+      const scope = this._resolveCurrentHomeDir() || 'default';
+      const suite = assertAllowedSuite(this.getPolicy().active_suite_id || 'p384-mlkem1024-aes256gcm-sha384');
+      const idxKey = await hkdfDeriveBytes(this._session.homeFolderKey, utf8Encode('atelier-search-idx-v1'), scope, suite.hash, 32);
+      try {
+        const plain = utf8Encode(JSON.stringify({ v: 1, updated_at: Date.now(), entries: Array.isArray(entries) ? entries : [] }));
+        const enc = await aesGcmEncrypt(idxKey, plain, utf8Encode(`search-idx|${scope}`));
+        const record = { scope, iv: toBase64(enc.iv), ct: toBase64(enc.ct), updated_at: Date.now() };
+        this._searchIndexMem = Array.isArray(entries) ? entries : [];
+        const db = await this._openSearchDb();
+        if (db) {
+          await new Promise((resolve) => {
+            const tx = db.transaction('indices', 'readwrite');
+            tx.objectStore('indices').put(record);
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+          });
+          db.close();
+        }
+        return true;
+      } finally {
+        zeroize(idxKey);
+      }
+    }
+
+    async loadEncryptedSearchIndex() {
+      if (!this.isUnlocked()) return [];
+      if (Array.isArray(this._searchIndexMem)) return this._searchIndexMem;
+      const scope = this._resolveCurrentHomeDir() || 'default';
+      const db = await this._openSearchDb();
+      if (!db) return [];
+      const record = await new Promise((resolve) => {
+        const tx = db.transaction('indices', 'readonly');
+        const req = tx.objectStore('indices').get(scope);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+      });
+      db.close();
+      if (!record || !record.iv || !record.ct) return [];
+      const suite = assertAllowedSuite(this.getPolicy().active_suite_id || 'p384-mlkem1024-aes256gcm-sha384');
+      const idxKey = await hkdfDeriveBytes(this._session.homeFolderKey, utf8Encode('atelier-search-idx-v1'), scope, suite.hash, 32);
+      try {
+        const plain = await aesGcmDecrypt(idxKey, fromBase64(record.iv), fromBase64(record.ct), utf8Encode(`search-idx|${scope}`));
+        const parsed = JSON.parse(utf8Decode(plain));
+        this._searchIndexMem = Array.isArray(parsed.entries) ? parsed.entries : [];
+        return this._searchIndexMem;
+      } catch (e) {
+        return [];
+      } finally {
+        zeroize(idxKey);
+      }
+    }
+
+    async rebuildEncryptedSearchIndex() {
+      if (!this.isUnlocked()) return { indexed: 0 };
+      const api = window.sys && window.sys.api;
+      const homeDir = this._resolveCurrentHomeDir();
+      if (!api || !homeDir || !this.isUserSpacePath(homeDir)) return { indexed: 0 };
+      const files = await this._collectHomeFiles(api, homeDir);
+      const entries = files.map((f) => ({
+        path: f.path,
+        dir: f.dir,
+        name: f.name,
+        mime: f.mime,
+        tokens: `${f.name} ${f.dir}`.toLowerCase()
+      }));
+      await this.saveEncryptedSearchIndex(entries);
+      return { indexed: entries.length };
+    }
+
+    async searchEncryptedIndex(query) {
+      const q = String(query || '').trim().toLowerCase();
+      if (!q || !this.isUnlocked()) return [];
+      const entries = await this.loadEncryptedSearchIndex();
+      const terms = q.split(/\s+/).filter(Boolean);
+      return entries.filter((e) => {
+        const tagStr = Array.isArray(e.tags) ? e.tags.join(' ') : '';
+        const hay = String(e.tokens || `${e.name || ''} ${e.path || ''} ${tagStr}`).toLowerCase();
+        return terms.every((term) => hay.includes(term));
+      });
     }
 
     /**

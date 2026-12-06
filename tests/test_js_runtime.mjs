@@ -2890,7 +2890,7 @@ try {
     browserJsAud.includes('frameEl.contentWindow === e.source') &&
     webAppHostJsAud.includes("apps/external/") &&
     webAppHostJsAud.includes('this.manifest.sandbox') &&
-    indexPhpAud.includes("Content-Security-Policy:") &&
+    (indexPhpAud.includes("Content-Security-Policy:") || indexPhpAud.includes("HardeningService::buildCspHeaders")) &&
     indexPhpAud.includes("strpos($path, '\\\\') === false")
   );
 
@@ -6056,6 +6056,105 @@ try {
       assert("Phase J Lot 1.5 & Lot 2: Padding ATE2 (64K/pow2), Raccordement Explorer/Viewers natifs/Taskbar, SyscallClient.getArrayBuffer, Migration récursive (directories) & Rollback",
         paddingOk && nativeWireOk && lot2UiOk && hasGetArrayBuffer && diskEncryptedOk && diskRolledBackOk,
         `pad=${paddingOk},nativeWire=${nativeWireOk},lot2Ui=${lot2UiOk},getAB=${hasGetArrayBuffer},mig=${diskEncryptedOk},roll=${diskRolledBackOk}`
+      );
+
+      // 5. Phase J Lot 3: Encrypted IndexedDB Search Index, WebAuthnClient.js, Hardening Panel (RBAC/Theme/i18n/No-Fetch) & CSP/Origin Wiring
+      const webauthnClientSrc = fs.readFileSync(path.join(rootDir, 'system/userland/services/WebAuthnClient.js'), 'utf8');
+      const hardeningPanelSrc = fs.readFileSync(path.join(rootDir, 'apps/settings/hardening-panel.js'), 'utf8');
+
+      // 5a. Encrypted client-side search index round-trip + zeroization on lock()
+      e2ee.service._session = { suiteId: 'p384-mlkem1024-aes256gcm-sha384', homeFolderKey: secretFolderKey, folderKeys: new Map() };
+      await e2ee.service.saveEncryptedSearchIndex([
+        { path: 'users/alice/Documents/rapport_secret.pdf', name: 'rapport_secret.pdf', dir: 'users/alice/Documents', ext: 'pdf', size: 1200, mtime: 1700000000, tags: ['confidentiel'] },
+        { path: 'users/alice/Pictures/calanques.jpg', name: 'calanques.jpg', dir: 'users/alice/Pictures', ext: 'jpg', size: 4200, mtime: 1700000100, tags: ['vacances'] }
+      ]);
+      const idxHits = await e2ee.service.searchEncryptedIndex('rapport');
+      const idxTagHits = await e2ee.service.searchEncryptedIndex('vacances');
+      e2ee.service.lock();
+      const idxClearedOnLock = e2ee.service._searchIndexMem === null;
+      const encSearchIndexOk = idxHits.length === 1 && idxHits[0].name === 'rapport_secret.pdf'
+        && idxTagHits.length === 1 && idxTagHits[0].name === 'calanques.jpg'
+        && idxClearedOnLock;
+
+      // 5b. WebAuthnClient.js sandbox load & base64url round-trip
+      const waWin = {
+        sys: { api: { get: async () => ({ success: true }), post: async () => ({ success: true }) } },
+        navigator: {},
+        PublicKeyCredential: undefined,
+        atob: globalThis.atob,
+        btoa: globalThis.btoa
+      };
+      new Function('window', 'navigator', webauthnClientSrc)(waWin, waWin.navigator);
+      const waRoundBytes = waWin.sys.webauthn.b64uToBytes(waWin.sys.webauthn.bytesToB64u(new Uint8Array([0, 255, 42, 128, 7])));
+      const webauthnClientOk = Boolean(waWin.sys.webauthn)
+        && typeof waWin.sys.webauthn.registerPasskey === 'function'
+        && typeof waWin.sys.webauthn.authenticateWithPasskey === 'function'
+        && waRoundBytes.length === 5 && waRoundBytes[1] === 255 && waRoundBytes[2] === 42
+        && !/\bfetch\s*\(/.test(stripComments(webauthnClientSrc));
+
+      // 5c. AtelierHardeningPanel RBAC, 4 Lot 3 sections, zero raw fetch, zero t() fallback, zero --bg-panel & strict FR/EN/JA parity
+      const hardWin = {
+        ATELIER_CURRENT_USER: { id: 2, username: 'mod', role: 'admin' },
+        IS_ADMIN: false,
+        sys: {
+          i18n: { t: (k) => k },
+          api: {
+            get: async (act) => act === 'hardening_get_overview' ? {
+              success: true,
+              policy: { csp_mode: 'report_only', external_apps_origin: 'https://apps.example.org', webauthn_policy: 'required_admins', webauthn_enforce_p384: true, fail_closed_crypto: true, kms_provider: 'local_file', kms_key_generation: 2, siem_enabled: true, siem_format: 'cef', siem_endpoint: 'https://siem.example.org/ingest' },
+              crypto_diag: { openssl_version: 'OpenSSL 3.0', sodium_available: true, aes_256_gcm_available: true },
+              credentials: [{ fingerprint: 'fp1', label: 'YubiKey', username: 'root', curve: 'P-384', sign_count: 3 }],
+              csp_violations: [],
+              audit_chain: { valid: true, checked: 12, broken_count: 0 }
+            } : { success: true },
+            post: async () => ({ success: true })
+          }
+        }
+      };
+      new Function('window', hardeningPanelSrc)(hardWin);
+      const fakeHardApp = { api: hardWin.sys.api, t: (k) => k, toast: { success: () => {}, error: () => {} } };
+      const hardNonAdminBox = mockPanelDom();
+      hardWin.AtelierHardeningPanel.render(hardNonAdminBox, fakeHardApp);
+      const hardNonAdminOk = hardNonAdminBox.innerHTML.includes('hardening.superadmin_only')
+        && !hardNonAdminBox.innerHTML.includes('hardSavePolicyBtn');
+
+      hardWin.ATELIER_CURRENT_USER = { id: 1, username: 'root', role: 'superadmin' };
+      const hardSuperBox = mockPanelDom();
+      hardWin.AtelierHardeningPanel.render(hardSuperBox, fakeHardApp);
+      await new Promise(r => setTimeout(r, 15));
+      const hardSuperOk = hardSuperBox.innerHTML.includes('hardWebauthnPolicy')
+        && hardSuperBox.innerHTML.includes('hardCspMode')
+        && hardSuperBox.innerHTML.includes('hardExtOrigin')
+        && hardSuperBox.innerHTML.includes('hardKmsProvider')
+        && hardSuperBox.innerHTML.includes('hardFailClosed')
+        && hardSuperBox.innerHTML.includes('hardVerifyAuditBtn')
+        && hardSuperBox.innerHTML.includes('hardSiemEndpoint')
+        && hardSuperBox.innerHTML.includes('YubiKey');
+
+      const hardRulesOk = !/\bfetch\s*\(/.test(stripComments(hardeningPanelSrc))
+        && !/\bt\([^)]+\)\s*\|\|\s*['"`]/.test(hardeningPanelSrc)
+        && !hardeningPanelSrc.includes('--bg-panel');
+
+      const setHardFr = Object.keys(setFr).filter(k => k.startsWith('hardening.') || k === 'settings.tab_hardening').sort();
+      const setHardEn = Object.keys(setEn).filter(k => k.startsWith('hardening.') || k === 'settings.tab_hardening').sort();
+      const setHardJa = Object.keys(setJa).filter(k => k.startsWith('hardening.') || k === 'settings.tab_hardening').sort();
+      const hardLocalesParity = setHardFr.length >= 60
+        && JSON.stringify(setHardFr) === JSON.stringify(setHardEn)
+        && JSON.stringify(setHardFr) === JSON.stringify(setHardJa);
+
+      const webAppHostSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppHost.js'), 'utf8');
+      const lot3WiringOk = Array.isArray(pjSettingsManifest.scripts) && pjSettingsManifest.scripts.includes('hardening-panel.js')
+        && pjSettingsJsSrc.includes("id: 'hardening'")
+        && pjSettingsJsSrc.includes('AtelierHardeningPanel')
+        && pjIndexPhpSrc.includes('HardeningService::buildCspHeaders')
+        && pjIndexPhpSrc.includes('nonce=')
+        && pjIndexPhpSrc.includes('WebAuthnClient.js')
+        && pjIndexPhpSrc.includes('ATELIER_HARDENING_POLICY')
+        && webAppHostSrc.includes('external_apps_origin');
+
+      assert("Phase J Lot 3: Index recherche chiffré IndexedDB, WebAuthnClient.js, Panneau Durcissement SuperAdmin (RBAC/zéro fetch/zéro --bg-panel/FR-EN-JA) & CSP Nonce/Origin",
+        encSearchIndexOk && webauthnClientOk && hardNonAdminOk && hardSuperOk && hardRulesOk && hardLocalesParity && lot3WiringOk,
+        `encIdx=${encSearchIndexOk},wa=${webauthnClientOk},nonAdmin=${hardNonAdminOk},super=${hardSuperOk},rules=${hardRulesOk},i18n=${hardLocalesParity},wire=${lot3WiringOk}`
       );
     }
   }
