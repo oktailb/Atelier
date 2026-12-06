@@ -503,6 +503,10 @@
           this.lock();
           this._bundleCache = null;
         });
+        window.EventBus.on('fs:changed', (payload) => {
+          const p = (payload && typeof payload === 'object') ? (payload.path || payload.file || null) : null;
+          this.invalidatePathCache(p);
+        });
       }
       if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
         window.addEventListener('beforeunload', () => this.lock());
@@ -807,12 +811,14 @@
       const api = window.sys && window.sys.api;
       if (!api || typeof api.getArrayBuffer !== 'function') return url;
 
-      const cacheKey = `${filePath}|${url}`;
+      const cleanPath = String(filePath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      const cacheKey = `${cleanPath}|${url}`;
       if (this._objectUrls.has(cacheKey)) {
         return this._objectUrls.get(cacheKey);
       }
 
-      const buf = await api.getArrayBuffer(url);
+      const fetchUrl = url + (url.includes('?') ? '&' : '?') + '_e2ee=' + Date.now();
+      const buf = await api.getArrayBuffer(fetchUrl, { cache: 'no-store' });
       const u8 = new Uint8Array(buf);
       if (!isEncryptedEnvelope(u8)) {
         return url;
@@ -837,7 +843,8 @@
       if (!this.isUserSpacePath(filePath) || typeof api.getArrayBuffer !== 'function') {
         return api.getText(url, { cache: 'no-store' });
       }
-      const buf = await api.getArrayBuffer(url);
+      const fetchUrl = url + (url.includes('?') ? '&' : '?') + '_e2ee=' + Date.now();
+      const buf = await api.getArrayBuffer(fetchUrl, { cache: 'no-store' });
       const u8 = new Uint8Array(buf);
       if (!isEncryptedEnvelope(u8)) {
         return utf8Decode(u8);
@@ -877,7 +884,7 @@
     async downloadDecryptedFile(filePath, fileName, fallbackUrl = '') {
       const api = window.sys && window.sys.api;
       const dlUrl = fallbackUrl || `system/endpoints/thumb.php?file=${encodeURIComponent(filePath)}&download=1`;
-      const rawUrl = `system/endpoints/thumb.php?file=${encodeURIComponent(filePath)}&raw=1`;
+      const rawUrl = `system/endpoints/thumb.php?file=${encodeURIComponent(filePath)}&raw=1&_e2ee=${Date.now()}`;
       const triggerLink = (href, name) => {
         const a = document.createElement('a');
         a.href = href;
@@ -891,7 +898,7 @@
         triggerLink(dlUrl, fileName);
         return;
       }
-      const buf = await api.getArrayBuffer(rawUrl);
+      const buf = await api.getArrayBuffer(rawUrl, { cache: 'no-store' });
       const u8 = new Uint8Array(buf);
       if (!isEncryptedEnvelope(u8)) {
         triggerLink(dlUrl, fileName);
@@ -917,8 +924,9 @@
       const api = window.sys && window.sys.api;
       if (!api || typeof api.getArrayBuffer !== 'function') return null;
       try {
-        const url = fileUrl || `system/endpoints/thumb.php?file=${encodeURIComponent(filePath)}&raw=1`;
-        const buf = await api.getArrayBuffer(url);
+        const baseUrl = fileUrl || `system/endpoints/thumb.php?file=${encodeURIComponent(filePath)}&raw=1`;
+        const url = baseUrl + (baseUrl.includes('?') ? '&' : '?') + '_e2ee=' + (mtime || Date.now());
+        const buf = await api.getArrayBuffer(url, { cache: 'no-store' });
         const u8 = new Uint8Array(buf);
         const plainBytes = isEncryptedEnvelope(u8) ? (await this.decryptBytesForPath(u8, filePath)).bytes : u8;
         const mime = this._guessMimeFromPath(filePath);
@@ -957,6 +965,23 @@
       } catch (e) {
         return null;
       }
+    }
+
+    /**
+     * Public cache invalidation for decrypted Blob URLs & client Canvas thumbnails (called on save / fs:changed).
+     */
+    invalidatePathCache(relPath = null) {
+      if (!relPath) {
+        if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+          this._objectUrls.forEach(u => { try { URL.revokeObjectURL(u); } catch (e) {} });
+          this._thumbUrls.forEach(u => { try { URL.revokeObjectURL(u); } catch (e) {} });
+        }
+        this._objectUrls.clear();
+        this._thumbUrls.clear();
+        return;
+      }
+      const clean = String(relPath).replace(/\\/g, '/').replace(/^\/+/, '');
+      this._invalidateCachedUrlForPath(clean);
     }
 
     _invalidateCachedUrlForPath(cleanPath) {

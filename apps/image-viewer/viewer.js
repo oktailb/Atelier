@@ -88,7 +88,10 @@
       const canDownloadItem = effectiveCtx.state.isAdmin || (effectiveCtx.state.userRights ? effectiveCtx.state.userRights.can_download_item !== false : true);
       const cleanPathId = encodeURIComponent(file.path).replace(/%/g, '_');
       const winId = `image-${cleanPathId}`;
-      const initialImgSrc = (isE2eeUserFile && window.sys.e2ee.isE2eeActive()) ? '' : file.file_url;
+      const freshFileUrl = (file.file_url && !file.file_url.startsWith('blob:') && !file.file_url.startsWith('data:'))
+        ? (file.file_url + (file.file_url.includes('?') ? '&' : '?') + 'v=' + (file.mtime || Date.now()))
+        : file.file_url;
+      const initialImgSrc = (isE2eeUserFile && window.sys.e2ee.isE2eeActive()) ? '' : freshFileUrl;
 
       // Reset zoom state for this view
       this.resetZoom();
@@ -176,10 +179,13 @@
         this.instances.set(winId, { winId, win, cleanPathId, file, filesList, index, ctx: effectiveCtx });
         this.bindWindowImageEvents(win, file, cleanPathId, effectiveCtx);
         if (isE2eeUserFile) {
-          window.sys.e2ee.resolveFileObjectUrl(file.file_url, file.path).then((resolvedUrl) => {
+          window.sys.e2ee.resolveFileObjectUrl(freshFileUrl, file.path).then((resolvedUrl) => {
             const imgEl = document.getElementById(`imgExplorer-${cleanPathId}`);
             if (imgEl && resolvedUrl) imgEl.src = resolvedUrl;
           }).catch(() => {});
+        } else {
+          const existingImg = document.getElementById(`imgExplorer-${cleanPathId}`);
+          if (existingImg && freshFileUrl) existingImg.src = freshFileUrl;
         }
         return true;
       }

@@ -192,8 +192,12 @@
 
     const res = await api.upload('upload_file', fd);
     if (res && res.success) {
+      const savedPath = dir ? `${dir}/${filename}` : filename;
+      if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.invalidatePathCache === 'function') {
+        window.sys.e2ee.invalidatePathCache(savedPath);
+      }
       refreshExplorerIfVisible(dir || '');
-      return { success: true, path: dir ? `${dir}/${filename}` : filename, data: res };
+      return { success: true, path: savedPath, data: res };
     }
     const serverErr = (res && res.error)
       || (res && Array.isArray(res.errors) && res.errors.length > 0 ? res.errors.join(' ') : '')
