@@ -5989,9 +5989,59 @@ try {
         && typeof e2ee.service.generateClientThumbnailUrl === 'function'
         && typeof e2ee.service.openVaultManagerModal === 'function';
 
-      assert("Phase J Lot 1.5 & Lot 2: Padding ATE2 (64K/pow2), Raccordement Explorer/Viewers natifs/Taskbar, Rollback & IHM Lot 2",
-        paddingOk && nativeWireOk && lot2UiOk,
-        `pad=${paddingOk},nativeWire=${nativeWireOk},lot2Ui=${lot2UiOk}`
+      // Regression: SyscallClient.getArrayBuffer + recursive migrateExistingHomeFiles / decryptExistingHomeFiles over `directories`
+      const syscallSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/SyscallClient.js'), 'utf8');
+      const hasGetArrayBuffer = syscallSrc.includes('async getArrayBuffer(');
+      const mockDisk = new Map([
+        ['users/alice/Documents/note.txt', new TextEncoder().encode('Hello Secret World')],
+        ['users/alice/Pictures/photo.jpg', new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4])]
+      ]);
+      const origPlainNote = new Uint8Array(mockDisk.get('users/alice/Documents/note.txt'));
+      pjWin.ATELIER_USER_HOME = 'users/alice';
+      pjWin.sys.api = {
+        get: async (act, params) => {
+          if (act !== 'get_gallery') return { success: true };
+          if (params.dir === 'users/alice') {
+            return { success: true, directories: [{ path: 'users/alice/Documents' }, { path: 'users/alice/Pictures' }], files: [] };
+          }
+          if (params.dir === 'users/alice/Documents') {
+            return { success: true, directories: [], files: [{ path: 'users/alice/Documents/note.txt', name: 'note.txt' }] };
+          }
+          if (params.dir === 'users/alice/Pictures') {
+            return { success: true, directories: [], files: [{ path: 'users/alice/Pictures/photo.jpg', name: 'photo.jpg' }] };
+          }
+          return { success: true, directories: [], files: [] };
+        },
+        post: async () => ({ success: true }),
+        getArrayBuffer: async (rawUrl) => {
+          const m = rawUrl.match(/file=([^&]+)/);
+          const p = m ? decodeURIComponent(m[1]) : '';
+          const data = mockDisk.get(p);
+          if (!data) throw new Error('404 ' + p);
+          return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+        },
+        upload: async (act, fd) => {
+          const dir = fd.get('dir');
+          const f = fd.get('file');
+          const ab = await f.arrayBuffer();
+          mockDisk.set(`${dir}/${f.name}`, new Uint8Array(ab));
+          return { success: true };
+        }
+      };
+      e2ee.service._session = { suiteId: 'p384-mlkem1024-aes256gcm-sha384', homeFolderKey: secretFolderKey, folderKeys: new Map() };
+      const migRes = await e2ee.service.migrateExistingHomeFiles();
+      const diskEncryptedOk = migRes.total === 2 && migRes.encrypted === 2 && migRes.errors === 0
+        && e2ee.isEncryptedEnvelope(mockDisk.get('users/alice/Documents/note.txt'))
+        && e2ee.isEncryptedEnvelope(mockDisk.get('users/alice/Pictures/photo.jpg'));
+      const rollRes = await e2ee.service.decryptExistingHomeFiles();
+      const diskRolledBackOk = rollRes.total === 2 && rollRes.decrypted === 2 && rollRes.errors === 0
+        && !e2ee.isEncryptedEnvelope(mockDisk.get('users/alice/Documents/note.txt'))
+        && eqU8(origPlainNote, mockDisk.get('users/alice/Documents/note.txt'));
+      e2ee.service.lock();
+
+      assert("Phase J Lot 1.5 & Lot 2: Padding ATE2 (64K/pow2), Raccordement Explorer/Viewers natifs/Taskbar, SyscallClient.getArrayBuffer, Migration récursive (directories) & Rollback",
+        paddingOk && nativeWireOk && lot2UiOk && hasGetArrayBuffer && diskEncryptedOk && diskRolledBackOk,
+        `pad=${paddingOk},nativeWire=${nativeWireOk},lot2Ui=${lot2UiOk},getAB=${hasGetArrayBuffer},mig=${diskEncryptedOk},roll=${diskRolledBackOk}`
       );
     }
   }

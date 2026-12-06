@@ -983,41 +983,90 @@
       return map[ext] || 'application/octet-stream';
     }
 
+    _resolveCurrentHomeDir() {
+      const sharesUser = (window.sys && window.sys.shares && typeof window.sys.shares.getCurrentUser === 'function')
+        ? window.sys.shares.getCurrentUser()
+        : null;
+      const curUser = sharesUser || window.ATELIER_CURRENT_USER || null;
+      let home = window.ATELIER_USER_HOME
+        || (curUser && curUser.home_dir)
+        || (curUser && curUser.username ? `users/${curUser.username}` : '')
+        || (window.IS_ADMIN ? 'users/admin' : '');
+      return String(home || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    }
+
+    async _collectHomeFiles(api, homeDir) {
+      const files = [];
+      const visited = new Set();
+      const walk = async (dir) => {
+        const cleanDir = String(dir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        if (!cleanDir || visited.has(cleanDir)) return;
+        visited.add(cleanDir);
+        const res = await api.get('get_gallery', { dir: cleanDir });
+        if (!res || !res.success) return;
+        const items = Array.isArray(res.files) ? res.files : (Array.isArray(res.items) ? res.items : []);
+        for (const it of items) {
+          if (it && it.path) {
+            files.push({
+              path: String(it.path),
+              dir: cleanDir,
+              name: it.name || String(it.path).split('/').pop(),
+              mime: it.mime || this._guessMimeFromPath(it.path)
+            });
+          }
+        }
+        const subdirs = Array.isArray(res.directories)
+          ? res.directories
+          : (Array.isArray(res.folders) ? res.folders : []);
+        for (const d of subdirs) {
+          if (d && d.path) await walk(d.path);
+        }
+      };
+      await walk(homeDir);
+      return files;
+    }
+
+    async _uploadReplacedFile(api, dir, name, bytes, mimeType) {
+      const blob = new Blob([bytes], { type: mimeType || 'application/octet-stream' });
+      const fileObj = (typeof File === 'function')
+        ? new File([blob], name, { type: mimeType || 'application/octet-stream' })
+        : blob;
+      if (bytes.length >= 4 * 1048576 && typeof api.uploadChunked === 'function') {
+        return api.uploadChunked(fileObj, dir, { overwrite: true });
+      }
+      const fd = new FormData();
+      fd.append('dir', dir);
+      fd.append('overwrite', '1');
+      fd.append('file', fileObj, name);
+      return api.upload('upload_file', fd);
+    }
+
     /**
      * Client-side migration of existing plaintext files in the current user's home directory.
      * Verifies cryptographic round-trip before overwriting each file on the server.
      */
     async migrateExistingHomeFiles(onProgress = null) {
-      if (!this.isUnlocked()) return { encrypted: 0, total: 0, errors: 0 };
+      if (!this.isUnlocked()) return { encrypted: 0, total: 0, errors: 0, lastError: 'Vault is locked.' };
       const api = window.sys && window.sys.api;
-      const homeDir = window.ATELIER_USER_HOME || (window.ATELIER_CURRENT_USER && window.ATELIER_CURRENT_USER.home_dir) || '';
-      if (!api || !homeDir || !this.isUserSpacePath(homeDir)) return { encrypted: 0, total: 0, errors: 0 };
+      const homeDir = this._resolveCurrentHomeDir();
+      if (!api || !homeDir || !this.isUserSpacePath(homeDir)) {
+        return { encrypted: 0, total: 0, errors: 0, lastError: 'No user home directory resolved.' };
+      }
 
-      const files = [];
-      const walk = async (dir) => {
-        const res = await api.get('get_gallery', { dir });
-        if (!res || !res.success) return;
-        const items = Array.isArray(res.items) ? res.items : (Array.isArray(res.files) ? res.files : []);
-        for (const it of items) {
-          if (it && it.path) files.push({ path: it.path, dir, name: it.name || it.path.split('/').pop(), mime: it.mime || this._guessMimeFromPath(it.path) });
-        }
-        const folders = Array.isArray(res.folders) ? res.folders : [];
-        for (const f of folders) {
-          if (f && f.path) await walk(f.path);
-        }
-      };
-
-      await walk(homeDir);
+      const files = await this._collectHomeFiles(api, homeDir);
       const total = files.length;
       let encrypted = 0;
       let errors = 0;
+      let lastError = '';
       await api.post('crypto_update_migration_status', { status: total === 0 ? 'completed' : 'in_progress', encrypted_files: 0, total_files: total });
 
       for (const f of files) {
         try {
-          const rawUrl = `system/endpoints/thumb.php?file=${encodeURIComponent(f.path)}&raw=1`;
-          const buf = typeof api.getArrayBuffer === 'function' ? await api.getArrayBuffer(rawUrl) : null;
-          if (!buf) { errors++; continue; }
+          const rawUrl = `system/endpoints/thumb.php?file=${encodeURIComponent(f.path)}&raw=1&t=${Date.now()}`;
+          if (typeof api.getArrayBuffer !== 'function') {
+            throw new Error('SyscallClient.getArrayBuffer is unavailable.');
+          }
+          const buf = await api.getArrayBuffer(rawUrl, { cache: 'no-store' });
           const u8 = new Uint8Array(buf);
           if (isEncryptedEnvelope(u8)) {
             encrypted++;
@@ -1029,28 +1078,31 @@
             if (check.bytes.length !== u8.length) {
               throw new Error('Self-verification mismatch before upload.');
             }
-            const fd = new FormData();
-            fd.append('dir', f.dir);
-            fd.append('overwrite', '1');
-            fd.append('file', new Blob([env], { type: 'application/octet-stream' }), f.name);
-            const up = await api.upload('upload_file', fd);
+            const up = await this._uploadReplacedFile(api, f.dir, f.name, env, 'application/octet-stream');
             if (up && up.success) {
               encrypted++;
               this._invalidateCachedUrlForPath(f.path);
             } else {
               errors++;
+              lastError = (up && up.error) || `Upload failed for ${f.name}`;
+              console.warn('[E2EE] Migration upload failed:', f.path, lastError);
             }
           }
           if (typeof onProgress === 'function') onProgress({ encrypted, total, errors, current: f.name });
-        } catch (e) { errors++; }
+        } catch (e) {
+          errors++;
+          lastError = (e && e.message) || String(e);
+          console.warn('[E2EE] Migration failed for file:', f.path, lastError);
+          if (typeof onProgress === 'function') onProgress({ encrypted, total, errors, current: f.name });
+        }
       }
 
       await api.post('crypto_update_migration_status', {
-        status: encrypted >= total ? 'completed' : 'in_progress',
+        status: (errors === 0 && encrypted >= total) ? 'completed' : 'in_progress',
         encrypted_files: encrypted,
         total_files: total
       });
-      return { encrypted, total, errors };
+      return { encrypted, total, errors, lastError };
     }
 
     /**
@@ -1058,59 +1110,53 @@
      */
     async decryptExistingHomeFiles(onProgress = null) {
       const unlocked = await this.ensureUnlocked();
-      if (!unlocked) return { decrypted: 0, total: 0, errors: 0 };
+      if (!unlocked) return { decrypted: 0, total: 0, errors: 0, lastError: 'Vault is locked.' };
       const api = window.sys && window.sys.api;
-      const homeDir = window.ATELIER_USER_HOME || (window.ATELIER_CURRENT_USER && window.ATELIER_CURRENT_USER.home_dir) || '';
-      if (!api || !homeDir || !this.isUserSpacePath(homeDir)) return { decrypted: 0, total: 0, errors: 0 };
+      const homeDir = this._resolveCurrentHomeDir();
+      if (!api || !homeDir || !this.isUserSpacePath(homeDir)) {
+        return { decrypted: 0, total: 0, errors: 0, lastError: 'No user home directory resolved.' };
+      }
 
-      const files = [];
-      const walk = async (dir) => {
-        const res = await api.get('get_gallery', { dir });
-        if (!res || !res.success) return;
-        const items = Array.isArray(res.items) ? res.items : (Array.isArray(res.files) ? res.files : []);
-        for (const it of items) {
-          if (it && it.path) files.push({ path: it.path, dir, name: it.name || it.path.split('/').pop() });
-        }
-        const folders = Array.isArray(res.folders) ? res.folders : [];
-        for (const f of folders) {
-          if (f && f.path) await walk(f.path);
-        }
-      };
-
-      await walk(homeDir);
+      const files = await this._collectHomeFiles(api, homeDir);
       const total = files.length;
       let decrypted = 0;
       let errors = 0;
+      let lastError = '';
 
       for (const f of files) {
         try {
-          const rawUrl = `system/endpoints/thumb.php?file=${encodeURIComponent(f.path)}&raw=1`;
-          const buf = typeof api.getArrayBuffer === 'function' ? await api.getArrayBuffer(rawUrl) : null;
-          if (!buf) { errors++; continue; }
+          const rawUrl = `system/endpoints/thumb.php?file=${encodeURIComponent(f.path)}&raw=1&t=${Date.now()}`;
+          if (typeof api.getArrayBuffer !== 'function') {
+            throw new Error('SyscallClient.getArrayBuffer is unavailable.');
+          }
+          const buf = await api.getArrayBuffer(rawUrl, { cache: 'no-store' });
           const u8 = new Uint8Array(buf);
           if (!isEncryptedEnvelope(u8)) {
             decrypted++;
           } else {
             const folderKey = this.getFolderKeyForPath(f.dir);
             const dec = await decryptFileBytes(u8, folderKey);
-            const fd = new FormData();
-            fd.append('dir', f.dir);
-            fd.append('overwrite', '1');
-            fd.append('file', new Blob([dec.bytes], { type: dec.origMime || this._guessMimeFromPath(f.path) }), f.name);
-            const up = await api.upload('upload_file', fd);
+            const up = await this._uploadReplacedFile(api, f.dir, f.name, dec.bytes, dec.origMime || this._guessMimeFromPath(f.path));
             if (up && up.success) {
               decrypted++;
               this._invalidateCachedUrlForPath(f.path);
             } else {
               errors++;
+              lastError = (up && up.error) || `Upload failed for ${f.name}`;
+              console.warn('[E2EE] Rollback upload failed:', f.path, lastError);
             }
           }
           if (typeof onProgress === 'function') onProgress({ decrypted, total, errors, current: f.name });
-        } catch (e) { errors++; }
+        } catch (e) {
+          errors++;
+          lastError = (e && e.message) || String(e);
+          console.warn('[E2EE] Rollback failed for file:', f.path, lastError);
+          if (typeof onProgress === 'function') onProgress({ decrypted, total, errors, current: f.name });
+        }
       }
 
       await api.post('crypto_update_migration_status', { status: 'pending', encrypted_files: 0, total_files: total });
-      return { decrypted, total, errors };
+      return { decrypted, total, errors, lastError };
     }
 
     /**
@@ -1198,7 +1244,8 @@
             progTxt.textContent = `${p.encrypted}/${p.total} — ${p.current}`;
           });
           progBar.style.width = '100%';
-          progTxt.textContent = t('crypto.vault_mgr_migrate_done', { done: res.encrypted, total: res.total });
+          progTxt.textContent = t('crypto.vault_mgr_migrate_done', { done: res.encrypted, total: res.total })
+            + (res.errors > 0 ? ` (⚠️ ${res.errors}: ${res.lastError || ''})` : '');
           migBtn.disabled = false;
           if (window.EventBus) window.EventBus.emit('fs:changed', { action: 'e2ee_migrated' });
         });
@@ -1216,7 +1263,8 @@
             progTxt.textContent = `${p.decrypted}/${p.total} — ${p.current}`;
           });
           progBar.style.width = '100%';
-          progTxt.textContent = t('crypto.vault_mgr_decrypt_done', { done: res.decrypted, total: res.total });
+          progTxt.textContent = t('crypto.vault_mgr_decrypt_done', { done: res.decrypted, total: res.total })
+            + (res.errors > 0 ? ` (⚠️ ${res.errors}: ${res.lastError || ''})` : '');
           decBtn.disabled = false;
           if (window.EventBus) window.EventBus.emit('fs:changed', { action: 'e2ee_decrypted' });
         });
