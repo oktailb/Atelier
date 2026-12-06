@@ -165,7 +165,7 @@ class AuditLogger {
     public static function verifyChain(string $baseOrRoot, int $limit = 500): array {
         $root = ConfigStore::resolveRoot($baseOrRoot);
         $store = AtelierStore::forRoot($baseOrRoot);
-        $rows = $store->select('audit_logs', [], ['id' => 'ASC'], max(1, min($limit, 5000)));
+        $rows = array_reverse($store->select('audit_logs', [], ['id' => 'DESC'], max(1, min($limit, 5000))));
 
         $checked = 0;
         $legacyUnhashed = 0;

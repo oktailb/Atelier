@@ -137,12 +137,12 @@
 
   function statusBadge(status, settingsApp) {
     if (status === 'pass' || status === 'ready') {
-      return `<span style="padding:2px 8px;border-radius:999px;font-size:0.72rem;font-weight:700;background:#16a34a;color:#fff;">✓ ${esc(t(settingsApp, 'compliance.status_pass'))}</span>`;
+      return `<span style="padding:2px 8px;border-radius:999px;font-size:0.72rem;font-weight:700;background:#16a34a;color:#fff;white-space:nowrap;flex-shrink:0;">✓ ${esc(t(settingsApp, 'compliance.status_pass'))}</span>`;
     }
     if (status === 'warn' || status === 'partial') {
-      return `<span style="padding:2px 8px;border-radius:999px;font-size:0.72rem;font-weight:700;background:#d97706;color:#fff;">! ${esc(t(settingsApp, 'compliance.status_warn'))}</span>`;
+      return `<span style="padding:2px 8px;border-radius:999px;font-size:0.72rem;font-weight:700;background:#d97706;color:#fff;white-space:nowrap;flex-shrink:0;">! ${esc(t(settingsApp, 'compliance.status_warn'))}</span>`;
     }
-    return `<span style="padding:2px 8px;border-radius:999px;font-size:0.72rem;font-weight:700;background:#dc2626;color:#fff;">✕ ${esc(t(settingsApp, 'compliance.status_fail'))}</span>`;
+    return `<span style="padding:2px 8px;border-radius:999px;font-size:0.72rem;font-weight:700;background:#dc2626;color:#fff;white-space:nowrap;flex-shrink:0;">✕ ${esc(t(settingsApp, 'compliance.status_fail'))}</span>`;
   }
 
   function renderPanel(container, settingsApp) {
@@ -188,23 +188,34 @@
     const checksHtml = checks.length === 0
       ? `<p style="margin:0;color:var(--text-muted);font-size:0.82rem;">${esc(t(settingsApp, 'compliance.loading'))}</p>`
       : `<div style="display:flex;flex-direction:column;gap:8px;">
-          ${checks.map(c => `
-            <div style="padding:10px 12px;border-radius:8px;background:var(--bg-main);border:1px solid var(--border-color);display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-              <div style="min-width:220px;flex:1;">
-                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          ${checks.map(c => {
+            const detailText = c.detail_key
+              ? t(settingsApp, c.detail_key, c.detail_params || {})
+              : (c.detail || '');
+            const actionBtn = (c.status !== 'pass' && c.action_tab)
+              ? `<button type="button" class="comp-goto-tab-btn sysmon-action-btn" data-tab="${esc(c.action_tab)}" style="padding:3px 9px;font-size:0.72rem;white-space:nowrap;flex-shrink:0;">⚙️ ${esc(t(settingsApp, 'compliance.configure_btn'))}</button>`
+              : '';
+            return `
+            <div style="padding:11px 13px;border-radius:10px;background:var(--bg-main);border:1px solid var(--border-color);display:flex;flex-direction:column;gap:6px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+                <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
                   ${statusBadge(c.status, settingsApp)}
-                  <strong style="font-size:0.83rem;">${esc(t(settingsApp, `compliance.chk_${c.id}`))}</strong>
-                  <span style="font-size:0.72rem;color:var(--text-muted);font-family:monospace;">(${esc(c.score)}/${esc(c.weight)})</span>
+                  <strong style="font-size:0.84rem;line-height:1.3;">${esc(t(settingsApp, `compliance.chk_${c.id}`))}</strong>
                 </div>
-                <div style="margin-top:4px;font-size:0.78rem;color:var(--text-muted);">${esc(c.detail)}</div>
+                <span style="font-size:0.75rem;font-weight:600;color:var(--text-muted);font-family:monospace;white-space:nowrap;flex-shrink:0;">${esc(c.score)}/${esc(c.weight)}</span>
               </div>
-              <div style="display:flex;gap:4px;flex-wrap:wrap;">
-                ${(Array.isArray(c.frameworks) ? c.frameworks : []).map(fw => `
-                  <span style="padding:2px 6px;border-radius:6px;font-size:0.68rem;background:var(--bg-card);border:1px solid var(--border-color);color:var(--text-muted);">${esc(fw)}</span>
-                `).join('')}
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                <div style="font-size:0.78rem;color:var(--text-muted);flex:1;min-width:220px;">${esc(detailText)}</div>
+                <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;justify-content:flex-end;">
+                  ${(Array.isArray(c.frameworks) ? c.frameworks : []).map(fw => `
+                    <span style="padding:2px 6px;border-radius:6px;font-size:0.68rem;background:var(--bg-card);border:1px solid var(--border-color);color:var(--text-muted);white-space:nowrap;">${esc(fw)}</span>
+                  `).join('')}
+                  ${actionBtn}
+                </div>
               </div>
             </div>
-          `).join('')}
+          `;
+          }).join('')}
         </div>`;
 
     const sdlcKeys = Object.keys(sdlc);
@@ -295,6 +306,18 @@
     bind('#compExportMdBtn', () => handleExportDossier(container, settingsApp, 'markdown'));
     bind('#compExportCdxBtn', () => handleExportSbom(container, settingsApp, 'cyclonedx'));
     bind('#compExportSpdxBtn', () => handleExportSbom(container, settingsApp, 'spdx'));
+    container.querySelectorAll('.comp-goto-tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const targetTab = btn.dataset.tab;
+        if (!targetTab || !settingsApp) return;
+        if (typeof settingsApp.switchTab === 'function') {
+          settingsApp.switchTab(targetTab);
+        } else {
+          settingsApp.currentTab = targetTab;
+          if (typeof settingsApp.render === 'function') settingsApp.render();
+        }
+      });
+    });
   }
 
   function render(container, settingsApp) {

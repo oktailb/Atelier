@@ -107,122 +107,171 @@ class ComplianceService {
 
         $checks = [
             [
-                'id'         => 'https_tls_transport',
-                'category'   => 'toe',
-                'status'     => $isHttps ? 'pass' : 'warn',
-                'weight'     => 8,
-                'detail'     => $isHttps
+                'id'            => 'https_tls_transport',
+                'category'      => 'toe',
+                'status'        => $isHttps ? 'pass' : 'warn',
+                'weight'        => 8,
+                'detail'        => $isHttps
                     ? ($hasPqTlsHint ? "HTTPS active ({$tlsGroup})" : ($tlsCipher !== '' ? "HTTPS active ({$tlsCipher})" : 'HTTPS active'))
                     : 'Plain HTTP detected (configure TLS 1.3 + hybrid PQ on reverse proxy)',
-                'frameworks' => ['PASSI', 'ISO27001', 'CSPN', 'SecNumCloud']
+                'detail_key'    => $isHttps
+                    ? ($hasPqTlsHint ? 'compliance.det_https_pq' : ($tlsCipher !== '' ? 'compliance.det_https_cipher' : 'compliance.det_https_ok'))
+                    : 'compliance.det_http_warn',
+                'detail_params' => ['group' => $tlsGroup, 'cipher' => $tlsCipher],
+                'action_tab'    => '',
+                'frameworks'    => ['PASSI', 'ISO27001', 'CSPN', 'SecNumCloud']
             ],
             [
-                'id'         => 'cnsa2_no_weak_curves',
-                'category'   => 'crypto',
-                'status'     => $suiteValid ? 'pass' : 'fail',
-                'weight'     => 10,
-                'detail'     => $suiteValid
+                'id'            => 'cnsa2_no_weak_curves',
+                'category'      => 'crypto',
+                'status'        => $suiteValid ? 'pass' : 'fail',
+                'weight'        => 10,
+                'detail'        => $suiteValid
                     ? "Level-5 PQ suite active ({$activeSuiteId}); curves <= 256-bit forbidden"
                     : "Unsupported or weak suite ({$activeSuiteId})",
-                'frameworks' => ['CSPN', 'EUCC', 'SecNumCloud']
+                'detail_key'    => $suiteValid ? 'compliance.det_suite_ok' : 'compliance.det_suite_fail',
+                'detail_params' => ['suite' => $activeSuiteId],
+                'action_tab'    => 'crypto_policy',
+                'frameworks'    => ['CSPN', 'EUCC', 'SecNumCloud']
             ],
             [
-                'id'         => 'e2ee_user_spaces',
-                'category'   => 'crypto',
-                'status'     => $isE2ee ? ($paddingMode !== 'none' ? 'pass' : 'warn') : 'warn',
-                'weight'     => 10,
-                'detail'     => $isE2ee
+                'id'            => 'e2ee_user_spaces',
+                'category'      => 'crypto',
+                'status'        => $isE2ee ? ($paddingMode !== 'none' ? 'pass' : 'warn') : 'warn',
+                'weight'        => 10,
+                'detail'        => $isE2ee
                     ? "E2EE active on user spaces (padding: {$paddingMode})"
                     : 'Standard WebDAV mode active (switch to E2EE for Zero-Knowledge compliance)',
-                'frameworks' => ['ISO27001', 'HDS', 'CSPN', 'SecNumCloud']
+                'detail_key'    => $isE2ee
+                    ? ($paddingMode !== 'none' ? 'compliance.det_e2ee_padded' : 'compliance.det_e2ee_nopad')
+                    : 'compliance.det_e2ee_standard',
+                'detail_params' => ['padding' => $paddingMode],
+                'action_tab'    => 'crypto_policy',
+                'frameworks'    => ['ISO27001', 'HDS', 'CSPN', 'SecNumCloud']
             ],
             [
-                'id'         => 'sovereign_ai_guard',
-                'category'   => 'crypto',
-                'status'     => $cloudAiBlocked ? 'pass' : 'warn',
-                'weight'     => 7,
-                'detail'     => $cloudAiBlocked
+                'id'            => 'sovereign_ai_guard',
+                'category'      => 'crypto',
+                'status'        => $cloudAiBlocked ? 'pass' : 'warn',
+                'weight'        => 7,
+                'detail'        => $cloudAiBlocked
                     ? 'Third-party cloud LLMs strictly blocked in E2EE mode (sovereign/local AI only)'
                     : 'Cloud AI blocker disabled',
-                'frameworks' => ['HDS', 'SecNumCloud']
+                'detail_key'    => $cloudAiBlocked ? 'compliance.det_ai_ok' : 'compliance.det_ai_warn',
+                'detail_params' => [],
+                'action_tab'    => 'crypto_policy',
+                'frameworks'    => ['HDS', 'SecNumCloud']
             ],
             [
-                'id'         => 'audit_pseudonymization',
-                'category'   => 'audit',
-                'status'     => $pseudoLogs ? 'pass' : 'warn',
-                'weight'     => 6,
-                'detail'     => $pseudoLogs
+                'id'            => 'audit_pseudonymization',
+                'category'      => 'audit',
+                'status'        => $pseudoLogs ? 'pass' : 'warn',
+                'weight'        => 6,
+                'detail'        => $pseudoLogs
                     ? 'Audit log path & IP pseudonymization active (retention: ' . (int)($cryptoPol['log_retention_days'] ?? 90) . 'd)'
                     : 'Audit log pseudonymization disabled',
-                'frameworks' => ['ISO27001', 'HDS', 'SOC2']
+                'detail_key'    => $pseudoLogs ? 'compliance.det_pseudo_ok' : 'compliance.det_pseudo_warn',
+                'detail_params' => ['days' => (int)($cryptoPol['log_retention_days'] ?? 90)],
+                'action_tab'    => 'crypto_policy',
+                'frameworks'    => ['ISO27001', 'HDS', 'SOC2']
             ],
             [
-                'id'         => 'csp_nonce_enforce',
-                'category'   => 'toe',
-                'status'     => $cspMode === 'enforce' ? 'pass' : ($cspMode === 'report_only' ? 'warn' : 'fail'),
-                'weight'     => 10,
-                'detail'     => "CSP mode: {$cspMode}",
-                'frameworks' => ['PASSI', 'CSPN', 'EUCC']
+                'id'            => 'csp_nonce_enforce',
+                'category'      => 'toe',
+                'status'        => $cspMode === 'enforce' ? 'pass' : ($cspMode === 'report_only' ? 'warn' : 'fail'),
+                'weight'        => 10,
+                'detail'        => "CSP mode: {$cspMode}",
+                'detail_key'    => $cspMode === 'enforce' ? 'compliance.det_csp_enforce' : ($cspMode === 'report_only' ? 'compliance.det_csp_report' : 'compliance.det_csp_legacy'),
+                'detail_params' => ['mode' => $cspMode],
+                'action_tab'    => 'hardening',
+                'frameworks'    => ['PASSI', 'CSPN', 'EUCC']
             ],
             [
-                'id'         => 'external_origin_isolation',
-                'category'   => 'toe',
-                'status'     => $extOrigin !== '' ? 'pass' : 'warn',
-                'weight'     => 7,
-                'detail'     => $extOrigin !== ''
+                'id'            => 'external_origin_isolation',
+                'category'      => 'toe',
+                'status'        => $extOrigin !== '' ? 'pass' : 'warn',
+                'weight'        => 7,
+                'detail'        => $extOrigin !== ''
                     ? "Dedicated external apps origin: {$extOrigin}"
                     : 'Same-origin iframe sandbox active (set external_apps_origin for full SOP isolation)',
-                'frameworks' => ['CSPN', 'EUCC', 'SecNumCloud']
+                'detail_key'    => $extOrigin !== '' ? 'compliance.det_origin_ok' : 'compliance.det_origin_warn',
+                'detail_params' => ['origin' => $extOrigin],
+                'action_tab'    => 'hardening',
+                'frameworks'    => ['CSPN', 'EUCC', 'SecNumCloud']
             ],
             [
-                'id'         => 'fail_closed_crypto',
-                'category'   => 'kms',
-                'status'     => ($failClosed && $failClosedReady) ? 'pass' : ($failClosedReady ? 'warn' : 'fail'),
-                'weight'     => 10,
-                'detail'     => $failClosed
+                'id'            => 'fail_closed_crypto',
+                'category'      => 'kms',
+                'status'        => ($failClosed && $failClosedReady) ? 'pass' : ($failClosedReady ? 'warn' : 'fail'),
+                'weight'        => 10,
+                'detail'        => $failClosed
                     ? 'Fail-closed crypto active (OpenSSL AES-256-GCM / libsodium XChaCha20-Poly1305)'
                     : 'Native AEAD available; enable fail_closed_crypto to forbid pure-PHP fallback',
-                'frameworks' => ['PASSI', 'CSPN', 'FIPS140-3']
+                'detail_key'    => ($failClosed && $failClosedReady) ? 'compliance.det_fc_ok' : ($failClosedReady ? 'compliance.det_fc_warn' : 'compliance.det_fc_fail'),
+                'detail_params' => [],
+                'action_tab'    => 'hardening',
+                'frameworks'    => ['PASSI', 'CSPN', 'FIPS140-3']
             ],
             [
-                'id'         => 'kms_hsm_master_key',
-                'category'   => 'kms',
-                'status'     => ($kmsProvider !== 'local_file' || $envVaultKey) ? 'pass' : 'warn',
-                'weight'     => 8,
-                'detail'     => $kmsProvider !== 'local_file'
+                'id'            => 'kms_hsm_master_key',
+                'category'      => 'kms',
+                'status'        => ($kmsProvider !== 'local_file' || $envVaultKey) ? 'pass' : 'warn',
+                'weight'        => 8,
+                'detail'        => $kmsProvider !== 'local_file'
                     ? "External KMS/HSM configured ({$kmsProvider}, gen #" . (int)($hardPol['kms_key_generation'] ?? 1) . ')'
                     : ($envVaultKey ? 'ATELIER_VAULT_KEY env supplied' : 'Local 0600 file key (configure Vault/PKCS#11/Cloud KMS for HSM tier)'),
-                'frameworks' => ['FIPS140-3', 'SecNumCloud']
+                'detail_key'    => $kmsProvider !== 'local_file'
+                    ? 'compliance.det_kms_ext'
+                    : ($envVaultKey ? 'compliance.det_kms_env' : 'compliance.det_kms_local'),
+                'detail_params' => ['provider' => $kmsProvider, 'gen' => (int)($hardPol['kms_key_generation'] ?? 1)],
+                'action_tab'    => 'hardening',
+                'frameworks'    => ['FIPS140-3', 'SecNumCloud']
             ],
             [
-                'id'         => 'fido2_passkeys_policy',
-                'category'   => 'auth',
-                'status'     => ($waPolicy !== 'optional' && $waEnforceP384 && $waCredCount > 0)
+                'id'            => 'fido2_passkeys_policy',
+                'category'      => 'auth',
+                'status'        => ($waPolicy !== 'optional' && $waEnforceP384 && $waCredCount > 0)
                     ? 'pass'
                     : (($waPolicy !== 'optional' || $waCredCount > 0) ? 'warn' : 'fail'),
-                'weight'     => 9,
-                'detail'     => "Policy: {$waPolicy}, >=384-bit curves: " . ($waEnforceP384 ? 'strict' : 'compat') . ", enrolled: {$waCredCount}",
-                'frameworks' => ['PASSI', 'ISO27001', 'CSPN', 'SecNumCloud']
+                'weight'        => 9,
+                'detail'        => "Policy: {$waPolicy}, >=384-bit curves: " . ($waEnforceP384 ? 'strict' : 'compat') . ", enrolled: {$waCredCount}",
+                'detail_key'    => 'compliance.det_fido2',
+                'detail_params' => ['policy' => $waPolicy, 'curves' => $waEnforceP384 ? '>=384' : 'compat', 'count' => $waCredCount],
+                'action_tab'    => 'hardening',
+                'frameworks'    => ['PASSI', 'ISO27001', 'CSPN', 'SecNumCloud']
             ],
             [
-                'id'         => 'audit_chain_and_siem',
-                'category'   => 'audit',
-                'status'     => !$chainValid ? 'fail' : ($siemEnabled ? 'pass' : 'warn'),
-                'weight'     => 9,
-                'detail'     => !$chainValid
+                'id'            => 'audit_chain_and_siem',
+                'category'      => 'audit',
+                'status'        => !$chainValid ? 'fail' : ($siemEnabled ? 'pass' : 'warn'),
+                'weight'        => 9,
+                'detail'        => !$chainValid
                     ? 'Audit chain integrity break detected (' . (int)($chain['broken_count'] ?? 1) . ' broken)'
                     : ($siemEnabled
                         ? 'SHA-384 audit chain valid (' . (int)($chain['checked'] ?? 0) . ' entries) + SIEM WORM active (' . ($hardPol['siem_format'] ?? 'cef') . ')'
                         : 'SHA-384 audit chain valid (' . (int)($chain['checked'] ?? 0) . ' entries); external SIEM WORM not yet enabled'),
-                'frameworks' => ['PASSI', 'ISO27001', 'SOC2', 'CSPN', 'SecNumCloud']
+                'detail_key'    => !$chainValid
+                    ? 'compliance.det_audit_broken'
+                    : ($siemEnabled ? 'compliance.det_audit_siem_ok' : 'compliance.det_audit_nosiem'),
+                'detail_params' => [
+                    'checked' => (int)($chain['checked'] ?? 0),
+                    'legacy'  => (int)($chain['legacy_unhashed'] ?? 0),
+                    'broken'  => (int)($chain['broken_count'] ?? 0),
+                    'format'  => (string)($hardPol['siem_format'] ?? 'cef')
+                ],
+                'action_tab'    => 'hardening',
+                'frameworks'    => ['PASSI', 'ISO27001', 'SOC2', 'CSPN', 'SecNumCloud']
             ],
             [
-                'id'         => 'sdlc_governance_sbom',
-                'category'   => 'sdlc',
-                'status'     => $sdlcPresentCount === $sdlcTotalCount ? 'pass' : ($sdlcPresentCount >= 3 ? 'warn' : 'fail'),
-                'weight'     => 6,
-                'detail'     => "SDLC artifacts present: {$sdlcPresentCount}/{$sdlcTotalCount} (SECURITY.md, Threat Model, SAST CI, Cosign CI, SBOM generator)",
-                'frameworks' => ['PASSI', 'ISO27001', 'SOC2', 'CSPN', 'EUCC']
+                'id'            => 'sdlc_governance_sbom',
+                'category'      => 'sdlc',
+                'status'        => $sdlcPresentCount === $sdlcTotalCount ? 'pass' : ($sdlcPresentCount >= 3 ? 'warn' : 'fail'),
+                'weight'        => 6,
+                'detail'        => "SDLC artifacts present: {$sdlcPresentCount}/{$sdlcTotalCount} (SECURITY.md, Threat Model, SAST CI, Cosign CI, SBOM generator)",
+                'detail_key'    => 'compliance.det_sdlc',
+                'detail_params' => ['present' => $sdlcPresentCount, 'total' => $sdlcTotalCount],
+                'action_tab'    => '',
+                'frameworks'    => ['PASSI', 'ISO27001', 'SOC2', 'CSPN', 'EUCC']
             ]
         ];
 
