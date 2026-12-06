@@ -53,21 +53,20 @@ class CryptoActions {
             return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
         }
 
-        // User-scoped Zero-Knowledge vault endpoints (require logged-in account)
-        $user = AuthManager::getCurrentUser();
-        $userId = is_array($user) ? (int)($user['id'] ?? 0) : 0;
+        // User-scoped Zero-Knowledge vault endpoints (support both multi-user accounts and legacy Admin)
+        $userId = CryptoPolicyService::resolveVaultActorId($project_root);
 
         if ($action === 'crypto_get_vault_bundle') {
-            if ($userId <= 0) {
-                return ['status' => 401, 'data' => ['success' => false, 'error' => 'Authenticated account required.']];
+            if ($userId === 0) {
+                return ['status' => 401, 'data' => ['success' => false, 'code' => 'vault_auth_required', 'error' => 'Authenticated account required.']];
             }
             $res = CryptoPolicyService::getUserVaultBundle($project_root, $userId);
             return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
         }
 
         if ($action === 'crypto_register_vault') {
-            if ($userId <= 0) {
-                return ['status' => 401, 'data' => ['success' => false, 'error' => 'Authenticated account required.']];
+            if ($userId === 0) {
+                return ['status' => 401, 'data' => ['success' => false, 'code' => 'vault_auth_required', 'error' => 'Authenticated account required.']];
             }
             $input = is_array($raw_body['vault'] ?? null) ? $raw_body['vault'] : $raw_body;
             $res = CryptoPolicyService::registerUserVaultIdentity($project_root, $userId, $input);
@@ -75,24 +74,24 @@ class CryptoActions {
         }
 
         if ($action === 'crypto_save_folder_key') {
-            if ($userId <= 0) {
-                return ['status' => 401, 'data' => ['success' => false, 'error' => 'Authenticated account required.']];
+            if ($userId === 0) {
+                return ['status' => 401, 'data' => ['success' => false, 'code' => 'vault_auth_required', 'error' => 'Authenticated account required.']];
             }
             $res = CryptoPolicyService::saveWrappedFolderKey($project_root, $userId, $raw_body);
             return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
         }
 
         if ($action === 'crypto_update_migration_status') {
-            if ($userId <= 0) {
-                return ['status' => 401, 'data' => ['success' => false, 'error' => 'Authenticated account required.']];
+            if ($userId === 0) {
+                return ['status' => 401, 'data' => ['success' => false, 'code' => 'vault_auth_required', 'error' => 'Authenticated account required.']];
             }
             $res = CryptoPolicyService::updateUserMigrationStatus($project_root, $userId, $raw_body);
             return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
         }
 
         if ($action === 'crypto_list_user_public_keys') {
-            if ($userId <= 0) {
-                return ['status' => 401, 'data' => ['success' => false, 'error' => 'Authenticated account required.']];
+            if ($userId === 0) {
+                return ['status' => 401, 'data' => ['success' => false, 'code' => 'vault_auth_required', 'error' => 'Authenticated account required.']];
             }
             $res = CryptoPolicyService::listUserPublicKeys($project_root);
             return ['status' => (int)($res['status'] ?? 200), 'data' => $res];

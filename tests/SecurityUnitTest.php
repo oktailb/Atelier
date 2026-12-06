@@ -6202,6 +6202,50 @@ HTACCESS;
             && $uploadE2eeGuardOk
         );
 
+        // 10. Regression: Legacy Admin session (without multi-user $_SESSION['atelier_user']) works on crypto vault actions, while guest still gets 401
+        $_SESSION = [];
+        $guestBundle = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_get_vault_bundle', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+        $_SESSION = ['atelier_admin_logged' => true, 'is_admin' => true];
+        $legacyBundle1 = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_get_vault_bundle', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+        $legacyReg = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_register_vault', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot,
+            'raw_body' => [
+                'suite_id' => 'p521-mlkem1024-aes256gcm-sha512',
+                'public_key' => [
+                    'suite_id' => 'p521-mlkem1024-aes256gcm-sha512',
+                    'mlkem1024_ek_b64' => $validEkB64,
+                    'ecdh_jwk' => ['kty' => 'EC', 'crv' => 'P-521', 'x' => 'legx', 'y' => 'legy']
+                ],
+                'wrapped_private_key' => '{"ct":"leg-priv"}',
+                'wrapped_recovery_key' => '{"ct":"leg-rec"}',
+                'wrapped_home_folder_key' => '{"ct":"leg-home"}',
+                'key_salt' => 'legsalt',
+                'recovery_confirmed' => true
+            ]
+        ]);
+        $legacyBundle2 = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_get_vault_bundle', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+        $legacyMig = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_update_migration_status', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot,
+            'raw_body' => ['status' => 'completed', 'encrypted_files' => 3, 'total_files' => 3]
+        ]);
+        $this->assert(
+            "Phase J Régression Admin Legacy: invité bloqué (401), session admin legacy supportée (200) sur crypto_get_vault_bundle, crypto_register_vault & crypto_update_migration_status",
+            ($guestBundle['status'] ?? 0) === 401
+            && ($legacyBundle1['status'] ?? 0) === 200
+            && empty($legacyBundle1['data']['initialized'])
+            && ($legacyReg['status'] ?? 0) === 200
+            && ($legacyBundle2['status'] ?? 0) === 200
+            && !empty($legacyBundle2['data']['initialized'])
+            && ($legacyBundle2['data']['bundle']['key_salt'] ?? '') === 'legsalt'
+            && ($legacyMig['status'] ?? 0) === 200
+        );
+
         $_SESSION = $saved_sess;
         \Atelier\Kernel\Data\AtelierStore::resetCache();
     }

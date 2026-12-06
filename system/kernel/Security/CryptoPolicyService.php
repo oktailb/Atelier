@@ -28,6 +28,54 @@ class CryptoPolicyService {
 
     public const MODE_STANDARD_WEBDAV = 'standard_webdav';
     public const MODE_E2EE_ENCRYPTED = 'e2ee_encrypted';
+    public const LEGACY_ADMIN_USER_ID = -1;
+
+    /**
+     * Resolves the current vault actor ID:
+     *   - Multi-user account -> positive `users.id`
+     *   - Legacy single-admin session -> `users.id` for username `'admin'` if present, else `LEGACY_ADMIN_USER_ID` (`-1`)
+     *   - Unauthenticated / guest -> `0`
+     */
+    public static function resolveVaultActorId(string $projectRoot): int {
+        $user = \Atelier\Kernel\Auth\AuthManager::getCurrentUser();
+        if (is_array($user) && !empty($user['id'])) {
+            return (int)$user['id'];
+        }
+        if (\Atelier\Kernel\Auth\AuthManager::isAdminLoggedIn()) {
+            try {
+                $store = AtelierStore::forRoot(self::normalizeRoot($projectRoot));
+                $adminRow = $store->selectOne('users', ['username' => 'admin']);
+                if (is_array($adminRow) && !empty($adminRow['id'])) {
+                    return (int)$adminRow['id'];
+                }
+            } catch (\Throwable $e) {
+                // Fallback to synthetic legacy admin ID
+            }
+            return self::LEGACY_ADMIN_USER_ID;
+        }
+        return 0;
+    }
+
+    private static function isValidVaultActorId(int $userId): bool {
+        return $userId > 0 || $userId === self::LEGACY_ADMIN_USER_ID;
+    }
+
+    private static function resolveActorRecord(string $root, int $userId): ?array {
+        if ($userId === self::LEGACY_ADMIN_USER_ID) {
+            return [
+                'id'           => self::LEGACY_ADMIN_USER_ID,
+                'username'     => 'admin',
+                'display_name' => 'Admin',
+                'role'         => 'superadmin',
+                'home_dir'     => 'users/admin',
+                'public_key'   => '',
+                'key_salt'     => ''
+            ];
+        }
+        if ($userId <= 0) return null;
+        $store = AtelierStore::forRoot($root);
+        return $store->selectOne('users', ['id' => $userId]) ?: null;
+    }
 
     public const ALLOWED_SUITES = [
         'p384-mlkem1024-aes256gcm-sha384' => [
@@ -417,7 +465,7 @@ class CryptoPolicyService {
      * Strictly rejects any key/suite mentioning weak curves <= 256 bits.
      */
     public static function registerUserVaultIdentity(string $projectRoot, int $userId, array $input): array {
-        if ($userId <= 0) {
+        if (!self::isValidVaultActorId($userId)) {
             return ['success' => false, 'status' => 401, 'error' => 'Authenticated user required.'];
         }
         $root = self::normalizeRoot($projectRoot);
@@ -476,22 +524,26 @@ class CryptoPolicyService {
         $fingerprint = hash('sha384', $suiteId . '|' . $publicKeyJson);
 
         $store = AtelierStore::forRoot($root);
-        $user = $store->selectOne('users', ['id' => $userId]);
+        $user = self::resolveActorRecord($root, $userId);
         if (!$user) {
             return ['success' => false, 'status' => 404, 'error' => 'User not found.'];
         }
 
         $now = time();
-        $store->update('users', [
-            'public_key' => $publicKeyJson,
-            'key_salt'   => $keySalt,
-            'updated_at' => $now
-        ], ['id' => $userId]);
+        if ($userId > 0) {
+            $store->update('users', [
+                'public_key' => $publicKeyJson,
+                'key_salt'   => $keySalt,
+                'updated_at' => $now
+            ], ['id' => $userId]);
+        }
 
         $bundlePayload = json_encode([
             'kind'                    => 'user_identity_v1',
             'suite_id'                => $suiteId,
             'suite_generation'        => (int)$policy['suite_generation'],
+            'public_key'              => $pubDecoded,
+            'key_salt'                => $keySalt,
             'wrapped_private_key'     => $wrappedPrivate,
             'wrapped_recovery_key'    => $wrappedRecovery,
             'wrapped_home_folder_key' => $wrappedHomeKey,
@@ -553,13 +605,13 @@ class CryptoPolicyService {
      * Returns the active policy + user's Zero-Knowledge encrypted vault bundle & shared wrapped folder keys.
      */
     public static function getUserVaultBundle(string $projectRoot, int $userId): array {
-        if ($userId <= 0) {
+        if (!self::isValidVaultActorId($userId)) {
             return ['success' => false, 'status' => 401, 'error' => 'Authenticated user required.'];
         }
         $root = self::normalizeRoot($projectRoot);
         $policy = self::getPublicPolicy($root);
         $store = AtelierStore::forRoot($root);
-        $user = $store->selectOne('users', ['id' => $userId]);
+        $user = self::resolveActorRecord($root, $userId);
         if (!$user) {
             return ['success' => false, 'status' => 404, 'error' => 'User not found.'];
         }
@@ -571,12 +623,15 @@ class CryptoPolicyService {
             $decoded = @json_decode((string)($row['wrapped_key'] ?? ''), true);
             if (!is_array($decoded)) continue;
             if (($decoded['kind'] ?? '') === 'user_identity_v1') {
+                $pubFromUser = !empty($user['public_key']) ? @json_decode((string)$user['public_key'], true) : null;
+                $pubEffective = is_array($pubFromUser) ? $pubFromUser : (is_array($decoded['public_key'] ?? null) ? $decoded['public_key'] : null);
+                $saltEffective = !empty($user['key_salt']) ? (string)$user['key_salt'] : (string)($decoded['key_salt'] ?? '');
                 $identity = [
                     'fingerprint'             => (string)$row['key_fingerprint'],
                     'suite_id'                => (string)($decoded['suite_id'] ?? $row['algorithm']),
                     'suite_generation'        => (int)($decoded['suite_generation'] ?? 1),
-                    'public_key'              => @json_decode((string)($user['public_key'] ?? ''), true),
-                    'key_salt'                => (string)($user['key_salt'] ?? ''),
+                    'public_key'              => $pubEffective,
+                    'key_salt'                => $saltEffective,
                     'kdf_params'              => @json_decode((string)($row['kdf_params_json'] ?? '{}'), true) ?: [],
                     'wrapped_private_key'     => (string)($decoded['wrapped_private_key'] ?? ''),
                     'wrapped_recovery_key'    => (string)($decoded['wrapped_recovery_key'] ?? ''),
@@ -618,7 +673,7 @@ class CryptoPolicyService {
      * Stores a client-encapsulated FolderKey for a target user (used for E2EE sharing & post-revocation key rotation).
      */
     public static function saveWrappedFolderKey(string $projectRoot, int $actorUserId, array $input): array {
-        if ($actorUserId <= 0) {
+        if (!self::isValidVaultActorId($actorUserId)) {
             return ['success' => false, 'status' => 401, 'error' => 'Authenticated user required.'];
         }
         $root = self::normalizeRoot($projectRoot);
@@ -628,7 +683,7 @@ class CryptoPolicyService {
         $suiteId = trim((string)($input['suite_id'] ?? self::getPolicy($root)['active_suite_id']));
         $keyVersion = max(1, (int)($input['key_version'] ?? 1));
 
-        if ($targetUserId <= 0 || $folderPath === '' || $wrappedKey === '') {
+        if (!self::isValidVaultActorId($targetUserId) || $folderPath === '' || $wrappedKey === '') {
             return ['success' => false, 'status' => 400, 'error' => 'target_user_id, folder_path and wrapped_folder_key are required.'];
         }
         if (strpos($folderPath, '..') !== false) {
@@ -639,8 +694,8 @@ class CryptoPolicyService {
         }
 
         $store = AtelierStore::forRoot($root);
-        $actor = $store->selectOne('users', ['id' => $actorUserId]);
-        $target = $store->selectOne('users', ['id' => $targetUserId]);
+        $actor = self::resolveActorRecord($root, $actorUserId);
+        $target = self::resolveActorRecord($root, $targetUserId);
         if (!$actor || !$target) {
             return ['success' => false, 'status' => 404, 'error' => 'User not found.'];
         }
@@ -695,7 +750,7 @@ class CryptoPolicyService {
      * Updates the client-side migration progress counters for a user's E2EE space.
      */
     public static function updateUserMigrationStatus(string $projectRoot, int $userId, array $input): array {
-        if ($userId <= 0) {
+        if (!self::isValidVaultActorId($userId)) {
             return ['success' => false, 'status' => 401, 'error' => 'Authenticated user required.'];
         }
         $root = self::normalizeRoot($projectRoot);
@@ -782,6 +837,14 @@ class CryptoPolicyService {
 
         $summary = ['total_users' => 0, 'initialized' => 0, 'migrated' => 0, 'needs_rewrap' => 0];
         $userList = [];
+        if (isset($byUser[self::LEGACY_ADMIN_USER_ID])) {
+            $users[] = [
+                'id'           => self::LEGACY_ADMIN_USER_ID,
+                'username'     => 'admin',
+                'display_name' => 'Admin (Legacy)',
+                'role'         => 'superadmin'
+            ];
+        }
         foreach ($users as $u) {
             $uid = (int)$u['id'];
             $summary['total_users']++;

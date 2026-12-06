@@ -578,10 +578,12 @@
       if (!api) return null;
       const res = await api.get('crypto_get_vault_bundle');
       if (res && res.success) {
+        this._lastBundleError = null;
         if (res.policy) this.setPolicy(res.policy);
         this._bundleCache = res;
         return res;
       }
+      this._lastBundleError = (res && res.error) ? String(res.error) : 'HTTP 401';
       return null;
     }
 
@@ -1185,6 +1187,7 @@
             <div>${esc(t('crypto.vault_mgr_status'))}: <strong>${esc(unlocked ? t('crypto.vault_status_unlocked') : t('crypto.vault_status_locked'))}</strong></div>
             <div style="color:var(--text-muted);margin-top:4px;font-family:monospace;font-size:0.78rem;">${esc(policy.active_suite_id || '')}</div>
           </div>
+          ${(!bundleData && this._lastBundleError) ? `<div style="margin-bottom:12px;padding:10px 12px;border-radius:8px;background:var(--bg-main);border:1px solid #ef4444;color:#ef4444;font-size:0.8rem;">⚠️ ${esc(this._lastBundleError)}</div>` : ''}
           <div id="e2eeMgrProgressBox" style="display:none;margin-bottom:12px;padding:10px;border-radius:8px;background:var(--bg-main);border:1px solid var(--border-color);font-size:0.8rem;">
             <div id="e2eeMgrProgressText"></div>
             <div style="height:6px;border-radius:999px;background:var(--bg-card);overflow:hidden;margin-top:6px;">
