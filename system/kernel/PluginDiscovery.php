@@ -71,7 +71,7 @@ class PluginDiscovery {
         foreach ($manifest_files as $m_file) {
             $content = @file_get_contents($m_file);
             $manifest = @json_decode($content, true);
-            if (is_array($manifest)) {
+            if (is_array($manifest) && StandaloneWebAppManifestSynthesizer::isAtelierManifest($manifest, dirname($m_file))) {
                 $app_id = $manifest['id'] ?? basename(dirname($m_file));
                 $enabled_decl = $manifest['enabled'] ?? $manifest['enabled_by_default'] ?? null;
                 if ($enabled_decl === false) {
@@ -125,12 +125,21 @@ class PluginDiscovery {
             $manifest = [];
             $is_standalone_web = false;
 
+            $has_atelier_manifest = false;
+            $decoded_manifest = null;
             if (file_exists($manifest_file)) {
                 $content = @file_get_contents($manifest_file);
-                $manifest = @json_decode($content, true) ?: [];
-            } elseif (StandaloneWebAppManifestSynthesizer::isStandaloneWebApp($app_path, $folder)) {
+                $decoded_manifest = @json_decode($content, true);
+                if (is_array($decoded_manifest) && StandaloneWebAppManifestSynthesizer::isAtelierManifest($decoded_manifest, $app_path)) {
+                    $manifest = $decoded_manifest;
+                    $has_atelier_manifest = true;
+                }
+            }
+            if (!$has_atelier_manifest && StandaloneWebAppManifestSynthesizer::isStandaloneWebApp($app_path, $folder)) {
                 $manifest = StandaloneWebAppManifestSynthesizer::synthesize($app_path, $rel_key, $project_root);
                 $is_standalone_web = true;
+            } elseif (!$has_atelier_manifest && is_array($decoded_manifest)) {
+                $manifest = $decoded_manifest;
             }
 
             $app_id = $manifest['id'] ?? $folder;
@@ -295,11 +304,20 @@ class PluginDiscovery {
             $folder = basename($app_path);
             $manifest_file = $app_path . '/manifest.json';
             $manifest = [];
+            $has_atelier_manifest = false;
+            $decoded_manifest = null;
             if (file_exists($manifest_file)) {
                 $content = @file_get_contents($manifest_file);
-                $manifest = @json_decode($content, true) ?: [];
-            } elseif (StandaloneWebAppManifestSynthesizer::isStandaloneWebApp($app_path, $folder)) {
+                $decoded_manifest = @json_decode($content, true);
+                if (is_array($decoded_manifest) && StandaloneWebAppManifestSynthesizer::isAtelierManifest($decoded_manifest, $app_path)) {
+                    $manifest = $decoded_manifest;
+                    $has_atelier_manifest = true;
+                }
+            }
+            if (!$has_atelier_manifest && StandaloneWebAppManifestSynthesizer::isStandaloneWebApp($app_path, $folder)) {
                 $manifest = StandaloneWebAppManifestSynthesizer::synthesize($app_path, $rel_key, $project_root);
+            } elseif (!$has_atelier_manifest && is_array($decoded_manifest)) {
+                $manifest = $decoded_manifest;
             }
             $app_id = $manifest['id'] ?? $folder;
 

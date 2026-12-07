@@ -155,12 +155,66 @@ class StandaloneWebAppManifestSynthesizer {
     }
 
     /**
+     * Distinguishes a native Atelier WebOS manifest.json from a third-party W3C Web App / PWA
+     * or WebExtension manifest.json (which uses keys like start_url, short_name, display, icons, etc.).
+     */
+    public static function isAtelierManifest(array $manifest, string $app_path = ''): bool {
+        if (empty($manifest)) {
+            return false;
+        }
+        // Chrome / WebExtension manifests are never native Atelier manifests
+        if (isset($manifest['manifest_version'])) {
+            return false;
+        }
+        // Definitive Atelier WebOS manifest structural keys
+        $atelierKeys = [
+            'entry', 'runtime', 'distribution', 'locales', 'backend', 'scripts',
+            'window', 'hostBridge', 'vfsBridge', 'autostartCapable', 'mediaCategory',
+            'commands', 'capabilities', 'fallbackExtensions', 'main', 'views'
+        ];
+        foreach ($atelierKeys as $k) {
+            if (array_key_exists($k, $manifest)) {
+                return true;
+            }
+        }
+        // Definitive W3C Web App / PWA manifest keys (without any Atelier structural key above)
+        $w3cKeys = [
+            'start_url', 'short_name', 'display', 'theme_color', 'background_color',
+            'scope', 'orientation', 'icons', 'prefer_related_applications',
+            'related_applications', 'display_override', 'launch_handler',
+            'file_handlers', 'protocol_handlers', 'share_target', 'shortcuts'
+        ];
+        foreach ($w3cKeys as $k) {
+            if (array_key_exists($k, $manifest)) {
+                return false;
+            }
+        }
+        // Inside apps/external/, require explicit Atelier structural keys if an HTML entrypoint exists
+        if ($app_path !== '') {
+            $normPath = str_replace('\\', '/', $app_path);
+            if (stripos($normPath, '/apps/external/') !== false && self::detectHtmlEntryFile($app_path) !== null) {
+                return false;
+            }
+        }
+        return !empty($manifest['id'])
+            || !empty($manifest['icon'])
+            || !empty($manifest['category'])
+            || array_key_exists('enabled', $manifest)
+            || array_key_exists('enabled_by_default', $manifest);
+    }
+
+    /**
      * Checks whether a directory is a standalone third-party web distribution
      * (has index.html/index.htm and no native Atelier manifest.json / app.js).
+     * Third-party W3C PWA manifest.json files are recognized as standalone web apps.
      */
     public static function isStandaloneWebApp(string $app_path, string $folder): bool {
-        if (file_exists($app_path . '/manifest.json')) {
-            return false;
+        $manifestFile = $app_path . '/manifest.json';
+        if (file_exists($manifestFile)) {
+            $decoded = @json_decode((string)@file_get_contents($manifestFile), true);
+            if (is_array($decoded) && self::isAtelierManifest($decoded, $app_path)) {
+                return false;
+            }
         }
         $htmlEntry = self::detectHtmlEntryFile($app_path);
         if ($htmlEntry === null) {
@@ -362,6 +416,13 @@ class StandaloneWebAppManifestSynthesizer {
                 if (is_array($decoded)) {
                     return $decoded;
                 }
+            }
+        }
+        $manifestJson = $app_path . '/manifest.json';
+        if (file_exists($manifestJson)) {
+            $decoded = @json_decode((string)@file_get_contents($manifestJson), true);
+            if (is_array($decoded) && !self::isAtelierManifest($decoded, $app_path)) {
+                return $decoded;
             }
         }
         return [];

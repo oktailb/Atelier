@@ -2354,6 +2354,53 @@ HTACCESS;
                 strpos($gh_rewritten, '<base href="/apps/external/my-reader/">') !== false
             );
 
+            // 7. Third-party PWA app in apps/external/ shipping a W3C Web App manifest.json
+            $pwa_dir = $p1_root . '/apps/external/Virtual-machine';
+            @mkdir($pwa_dir . '/src/assets', 0755, true);
+            $pwa_manifest_data = [
+                'id'               => '/',
+                'name'             => 'WebVM Emulator',
+                'short_name'       => 'WebVM',
+                'start_url'        => './index.html',
+                'display'          => 'standalone',
+                'background_color' => '#FFFFFF',
+                'theme_color'      => '#FFB8B8',
+                'description'      => 'Run Linux and DOS in browser with WebAssembly.',
+                'icons'            => [
+                    ['src' => 'src/assets/pwa-icon.png', 'sizes' => '192x192', 'type' => 'image/png']
+                ]
+            ];
+            file_put_contents($pwa_dir . '/manifest.json', json_encode($pwa_manifest_data, JSON_PRETTY_PRINT));
+            file_put_contents($pwa_dir . '/index.html', '<!doctype html><html><head><title>WebVM</title><link rel="manifest" href="manifest.json"></head><body></body></html>');
+            file_put_contents($pwa_dir . '/src/assets/pwa-icon.png', "\x89PNG\r\n\x1a\n");
+
+            $native_sample = ['id' => 'demo-native', 'name' => 'Demo Native', 'entry' => ['js' => 'app.js'], 'locales' => ['fr' => ['title' => 'Demo']]];
+            $pwa_discovered = \Atelier\Kernel\PluginDiscovery::getDiscoveredApps($p1_root, true);
+            $pwa_ext_list = \Atelier\Kernel\ExternalAppManager::listExternalApps($p1_root);
+            $pwa_listed = null;
+            foreach (($pwa_ext_list['apps'] ?? []) as $row) {
+                if (($row['id'] ?? '') === 'virtual-machine') {
+                    $pwa_listed = $row;
+                    break;
+                }
+            }
+            $pwa_tr_en = \Atelier\Kernel\PluginDiscovery::getAppTranslations($p1_root, 'en', true);
+            $this->assert("Lot 2: App externe PWA avec W3C manifest.json détectée en standalone-web (nom/icône/HTML/ExternalAppManager) sans casser les manifests natifs Atelier",
+                \Atelier\Kernel\StandaloneWebAppManifestSynthesizer::isAtelierManifest($pwa_manifest_data, $pwa_dir) === false &&
+                \Atelier\Kernel\StandaloneWebAppManifestSynthesizer::isAtelierManifest($native_sample) === true &&
+                \Atelier\Kernel\StandaloneWebAppManifestSynthesizer::isStandaloneWebApp($pwa_dir, 'Virtual-machine') === true &&
+                isset($pwa_discovered['virtual-machine']) &&
+                ($pwa_discovered['virtual-machine']['distribution'] ?? '') === 'standalone-web' &&
+                ($pwa_discovered['virtual-machine']['html_entry'] ?? '') === 'apps/external/Virtual-machine/index.html' &&
+                ($pwa_discovered['virtual-machine']['name'] ?? '') === 'WebVM Emulator' &&
+                ($pwa_discovered['virtual-machine']['icon_url'] ?? '') === 'apps/external/Virtual-machine/src/assets/pwa-icon.png' &&
+                !empty($pwa_discovered['virtual-machine']['manifest']['health']['ok']) &&
+                is_array($pwa_listed) &&
+                !empty($pwa_listed['managed']) &&
+                !empty($pwa_listed['is_in_external_dir']) &&
+                ($pwa_tr_en['apps.virtual-machine.title'] ?? '') === 'WebVM Emulator'
+            );
+
             $this->assert("Lot 2: Install ZIP -> apps/external/, détection MAJ GitHub en file d'attente (sans auto-install), overrides & désinstallation sécurisée",
                 !empty($res_ok['success']) &&
                 $installed_id !== '' &&
