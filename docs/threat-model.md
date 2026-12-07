@@ -1,6 +1,6 @@
 # Formal Threat Model & Security Architecture — Atelier by GallusTech
 
-> **Document ID**: `ATELIER-TM-J4-v1.0`  
+> **Document ID**: `ATELIER-TM-J4-v1.1`  
 > **Scope**: Target of Evaluation (TOE) — Kernel, Auth/RBAC, E2EE Zero-Knowledge Vault, Hardening & Supply Chain  
 > **Target Compliance Frameworks**: PASSI (ANSSI), ISO/IEC 27001, HDS, SOC 2 Type II, CSPN (ANSSI), Common Criteria / EUCC (ISO/IEC 15408), FIPS 140-3, SecNumCloud 3.2
 
@@ -71,13 +71,14 @@ flowchart TB
 | Layer | Purpose | Primitive / Standard | Security Level | Enforcement Point |
 |---|---|---|---|---|
 | **Client E2EE KDF** | Passphrase → Master Key | `Argon2id` (configurable mem/iter/par) / `PBKDF2-SHA-384` fallback | $\ge 256$-bit | `E2eeCryptoService.js` |
-| **Client E2EE KEM** | Post-Quantum Key Encapsulation | `FIPS 203 ML-KEM-1024` + `ECDH P-384` / `P-521` (Hybrid or Pure PQC) | NIST Level 5 / CNSA 2.0 | `MlKem1024.js`, `CryptoPolicyService.php` |
-| **Client File Encryption** | Streaming Chunked File Encryption | `AES-256-GCM` (`ATE2` v2, 1–4 MB chunks, per-file `HKDF-SHA-384/512` DEK, AAD bound to chunk index + padding) | 256-bit AEAD | `E2eeCryptoService.js` |
-| **Client Search Index** | Local Metadata Search in E2EE | `AES-256-GCM` encrypted IndexedDB blob (`HKDF` derived from `HomeFolderKey`), zeroed on `lock()` | 256-bit AEAD | `E2eeCryptoService.js` |
-| **WebAuthn / FIDO2** | Phishing-Resistant Auth | `ECDSA P-384 (ES384)` / `P-521 (ES512)` preferred; `P-256 (ES256)` strictly rejected when `webauthn_enforce_p384=true` | $\ge 192$-bit classical (384-bit curve) | `WebAuthnService.php`, `WebAuthnClient.js` |
-| **Server Secret Vault** | API Keys, OAuth, KMS/SIEM Tokens | `v3:sodium:` (`XChaCha20-Poly1305-IETF`) or `v1:gcm:` (`OpenSSL AES-256-GCM`); pure-PHP fallback forbidden in `fail_closed_crypto` | 256-bit AEAD | `CredentialVault.php`, `KmsConnector.php` |
-| **Audit Chain & SIEM** | Tamper-Evident Logging | `SHA-384` chain link + `HMAC-SHA-384` keyed seal (`HKDF-SHA-384` purpose key) | 384-bit integrity | `AuditLogger.php` |
-| **Package Supply Chain** | Catalog & Archive Integrity | `SHA-256` / `SHA-384` digests + `Ed25519` catalog verification + CI Cosign / SLSA | Integrity + Authenticity | `PackageManagerService.php`, `.github/workflows/` |
+| **Client E2EE KEM** | Post-Quantum Key Encapsulation | `FIPS 203 ML-KEM-1024` (with §7.3 `H(ek)` check + branchless implicit rejection + RAM zeroization) + `ECDH P-384` / `P-521` (Hybrid or Pure PQC) & immutable `VaultRootKey` v2 | NIST Level 5 / CNSA 2.0 | `MlKem1024.js`, `E2eeCryptoService.js`, `CryptoPolicyService.php` |
+| **Client File & Metadata Encryption** | Streaming Chunked Files & Opaque Manifests | `AES-256-GCM` (`ATE2` v1/v2, 1–4 MB chunks, per-file `HKDF-SHA-384/512` DEK, size padding `block_64k`/`pow2`) + opaque `e2ee_<uuid>.ate2` filenames & `AES-256-GCM` folder manifests | 256-bit AEAD | `E2eeCryptoService.js`, `CryptoPolicyService.php` |
+| **Client Search & Thumbs** | Local Metadata Search & Thumbnails in E2EE | `AES-256-GCM` encrypted IndexedDB blobs (`HKDF` derived from `HomeFolderKey`), zeroed on `lock()` | 256-bit AEAD | `E2eeCryptoService.js` |
+| **Confidential GPU TEE** | Sovereign AI Remote Attestation | RFC 9334 EAT / NVIDIA NRAS / AMD SEV-SNP / Intel TDX (`ES384`/`ES512`/`RS384`/`RS512`, strict alg↔key binding, anti-replay nonce, pinned vendor key + DNS-pinning) | $\ge 384$-bit EC / $\ge 3072$-bit RSA | `TeeAttestationService.php` |
+| **WebAuthn / FIDO2** | Phishing-Resistant Auth | `ECDSA P-384 (ES384)` / `P-521 (ES512)` preferred; `P-256 (ES256)` rejected when `webauthn_enforce_p384=true`; enforced `webauthn_policy` blocks password downgrade & requires UV (`0x04`) | $\ge 192$-bit classical (384-bit curve) | `WebAuthnService.php`, `AuthActions.php`, `WebAuthnClient.js` |
+| **Server Secret Vault** | API Keys, OAuth, TOTP, KMS/SIEM Tokens | Versioned keyring (`kid`) with `v3:sodium:` (`XChaCha20-Poly1305-IETF`) or `v1:gcm:` (`OpenSSL AES-256-GCM`); pure-PHP fallback forbidden in `fail_closed_crypto` | 256-bit AEAD | `CredentialVault.php`, `KmsConnector.php` |
+| **Audit Chain & SIEM** | Tamper-Evident Logging | `SHA-384` chain link + `HMAC-SHA-384` keyed seal (`HKDF-SHA-384` purpose key with `kid` keyring continuity) + async WORM SIEM queue (`bin/worker.php`) | 384-bit integrity | `AuditLogger.php` |
+| **Package & CI Supply Chain** | Catalog, Archive & CI Integrity | `SHA-256` / `SHA-384` digests + `ECDSA P-384/P-521` (and legacy `Ed25519`) catalog verification + SHA-pinned GitHub Actions + Cosign / SLSA | Integrity + Authenticity | `PackageManagerService.php`, `.github/workflows/` |
 
 ---
 
@@ -98,7 +99,7 @@ flowchart TB
 
 1. **Web E2EE TOFU (Trust On First Use)**: In browser-based E2EE, a fully compromised web server could theoretically serve tampered JavaScript to a future login. Mitigated by strict `nonce` CSP, reproducible CI builds, Cosign/SLSA attestations, SBOM verification, and future signed native/PWA code-verification wrapper.
 2. **Host OS / Reverse Proxy Security**: TLS 1.3 (ideally with hybrid post-quantum key exchange such as `X25519MLKEM768` / `SecP384r1MLKEM1024` at Nginx/Traefik/Caddy), OS file permissions (`0600` on `.vault_master.key` and `hardening_policy.json`), and external KMS/HSM availability remain the responsibility of the hosting operator.
-3. **Metadata Visibility in Standard Filenames**: Until full opaque UUID encrypted directory manifests are enabled, directory/filename lengths remain visible in `storage/users/` (mitigated by blob size padding `block_64k`/`pow2` and audit log path pseudonymization).
+3. **Metadata Visibility When Opaque Manifests Are Disabled**: Directory/filename lengths remain visible in `storage/users/` only when `opaque_metadata_manifest` is disabled (mitigated by enabling `opaque_metadata_manifest` for `e2ee_<uuid>.ate2` storage, blob size padding `block_64k`/`pow2`, and audit log path pseudonymization).
 
 ---
 

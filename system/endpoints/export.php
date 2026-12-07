@@ -132,6 +132,7 @@ if ($wantsJson) {
 http_response_code(!empty($info['success']) ? 200 : ($postNotice ? 200 : ($info['status'] ?? 404)));
 header('Content-Type: text/html; charset=utf-8');
 header('X-Frame-Options: SAMEORIGIN');
+header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'self';");
 header('Cache-Control: no-store, no-cache, must-revalidate');
 
 $exp = $info['export'] ?? null;

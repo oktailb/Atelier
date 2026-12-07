@@ -10,17 +10,19 @@ Ce document recense exclusivement les **chantiers techniques et produit restant 
 
 ## 1. Socle Déjà Livré *(Résumé)*
 
-Les fondations cloud, sécurité, IA et Explorateur sont en production et validées par **1 040 / 1 040 tests automatisés** (`php tests/run_tests.php` + `node tests/test_js_runtime.mjs`, incluant la remédiation complète de l'audit de sécurité `SEC-AUD-01..27` et la veille/mise à jour système 1-clic Phase I Lot 1) :
+Les fondations cloud, sécurité, IA, Explorateur, productivité, cycle de vie prod et cybersécurité post-quantique sont en production et validées par **1 147 / 1 147 tests automatisés** (`php tests/run_tests.php` + `node tests/test_js_runtime.mjs`, incluant la remédiation complète des audits de sécurité `SEC-AUD-01..27` et `AUD-J-01..23`) :
 
 | Phase | Périmètre livré | Statut |
 |---|---|:---:|
 | **Phase A** | Multi-utilisateurs SQLite WAL / JSON, RBAC 3 niveaux, inscription autonome, SMTP natif, 2FA TOTP + QR SVG local, OIDC PKCE, liens `/s/<token>`, quotas, sessions actives, export/suppression RGPD (`/e/<token>`). | ✅ |
-| **Phase B** | `StorageDriver` (Local, S3/R2 SigV4, WebDAV, Google Drive) en `ext://`, `CredentialVault` AES-256-GCM, uploads chunked résumables, Corbeille 30j, versioning léger (5 révisions), index SQLite incrémental. | ✅ |
-| **Phase C** | Passerelle WebDAV `/dav/` (App Passwords), worker asynchrone (`bin/worker.php`), sauvegardes d'instance ZIP + SHA-256, Docker Compose (PHP-FPM/Nginx/Supervisor/FFmpeg), assistant `/setup`, PWA. | ✅ |
+| **Phase B (socle)** | `StorageDriver` (Local, S3/R2 SigV4, WebDAV, Google Drive) en `ext://`, `CredentialVault` AES-256-GCM/libsodium à keyring versionné, uploads chunked résumables, Corbeille 30j, versioning CAS, index SQLite incrémental. | ✅ |
+| **Phase C** | Passerelle WebDAV `/dav/` (App Passwords + pré-auth `PUT`), worker asynchrone (`bin/worker.php`), sauvegardes d'instance ZIP + SHA-256, Docker Compose (PHP-FPM/Nginx/Supervisor/FFmpeg + `libsodium`), assistant `/setup`, PWA. | ✅ |
 | **Phase D (Lots 1–2)** | Pont natif `?host=parent` + Synthétiseur v2 (`apps/external/`), déploiement admin ZIP/URL anti-SSRF, veille SemVer GitHub avec validation admin, associations par défaut par utilisateur. | ✅ |
-| **Phase E (Lots 1–4)** | Agent IA Universel **Compagnon** (`Ctrl+K`, multi-LLM OpenAI/Anthropic/Gemini/Ollama, Human-in-the-Loop, `WebAppAgentBridge` `craft-web-api` + `webos:agent-*`, contrat `WebOSApp`). | ✅ |
-| **Phase G (Lots 1–6)** | Refonte complète de l'**Explorateur** : architecture modulaire, 3 profils (Pro Liste unifiée dossiers en premier / Vignettes / Multimédia) avec héritage par dossier, onglets, sidebar arborescente, Double Volet `F3`, zéro clic droit navigateur, transferts chunked/dossiers, Inspecteur 3 onglets (EXIF/Tags/Versions), Corbeille inline, Quick Look `Espace`, recherche multi-critères SQLite, flèches 2D, 9 outils IA et page dédiée dans les Paramètres (Simple/Double clic). | ✅ |
-| **Phase I (Lots 0–3)** | Standard *Compagnon-First* sur toutes les apps natives (Lot 0.A–D), veille & mise à jour 1-clic Git/Docker + rollback (Lot 1), gestionnaire de packages unifié + catalogues signés SHA-256/Ed25519 + compatibilité WASM/Pyodide (Lot 2), migrations de schéma versionnées avec rollback snapshot, mode maintenance temporaire HTTP 503, santé prod & alertes Ops Email/Webhook HMAC (Lot 3). | ✅ |
+| **Phase E (Lots 1–4)** | Agent IA Universel **Compagnon** (`Ctrl+K`, multi-LLM OpenAI/Anthropic/Gemini/Ollama, FinOps BYOK, Human-in-the-Loop, `WebAppAgentBridge` `craft-web-api` + `webos:agent-*`, contrat `WebOSApp`). | ✅ |
+| **Phase G (Lots 1–6)** | Refonte complète de l'**Explorateur** : architecture modulaire, 3 profils (Pro Liste / Vignettes / Multimédia) avec héritage par dossier, onglets, sidebar arborescente, Double Volet `F3`, transferts chunked/dossiers, Inspecteur 3 onglets, Corbeille inline, Quick Look `Espace`, recherche multi-critères SQLite & 9 outils IA. | ✅ |
+| **Phase H (Lots 1–5)** | Hub IA multi-fenêtres & contexte attaché `@fichier`/`@fenêtre`, Workflow Studio (`AutomationEngine` + `on_file_saved`), Time Machine CAS SHA-256 (30 révisions + snapshots + diff visuel), Palette `Ctrl+Shift+P`, Modèles `.templates/`, Soft-Lock, Pomodoro/Ambiance & Compagnon v2 (Vision VFS, Mémoire active, Sandbox JS). | ✅ |
+| **Phase I (Lots 0–3)** | Standard *Compagnon-First* sur toutes les apps natives (Lot 0.A–D), veille & mise à jour 1-clic Git/Docker + rollback (Lot 1), gestionnaire de packages unifié + catalogues signés `ECDSA P-384/P-521` & `Ed25519` + compatibilité WASM/Pyodide (Lot 2), migrations de schéma v8 avec rollback snapshot, mode maintenance HTTP 503, santé prod & alertes Ops Email/Webhook HMAC (Lot 3). | ✅ |
+| **Phase J (Lots 1–4)** | E2EE Zero-Knowledge Post-Quantique Niveau 5 (`ML-KEM-1024` + `P-384/P-521` + `VaultRootKey` v2), manifestes chiffrés opaques `e2ee_<uuid>.ate2` + padding + cache/recherche IndexedDB, politique IA E2EE 3 niveaux + attestation GPU TEE (`TeeAttestationService`), Passkeys FIDO2 appliqués au login, CSP stricte à nonce (zéro `on*=` inline), isolation SOP `external_apps_origin`, Keyring KMS, Audit chaîné SHA-384 + SIEM asynchrone, Conformité/SBOM CycloneDX+SPDX, CI SAST/Cosign/SLSA épinglée par SHA & remédiation complète `AUD-J-01..23`. | ✅ |
 
 ---
 
@@ -260,10 +262,10 @@ flowchart TB
 
 ---
 
-## 4. Ordre de Priorité Recommandé
+## 4. Ordre de Priorité Recommandé *(Chantiers Restants)*
 
-1. **Phase D (fin)** : Galeries de Livraison Client (proofing, filigrane, sélection) + Marque Blanche *(effort `M` — différenciateur commercial immédiat ; Phases H & I déjà livrées)*.
-2. **Phase J (Lots 1 → 3)** : **Cybersécurité Haute Exigence (Profil CNSA 2.0 / Niveau 5)** — Passkeys/WebAuthn (`P-384+`), **Coffre E2EE Zero-Knowledge Post-Quantique crypto-agile** (`Argon2id` + `AES-256-GCM` + `P-384/X448/P-521 + ML-KEM-1024`, option PQC pur & signatures `ML-DSA-87`/`SLH-DSA-256`, retrait des courbes ≤ 256 bits) compatible WASM *Craft*, confidentialité des métadonnées/IA souveraine, isolation d'origine des apps externes, CSP sans `unsafe-inline` et `AuditLogger` chaîné `SHA-384/512` *(effort `M–L` — avantage concurrentiel souverain majeur)*.
+1. **Phase D (fin)** : Galeries de Livraison Client (proofing, filigrane, sélection, ZIP HD) + Marque Blanche *(effort `M` — différenciateur commercial immédiat ; Phases H, I & J socle technique déjà livrées)*.
+2. **Backlog Produit Haute Priorité (`TODO.md`)** : nouvelles apps natives *Compagnon-First* (`FEAT-13` Sondages `/f/<token>`, `FEAT-15` Kanban/Tâches, `FEAT-16` Notes/Wiki, `FEAT-22` Timeline Photos, `FEAT-19` Visio WebRTC P2P).
 3. **Phase F** : Démo live publique + Control Plane SaaS (« Atelier Cloud ») en silos isolés *(effort `L` — monétisation récurrente)*.
-4. **Phase J (Lot 4)** : Documentation *Threat Model*, CI SBOM/SAST/Cosign, audit **PASSI** puis trajectoire **CSPN / ISO 27001 / SecNumCloud** *(effort `L` — jalon commercial B2B/secteur public)*.
+4. **Certifications & Audits Externes (Opérateur)** : audit indépendant **PASSI** (boîte grise), puis trajectoire **ISO 27001 / CSPN / SecNumCloud** appuyée sur le dossier de preuves scellé `ComplianceService` *(socle logiciel Phase J 100 % prêt)*.
 5. **Phase B (extensions)** : Connecteurs cloud additionnels (OneDrive/Dropbox/iCloud/Google Picker/Takeout) selon la demande terrain.

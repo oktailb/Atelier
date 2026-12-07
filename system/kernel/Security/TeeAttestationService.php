@@ -22,7 +22,9 @@ use Atelier\Kernel\Config\ConfigStore;
 
 class TeeAttestationService {
 
-    public const ALLOWED_JWS_ALGS = ['ES384', 'ES512', 'RS384', 'RS512', 'PS384', 'PS512'];
+    // AUD-J-19: Only genuinely OpenSSL-verifiable >=384-bit asymmetric algorithms (PSS is not supported by openssl_verify)
+    public const ALLOWED_JWS_ALGS = ['ES384', 'ES512', 'RS384', 'RS512'];
+    private const MAX_ATTESTATION_TTL_SECONDS = 2592000; // 30 days hard ceiling
 
     private static function normalizeRoot(string $projectRoot): string {
         return rtrim(str_replace('\\', '/', ConfigStore::resolveRoot($projectRoot)), '/');
@@ -285,6 +287,19 @@ class TeeAttestationService {
             return ['success' => false, 'status' => 400, 'code' => (string)$keyRes['code'], 'error' => (string)$keyRes['error']];
         }
 
+        // AUD-J-19: Strictly bind JWS algorithm family & bit strength to the validated public key
+        $keyType = (int)($keyRes['type'] ?? -1);
+        $keyBits = (int)($keyRes['bits'] ?? 0);
+        if ($alg === 'ES384' && ($keyType !== OPENSSL_KEYTYPE_EC || $keyBits !== 384)) {
+            return ['success' => false, 'status' => 400, 'code' => 'tee_alg_key_mismatch', 'error' => 'Algorithm ES384 requires an EC P-384 public key.'];
+        }
+        if ($alg === 'ES512' && ($keyType !== OPENSSL_KEYTYPE_EC || $keyBits < 521)) {
+            return ['success' => false, 'status' => 400, 'code' => 'tee_alg_key_mismatch', 'error' => 'Algorithm ES512 requires an EC P-521 public key.'];
+        }
+        if (($alg === 'RS384' || $alg === 'RS512') && ($keyType !== OPENSSL_KEYTYPE_RSA || $keyBits < 3072)) {
+            return ['success' => false, 'status' => 400, 'code' => 'tee_alg_key_mismatch', 'error' => "Algorithm {$alg} requires an RSA >= 3072-bit public key."];
+        }
+
         $signingInput = $parts[0] . '.' . $parts[1];
         $opensslAlg = (substr($alg, -3) === '512') ? OPENSSL_ALGO_SHA512 : OPENSSL_ALGO_SHA384;
         $sigToVerify = $sigRaw;
@@ -341,7 +356,10 @@ class TeeAttestationService {
 
         $teeType = self::inferTeeType($claims);
         $hwModel = trim((string)($claims['hwmodel'] ?? ($claims['x-nvidia-gpu-arch'] ?? ($claims['gpu_model'] ?? strtoupper($teeType)))));
-        $expiresAt = (isset($claims['exp']) && is_numeric($claims['exp'])) ? (int)$claims['exp'] : ($now + 86400);
+        $rawExp = (isset($claims['exp']) && is_numeric($claims['exp'])) ? (int)$claims['exp'] : ($now + 86400);
+        // AUD-J-19: Cap persisted attestation lifetime to 30 days max to prevent immortal tokens
+        $expiresAt = min($rawExp, $now + self::MAX_ATTESTATION_TTL_SECONDS);
+        $trustMode = (string)($input['_trust_mode'] ?? 'pinned_root');
 
         $record = [
             'domain'             => $domain,
@@ -351,6 +369,7 @@ class TeeAttestationService {
             'issuer'             => trim((string)($claims['iss'] ?? 'verified-enclave')),
             'signature_alg'      => $alg,
             'key_bits'           => (int)$keyRes['bits'],
+            'trust_mode'         => $trustMode,
             'measurement_sha384' => $measurement,
             'nonce_bound'        => ($expectedNonce !== '' && $tokenNonce !== ''),
             'verified_at'        => gmdate('c', $now),
@@ -389,9 +408,22 @@ class TeeAttestationService {
         }
         $allowLan = !empty($input['allow_private_lan']);
         $ssrf = LlmGateway::validateEndpointUrl($endpoint, $allowLan, []);
-        if (empty($ssrf['valid'])) {
+        if ($ssrf === null) {
             AuditLogger::log($root, 'tee_attestation_failed', $endpoint, 'blocked', ['reason' => 'ssrf_blocked']);
-            return ['success' => false, 'status' => 400, 'code' => 'tee_ssrf_blocked', 'error' => (string)($ssrf['error'] ?? 'Endpoint blocked by anti-SSRF policy.')];
+            return ['success' => false, 'status' => 400, 'code' => 'tee_ssrf_blocked', 'error' => 'Endpoint blocked by anti-SSRF policy.'];
+        }
+
+        // AUD-J-19: Require an administrator-pinned vendor public key (e.g. NVIDIA NRAS / AMD / Intel JWKS)
+        // unless `allow_tofu_key` is explicitly opted-in, preventing untrusted endpoints from self-attesting.
+        $pinnedPubKey = $input['public_key_pem'] ?? ($input['public_key'] ?? '');
+        $hasPinnedKey = is_array($pinnedPubKey) ? !empty($pinnedPubKey) : (trim((string)$pinnedPubKey) !== '');
+        if (!$hasPinnedKey && empty($input['allow_tofu_key'])) {
+            return [
+                'success' => false,
+                'status'  => 400,
+                'code'    => 'tee_pinned_key_required',
+                'error'   => 'A pinned attestation vendor public key (PEM/JWK) is required for live remote TEE probes (or explicitly pass allow_tofu_key=true for self-asserted TOFU).'
+            ];
         }
 
         if (!function_exists('curl_init')) {
@@ -402,9 +434,13 @@ class TeeAttestationService {
         $sep = (strpos($endpoint, '?') === false) ? '?' : '&';
         $probeUrl = $endpoint . $sep . 'nonce=' . rawurlencode($nonce);
 
+        // AUD-J-19: Pin resolved IP from LlmGateway validator via CURLOPT_RESOLVE (anti-DNS-rebinding) & restrict protocols + 1 MB response cap
+        $maxBytes = 1048576;
+        $respBuf = '';
+        $tooLarge = false;
         $ch = curl_init($probeUrl);
         curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_RETURNTRANSFER => false,
             CURLOPT_TIMEOUT        => 8,
             CURLOPT_CONNECTTIMEOUT => 5,
             CURLOPT_FOLLOWLOCATION => false,
@@ -413,44 +449,64 @@ class TeeAttestationService {
             CURLOPT_HTTPHEADER     => [
                 'Accept: application/json, application/eat+jwt, text/plain',
                 'X-Atelier-Attestation-Nonce: ' . $nonce
-            ]
+            ],
+            CURLOPT_WRITEFUNCTION  => static function ($chRef, string $chunk) use (&$respBuf, &$tooLarge, $maxBytes): int {
+                $len = strlen($chunk);
+                if (strlen($respBuf) + $len > $maxBytes) {
+                    $tooLarge = true;
+                    return 0;
+                }
+                $respBuf .= $chunk;
+                return $len;
+            }
         ]);
-        $body = curl_exec($ch);
+        if (defined('CURLPROTO_HTTP') && defined('CURLPROTO_HTTPS')) {
+            curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+        }
+        if (!empty($ssrf['pinned_ip']) && !filter_var($ssrf['host'], FILTER_VALIDATE_IP) && defined('CURLOPT_RESOLVE')) {
+            $pinIp = (strpos($ssrf['pinned_ip'], ':') !== false) ? ('[' . $ssrf['pinned_ip'] . ']') : $ssrf['pinned_ip'];
+            curl_setopt($ch, CURLOPT_RESOLVE, [$ssrf['host'] . ':' . $ssrf['port'] . ':' . $pinIp]);
+        }
+        $execOk = curl_exec($ch);
         $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $curlErr = curl_error($ch);
         curl_close($ch);
 
-        if ($body === false || $httpCode < 200 || $httpCode >= 300) {
+        if ($tooLarge || $execOk === false || $httpCode < 200 || $httpCode >= 300) {
             return [
                 'success' => false,
                 'status'  => 502,
                 'code'    => 'tee_probe_failed',
-                'error'   => 'Remote TEE attestation endpoint failed (HTTP ' . $httpCode . ($curlErr ? ': ' . $curlErr : '') . ').'
+                'error'   => $tooLarge
+                    ? 'Remote TEE attestation response exceeded 1 MB limit.'
+                    : ('Remote TEE attestation endpoint failed (HTTP ' . $httpCode . ($curlErr ? ': ' . $curlErr : '') . ').')
             ];
         }
 
-        $rawStr = trim((string)$body);
+        $rawStr = trim($respBuf);
         $token = '';
-        $pubKey = $input['public_key_pem'] ?? ($input['public_key'] ?? '');
+        $pubKey = $pinnedPubKey;
+        $trustMode = $hasPinnedKey ? 'pinned_root' : 'tofu_self_asserted';
         if ($rawStr !== '' && $rawStr[0] === '{') {
             $json = @json_decode($rawStr, true);
             if (is_array($json)) {
                 $token = (string)($json['token'] ?? ($json['eat_jwt'] ?? ($json['attestation_token'] ?? '')));
-                if ($pubKey === '' && isset($json['public_key_pem'])) $pubKey = $json['public_key_pem'];
-                if ($pubKey === '' && isset($json['jwk'])) $pubKey = $json['jwk'];
-                if ($pubKey === '' && isset($json['jwks'])) $pubKey = $json['jwks'];
+                if (!$hasPinnedKey && isset($json['public_key_pem'])) $pubKey = $json['public_key_pem'];
+                if (!$hasPinnedKey && isset($json['jwk'])) $pubKey = $json['jwk'];
+                if (!$hasPinnedKey && isset($json['jwks'])) $pubKey = $json['jwks'];
             }
         } else {
             $token = $rawStr;
         }
 
         return self::verifyAttestationToken($root, [
-            'domain'                     => self::normalizeDomainHost($endpoint),
-            'endpoint'                   => $endpoint,
-            'token'                      => $token,
-            'public_key_pem'             => $pubKey,
-            'expected_nonce'             => $nonce,
-            'expected_measurement_sha384'=> (string)($input['expected_measurement_sha384'] ?? '')
+            'domain'                      => self::normalizeDomainHost($endpoint),
+            'endpoint'                    => $endpoint,
+            'token'                       => $token,
+            'public_key_pem'              => $pubKey,
+            'expected_nonce'              => $nonce,
+            'expected_measurement_sha384' => (string)($input['expected_measurement_sha384'] ?? ''),
+            '_trust_mode'                 => $trustMode
         ], true);
     }
 

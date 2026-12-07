@@ -821,14 +821,20 @@ class AutomationEngine {
             ]
         ];
 
-        // AUD-J-05: Enforce E2EE Sovereign AI isolation on background automation LLM actions
-        if (!\Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($projectRoot, $profile)) {
-            AuditLogger::log($projectRoot, 'ai_cloud_blocked_e2ee', (string)($profile['type'] ?? 'cloud'), 'blocked', ['action' => 'automation_ai_action']);
+        // AUD-J-05 & AUD-J-20: Enforce 3-level E2EE Sovereign AI policy (blocks user-space files in BOTH sovereign_only and cloud_no_e2ee_context)
+        $isUserSpaceFile = (stripos(ltrim($targetPath, '/'), 'users/') === 0) || (strncmp($rawExcerpt, 'ATE2', 4) === 0);
+        $aiEval = \Atelier\Kernel\Security\CryptoPolicyService::evaluateAiRequestPolicy($projectRoot, $profile, $isUserSpaceFile);
+        if (empty($aiEval['allowed'])) {
+            AuditLogger::log($projectRoot, 'ai_cloud_blocked_e2ee', (string)($profile['type'] ?? 'cloud'), 'blocked', [
+                'action'           => 'automation_ai_action',
+                'mode'             => (string)($aiEval['mode'] ?? ''),
+                'has_e2ee_context' => $isUserSpaceFile
+            ]);
             return [
                 'success' => false,
                 'status'  => 'blocked',
-                'code'    => 'e2ee_cloud_ai_blocked',
-                'error'   => 'Third-party cloud LLM providers are blocked in Automation rules while E2EE Sovereign AI isolation is active.'
+                'code'    => (string)($aiEval['code'] ?: 'e2ee_cloud_ai_blocked'),
+                'error'   => (string)($aiEval['error'] ?: 'Third-party cloud LLM providers are blocked in Automation rules while E2EE Sovereign AI isolation is active.')
             ];
         }
 

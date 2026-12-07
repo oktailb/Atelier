@@ -10,7 +10,10 @@ require_once __DIR__ . '/../kernel/functions.php';
 use Atelier\Kernel\Auth\AuthManager;
 use Atelier\Kernel\Auth\UserManager;
 
+$projectRoot = dirname(__DIR__, 2);
 AuthManager::ensureSessionStarted();
+// AUD-J-21: Revalidate active user status so deactivated/deleted accounts cannot read avatars with stale cookies
+AuthManager::revalidateActiveUser($projectRoot);
 if (!AuthManager::isLoggedIn()) {
     http_response_code(403);
     exit;
@@ -22,7 +25,6 @@ if ($uid <= 0) {
     exit;
 }
 
-$projectRoot = dirname(__DIR__, 2);
 $resolved = UserManager::resolveUserAvatarFile($projectRoot, $uid);
 if (!$resolved || !is_file($resolved['path'])) {
     http_response_code(404);

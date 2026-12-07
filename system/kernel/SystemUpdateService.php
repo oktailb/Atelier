@@ -987,6 +987,8 @@ class SystemUpdateService {
             CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_CONNECTTIMEOUT => 5,
             CURLOPT_TIMEOUT        => 20,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_USERAGENT      => 'Atelier-GallusTech-Updater/1.0',
             CURLOPT_WRITEFUNCTION  => function ($chRef, $chunk) use (&$body, &$overflow, $maxBytes) {
                 $len = strlen($chunk);
@@ -998,7 +1000,10 @@ class SystemUpdateService {
                 return $len;
             }
         ];
-        if (!empty($validated['ips'][0])) {
+        if (defined('CURLPROTO_HTTP') && defined('CURLPROTO_HTTPS')) {
+            $opts[CURLOPT_PROTOCOLS] = CURLPROTO_HTTP | CURLPROTO_HTTPS;
+        }
+        if (!empty($validated['ips'][0]) && !filter_var($validated['host'], FILTER_VALIDATE_IP) && defined('CURLOPT_RESOLVE')) {
             $pinnedIp = $validated['ips'][0];
             $ipFormatted = (strpos($pinnedIp, ':') !== false) ? "[{$pinnedIp}]" : $pinnedIp;
             $opts[CURLOPT_RESOLVE] = ["{$validated['host']}:{$validated['port']}:{$ipFormatted}"];

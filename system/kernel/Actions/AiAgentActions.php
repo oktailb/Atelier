@@ -23,6 +23,25 @@ use Atelier\Kernel\Security\RateLimiter;
 
 class AiAgentActions {
 
+    /**
+     * AUD-J-20: Recursively inspects chat messages (including multimodal content part arrays)
+     * for the `[E2EE_VAULT_CONTEXT]` marker so hybrid cloud AI policies cannot be bypassed via array payloads.
+     */
+    private static function messagesContainE2eeContext(array $messages): bool {
+        $scan = static function ($node) use (&$scan): bool {
+            if (is_string($node)) {
+                return strpos($node, '[E2EE_VAULT_CONTEXT]') !== false;
+            }
+            if (is_array($node)) {
+                foreach ($node as $v) {
+                    if ($scan($v)) return true;
+                }
+            }
+            return false;
+        };
+        return $scan($messages);
+    }
+
     public static function handle(string $action, array $params, $context): ?array {
         $base_dir = is_array($context) ? ($context['base_dir'] ?? '') : (string)$context;
         $project_root = (is_array($context) && !empty($context['project_root']))
@@ -227,17 +246,8 @@ class AiAgentActions {
                 return ['status' => 400, 'data' => ['success' => false, 'error' => 'No AI provider profile configured. Configure one in Control Panel → AI & Agent.']];
             }
 
-            // Phase J, Lot 2: Enforce 3-level E2EE AI policy (`sovereign_only`, `cloud_no_e2ee_context`, `allow_cloud_with_warning`)
-            $hasE2eeContext = !empty($in['has_e2ee_context']);
-            if (!$hasE2eeContext) {
-                foreach ($messages as $mCheck) {
-                    $mContent = is_array($mCheck) ? (string)($mCheck['content'] ?? '') : '';
-                    if ($mContent !== '' && strpos($mContent, '[E2EE_VAULT_CONTEXT]') !== false) {
-                        $hasE2eeContext = true;
-                        break;
-                    }
-                }
-            }
+            // Phase J, Lot 2 + AUD-J-20: Enforce 3-level E2EE AI policy (including multimodal content arrays)
+            $hasE2eeContext = !empty($in['has_e2ee_context']) || self::messagesContainE2eeContext($messages);
             $aiEval = \Atelier\Kernel\Security\CryptoPolicyService::evaluateAiRequestPolicy($project_root, $profile, $hasE2eeContext);
             if (empty($aiEval['allowed'])) {
                 AuditLogger::log($project_root, 'ai_cloud_blocked_e2ee', (string)($profile['type'] ?? 'cloud'), 'blocked', [
@@ -363,17 +373,8 @@ class AiAgentActions {
                 return ['status' => 400, 'data' => ['success' => false, 'error' => 'No AI provider profile configured.']];
             }
 
-            // Phase J, Lot 2: Enforce 3-level E2EE AI policy on token counting (prompts are transmitted to provider)
-            $hasE2eeContext = !empty($in['has_e2ee_context']);
-            if (!$hasE2eeContext) {
-                foreach ($messages as $mCheck) {
-                    $mContent = is_array($mCheck) ? (string)($mCheck['content'] ?? '') : '';
-                    if ($mContent !== '' && strpos($mContent, '[E2EE_VAULT_CONTEXT]') !== false) {
-                        $hasE2eeContext = true;
-                        break;
-                    }
-                }
-            }
+            // Phase J, Lot 2 + AUD-J-20: Enforce 3-level E2EE AI policy on token counting (including multimodal arrays)
+            $hasE2eeContext = !empty($in['has_e2ee_context']) || self::messagesContainE2eeContext($messages);
             $aiEval = \Atelier\Kernel\Security\CryptoPolicyService::evaluateAiRequestPolicy($project_root, $profile, $hasE2eeContext);
             if (empty($aiEval['allowed'])) {
                 AuditLogger::log($project_root, 'ai_cloud_blocked_e2ee', (string)($profile['type'] ?? 'cloud'), 'blocked', [

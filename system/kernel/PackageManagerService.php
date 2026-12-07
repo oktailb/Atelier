@@ -1052,15 +1052,22 @@ class PackageManagerService {
             fclose($fp);
 
             if ($tooLarge) {
+                @unlink($destPath);
                 return ['success' => false, 'status' => 400, 'error' => 'Downloaded package exceeds maximum allowed size.'];
             }
             if ($code >= 300 && $code < 400 && $location !== '') {
-                $currentUrl = $location;
+                $nextUrl = UrlValidator::resolveRedirectUrl($currentUrl, $location);
+                if ($nextUrl === null) {
+                    @unlink($destPath);
+                    return ['success' => false, 'status' => 403, 'error' => 'Invalid or unsafe package redirect URL.'];
+                }
+                $currentUrl = $nextUrl;
                 continue;
             }
             if ($ok && $code === 200 && $bytes > 0) {
                 return ['success' => true, 'bytes' => $bytes];
             }
+            @unlink($destPath);
             return ['success' => false, 'status' => 400, 'error' => "Failed to download package (HTTP {$code}" . ($err ? ": {$err}" : '') . ').'];
         }
         return ['success' => false, 'status' => 400, 'error' => 'Too many redirects while downloading package.'];

@@ -7067,7 +7067,7 @@ HTACCESS;
             && ($aiCountBlocked['data']['code'] ?? '') === 'e2ee_cloud_ai_blocked'
             && $metaBlocked
             && $lanStillOk
-            && strpos($autoSrc, 'isSovereignAiProfile') !== false
+            && (strpos($autoSrc, 'isSovereignAiProfile') !== false || strpos($autoSrc, 'evaluateAiRequestPolicy') !== false)
         );
 
         // AUD-J-06: WebDAV preAuthenticatePut rejects unauthenticated & read-only PUT BEFORE disk I/O
@@ -7418,6 +7418,112 @@ HTACCESS;
             && ($teeMeasBad['status'] ?? 0) === 400 && ($teeMeasBad['code'] ?? '') === 'tee_measurement_mismatch'
             && ($teeSsrf['status'] ?? 0) === 400 && ($teeSsrf['code'] ?? '') === 'tee_ssrf_blocked'
             && ($teeRevoke['status'] ?? 0) === 200
+        );
+
+        // AUD-J-18..22 (Audit Passe 2): Manifest RO/revoked share ACL, TeeAttestation alg/key/TTL/pinning, Multimodal E2EE AI + AutomationEngine, Endpoints & SHA-pinned CI
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $audRoot);
+        \Atelier\Kernel\Security\CryptoPolicyService::saveWrappedFolderKey($audRoot, $superId, [
+            'target_user_id' => $bobId, 'folder_path' => $supHome . '/Documents',
+            'wrapped_folder_key' => '{"v":1,"ct":"bob_fk"}', 'suite_id' => 'mlkem1024-pure-aes256gcm-sha512'
+        ]);
+        $audStore2 = \Atelier\Kernel\Data\AtelierStore::forRoot($audRoot);
+        $roShareId = $audStore2->insert('user_shares', [
+            'owner_user_id' => $superId, 'source_path' => $supHome . '/Documents',
+            'target_type' => 'user', 'target_id' => $bobId, 'permission' => 'read',
+            'created_at' => time(), 'expires_at' => null
+        ]);
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uBob['user'], $audRoot);
+        $manBobRoRead = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_get_manifest', ['folder_path' => $supHome . '/Documents'], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot, 'raw_body' => []
+        ]);
+        $manBobRoWrite = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_save_manifest', [], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot,
+            'raw_body' => ['folder_path' => $supHome . '/Documents', 'ciphertext_b64' => $ctB64, 'iv_b64' => $ivB64]
+        ]);
+        $audStore2->update('user_shares', ['permission' => 'write'], ['id' => $roShareId]);
+        $manBobRwWrite = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_save_manifest', [], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot,
+            'raw_body' => ['folder_path' => $supHome . '/Documents', 'ciphertext_b64' => $ctB64, 'iv_b64' => $ivB64]
+        ]);
+        $audStore2->delete('user_shares', ['id' => $roShareId]);
+        $manBobRevokedRead = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_get_manifest', ['folder_path' => $supHome . '/Documents'], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot, 'raw_body' => []
+        ]);
+
+        // AUD-J-19: TeeAttestation PS384 rejected, ES512 with P-384 key mismatch rejected, TTL capped <= 30d, live probe requires pinned key
+        $teePssRejected = \Atelier\Kernel\Security\TeeAttestationService::verifyAttestationToken($audRoot, [
+            'domain' => 'pss.enclave.fr',
+            'token' => $b64uEnc('{"alg":"PS384"}') . '.' . $b64uEnc('{"exp":9999999999}') . '.' . $b64uEnc('sig'),
+            'public_key_pem' => $teePub384
+        ], false);
+        $teeAlgMismatch = \Atelier\Kernel\Security\TeeAttestationService::verifyAttestationToken($audRoot, [
+            'domain' => 'mismatch.enclave.fr',
+            'token' => $makeJwt(['alg' => 'ES512'], ['dbgstat' => 'disabled', 'secboot' => true, 'exp' => time() + 3600], $teePriv384, OPENSSL_ALGO_SHA512),
+            'public_key_pem' => $teePub384
+        ], false);
+        $teeImmortalCap = \Atelier\Kernel\Security\TeeAttestationService::verifyAttestationToken($audRoot, [
+            'domain' => 'ttl.enclave.fr',
+            'token' => $makeJwt(['alg' => 'ES384'], ['dbgstat' => 'disabled', 'secboot' => true, 'exp' => time() + 10 * 365 * 86400], $teePriv384, OPENSSL_ALGO_SHA384),
+            'public_key_pem' => $teePub384
+        ], false);
+        $teeTtlCapped = !empty($teeImmortalCap['success']) && (int)($teeImmortalCap['attestation']['expires_ts'] ?? 0) <= (time() + 30 * 86400 + 10);
+        $teeUnpinnedLive = \Atelier\Kernel\Security\TeeAttestationService::verifyRemoteEndpoint($audRoot, [
+            'endpoint' => 'https://1.1.1.1/attest'
+        ]);
+
+        // AUD-J-20: Multimodal array content containing [E2EE_VAULT_CONTEXT] blocked in cloud_no_e2ee_context (ai_chat & ai_count_tokens)
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $audRoot);
+        \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($audRoot, $audMedia, [
+            'user_storage_mode' => 'e2ee_encrypted',
+            'ai_e2ee_mode'      => 'cloud_no_e2ee_context'
+        ]);
+        $mmMsgs = [['role' => 'user', 'content' => [['type' => 'text', 'text' => '[E2EE_VAULT_CONTEXT] top secret doc']]]];
+        $mmChatBlocked = \Atelier\Kernel\Actions\AiAgentActions::handle('ai_chat', [], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot,
+            'raw_body' => ['profile_id' => 'cloud_openai', 'messages' => $mmMsgs, 'has_e2ee_context' => false]
+        ]);
+        $mmCountBlocked = \Atelier\Kernel\Actions\AiAgentActions::handle('ai_count_tokens', [], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot,
+            'raw_body' => ['profile_id' => 'cloud_openai', 'messages' => $mmMsgs, 'has_e2ee_context' => false]
+        ]);
+
+        // AUD-J-21 & AUD-J-22: Endpoints, cURL, AutomationEngine hybrid guard & SHA-pinned CI workflows
+        $teeSvcSrc = (string)@file_get_contents($this->base_dir . '/system/kernel/Security/TeeAttestationService.php');
+        $autoEngSrc2 = (string)@file_get_contents($this->base_dir . '/system/kernel/Automation/AutomationEngine.php');
+        $avatarSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/avatar.php');
+        $setupSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/setup.php');
+        $exportSrc2 = (string)@file_get_contents($this->base_dir . '/system/endpoints/export.php');
+        $pkgSrc = (string)@file_get_contents($this->base_dir . '/system/kernel/PackageManagerService.php');
+        $updSrc = (string)@file_get_contents($this->base_dir . '/system/kernel/SystemUpdateService.php');
+        $sdlcYml = (string)@file_get_contents($this->base_dir . '/.github/workflows/security-sdlc.yml');
+        $dockerYml = (string)@file_get_contents($this->base_dir . '/.github/workflows/docker-publish.yml');
+        $allUsesPinned = !preg_match('/uses:\s*[^\s@]+@v\d+/i', $sdlcYml)
+            && !preg_match('/uses:\s*[^\s@]+@v\d+/i', $dockerYml)
+            && preg_match_all('/uses:\s*[^\s@]+@[a-f0-9]{40}\b/', $sdlcYml) >= 10
+            && preg_match_all('/uses:\s*[^\s@]+@[a-f0-9]{40}\b/', $dockerYml) >= 10;
+
+        $this->assert(
+            "AUD-J-18..22 (Audit Passe 2): ACL écriture manifeste E2EE (RO 403 / RW 200 / révoqué 403), TeeAttestation (rejet PS384/mismatch/unpinned, TTL<=30j, CURLOPT_RESOLVE), IA multimodale E2EE (403) + AutomationEngine hybride, endpoints & CI épinglée SHA",
+            ($manBobRoRead['status'] ?? 0) === 200
+            && ($manBobRoWrite['status'] ?? 0) === 403
+            && ($manBobRwWrite['status'] ?? 0) === 200
+            && ($manBobRevokedRead['status'] ?? 0) === 403
+            && ($teePssRejected['code'] ?? '') === 'weak_attestation_alg'
+            && ($teeAlgMismatch['code'] ?? '') === 'tee_alg_key_mismatch'
+            && $teeTtlCapped
+            && ($teeUnpinnedLive['code'] ?? '') === 'tee_pinned_key_required'
+            && strpos($teeSvcSrc, 'CURLOPT_RESOLVE') !== false
+            && strpos($teeSvcSrc, 'CURLOPT_PROTOCOLS') !== false
+            && ($mmChatBlocked['status'] ?? 0) === 403 && ($mmChatBlocked['data']['code'] ?? '') === 'e2ee_context_blocked_for_cloud_ai'
+            && ($mmCountBlocked['status'] ?? 0) === 403 && ($mmCountBlocked['data']['code'] ?? '') === 'e2ee_context_blocked_for_cloud_ai'
+            && strpos($autoEngSrc2, 'evaluateAiRequestPolicy') !== false
+            && strpos($avatarSrc, 'revalidateActiveUser') !== false
+            && strpos($setupSrc, 'Content-Security-Policy:') !== false
+            && strpos($exportSrc2, 'Content-Security-Policy:') !== false
+            && strpos($pkgSrc, 'resolveRedirectUrl') !== false
+            && strpos($updSrc, 'CURLOPT_PROTOCOLS') !== false
+            && $allUsesPinned
+            && strpos($sdlcYml, 'dav.php share.php') === false
         );
 
         $_SESSION = $saved_sess;

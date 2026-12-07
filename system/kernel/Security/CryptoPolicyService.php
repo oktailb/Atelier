@@ -1054,10 +1054,12 @@ class CryptoPolicyService {
     }
 
     /**
-     * Resolves whether an authenticated vault actor is authorized to read/write an encrypted folder manifest
-     * (either inside their own home_dir or a folder for which they hold a wrapped FolderKey).
+     * Resolves whether an authenticated vault actor is authorized to read/write an encrypted folder manifest.
+     * AUD-J-18: Non-owner shared folder access strictly verifies an active (unexpired) ShareManager user/group
+     * share AND enforces `permission === 'write'|'admin'` when `$requireWrite` is true (blocking read-only
+     * recipients or revoked shares from overwriting/wiping the owner's encrypted manifest).
      */
-    private static function canActorAccessManifestFolder(string $root, int $actorUserId, string $folderPath): bool {
+    private static function canActorAccessManifestFolder(string $root, int $actorUserId, string $folderPath, bool $requireWrite = false): bool {
         if (!self::isValidVaultActorId($actorUserId)) return false;
         $clean = trim(str_replace('\\', '/', $folderPath), '/');
         if ($clean === '' || strpos($clean, '..') !== false || !preg_match('#^users/[^/]+(/.*)?$#i', $clean)) {
@@ -1075,13 +1077,38 @@ class CryptoPolicyService {
             return true;
         }
         // Check if actor has a wrapped FolderKey for this folder or an ancestor folder (shared E2EE folder)
+        $hasWrappedKey = false;
         $rows = $store->select('vault_keys', ['owner_user_id' => $actorUserId]);
         foreach ($rows as $row) {
             $d = @json_decode((string)($row['wrapped_key'] ?? ''), true);
             if (!is_array($d) || ($d['kind'] ?? '') !== 'folder_key_v1') continue;
             $fkPath = trim(str_replace('\\', '/', (string)($d['folder_path'] ?? '')), '/');
             if ($fkPath !== '' && ($clean === $fkPath || strpos($clean, $fkPath . '/') === 0)) {
-                return true;
+                $hasWrappedKey = true;
+                break;
+            }
+        }
+        if (!$hasWrappedKey) {
+            return false;
+        }
+        // Cross-check active user/group share permission in user_shares (blocks read-only write & revoked shares)
+        $now = time();
+        $groupIds = \Atelier\Kernel\Auth\UserManager::getUserGroupIds($root, $actorUserId);
+        $shares = $store->select('user_shares');
+        foreach ($shares as $s) {
+            if (!empty($s['expires_at']) && (int)$s['expires_at'] < $now) {
+                continue;
+            }
+            $matchesTarget =
+                (($s['target_type'] ?? '') === 'user' && (int)($s['target_id'] ?? 0) === $actorUserId) ||
+                (($s['target_type'] ?? '') === 'group' && in_array((int)($s['target_id'] ?? 0), $groupIds, true));
+            if (!$matchesTarget) continue;
+            if (!\Atelier\Kernel\Auth\ShareManager::isPathWithin($clean, (string)($s['source_path'] ?? ''))) continue;
+            $perm = strtolower((string)($s['permission'] ?? 'read'));
+            if ($requireWrite) {
+                if (in_array($perm, ['write', 'admin'], true)) return true;
+            } else {
+                if (in_array($perm, ['read', 'write', 'admin'], true)) return true;
             }
         }
         return false;
@@ -1150,8 +1177,8 @@ class CryptoPolicyService {
         }
         $root = self::normalizeRoot($projectRoot);
         $clean = trim(str_replace('\\', '/', (string)($input['folder_path'] ?? '')), '/');
-        if (!self::canActorAccessManifestFolder($root, $actorUserId, $clean)) {
-            return ['success' => false, 'status' => 403, 'error' => 'Access denied to encrypted folder manifest.'];
+        if (!self::canActorAccessManifestFolder($root, $actorUserId, $clean, true)) {
+            return ['success' => false, 'status' => 403, 'error' => 'Write access denied to encrypted folder manifest.'];
         }
 
         $ctB64 = trim((string)($input['ciphertext_b64'] ?? ''));
