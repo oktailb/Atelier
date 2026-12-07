@@ -45,6 +45,10 @@ class SecurityManager {
     }
 
 
+    /**
+     * @param mixed $mixed
+     * @return mixed
+     */
     public static function sanitizeUtf8($mixed) {
         if (is_array($mixed)) {
             $cleaned = [];

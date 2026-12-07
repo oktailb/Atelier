@@ -230,6 +230,9 @@ class CryptoPolicyService {
         return $merged;
     }
 
+    /**
+     * @param mixed $raw
+     */
     public static function normalizeDomainList($raw): array {
         if (is_string($raw)) {
             $raw = preg_split('/[\r\n,;]+/', $raw) ?: [];

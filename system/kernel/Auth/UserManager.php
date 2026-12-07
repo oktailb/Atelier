@@ -49,7 +49,7 @@ class UserManager {
             'display_name'      => (string)($user['display_name'] ?? $user['username']),
             'email'             => (string)($user['email'] ?? ''),
             'email_verified'    => !empty($user['email_verified_at']),
-            'email_verified_at' => isset($user['email_verified_at']) && $user['email_verified_at'] !== null ? (int)$user['email_verified_at'] : null,
+            'email_verified_at' => isset($user['email_verified_at']) ? (int)$user['email_verified_at'] : null,
             'approval_status'   => (string)($user['approval_status'] ?? 'approved'),
             'role'              => (string)($user['role'] ?? 'user'),
             'home_dir'          => (string)($user['home_dir'] ?? ('users/' . $user['username'])),
@@ -556,8 +556,8 @@ class UserManager {
         if (!isset($mimeToExt[$mime])) {
             return ['success' => false, 'status' => 400, 'error' => 'Only PNG, JPEG, and WebP avatars are allowed.'];
         }
-        $w = (int)($info[0] ?? 0);
-        $h = (int)($info[1] ?? 0);
+        $w = (int)$info[0];
+        $h = (int)$info[1];
         if ($w < 1 || $h < 1 || $w > 4096 || $h > 4096) {
             return ['success' => false, 'status' => 400, 'error' => 'Avatar dimensions out of allowed range.'];
         }
@@ -813,6 +813,10 @@ class UserManager {
         ];
     }
 
+    /**
+     * @param mixed $overrides
+     * @param mixed $scopedOverrides
+     */
     public static function setGroupPermissions(string $projectRoot, int $groupId, $overrides, $scopedOverrides = null): array {
         $store = AtelierStore::forRoot($projectRoot);
         $group = $store->selectOne('groups', ['id' => $groupId]);
@@ -836,6 +840,10 @@ class UserManager {
         ];
     }
 
+    /**
+     * @param mixed $overrides
+     * @param mixed $scopedOverrides
+     */
     public static function setUserPermissions(string $projectRoot, int $userId, $overrides, $scopedOverrides = null): array {
         $store = AtelierStore::forRoot($projectRoot);
         $user = $store->selectOne('users', ['id' => $userId]);

@@ -288,24 +288,27 @@ class ComplianceService {
         $passed = 0;
         $warned = 0;
         $failed = 0;
-        foreach ($checks as &$c) {
+        $scoredChecks = [];
+        foreach ($checks as $c) {
             $w = (int)$c['weight'];
             $maxWeight += $w;
             if ($c['status'] === 'pass') {
-                $c['score'] = $w;
+                $score = $w;
                 $passed++;
             } elseif ($c['status'] === 'warn') {
-                $c['score'] = (int)round($w * 0.5);
+                $score = (int)round($w * 0.5);
                 $warned++;
             } else {
-                $c['score'] = 0;
+                $score = 0;
                 $failed++;
             }
-            $earned += $c['score'];
+            $c['score'] = $score;
+            $earned += $score;
+            $scoredChecks[] = $c;
         }
-        unset($c);
+        $checks = $scoredChecks;
 
-        $scorePct = $maxWeight > 0 ? (int)round(($earned / $maxWeight) * 100) : 0;
+        $scorePct = (int)round(($earned / max(1, $maxWeight)) * 100);
 
         $calcTier = static function (array $checkIds) use ($checks): array {
             $tMax = 0;

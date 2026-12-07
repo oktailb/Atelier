@@ -76,7 +76,7 @@ class AuthSettings {
         foreach (['smtp_password', 'oidc_client_secret'] as $secretKey) {
             if (isset($merged[$secretKey]) && is_string($merged[$secretKey]) && strpos($merged[$secretKey], 'enc:') === 0) {
                 $dec = \Atelier\Kernel\Storage\CredentialVault::decryptJson($root, substr($merged[$secretKey], 4));
-                $merged[$secretKey] = is_array($dec) && isset($dec['v']) ? (string)$dec['v'] : '';
+                $merged[$secretKey] = isset($dec['v']) ? (string)$dec['v'] : '';
             }
         }
         return $merged;
@@ -117,6 +117,8 @@ class AuthSettings {
 
     /**
      * Normalizes a list of domains (from array or comma/newline-separated string).
+     *
+     * @param mixed $raw
      */
     public static function normalizeDomainList($raw): array {
         if (is_string($raw)) {

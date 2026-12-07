@@ -1,0 +1,14 @@
+parameters:
+    level: 6
+    treatPhpDocTypesAsCertain: false
+    paths:
+        - system/kernel/Security
+        - system/kernel/Auth
+        - system/kernel/Storage/CredentialVault.php
+    scanDirectories:
+        - system/kernel
+        - bin
+    scanFiles:
+        - system/kernel/functions.php
+    ignoreErrors:
+        - identifier: missingType.iterableValue

@@ -503,7 +503,7 @@ class RegistrationService {
                 'created_by'   => (string)($meta['created_by'] ?? 'admin'),
                 'created_at'   => (int)($r['created_at'] ?? 0),
                 'expires_at'   => (int)($r['expires_at'] ?? 0),
-                'used_at'      => isset($r['used_at']) && $r['used_at'] !== null ? (int)$r['used_at'] : null,
+                'used_at'      => isset($r['used_at']) ? (int)$r['used_at'] : null,
                 'is_expired'   => (int)($r['expires_at'] ?? 0) < $now,
                 'is_active'    => empty($r['used_at']) && (int)($r['expires_at'] ?? 0) >= $now
             ];

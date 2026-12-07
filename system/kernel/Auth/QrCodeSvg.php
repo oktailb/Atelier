@@ -200,7 +200,7 @@ class QrCodeSvg {
         }
 
         // Place version info for versions 7+
-        if ($version >= 7 && isset(self::VERSION_INFO[$version])) {
+        if ($version >= 7) {
             $vBits = self::VERSION_INFO[$version];
             for ($i = 0; $i < 18; $i++) {
                 $bit = ($vBits >> $i) & 1;

@@ -54,7 +54,7 @@ jobs:
           coverage: none
 
       - name: Run PHPStan on Kernel TOE
-        run: phpstan analyse --level=6 --no-progress system/kernel/Security system/kernel/Auth system/kernel/Storage/CredentialVault.php
+        run: phpstan analyse --configuration=phpstan.neon --memory-limit=512M --no-progress
 
   semgrep-sast:
     name: SAST — Semgrep (PHP, JS, OWASP Top 10)

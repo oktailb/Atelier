@@ -100,7 +100,7 @@ class AppPasswordManager {
                 'token_prefix' => (string)$row['token_prefix'],
                 'scope'        => (string)($row['scope'] ?? 'write'),
                 'created_at'   => (int)($row['created_at'] ?? 0),
-                'last_used_at' => isset($row['last_used_at']) && $row['last_used_at'] !== null ? (int)$row['last_used_at'] : null
+                'last_used_at' => isset($row['last_used_at']) ? (int)$row['last_used_at'] : null
             ];
         }
         return $out;

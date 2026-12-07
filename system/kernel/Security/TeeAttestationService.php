@@ -38,6 +38,9 @@ class TeeAttestationService {
         return $dir . '/tee_attestations.json';
     }
 
+    /**
+     * @return string|false
+     */
     private static function b64uDecode(string $data) {
         $pad = strlen($data) % 4;
         if ($pad > 0) {
@@ -121,6 +124,8 @@ class TeeAttestationService {
     /**
      * Resolves a PEM public key from either PEM string, JSON JWK, or JWKS `{keys: [...]}`.
      * Enforces >= 384-bit EC or >= 3072-bit RSA key strength floor.
+     *
+     * @param mixed $rawKey
      */
     private static function resolveAndValidatePublicKey($rawKey, string $kid = ''): array {
         $pem = '';

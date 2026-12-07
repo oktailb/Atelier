@@ -169,7 +169,7 @@ class TotpManager {
         if ($storedSecret === '') return '';
         if (strpos($storedSecret, 'enc:') === 0) {
             $dec = \Atelier\Kernel\Storage\CredentialVault::decryptJson($projectRoot, substr($storedSecret, 4));
-            return (is_array($dec) && isset($dec['s'])) ? (string)$dec['s'] : '';
+            return isset($dec['s']) ? (string)$dec['s'] : '';
         }
         return $storedSecret;
     }
@@ -303,7 +303,7 @@ class TotpManager {
 
         $store = AtelierStore::forRoot($projectRoot);
         $userId = (int)$rawUser['id'];
-        $lastStep = isset($rawUser['totp_last_step']) && $rawUser['totp_last_step'] !== null ? (int)$rawUser['totp_last_step'] : null;
+        $lastStep = isset($rawUser['totp_last_step']) ? (int)$rawUser['totp_last_step'] : null;
 
         // 1. Try 6-digit TOTP first
         $matchedStep = self::verifyCode($plainSecret, $code, $lastStep, 1);

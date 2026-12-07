@@ -434,7 +434,7 @@ class UrlValidator {
             curl_setopt($ch, CURLOPT_TIMEOUT, max(2, $timeout));
             curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
             curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
-            curl_setopt($ch, CURLOPT_NOSIGNAL, 1);
+            curl_setopt($ch, CURLOPT_NOSIGNAL, true);
             curl_setopt($ch, CURLOPT_USERAGENT, $user_agent);
 
             if (defined('CURLPROTO_HTTP') && defined('CURLPROTO_HTTPS')) {

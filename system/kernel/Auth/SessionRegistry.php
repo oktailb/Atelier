@@ -112,7 +112,7 @@ class SessionRegistry {
             if (!empty($r['revoked_at'])) continue;
             $out[] = [
                 'id'           => (int)$r['id'],
-                'user_id'      => isset($r['user_id']) && $r['user_id'] !== null ? (int)$r['user_id'] : null,
+                'user_id'      => isset($r['user_id']) ? (int)$r['user_id'] : null,
                 'username'     => (string)($r['username'] ?? 'admin'),
                 'ip_address'   => (string)($r['ip_address'] ?? ''),
                 'user_agent'   => (string)($r['user_agent'] ?? ''),
@@ -143,7 +143,7 @@ class SessionRegistry {
         if (!$row) {
             return ['success' => false, 'status' => 404, 'error' => 'Session not found.'];
         }
-        $ownerId = isset($row['user_id']) && $row['user_id'] !== null ? (int)$row['user_id'] : null;
+        $ownerId = isset($row['user_id']) ? (int)$row['user_id'] : null;
         if (!$isAdmin && ($actorUserId === null || $ownerId !== $actorUserId)) {
             return ['success' => false, 'status' => 403, 'error' => 'Access denied.'];
         }

@@ -85,6 +85,9 @@ class WebAuthnService {
     // Minimal RFC 8949 CBOR Decoder (supports maps, arrays, bytes, strings, ints, bools)
     // -------------------------------------------------------------------------
 
+    /**
+     * @return mixed
+     */
     public static function cborDecode(string $bytes, int &$offset = 0) {
         $len = strlen($bytes);
         if ($offset >= $len) {
