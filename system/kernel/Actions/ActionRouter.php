@@ -126,12 +126,15 @@ class ActionRouter {
         'dismiss_system_update',
         'apply_system_update',
         'rollback_system_update',
-        // Phase J (Lot 1): Cryptographic Policy & Zero-Knowledge E2EE Vault
+        // Phase J (Lot 1 & Lot 2): Cryptographic Policy, Zero-Knowledge E2EE Vault, Manifests & GPU TEE Attestation
         'crypto_save_policy',
         'crypto_trigger_rewrap',
         'crypto_register_vault',
         'crypto_save_folder_key',
         'crypto_update_migration_status',
+        'crypto_save_manifest',
+        'crypto_verify_tee_attestation',
+        'crypto_revoke_tee_attestation',
         'hardening_save_policy',
         'hardening_test_kms',
         'hardening_rotate_vault_key',
@@ -341,7 +344,7 @@ class ActionRouter {
         'dismiss_system_update'       => SystemActions::class,
         'apply_system_update'         => SystemActions::class,
         'rollback_system_update'      => SystemActions::class,
-        // Phase J (Lot 1): Cryptographic Policy & Zero-Knowledge E2EE Vault
+        // Phase J (Lot 1 & Lot 2): Cryptographic Policy, Zero-Knowledge E2EE Vault, Manifests & GPU TEE Attestation
         'crypto_get_policy'              => CryptoActions::class,
         'crypto_save_policy'             => CryptoActions::class,
         'crypto_trigger_rewrap'          => CryptoActions::class,
@@ -351,6 +354,11 @@ class ActionRouter {
         'crypto_save_folder_key'         => CryptoActions::class,
         'crypto_update_migration_status' => CryptoActions::class,
         'crypto_list_user_public_keys'   => CryptoActions::class,
+        'crypto_get_manifest'            => CryptoActions::class,
+        'crypto_save_manifest'           => CryptoActions::class,
+        'crypto_list_tee_attestations'   => CryptoActions::class,
+        'crypto_verify_tee_attestation'  => CryptoActions::class,
+        'crypto_revoke_tee_attestation'  => CryptoActions::class,
         'csp_report'                     => HardeningActions::class,
         'hardening_get_overview'         => HardeningActions::class,
         'hardening_save_policy'          => HardeningActions::class,

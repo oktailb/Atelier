@@ -213,12 +213,24 @@
           try {
             let res;
             let uploadFile = item.file;
-            if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.encryptBlobForPath === 'function'
-                && window.sys.e2ee.isE2eeActive() && window.sys.e2ee.isUserSpacePath(item.targetDir)) {
-              const encRes = await window.sys.e2ee.encryptBlobForPath(item.file, item.targetDir, item.name);
+            let uploadDiskName = item.name;
+            let opaqueMetaToSave = null;
+            const e2eeSvc = window.sys && window.sys.e2ee;
+            if (e2eeSvc && typeof e2eeSvc.encryptBlobForPath === 'function'
+                && e2eeSvc.isE2eeActive() && e2eeSvc.isUserSpacePath(item.targetDir)) {
+              const useOpaque = typeof e2eeSvc.isOpaqueManifestEnabled === 'function' && e2eeSvc.isOpaqueManifestEnabled();
+              if (useOpaque && typeof e2eeSvc.generateOpaqueBlobName === 'function') {
+                uploadDiskName = e2eeSvc.generateOpaqueBlobName();
+                opaqueMetaToSave = {
+                  name: item.name,
+                  mime: (item.file && item.file.type) || 'application/octet-stream',
+                  size: item.size
+                };
+              }
+              const encRes = await e2eeSvc.encryptBlobForPath(item.file, item.targetDir, uploadDiskName);
               if (encRes && encRes.blob) {
                 uploadFile = typeof File === 'function'
-                  ? new File([encRes.blob], item.name, { type: 'application/octet-stream' })
+                  ? new File([encRes.blob], uploadDiskName, { type: 'application/octet-stream' })
                   : encRes.blob;
               }
             }
@@ -239,7 +251,7 @@
             } else {
               const fd = new FormData();
               fd.append('dir', item.targetDir);
-              fd.append('files[]', uploadFile, item.name);
+              fd.append('files[]', uploadFile, uploadDiskName);
               res = await window.sys.api.upload('upload_file', fd, (pct) => {
                 item.progress = Math.max(0, Math.min(100, Number(pct) || 0));
                 this._updateItemProgressDOM(item);
@@ -249,6 +261,9 @@
             if (item.cancelled || (res && res.cancelled)) {
               item.status = 'cancelled';
             } else if (res && res.success) {
+              if (opaqueMetaToSave && e2eeSvc && typeof e2eeSvc.registerOpaqueFileInManifest === 'function') {
+                await e2eeSvc.registerOpaqueFileInManifest(item.targetDir, uploadDiskName, opaqueMetaToSave).catch(() => {});
+              }
               item.progress = 100;
               item.status = 'done';
               batchOk++;

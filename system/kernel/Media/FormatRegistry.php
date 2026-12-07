@@ -152,7 +152,9 @@ class FormatRegistry {
         'gb'       => 'application/x-gameboy-rom',
         'gbc'      => 'application/x-gameboy-color-rom',
         'gba'      => 'application/x-gba-rom',
-        'wad'      => 'application/x-doom'
+        'wad'      => 'application/x-doom',
+        // Zero-Knowledge E2EE opaque blobs (Phase J, Lot 2)
+        'ate2'     => 'application/octet-stream'
     ];
 
     /**
@@ -373,6 +375,9 @@ class FormatRegistry {
         foreach ($media_sets as $cat => $set) {
             $media_types[$cat] = array_keys($set);
         }
+
+        // Always allow `.ate2` encrypted Zero-Knowledge blobs for opaque metadata manifest mode (Phase J, Lot 2)
+        $upload_set['ate2'] = true;
 
         $allowed_upload = array_keys($upload_set);
         sort($allowed_upload);

@@ -110,6 +110,25 @@
 
       const cleanNew = nextName.trim();
       try {
+        const e2eeSvc = window.sys && window.sys.e2ee;
+        const diskBase = String(itemPath).split('/').filter(Boolean).pop() || '';
+        const parentDir = String(itemPath).split('/').slice(0, -1).join('/');
+        if (e2eeSvc && e2eeSvc.isE2eeActive() && e2eeSvc.isUnlocked()
+            && typeof e2eeSvc.isOpaqueBlobName === 'function' && e2eeSvc.isOpaqueBlobName(diskBase)
+            && typeof e2eeSvc.updateOpaqueFileMetadata === 'function') {
+          const manRes = await e2eeSvc.updateOpaqueFileMetadata(parentDir, diskBase, { name: cleanNew });
+          if (manRes && manRes.success) {
+            this.inst.showToast(this.inst.t('explorer.rename_success', { name: cleanNew }), 'success');
+            if (window.EventBus) {
+              window.EventBus.emit('fs:changed', { action: 'rename', source: itemPath, new_name: cleanNew });
+            } else {
+              await this.inst.loadDirectory(this.inst.state.currentPath);
+            }
+          } else {
+            this.inst.showToast('⚠️ ' + ((manRes && manRes.error) || this.inst.t('api.err_save_failed')), 'error');
+          }
+          return;
+        }
         const json = await window.sys.api.fs.renameItem(itemPath, cleanNew);
         if (json && json.success) {
           this.inst.showToast(this.inst.t('explorer.rename_success', { name: cleanNew }), 'success');

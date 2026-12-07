@@ -6411,6 +6411,89 @@ try {
         toolGuardOk && thumbIdbOk && searchWiredOk && copilotWiredOk && panelWiredOk && locParityJ2 && hygieneJ2,
         `tool=${toolGuardOk},thumb=${thumbIdbOk},search=${searchWiredOk},copilot=${copilotWiredOk},panel=${panelWiredOk},loc=${locParityJ2},hyg=${hygieneJ2}`
       );
+
+      // 9. Phase J Lot 2 (Blocs 2 & 3): Opaque Encrypted Metadata Manifest round-trip + Explorer wiring + GPU TEE UI & FR/EN/JA parity
+      const manifestStoreMock = new Map();
+      e2eeAudWin.ATELIER_CRYPTO_POLICY = {
+        user_storage_mode: 'e2ee_encrypted',
+        active_suite_id: 'p384-mlkem1024-aes256gcm-sha384',
+        opaque_metadata_manifest: true,
+        pbkdf2_iterations: 10000
+      };
+      e2eeAudWin.sys.e2ee.setPolicy(e2eeAudWin.ATELIER_CRYPTO_POLICY);
+      e2eeAudWin.sys.api = {
+        get: async (act, q) => {
+          if (act === 'crypto_get_manifest') {
+            const rec = manifestStoreMock.get(q.folder_path);
+            return rec
+              ? { success: true, exists: true, folder_path: q.folder_path, version: rec.version, ciphertext_b64: rec.ciphertext_b64, iv_b64: rec.iv_b64 }
+              : { success: true, exists: false, folder_path: q.folder_path, version: 0, ciphertext_b64: '', iv_b64: '' };
+          }
+          return { success: true };
+        },
+        post: async (act, body) => {
+          if (act === 'crypto_save_manifest') {
+            const prev = manifestStoreMock.get(body.folder_path);
+            const nextVer = (prev ? prev.version : 0) + 1;
+            manifestStoreMock.set(body.folder_path, { version: nextVer, ciphertext_b64: body.ciphertext_b64, iv_b64: body.iv_b64 });
+            return { success: true, version: nextVer };
+          }
+          return { success: true };
+        }
+      };
+      e2eeAudWin.sys.e2ee._session = { suiteId: 'p384-mlkem1024-aes256gcm-sha384', homeFolderKey: globalThis.crypto.getRandomValues(new Uint8Array(32)), folderKeys: new Map() };
+      const opqName = e2eeAudWin.sys.e2ee.generateOpaqueBlobName();
+      const opqValidName = e2eeAudWin.sys.e2ee.isOpaqueBlobName(opqName);
+      await e2eeAudWin.sys.e2ee.registerOpaqueFileInManifest('users/alice/Documents', opqName, {
+        name: 'Contrat_Confidentiel.pdf', mime: 'application/pdf', size: 42000, tags: ['juridique']
+      });
+      const storedRawManifest = manifestStoreMock.get('users/alice/Documents');
+      const manifestEncryptedOnServer = Boolean(storedRawManifest && storedRawManifest.ciphertext_b64 && !storedRawManifest.ciphertext_b64.includes('Contrat_Confidentiel'));
+      e2eeAudWin.sys.e2ee._manifestCache.clear();
+      const resolvedRows = await e2eeAudWin.sys.e2ee.resolveManifestEntries('users/alice/Documents', [
+        { path: `users/alice/Documents/${opqName}`, name: opqName, size: 65536, category: 'doc' }
+      ]);
+      await e2eeAudWin.sys.e2ee.updateOpaqueFileMetadata('users/alice/Documents', opqName, { name: 'Contrat_Signe.pdf' });
+      const renamedRows = await e2eeAudWin.sys.e2ee.resolveManifestEntries('users/alice/Documents', [
+        { path: `users/alice/Documents/${opqName}`, name: opqName, size: 65536, category: 'doc' }
+      ]);
+      e2eeAudWin.sys.e2ee.lock();
+      const manifestClearedOnLock = e2eeAudWin.sys.e2ee._manifestCache.size === 0;
+      const manifestRoundtripOk = opqValidName && manifestEncryptedOnServer && manifestClearedOnLock
+        && resolvedRows.length === 1 && resolvedRows[0].name === 'Contrat_Confidentiel.pdf' && resolvedRows[0].e2ee_opaque === true
+        && renamedRows.length === 1 && renamedRows[0].name === 'Contrat_Signe.pdf';
+
+      const expTransfersSrcJ2 = fs.readFileSync(path.join(rootDir, 'apps/explorer/scripts/explorer-transfers.js'), 'utf8');
+      const expOpsSrcJ2 = fs.readFileSync(path.join(rootDir, 'apps/explorer/scripts/explorer-operations.js'), 'utf8');
+      const expMainSrcJ2 = fs.readFileSync(path.join(rootDir, 'apps/explorer/explorer.js'), 'utf8');
+      const opaqueExplorerOk = expTransfersSrcJ2.includes('registerOpaqueFileInManifest')
+        && expMainSrcJ2.includes('resolveManifestEntries')
+        && expOpsSrcJ2.includes('updateOpaqueFileMetadata');
+
+      const teePanelOk = cryptoPanelSrcJ2.includes('cryptoOpaqueManifestChk')
+        && cryptoPanelSrcJ2.includes('cryptoTeeCard')
+        && cryptoPanelSrcJ2.includes('cryptoVerifyTeeBtn')
+        && cryptoPanelSrcJ2.includes('crypto_verify_tee_attestation')
+        && !cryptoPanelSrcJ2.includes('fetch(')
+        && !cryptoPanelSrcJ2.includes('var(--bg-panel)');
+
+      const lot2B23LocKeys = [
+        'crypto_admin.opaque_manifest_label', 'crypto_admin.tee_section_title', 'crypto_admin.tee_section_desc',
+        'crypto_admin.tee_endpoint_label', 'crypto_admin.tee_expected_meas_label', 'crypto_admin.tee_allow_lan_label',
+        'crypto_admin.tee_offline_toggle', 'crypto_admin.tee_token_label', 'crypto_admin.tee_pubkey_label',
+        'crypto_admin.tee_verify_btn', 'crypto_admin.tee_verifying', 'crypto_admin.tee_verified_toast',
+        'crypto_admin.tee_revoke_btn', 'crypto_admin.tee_revoked_toast', 'crypto_admin.tee_empty',
+        'crypto_admin.tee_status_valid', 'crypto_admin.tee_status_expired', 'crypto_admin.tee_err_verify'
+      ];
+      const locParityB23 = ['fr', 'en', 'ja'].every((lang) => {
+        const sLoc = JSON.parse(fs.readFileSync(path.join(rootDir, `apps/settings/locales/${lang}.json`), 'utf8'));
+        return lot2B23LocKeys.every((k) => typeof sLoc[k] === 'string' && sLoc[k].length > 0);
+      });
+
+      assert("Phase J (Lot 2 — Blocs 2 & 3): Manifeste chiffré opaque (round-trip/renommage/zeroize), câblage Explorer, panneau GPU TEE SuperAdmin (zéro fetch/zéro --bg-panel) & parité FR/EN/JA",
+        manifestRoundtripOk && opaqueExplorerOk && teePanelOk && locParityB23,
+        `man=${manifestRoundtripOk},exp=${opaqueExplorerOk},teeUi=${teePanelOk},loc=${locParityB23}`
+      );
     }
   }
 } catch (e) {

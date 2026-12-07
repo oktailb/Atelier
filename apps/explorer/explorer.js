@@ -514,7 +514,13 @@
           ...d,
           cover: (e2eeActive && e2eeSvc.isUserSpacePath(d.path)) ? null : norm(d.cover)
         }));
-        this.state.files = (json.files || []).map(f => {
+        let rawFiles = json.files || [];
+        if (e2eeActive && e2eeSvc.isUnlocked() && e2eeSvc.isUserSpacePath(cleanPath) && typeof e2eeSvc.resolveManifestEntries === 'function') {
+          try {
+            rawFiles = await e2eeSvc.resolveManifestEntries(cleanPath, rawFiles);
+          } catch (e) {}
+        }
+        this.state.files = rawFiles.map(f => {
           const isE2eeItem = Boolean(f.e2ee_thumb || (e2eeActive && e2eeSvc.isUserSpacePath(f.path)));
           return {
             ...f,

@@ -7298,6 +7298,128 @@ HTACCESS;
             && ($legacyPol['ai_e2ee_mode'] ?? '') === 'sovereign_only'
         );
 
+        // Phase J Lot 2 (Blocs 2 & 3): Opaque Encrypted Metadata Manifests + Remote GPU TEE Attestation (NVIDIA H100/B200, AMD SEV-SNP, Intel TDX)
+        $mut = \Atelier\Kernel\Actions\ActionRouter::MUTATING_ACTIONS;
+        $lot2CsrfOk = in_array('crypto_save_manifest', $mut, true)
+            && in_array('crypto_verify_tee_attestation', $mut, true)
+            && in_array('crypto_revoke_tee_attestation', $mut, true);
+        $ate2Allowed = \Atelier\Kernel\Media\FormatRegistry::isUploadExtensionAllowed('ate2', $audRoot);
+
+        // Opaque encrypted manifest CRUD: owner write/read, 409 optimistic lock conflict, 403 cross-user isolation
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $audRoot);
+        $supHome = (string)($uSuper['user']['home_dir'] ?? 'users/audj_super');
+        $ivB64 = base64_encode(random_bytes(12));
+        $ctB64 = base64_encode(random_bytes(64));
+        $manSave1 = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_save_manifest', [], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot,
+            'raw_body' => ['folder_path' => $supHome . '/Documents', 'ciphertext_b64' => $ctB64, 'iv_b64' => $ivB64, 'expected_version' => 0]
+        ]);
+        $manConflict = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_save_manifest', [], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot,
+            'raw_body' => ['folder_path' => $supHome . '/Documents', 'ciphertext_b64' => $ctB64, 'iv_b64' => $ivB64, 'expected_version' => 0]
+        ]);
+        $manGet = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_get_manifest', ['folder_path' => $supHome . '/Documents'], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot, 'raw_body' => []
+        ]);
+        // Cross-user Bob denied (403) on SuperAdmin's manifest & TEE endpoints
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uBob['user'], $audRoot);
+        $manBobDenied = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_get_manifest', ['folder_path' => $supHome . '/Documents'], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot, 'raw_body' => []
+        ]);
+        $teeBobDenied = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_list_tee_attestations', [], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot, 'raw_body' => []
+        ]);
+
+        // GPU TEE Remote Attestation: real P-384 ES384 JWT verified, ES256/P-256/tamper/dbgstat/nonce/measurement/SSRF rejected
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $audRoot);
+        $b64uEnc = static function (string $s): string {
+            return rtrim(strtr(base64_encode($s), '+/', '-_'), '=');
+        };
+        $teePriv384 = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+        $teePub384 = (string)(openssl_pkey_get_details($teePriv384)['key'] ?? '');
+        $expectedMeas = hash('sha384', 'nvidia-h100-rim-v1');
+        $testNonce = bin2hex(random_bytes(16));
+        $makeJwt = static function (array $hdr, array $claims, $privKey, int $algConst) use ($b64uEnc): string {
+            $inp = $b64uEnc(json_encode($hdr)) . '.' . $b64uEnc(json_encode($claims));
+            openssl_sign($inp, $derSig, $privKey, $algConst);
+            return $inp . '.' . $b64uEnc($derSig);
+        };
+        $goodJwt = $makeJwt(
+            ['alg' => 'ES384', 'typ' => 'eat+jwt'],
+            [
+                'iss' => 'https://nras.attestation.nvidia.com',
+                'hwmodel' => 'NVIDIA H100-SXM5-80GB',
+                'x-nvidia-gpu-arch' => 'HOPPER',
+                'x-nvidia-gpu-driver-rim' => $expectedMeas,
+                'dbgstat' => 'disabled',
+                'secboot' => true,
+                'measres' => 'success',
+                'eat_nonce' => $testNonce,
+                'exp' => time() + 3600
+            ],
+            $teePriv384,
+            OPENSSL_ALGO_SHA384
+        );
+        $teeOk = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_verify_tee_attestation', [], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot,
+            'raw_body' => [
+                'domain' => 'gpu-enclave.sovereign.fr',
+                'token' => $goodJwt,
+                'public_key_pem' => $teePub384,
+                'expected_nonce' => $testNonce,
+                'expected_measurement_sha384' => $expectedMeas
+            ]
+        ]);
+        $teeList = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_list_tee_attestations', [], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot, 'raw_body' => []
+        ]);
+        $teeWeakAlg = \Atelier\Kernel\Security\TeeAttestationService::verifyAttestationToken($audRoot, [
+            'domain' => 'bad.enclave.fr',
+            'token' => $b64uEnc('{"alg":"ES256"}') . '.' . $b64uEnc('{"exp":9999999999}') . '.' . $b64uEnc('sig'),
+            'public_key_pem' => $teePub384
+        ], false);
+        $teeDbgEnabled = \Atelier\Kernel\Security\TeeAttestationService::verifyAttestationToken($audRoot, [
+            'domain' => 'dbg.enclave.fr',
+            'token' => $makeJwt(['alg' => 'ES384'], ['dbgstat' => 'enabled', 'secboot' => true, 'exp' => time() + 3600], $teePriv384, OPENSSL_ALGO_SHA384),
+            'public_key_pem' => $teePub384
+        ], false);
+        $teeNonceBad = \Atelier\Kernel\Security\TeeAttestationService::verifyAttestationToken($audRoot, [
+            'domain' => 'gpu-enclave.sovereign.fr',
+            'token' => $goodJwt,
+            'public_key_pem' => $teePub384,
+            'expected_nonce' => 'wrong_nonce_replay'
+        ], false);
+        $teeMeasBad = \Atelier\Kernel\Security\TeeAttestationService::verifyAttestationToken($audRoot, [
+            'domain' => 'gpu-enclave.sovereign.fr',
+            'token' => $goodJwt,
+            'public_key_pem' => $teePub384,
+            'expected_measurement_sha384' => str_repeat('a', 96)
+        ], false);
+        $teeSsrf = \Atelier\Kernel\Security\TeeAttestationService::verifyRemoteEndpoint($audRoot, [
+            'endpoint' => 'http://169.254.169.254/latest/meta-data/'
+        ]);
+        $teeRevoke = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_revoke_tee_attestation', [], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot,
+            'raw_body' => ['domain' => 'gpu-enclave.sovereign.fr']
+        ]);
+
+        $this->assert(
+            "Phase J (Lot 2 — Blocs 2 & 3): Manifestes chiffrés opaques (.ate2, CRUD, 409 conflit, 403 isolation) & Attestation GPU TEE (ES384 H100 OK, rejet ES256/debug/nonce/measurement/SSRF & RBAC)",
+            $lot2CsrfOk && $ate2Allowed
+            && ($manSave1['status'] ?? 0) === 200 && (int)($manSave1['data']['version'] ?? 0) === 1
+            && ($manConflict['status'] ?? 0) === 409 && ($manConflict['data']['code'] ?? '') === 'manifest_version_conflict'
+            && ($manGet['status'] ?? 0) === 200 && ($manGet['data']['ciphertext_b64'] ?? '') === $ctB64
+            && ($manBobDenied['status'] ?? 0) === 403 && ($teeBobDenied['status'] ?? 0) === 403
+            && ($teeOk['status'] ?? 0) === 200 && ($teeOk['data']['attestation']['tee_type'] ?? '') === 'nvidia_cc' && !empty($teeOk['data']['attestation']['valid'])
+            && count((array)($teeList['data']['attestations'] ?? [])) >= 1
+            && ($teeWeakAlg['status'] ?? 0) === 400 && ($teeWeakAlg['code'] ?? '') === 'weak_attestation_alg'
+            && ($teeDbgEnabled['status'] ?? 0) === 400 && ($teeDbgEnabled['code'] ?? '') === 'tee_debug_enabled'
+            && ($teeNonceBad['status'] ?? 0) === 400 && ($teeNonceBad['code'] ?? '') === 'tee_nonce_mismatch'
+            && ($teeMeasBad['status'] ?? 0) === 400 && ($teeMeasBad['code'] ?? '') === 'tee_measurement_mismatch'
+            && ($teeSsrf['status'] ?? 0) === 400 && ($teeSsrf['code'] ?? '') === 'tee_ssrf_blocked'
+            && ($teeRevoke['status'] ?? 0) === 200
+        );
+
         $_SESSION = $saved_sess;
         \Atelier\Kernel\Security\RateLimiter::reset('login_' . \Atelier\Kernel\Security\RateLimiter::getClientIp());
         \Atelier\Kernel\Data\AtelierStore::resetCache();

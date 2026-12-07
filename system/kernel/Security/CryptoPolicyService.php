@@ -159,8 +159,9 @@ class CryptoPolicyService {
             'chunk_size_mb'                   => 2,       // 1..4 MB streaming E2EE chunks
             'require_recovery_key_confirm'    => true,
             'suite_generation'                => 1,
-            // Phase J, Lot 2: Metadata / Size Padding, Sovereign AI (3-level) & Audit Log Minimization
+            // Phase J, Lot 2: Metadata / Size Padding, Opaque UUID Manifest, Sovereign AI (3-level) & Audit Log Minimization
             'padding_mode'                    => 'none',  // 'none' | 'block_64k' | 'pow2'
+            'opaque_metadata_manifest'        => false,
             'ai_e2ee_mode'                    => self::AI_E2EE_SOVEREIGN_ONLY,
             'block_third_party_cloud_ai'      => true,
             'sovereign_ai_domains'            => [],
@@ -214,6 +215,7 @@ class CryptoPolicyService {
         if (!in_array((string)($merged['padding_mode'] ?? 'none'), self::ALLOWED_PADDING_MODES, true)) {
             $merged['padding_mode'] = 'none';
         }
+        $merged['opaque_metadata_manifest'] = !empty($merged['opaque_metadata_manifest']);
         $rawAiMode = isset($merged['ai_e2ee_mode']) ? trim((string)$merged['ai_e2ee_mode']) : '';
         if (!in_array($rawAiMode, self::ALLOWED_AI_E2EE_MODES, true)) {
             $rawAiMode = !empty($merged['block_third_party_cloud_ai'])
@@ -502,6 +504,9 @@ class CryptoPolicyService {
                 : !empty($current['require_recovery_key_confirm']),
             'suite_generation'             => $nextGen,
             'padding_mode'                 => $paddingMode,
+            'opaque_metadata_manifest'     => array_key_exists('opaque_metadata_manifest', $input)
+                ? !empty($input['opaque_metadata_manifest'])
+                : !empty($current['opaque_metadata_manifest']),
             'ai_e2ee_mode'                 => $aiE2eeMode,
             'block_third_party_cloud_ai'   => $blockCloudAi,
             'sovereign_ai_domains'         => $sovereignDomains,
@@ -1026,19 +1031,184 @@ class CryptoPolicyService {
             }
         }
 
+        $teeAtts = class_exists(TeeAttestationService::class)
+            ? TeeAttestationService::listAttestations($root)
+            : [];
+
         return [
             'success' => true,
             'status'  => 200,
             'policy'  => $policy,
             'summary' => $summary,
             'users'   => $userList,
+            'tee_attestations' => $teeAtts,
             'diagnostics' => [
                 'webdav_users_disabled'  => $policy['webdav_users_disabled'],
                 'public_media_plaintext' => true,
                 'user_thumbs_plaintext_count' => $userThumbFiles,
                 'openssl_available'      => extension_loaded('openssl'),
-                'sodium_available'       => extension_loaded('sodium')
+                'sodium_available'       => extension_loaded('sodium'),
+                'tee_verified_count'     => count(array_filter($teeAtts, static fn($a) => !empty($a['valid'])))
             ]
+        ];
+    }
+
+    /**
+     * Resolves whether an authenticated vault actor is authorized to read/write an encrypted folder manifest
+     * (either inside their own home_dir or a folder for which they hold a wrapped FolderKey).
+     */
+    private static function canActorAccessManifestFolder(string $root, int $actorUserId, string $folderPath): bool {
+        if (!self::isValidVaultActorId($actorUserId)) return false;
+        $clean = trim(str_replace('\\', '/', $folderPath), '/');
+        if ($clean === '' || strpos($clean, '..') !== false || !preg_match('#^users/[^/]+(/.*)?$#i', $clean)) {
+            return false;
+        }
+        if ($actorUserId === self::LEGACY_ADMIN_USER_ID) {
+            $home = 'users/admin';
+            return $clean === $home || stripos($clean, $home . '/') === 0;
+        }
+        $store = AtelierStore::forRoot($root);
+        $actor = $store->selectOne('users', ['id' => $actorUserId]);
+        if (!$actor) return false;
+        $actorHome = trim(str_replace('\\', '/', (string)($actor['home_dir'] ?? '')), '/');
+        if ($actorHome !== '' && ($clean === $actorHome || strpos($clean, $actorHome . '/') === 0)) {
+            return true;
+        }
+        // Check if actor has a wrapped FolderKey for this folder or an ancestor folder (shared E2EE folder)
+        $rows = $store->select('vault_keys', ['owner_user_id' => $actorUserId]);
+        foreach ($rows as $row) {
+            $d = @json_decode((string)($row['wrapped_key'] ?? ''), true);
+            if (!is_array($d) || ($d['kind'] ?? '') !== 'folder_key_v1') continue;
+            $fkPath = trim(str_replace('\\', '/', (string)($d['folder_path'] ?? '')), '/');
+            if ($fkPath !== '' && ($clean === $fkPath || strpos($clean, $fkPath . '/') === 0)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static function getManifestStoragePath(string $root, string $cleanFolder): string {
+        $dir = ConfigStore::getStorageDir($root) . '/vault_manifests';
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0750, true);
+        }
+        $ht = $dir . '/.htaccess';
+        if (!is_file($ht)) {
+            @file_put_contents($ht, "Require all denied\nDeny from all\n");
+        }
+        return $dir . '/' . hash('sha384', strtolower($cleanFolder)) . '.json';
+    }
+
+    /**
+     * Retrieves the opaque AES-256-GCM encrypted metadata manifest for an E2EE user folder.
+     * The server NEVER sees plaintext filenames, tags, or notes — only ciphertext + IV + version.
+     */
+    public static function getEncryptedManifest(string $projectRoot, int $actorUserId, string $folderPath): array {
+        if (!self::isValidVaultActorId($actorUserId)) {
+            return ['success' => false, 'status' => 401, 'error' => 'Authenticated vault actor required.'];
+        }
+        $root = self::normalizeRoot($projectRoot);
+        $clean = trim(str_replace('\\', '/', $folderPath), '/');
+        if (!self::canActorAccessManifestFolder($root, $actorUserId, $clean)) {
+            return ['success' => false, 'status' => 403, 'error' => 'Access denied to encrypted folder manifest.'];
+        }
+        $path = self::getManifestStoragePath($root, $clean);
+        if (!is_file($path)) {
+            return [
+                'success'        => true,
+                'status'         => 200,
+                'exists'         => false,
+                'folder_path'    => $clean,
+                'version'        => 0,
+                'ciphertext_b64' => '',
+                'iv_b64'         => '',
+                'updated_at'     => null
+            ];
+        }
+        $decoded = @json_decode((string)@file_get_contents($path), true);
+        if (!is_array($decoded)) {
+            return ['success' => false, 'status' => 500, 'error' => 'Corrupted encrypted manifest storage.'];
+        }
+        return [
+            'success'        => true,
+            'status'         => 200,
+            'exists'         => true,
+            'folder_path'    => $clean,
+            'version'        => (int)($decoded['version'] ?? 1),
+            'ciphertext_b64' => (string)($decoded['ciphertext_b64'] ?? ''),
+            'iv_b64'         => (string)($decoded['iv_b64'] ?? ''),
+            'updated_at'     => $decoded['updated_at'] ?? null
+        ];
+    }
+
+    /**
+     * Atomically saves an encrypted metadata manifest blob (AES-256-GCM ciphertext) with optimistic locking.
+     */
+    public static function saveEncryptedManifest(string $projectRoot, int $actorUserId, array $input): array {
+        if (!self::isValidVaultActorId($actorUserId)) {
+            return ['success' => false, 'status' => 401, 'error' => 'Authenticated vault actor required.'];
+        }
+        $root = self::normalizeRoot($projectRoot);
+        $clean = trim(str_replace('\\', '/', (string)($input['folder_path'] ?? '')), '/');
+        if (!self::canActorAccessManifestFolder($root, $actorUserId, $clean)) {
+            return ['success' => false, 'status' => 403, 'error' => 'Access denied to encrypted folder manifest.'];
+        }
+
+        $ctB64 = trim((string)($input['ciphertext_b64'] ?? ''));
+        $ivB64 = trim((string)($input['iv_b64'] ?? ''));
+        if ($ctB64 === '' || $ivB64 === '' || strlen($ctB64) > 2 * 1024 * 1024 || strlen($ivB64) > 64) {
+            return ['success' => false, 'status' => 400, 'error' => 'Invalid encrypted manifest payload or IV.'];
+        }
+        $ivBin = base64_decode($ivB64, true);
+        $ctBin = base64_decode($ctB64, true);
+        if ($ivBin === false || strlen($ivBin) !== 12 || $ctBin === false || strlen($ctBin) < 16) {
+            return ['success' => false, 'status' => 400, 'error' => 'Invalid AES-256-GCM IV (expected 12 bytes) or ciphertext.'];
+        }
+
+        $path = self::getManifestStoragePath($root, $clean);
+        $curVersion = 0;
+        if (is_file($path)) {
+            $existing = @json_decode((string)@file_get_contents($path), true);
+            if (is_array($existing)) {
+                $curVersion = (int)($existing['version'] ?? 0);
+            }
+        }
+        if (array_key_exists('expected_version', $input) && $input['expected_version'] !== null && $input['expected_version'] !== '') {
+            $expVer = (int)$input['expected_version'];
+            if ($expVer !== $curVersion) {
+                return [
+                    'success'         => false,
+                    'status'          => 409,
+                    'code'            => 'manifest_version_conflict',
+                    'current_version' => $curVersion,
+                    'error'           => 'Encrypted manifest was updated concurrently; reload and merge before saving.'
+                ];
+            }
+        }
+
+        $nextVersion = $curVersion + 1;
+        $record = [
+            'schema'         => 1,
+            'version'        => $nextVersion,
+            'ciphertext_b64' => $ctB64,
+            'iv_b64'         => $ivB64,
+            'updated_at'     => gmdate('c')
+        ];
+        $tmp = $path . '.tmp.' . bin2hex(random_bytes(4));
+        if (@file_put_contents($tmp, json_encode($record, JSON_UNESCAPED_SLASHES), LOCK_EX) === false) {
+            return ['success' => false, 'status' => 500, 'error' => 'Failed to persist encrypted manifest.'];
+        }
+        @chmod($tmp, 0600);
+        if (!@rename($tmp, $path)) {
+            @unlink($tmp);
+            return ['success' => false, 'status' => 500, 'error' => 'Failed to finalize encrypted manifest write.'];
+        }
+
+        return [
+            'success'    => true,
+            'status'     => 200,
+            'version'    => $nextVersion,
+            'updated_at' => $record['updated_at']
         ];
     }
 }

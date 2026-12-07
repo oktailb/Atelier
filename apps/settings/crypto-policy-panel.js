@@ -9,6 +9,7 @@
     loading: false,
     saving: false,
     rewrapping: false,
+    verifyingTee: false,
     overview: null,
     error: null
   };
@@ -102,6 +103,7 @@
     const chunkInp = container.querySelector('#cryptoChunkMb');
     const recChk = container.querySelector('#cryptoRequireRecoveryChk');
     const padSel = container.querySelector('#cryptoPaddingMode');
+    const opaqueChk = container.querySelector('#cryptoOpaqueManifestChk');
     const aiModeSel = container.querySelector('#cryptoAiE2eeMode');
     const sovDomInp = container.querySelector('#cryptoSovereignDomains');
     const pseudoChk = container.querySelector('#cryptoPseudonymizeLogsChk');
@@ -131,6 +133,7 @@
       chunk_size_mb: chunkInp ? Number(chunkInp.value) : 2,
       require_recovery_key_confirm: recChk ? recChk.checked : true,
       padding_mode: padSel ? padSel.value : 'none',
+      opaque_metadata_manifest: opaqueChk ? opaqueChk.checked : false,
       ai_e2ee_mode: aiE2eeMode,
       block_third_party_cloud_ai: aiE2eeMode === 'sovereign_only',
       sovereign_ai_domains: sovDomInp ? sovDomInp.value : '',
@@ -202,6 +205,74 @@
       state.rewrapping = false;
       renderPanel(container, settingsApp);
     }
+  }
+
+  async function handleVerifyTee(container, settingsApp) {
+    const api = getApi(settingsApp);
+    if (!api || state.verifyingTee) return;
+    const epInp = container.querySelector('#cryptoTeeEndpoint');
+    const measInp = container.querySelector('#cryptoTeeExpectedMeas');
+    const tokInp = container.querySelector('#cryptoTeeTokenInput');
+    const pkInp = container.querySelector('#cryptoTeePubKeyInput');
+    const lanChk = container.querySelector('#cryptoTeeAllowLanChk');
+
+    const endpoint = epInp ? epInp.value.trim() : '';
+    const token = tokInp ? tokInp.value.trim() : '';
+    const publicKey = pkInp ? pkInp.value.trim() : '';
+    const expectedMeas = measInp ? measInp.value.trim() : '';
+    const allowLan = lanChk ? lanChk.checked : false;
+
+    if (!endpoint) {
+      if (settingsApp && settingsApp.toast) settingsApp.toast.error(t(settingsApp, 'crypto_admin.tee_err_verify'));
+      return;
+    }
+
+    state.verifyingTee = true;
+    state.error = null;
+    renderPanel(container, settingsApp);
+    try {
+      const payload = {
+        endpoint,
+        domain: endpoint,
+        expected_measurement_sha384: expectedMeas,
+        allow_private_lan: allowLan
+      };
+      if (token) payload.token = token;
+      if (publicKey) payload.public_key_pem = publicKey;
+      const res = await api.post('crypto_verify_tee_attestation', payload);
+      if (res && res.success) {
+        const hw = (res.attestation && res.attestation.hardware_model) || 'TEE';
+        if (settingsApp && settingsApp.toast) {
+          settingsApp.toast.success(t(settingsApp, 'crypto_admin.tee_verified_toast', { hw }));
+        }
+        await loadOverview(container, settingsApp);
+      } else {
+        const err = (res && res.error) || t(settingsApp, 'crypto_admin.tee_err_verify');
+        state.error = err;
+        if (settingsApp && settingsApp.toast) settingsApp.toast.error(err);
+      }
+    } catch (e) {
+      const err = (e && e.message) || t(settingsApp, 'crypto_admin.tee_err_verify');
+      state.error = err;
+      if (settingsApp && settingsApp.toast) settingsApp.toast.error(err);
+    } finally {
+      state.verifyingTee = false;
+      renderPanel(container, settingsApp);
+    }
+  }
+
+  async function handleRevokeTee(domain, container, settingsApp) {
+    const api = getApi(settingsApp);
+    if (!api || !domain) return;
+    try {
+      const res = await api.post('crypto_revoke_tee_attestation', { domain });
+      if (res && res.success) {
+        if (settingsApp && settingsApp.toast) {
+          settingsApp.toast.success(t(settingsApp, 'crypto_admin.tee_revoked_toast', { domain }));
+        }
+        await loadOverview(container, settingsApp);
+      }
+    } catch (e) {}
   }
 
   function renderPanel(container, settingsApp) {
@@ -380,6 +451,10 @@
             </label>
           </div>
           <label style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:0.82rem;cursor:pointer;">
+            <input type="checkbox" id="cryptoOpaqueManifestChk" ${pol.opaque_metadata_manifest ? 'checked' : ''} />
+            <span>${esc(t(settingsApp, 'crypto_admin.opaque_manifest_label'))}</span>
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:0.82rem;cursor:pointer;">
             <input type="checkbox" id="cryptoPseudonymizeLogsChk" ${pol.pseudonymize_logs ? 'checked' : ''} />
             <span>${esc(t(settingsApp, 'crypto_admin.pseudonymize_logs_label'))}</span>
           </label>
@@ -396,6 +471,65 @@
             <button type="button" id="cryptoSavePolicyBtn" class="sysmon-action-btn" ${state.saving ? 'disabled' : ''} style="padding:8px 18px;font-size:0.83rem;background:var(--accent-primary);color:#fff;border:none;font-weight:600;">
               💾 ${esc(state.saving ? t(settingsApp, 'crypto_admin.saving') : t(settingsApp, 'crypto_admin.save_btn'))}
             </button>
+          </div>
+        </div>
+
+        <!-- Confidential Computing / GPU TEE Remote Attestation (NVIDIA H100/B200, AMD SEV-SNP, Intel TDX) -->
+        <div class="settings-card" id="cryptoTeeCard" style="${cardStyle}">
+          <h4 style="margin:0 0 6px 0;font-size:0.93rem;">🔐 ${esc(t(settingsApp, 'crypto_admin.tee_section_title'))}</h4>
+          <p style="margin:0 0 10px 0;font-size:0.79rem;color:var(--text-muted);">${esc(t(settingsApp, 'crypto_admin.tee_section_desc'))}</p>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;">
+            <label style="display:flex;flex-direction:column;gap:4px;font-size:0.8rem;">
+              <span>${esc(t(settingsApp, 'crypto_admin.tee_endpoint_label'))}</span>
+              <input type="text" id="cryptoTeeEndpoint" placeholder="https://tee.enclave.local/.well-known/tee-attestation" style="${inputStyle}" />
+            </label>
+            <label style="display:flex;flex-direction:column;gap:4px;font-size:0.8rem;">
+              <span>${esc(t(settingsApp, 'crypto_admin.tee_expected_meas_label'))}</span>
+              <input type="text" id="cryptoTeeExpectedMeas" placeholder="SHA-384 (optionnel)" style="${inputStyle}" />
+            </label>
+          </div>
+          <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:0.8rem;cursor:pointer;">
+            <input type="checkbox" id="cryptoTeeAllowLanChk" />
+            <span>${esc(t(settingsApp, 'crypto_admin.tee_allow_lan_label'))}</span>
+          </label>
+          <details style="margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--bg-main);border:1px solid var(--border-color);font-size:0.79rem;">
+            <summary style="cursor:pointer;font-weight:600;color:var(--text-main);">${esc(t(settingsApp, 'crypto_admin.tee_offline_toggle'))}</summary>
+            <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+              <label style="display:flex;flex-direction:column;gap:4px;">
+                <span>${esc(t(settingsApp, 'crypto_admin.tee_token_label'))}</span>
+                <textarea id="cryptoTeeTokenInput" rows="2" placeholder="eyJhbGciOiJFUzM4NCIs..." style="${inputStyle};font-family:monospace;"></textarea>
+              </label>
+              <label style="display:flex;flex-direction:column;gap:4px;">
+                <span>${esc(t(settingsApp, 'crypto_admin.tee_pubkey_label'))}</span>
+                <textarea id="cryptoTeePubKeyInput" rows="2" placeholder="-----BEGIN PUBLIC KEY----- ... ou JWK EC P-384" style="${inputStyle};font-family:monospace;"></textarea>
+              </label>
+            </div>
+          </details>
+          <div style="display:flex;justify-content:flex-end;margin-top:10px;">
+            <button type="button" id="cryptoVerifyTeeBtn" class="sysmon-action-btn" ${state.verifyingTee ? 'disabled' : ''} style="padding:7px 14px;font-size:0.8rem;">
+              🛡️ ${esc(state.verifyingTee ? t(settingsApp, 'crypto_admin.tee_verifying') : t(settingsApp, 'crypto_admin.tee_verify_btn'))}
+            </button>
+          </div>
+          <div id="cryptoTeeList" style="display:flex;flex-direction:column;gap:6px;margin-top:10px;">
+            ${Array.isArray(ov && ov.tee_attestations) && ov.tee_attestations.length > 0
+              ? ov.tee_attestations.map(a => `
+                  <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:8px 10px;border-radius:8px;background:var(--bg-main);border:1px solid ${a.valid ? '#22c55e' : '#f59e0b'};">
+                    <div style="font-size:0.8rem;">
+                      <strong>${esc(a.domain)}</strong>
+                      <span style="color:var(--text-muted);"> · ${esc(a.hardware_model || a.tee_type)} · ${esc(a.signature_alg)}</span>
+                      ${a.measurement_sha384 ? `<div style="font-size:0.72rem;color:var(--text-muted);font-family:monospace;">${esc(String(a.measurement_sha384).slice(0, 32))}…</div>` : ''}
+                    </div>
+                    <div style="display:flex;align-items:center;gap:6px;">
+                      <span style="padding:2px 8px;border-radius:999px;font-size:0.73rem;font-weight:600;border:1px solid ${a.valid ? '#22c55e' : '#f59e0b'};background:var(--bg-card);color:var(--text-main);">
+                        ${a.valid ? '✅ ' + esc(t(settingsApp, 'crypto_admin.tee_status_valid')) : '⚠️ ' + esc(t(settingsApp, 'crypto_admin.tee_status_expired'))}
+                      </span>
+                      <button type="button" class="sysmon-action-btn crypto-tee-revoke-btn" data-tee-domain="${esc(a.domain)}" style="padding:3px 8px;font-size:0.73rem;">
+                        ${esc(t(settingsApp, 'crypto_admin.tee_revoke_btn'))}
+                      </button>
+                    </div>
+                  </div>
+                `).join('')
+              : `<div style="font-size:0.79rem;color:var(--text-muted);">${esc(t(settingsApp, 'crypto_admin.tee_empty'))}</div>`}
           </div>
         </div>
 
@@ -449,6 +583,11 @@
         aiWarnBoxEl.style.display = aiModeSelEl.value === 'allow_cloud_with_warning' ? 'block' : 'none';
       });
     }
+    const verifyTeeBtn = container.querySelector('#cryptoVerifyTeeBtn');
+    if (verifyTeeBtn) verifyTeeBtn.addEventListener('click', () => handleVerifyTee(container, settingsApp));
+    container.querySelectorAll('.crypto-tee-revoke-btn').forEach(btn => {
+      btn.addEventListener('click', () => handleRevokeTee(btn.dataset.teeDomain, container, settingsApp));
+    });
   }
 
   function render(container, settingsApp) {

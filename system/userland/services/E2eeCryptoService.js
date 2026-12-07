@@ -515,6 +515,7 @@
       this._bundleCache = null;
       this._objectUrls = new Map();
       this._thumbUrls = new Map();
+      this._manifestCache = new Map();
 
       if (window.EventBus && typeof window.EventBus.on === 'function') {
         window.EventBus.on('auth:changed', () => {
@@ -553,6 +554,21 @@
       return this.getPolicy().user_storage_mode === 'e2ee_encrypted';
     }
 
+    isOpaqueManifestEnabled() {
+      return Boolean(this.isE2eeActive() && this.getPolicy().opaque_metadata_manifest);
+    }
+
+    isOpaqueBlobName(nameOrPath) {
+      const base = String(nameOrPath || '').split('/').filter(Boolean).pop() || '';
+      return /^e2ee_[0-9a-f]{32}\.ate2$/i.test(base);
+    }
+
+    generateOpaqueBlobName() {
+      const bytes = randBytes(16);
+      const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+      return `e2ee_${hex}.ate2`;
+    }
+
     isUserSpacePath(relPath) {
       const clean = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
       return clean === 'users' || clean.startsWith('users/');
@@ -578,6 +594,7 @@
       }
       this._objectUrls.clear();
       this._thumbUrls.clear();
+      this._manifestCache.clear();
       this._searchIndexMem = null;
       if (window.EventBus && typeof window.EventBus.emit === 'function') {
         window.EventBus.emit('e2ee:locked');
@@ -1615,19 +1632,198 @@
       }
     }
 
+    // =========================================================================
+    // PHASE J LOT 2: ENCRYPTED OPAQUE METADATA MANIFEST (UUID BLOBS + TAGS/NOTES)
+    // =========================================================================
+
+    async _deriveManifestKey(folderPath) {
+      const cleanFolder = String(folderPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      const fk = this.getFolderKeyForPath(cleanFolder);
+      if (!(fk instanceof Uint8Array)) return null;
+      const suite = assertAllowedSuite(this.getPolicy().active_suite_id || 'p384-mlkem1024-aes256gcm-sha384');
+      return hkdfDeriveBytes(fk, utf8Encode('atelier-manifest-v1'), cleanFolder, suite.hash, 32);
+    }
+
+    _inferCategoryFromExt(ext) {
+      const e = String(ext || '').toLowerCase().replace(/^\./, '');
+      if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp', 'svg', 'ico', 'heic', 'heif', 'tif', 'tiff'].includes(e)) return 'image';
+      if (['mp4', 'm4v', 'webm', 'ogv', 'mov', 'mkv', 'avi'].includes(e)) return 'video';
+      if (['mp3', 'wav', 'ogg', 'opus', 'm4a', 'flac', 'aac'].includes(e)) return 'audio';
+      if (['zip', 'tar', 'gz', 'bz2', 'xz', 'rar', '7z'].includes(e)) return 'archive';
+      return 'doc';
+    }
+
+    async loadFolderManifest(folderPath, opts = {}) {
+      const cleanFolder = String(folderPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      if (!this.isUnlocked() || !cleanFolder || !this.isUserSpacePath(cleanFolder)) {
+        return { version: 0, entries: {} };
+      }
+      if (!opts.force && this._manifestCache.has(cleanFolder)) {
+        return this._manifestCache.get(cleanFolder);
+      }
+      const api = window.sys && window.sys.api;
+      if (!api || typeof api.get !== 'function') return { version: 0, entries: {} };
+      try {
+        const res = await api.get('crypto_get_manifest', { folder_path: cleanFolder });
+        if (!res || !res.success || !res.exists || !res.ciphertext_b64 || !res.iv_b64) {
+          const empty = { version: Number(res && res.version) || 0, entries: {} };
+          this._manifestCache.set(cleanFolder, empty);
+          return empty;
+        }
+        const mKey = await this._deriveManifestKey(cleanFolder);
+        if (!mKey) return { version: 0, entries: {} };
+        try {
+          const plain = await aesGcmDecrypt(
+            mKey,
+            fromBase64(res.iv_b64),
+            fromBase64(res.ciphertext_b64),
+            utf8Encode(`manifest|${cleanFolder}`)
+          );
+          const parsed = JSON.parse(utf8Decode(plain));
+          const loaded = {
+            version: Number(res.version) || 1,
+            entries: (parsed && parsed.entries && typeof parsed.entries === 'object') ? parsed.entries : {}
+          };
+          this._manifestCache.set(cleanFolder, loaded);
+          return loaded;
+        } finally {
+          zeroize(mKey);
+        }
+      } catch (e) {
+        return { version: 0, entries: {} };
+      }
+    }
+
+    async saveFolderManifest(folderPath, entriesObj, expectedVersion = null) {
+      const cleanFolder = String(folderPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      const api = window.sys && window.sys.api;
+      if (!this.isUnlocked() || !cleanFolder || !this.isUserSpacePath(cleanFolder) || !api || typeof api.post !== 'function') {
+        return { success: false };
+      }
+      const mKey = await this._deriveManifestKey(cleanFolder);
+      if (!mKey) return { success: false };
+      try {
+        const payloadBytes = utf8Encode(JSON.stringify({ schema: 1, entries: entriesObj || {} }));
+        const enc = await aesGcmEncrypt(mKey, payloadBytes, utf8Encode(`manifest|${cleanFolder}`));
+        const body = {
+          folder_path: cleanFolder,
+          ciphertext_b64: toBase64(enc.ct),
+          iv_b64: toBase64(enc.iv)
+        };
+        if (expectedVersion !== null && expectedVersion !== undefined) {
+          body.expected_version = Number(expectedVersion);
+        }
+        const res = await api.post('crypto_save_manifest', body);
+        if (res && res.success) {
+          const nextVer = Number(res.version) || ((Number(expectedVersion) || 0) + 1);
+          this._manifestCache.set(cleanFolder, { version: nextVer, entries: Object.assign({}, entriesObj || {}) });
+          return { success: true, version: nextVer };
+        }
+        return res || { success: false };
+      } finally {
+        zeroize(mKey);
+      }
+    }
+
+    async registerOpaqueFileInManifest(folderPath, opaqueName, meta = {}) {
+      const cleanFolder = String(folderPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      const cur = await this.loadFolderManifest(cleanFolder, { force: true });
+      const nextEntries = Object.assign({}, cur.entries || {});
+      const realName = String(meta.name || opaqueName);
+      const ext = String(meta.ext || (realName.includes('.') ? realName.split('.').pop() : '')).toLowerCase();
+      nextEntries[opaqueName] = {
+        name: realName,
+        ext,
+        mime: String(meta.mime || 'application/octet-stream'),
+        size: Number(meta.size) || 0,
+        tags: Array.isArray(meta.tags) ? meta.tags.slice(0, 30) : [],
+        notes: String(meta.notes || '').slice(0, 2000),
+        updated_at: Date.now()
+      };
+      return this.saveFolderManifest(cleanFolder, nextEntries, cur.version);
+    }
+
+    async updateOpaqueFileMetadata(folderPath, opaqueName, patch = {}) {
+      const cleanFolder = String(folderPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      const cur = await this.loadFolderManifest(cleanFolder, { force: true });
+      const nextEntries = Object.assign({}, cur.entries || {});
+      const prev = nextEntries[opaqueName] || { name: opaqueName, ext: '', mime: 'application/octet-stream', size: 0, tags: [], notes: '' };
+      const merged = Object.assign({}, prev, patch, { updated_at: Date.now() });
+      if (patch && typeof patch.name === 'string' && !patch.ext) {
+        merged.ext = patch.name.includes('.') ? patch.name.split('.').pop().toLowerCase() : '';
+      }
+      nextEntries[opaqueName] = merged;
+      return this.saveFolderManifest(cleanFolder, nextEntries, cur.version);
+    }
+
+    async removeOpaqueFileFromManifest(folderPath, opaqueName) {
+      const cleanFolder = String(folderPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      const cur = await this.loadFolderManifest(cleanFolder, { force: true });
+      if (!cur.entries || !cur.entries[opaqueName]) return { success: true };
+      const nextEntries = Object.assign({}, cur.entries);
+      delete nextEntries[opaqueName];
+      return this.saveFolderManifest(cleanFolder, nextEntries, cur.version);
+    }
+
+    async resolveManifestEntries(folderPath, files) {
+      if (!Array.isArray(files) || files.length === 0 || !this.isUnlocked()) return files;
+      const cleanFolder = String(folderPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      if (!cleanFolder || !this.isUserSpacePath(cleanFolder)) return files;
+      const hasOpaque = files.some((f) => f && this.isOpaqueBlobName(f.name || f.path));
+      if (!hasOpaque && !this.isOpaqueManifestEnabled()) return files;
+      const manifest = await this.loadFolderManifest(cleanFolder);
+      const map = (manifest && manifest.entries) || {};
+      return files.map((f) => {
+        if (!f) return f;
+        const diskName = String(f.name || '').split('/').pop() || '';
+        const meta = map[diskName];
+        if (!meta) return f;
+        const realName = String(meta.name || diskName);
+        const realExt = String(meta.ext || (realName.includes('.') ? realName.split('.').pop() : '')).toLowerCase();
+        return Object.assign({}, f, {
+          opaque_name: diskName,
+          e2ee_opaque: true,
+          name: realName,
+          ext: realExt,
+          category: this._inferCategoryFromExt(realExt),
+          mime: meta.mime || f.mime || 'application/octet-stream',
+          real_size: Number(meta.size) || Number(f.size) || 0,
+          tags: Array.isArray(meta.tags) ? meta.tags : (f.tags || []),
+          notes: typeof meta.notes === 'string' ? meta.notes : ''
+        });
+      });
+    }
+
     async rebuildEncryptedSearchIndex() {
       if (!this.isUnlocked()) return { indexed: 0 };
       const api = window.sys && window.sys.api;
       const homeDir = this._resolveCurrentHomeDir();
       if (!api || !homeDir || !this.isUserSpacePath(homeDir)) return { indexed: 0 };
       const files = await this._collectHomeFiles(api, homeDir);
-      const entries = files.map((f) => ({
-        path: f.path,
-        dir: f.dir,
-        name: f.name,
-        mime: f.mime,
-        tokens: `${f.name} ${f.dir}`.toLowerCase()
-      }));
+      // Overlay decrypted manifest metadata per folder so opaque UUID blobs are searchable by real name & tags
+      const byDir = new Map();
+      for (const f of files) {
+        const d = String(f.dir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        if (!byDir.has(d)) byDir.set(d, []);
+        byDir.get(d).push(f);
+      }
+      const resolvedAll = [];
+      for (const [d, list] of byDir.entries()) {
+        const resolved = await this.resolveManifestEntries(d, list);
+        resolvedAll.push(...resolved);
+      }
+      const entries = resolvedAll.map((f) => {
+        const tags = Array.isArray(f.tags) ? f.tags : [];
+        return {
+          path: f.path,
+          dir: f.dir,
+          name: f.name,
+          ext: f.ext || '',
+          mime: f.mime,
+          tags,
+          tokens: `${f.name} ${f.dir} ${tags.join(' ')} ${f.notes || ''}`.toLowerCase()
+        };
+      });
       await this.saveEncryptedSearchIndex(entries);
       return { indexed: entries.length };
     }
