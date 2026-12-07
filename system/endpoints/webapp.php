@@ -11,6 +11,7 @@
 require_once __DIR__ . '/../boot/bootstrap.php';
 
 use Atelier\Kernel\PluginDiscovery;
+use Atelier\Kernel\Security\HardeningService;
 use Atelier\Kernel\StandaloneWebAppManifestSynthesizer;
 
 $projectRoot = rtrim(str_replace('\\', '/', dirname(__DIR__, 2)), '/');
@@ -69,6 +70,37 @@ $siteBase = preg_replace('#/system/endpoints/webapp\.php$#i', '', $scriptName);
 $siteBase = rtrim((string)$siteBase, '/');
 
 $appDirRel = trim(str_replace('\\', '/', dirname($htmlRel)), '/');
+$isExternalApp = (strpos($appDirRel, 'apps/external/') === 0)
+    || (($appInfo['source'] ?? '') === 'external')
+    || (($manifest['source'] ?? '') === 'external');
+
+// AUD-J-09: Enforce dedicated SOP origin isolation (`external_apps_origin`) on external web apps
+$hardPol = HardeningService::getPolicy($projectRoot);
+$extOrigin = trim((string)($hardPol['external_apps_origin'] ?? ''));
+$servedFromDedicatedOrigin = false;
+if ($extOrigin !== '' && $isExternalApp) {
+    $normOrigin = static function (string $url): string {
+        $p = @parse_url(trim($url));
+        if (!is_array($p) || empty($p['scheme']) || empty($p['host'])) return '';
+        $sch = strtolower((string)$p['scheme']);
+        $host = strtolower((string)$p['host']);
+        $port = isset($p['port']) ? (int)$p['port'] : ($sch === 'https' ? 443 : 80);
+        return $sch . '://' . $host . ':' . $port;
+    };
+    $reqHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+        || ((int)($_SERVER['SERVER_PORT'] ?? 0) === 443)
+        || (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower((string)$_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https');
+    $reqHost = trim((string)($_SERVER['HTTP_HOST'] ?? ''));
+    $reqOrigin = $reqHost !== '' ? (($reqHttps ? 'https://' : 'http://') . $reqHost) : '';
+    if ($reqOrigin === '' || $normOrigin($reqOrigin) !== $normOrigin($extOrigin)) {
+        http_response_code(403);
+        header('Content-Type: text/plain; charset=utf-8');
+        echo 'External applications must be loaded via the configured dedicated origin (external_apps_origin).';
+        exit;
+    }
+    $servedFromDedicatedOrigin = true;
+}
+
 $webAppBaseUrl = ($siteBase !== '' ? $siteBase : '') . '/' . $appDirRel . '/';
 $publicBase = (string)($manifest['publicBase'] ?? ($manifest['health']['public_base'] ?? ''));
 
@@ -85,7 +117,13 @@ if ($publicBase !== '') {
 
 header('Content-Type: text/html; charset=utf-8');
 header('X-Content-Type-Options: nosniff');
-header('X-Frame-Options: SAMEORIGIN');
+if ($servedFromDedicatedOrigin) {
+    // Allow framing from the main Atelier origin across the dedicated SOP boundary
+    $ancestors = (stripos($extOrigin, 'https://') === 0) ? "'self' https:" : "'self' https: http:";
+    header("Content-Security-Policy: frame-ancestors {$ancestors};");
+} else {
+    header('X-Frame-Options: SAMEORIGIN');
+}
 header('Referrer-Policy: no-referrer');
 header('Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()');
 header('Cache-Control: no-cache, must-revalidate');

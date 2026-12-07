@@ -121,6 +121,10 @@ class SecurityUnitTestSuite {
         $this->testPhaseHLot5CompagnonV2();
         $this->testExternalAppMultiFormatArchives();
         $this->testUserHomeProvisioningAndGalleryCodes();
+        $this->testPhaseJLot1CryptoPolicyAndE2ee();
+        $this->testPhaseJLot3HardeningAndWebAuthn();
+        $this->testPhaseJLot4ComplianceAndSdlc();
+        $this->testAuditPhaseJRemediations();
 
         $_SESSION = $saved_session;
 
@@ -3272,6 +3276,7 @@ HTACCESS;
         $nat64_pub = \Atelier\Kernel\Security\UrlValidator::isSafePublicIp('64:ff9b::127.0.0.1');
 
         \Atelier\Kernel\Auth\AuthManager::logoutSession();
+        \Atelier\Kernel\Security\RateLimiter::reset('unlock_' . md5('empty_pw_dir') . '_' . \Atelier\Kernel\Security\RateLimiter::getClientIp());
         $empty_pw_unlock = \Atelier\Kernel\Actions\FileActions::handle('unlock_folder', [], [
             'base_dir' => $aud_media, 'project_root' => $aud_root,
             'raw_body' => ['dir' => 'empty_pw_dir', 'password' => 'anything']
@@ -5790,6 +5795,1417 @@ HTACCESS;
         );
 
         $_SESSION = $saved_sess;
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+    }
+
+    /**
+     * Phase J, Lot 1: Binary Instance Policy (WebDAV vs Full User E2EE Post-Quantum),
+     * >=384-bit / ML-KEM-1024 Floor, Physical Thumbnail Isolation, WebDAV Gate & ZK Vault Registry
+     */
+    private function testPhaseJLot1CryptoPolicyAndE2ee(): void {
+        echo "\n⚛️ [Phase J Lot 1] Tests Politique Binaire E2EE Post-Quantique, Cloisonnement Miniatures & Coffre ZK...\n";
+
+        $saved_sess = $_SESSION ?? [];
+        $pjRoot = $this->temp_test_dir . '/phase_j_lot1_' . bin2hex(random_bytes(3));
+        $pjMedia = $pjRoot . '/storage/media';
+        @mkdir($pjMedia, 0755, true);
+        @mkdir($pjRoot . '/storage/users', 0755, true);
+        @mkdir($pjRoot . '/storage/backups', 0755, true);
+        @mkdir($pjRoot . '/config', 0755, true);
+        file_put_contents($pjRoot . '/config/storage.php', "<?php return ['storage_mode' => 'sqlite'];\n");
+        file_put_contents($pjMedia . '/public_photo.jpg', 'public-media-bytes');
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+
+        // 1. CSRF mutating actions registration
+        $mutatingCrypto = [
+            'crypto_save_policy',
+            'crypto_trigger_rewrap',
+            'crypto_register_vault',
+            'crypto_save_folder_key',
+            'crypto_update_migration_status'
+        ];
+        $csrfAllRegistered = true;
+        foreach ($mutatingCrypto as $act) {
+            if (!in_array($act, \Atelier\Kernel\Actions\ActionRouter::MUTATING_ACTIONS, true)) {
+                $csrfAllRegistered = false;
+            }
+        }
+        $this->assert(
+            "Phase J Lot 1 CSRF: toutes les 5 actions mutantes crypto_* sont enregistrées dans MUTATING_ACTIONS",
+            $csrfAllRegistered
+        );
+
+        // Provision superadmin, regular admin, alice & bob
+        $uSuper = \Atelier\Kernel\Auth\UserManager::createUser($pjRoot, $pjMedia, [
+            'username' => 'pj_super', 'display_name' => 'PJ Super', 'email' => 'pjs@atelier.test',
+            'password' => 'SuperPass123!', 'role' => 'superadmin'
+        ]);
+        $uAdmin = \Atelier\Kernel\Auth\UserManager::createUser($pjRoot, $pjMedia, [
+            'username' => 'pj_admin', 'display_name' => 'PJ Admin', 'email' => 'pja@atelier.test',
+            'password' => 'AdminPass123!', 'role' => 'admin'
+        ]);
+        $uAlice = \Atelier\Kernel\Auth\UserManager::createUser($pjRoot, $pjMedia, [
+            'username' => 'pj_alice', 'display_name' => 'PJ Alice', 'email' => 'alice@atelier.test',
+            'password' => 'AlicePass123!', 'role' => 'user'
+        ]);
+        $uBob = \Atelier\Kernel\Auth\UserManager::createUser($pjRoot, $pjMedia, [
+            'username' => 'pj_bob', 'display_name' => 'PJ Bob', 'email' => 'bob@atelier.test',
+            'password' => 'BobPass123!', 'role' => 'user'
+        ]);
+        $aliceId = (int)($uAlice['user']['id'] ?? 0);
+        $bobId = (int)($uBob['user']['id'] ?? 0);
+
+        // 2. RBAC: SuperAdmin-only enforcement on crypto_save_policy, crypto_trigger_rewrap & crypto_get_admin_overview
+        $_SESSION = [];
+        $guestSave = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_save_policy', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot, 'raw_body' => ['user_storage_mode' => 'e2ee_encrypted']
+        ]);
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uAlice['user'], $pjRoot);
+        $userSave = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_save_policy', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot, 'raw_body' => ['user_storage_mode' => 'e2ee_encrypted']
+        ]);
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uAdmin['user'], $pjRoot);
+        $adminSave = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_save_policy', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot, 'raw_body' => ['user_storage_mode' => 'e2ee_encrypted']
+        ]);
+        $adminOverview = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_get_admin_overview', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+        $adminRewrap = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_trigger_rewrap', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+        $this->assert(
+            "Phase J Lot 1 RBAC: invité, utilisateur et admin standard reçoivent 403 sur la politique crypto SuperAdmin",
+            ($guestSave['status'] ?? 0) === 403
+            && ($userSave['status'] ?? 0) === 403
+            && ($adminSave['status'] ?? 0) === 403
+            && ($adminOverview['status'] ?? 0) === 403
+            && ($adminRewrap['status'] ?? 0) === 403
+        );
+
+        // 3. Rejection of weak curves <= 256 bits in policy & user key registration
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $pjRoot);
+        $rejP256 = \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($pjRoot, $pjMedia, [
+            'active_suite_id' => 'p256-mlkem768-aes256gcm'
+        ]);
+        $rejX25519 = \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($pjRoot, $pjMedia, [
+            'active_suite_id' => 'x25519-mlkem1024-aes256gcm'
+        ]);
+        $rejEd25519 = \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($pjRoot, $pjMedia, [
+            'active_suite_id' => 'ed25519-sha256'
+        ]);
+
+        $validEkB64 = base64_encode(random_bytes(1568));
+        $badEkB64 = base64_encode(random_bytes(1184)); // ML-KEM-768 size, must be rejected
+        $rejUserWeakCurve = \Atelier\Kernel\Security\CryptoPolicyService::registerUserVaultIdentity($pjRoot, $aliceId, [
+            'suite_id' => 'p384-mlkem1024-aes256gcm-sha384',
+            'public_key' => ['suite_id' => 'p384-mlkem1024-aes256gcm-sha384', 'mlkem1024_ek_b64' => $validEkB64, 'ecdh_jwk' => ['kty' => 'EC', 'crv' => 'P-256', 'x' => 'aa', 'y' => 'bb']],
+            'wrapped_private_key' => 'enc-priv', 'wrapped_recovery_key' => 'enc-rec', 'wrapped_home_folder_key' => 'enc-home', 'key_salt' => 'salt123', 'recovery_confirmed' => true
+        ]);
+        $rejUserPrivLeak = \Atelier\Kernel\Security\CryptoPolicyService::registerUserVaultIdentity($pjRoot, $aliceId, [
+            'suite_id' => 'p384-mlkem1024-aes256gcm-sha384',
+            'public_key' => ['suite_id' => 'p384-mlkem1024-aes256gcm-sha384', 'mlkem1024_ek_b64' => $validEkB64, 'ecdh_jwk' => ['kty' => 'EC', 'crv' => 'P-384', 'x' => 'aa', 'y' => 'bb', 'd' => 'LEAKED_PRIVATE_D']],
+            'wrapped_private_key' => 'enc-priv', 'wrapped_recovery_key' => 'enc-rec', 'wrapped_home_folder_key' => 'enc-home', 'key_salt' => 'salt123', 'recovery_confirmed' => true
+        ]);
+        $rejUserShortEk = \Atelier\Kernel\Security\CryptoPolicyService::registerUserVaultIdentity($pjRoot, $aliceId, [
+            'suite_id' => 'p384-mlkem1024-aes256gcm-sha384',
+            'public_key' => ['suite_id' => 'p384-mlkem1024-aes256gcm-sha384', 'mlkem1024_ek_b64' => $badEkB64, 'ecdh_jwk' => ['kty' => 'EC', 'crv' => 'P-384', 'x' => 'aa', 'y' => 'bb']],
+            'wrapped_private_key' => 'enc-priv', 'wrapped_recovery_key' => 'enc-rec', 'wrapped_home_folder_key' => 'enc-home', 'key_salt' => 'salt123', 'recovery_confirmed' => true
+        ]);
+        $rejNoRecovery = \Atelier\Kernel\Security\CryptoPolicyService::registerUserVaultIdentity($pjRoot, $aliceId, [
+            'suite_id' => 'p384-mlkem1024-aes256gcm-sha384',
+            'public_key' => ['suite_id' => 'p384-mlkem1024-aes256gcm-sha384', 'mlkem1024_ek_b64' => $validEkB64, 'ecdh_jwk' => ['kty' => 'EC', 'crv' => 'P-384', 'x' => 'aa', 'y' => 'bb']],
+            'wrapped_private_key' => 'enc-priv', 'wrapped_recovery_key' => '', 'wrapped_home_folder_key' => 'enc-home', 'key_salt' => 'salt123', 'recovery_confirmed' => false
+        ]);
+
+        $this->assert(
+            "Phase J Lot 1 Plancher >=384 bits / ML-KEM-1024: rejet strict de P-256/X25519/Ed25519, clé EK!=1568o, fuite clé privée 'd' et absence de confirmation clé de secours",
+            ($rejP256['status'] ?? 0) === 400
+            && ($rejX25519['status'] ?? 0) === 400
+            && ($rejEd25519['status'] ?? 0) === 400
+            && ($rejUserWeakCurve['status'] ?? 0) === 400
+            && ($rejUserPrivLeak['status'] ?? 0) === 400
+            && ($rejUserShortEk['status'] ?? 0) === 400
+            && ($rejNoRecovery['status'] ?? 0) === 400
+        );
+
+        // 4. Physical thumbnail isolation + pre-E2EE derived caches setup
+        $aliceHome = \Atelier\Kernel\Security\PathValidator::getUsersRoot($pjMedia) . '/pj_alice';
+        @mkdir($aliceHome . '/Documents', 0755, true);
+        file_put_contents($aliceHome . '/Documents/secret.jpg', 'alice-secret-photo');
+
+        $mediaThumbDir = \Atelier\Kernel\FS\CacheManager::getScopedThumbnailDir($pjRoot, $pjMedia, $pjMedia . '/public_photo.jpg');
+        $aliceThumbDir = \Atelier\Kernel\FS\CacheManager::getScopedThumbnailDir($pjRoot, $pjMedia, $aliceHome . '/Documents/secret.jpg');
+        file_put_contents($mediaThumbDir . '/pub_thumb.webp', 'pub-thumb');
+        file_put_contents($aliceThumbDir . '/alice_thumb.webp', 'alice-thumb');
+
+        // Seed plaintext file_index rows for both public media & user space (before E2EE)
+        \Atelier\Kernel\FS\FileIndexManager::upsertFile($pjRoot, $pjMedia, $pjMedia . '/public_photo.jpg');
+        \Atelier\Kernel\FS\FileIndexManager::upsertFile($pjRoot, $pjMedia, $aliceHome . '/Documents/secret.jpg');
+
+        $thumbSplitOk = strpos(str_replace('\\', '/', $mediaThumbDir), '/.thumbnails/media') !== false
+            && strpos(str_replace('\\', '/', $aliceThumbDir), '/.thumbnails/users/pj_alice') !== false
+            && $mediaThumbDir !== $aliceThumbDir
+            && file_exists(\Atelier\Kernel\FS\CacheManager::getUsersThumbnailRoot($pjRoot, $pjMedia) . '/.htaccess');
+
+        // 5. WebDAV works on /dav/home in standard_webdav mode
+        $apAlice = \Atelier\Kernel\Auth\AppPasswordManager::createForUser($pjRoot, $aliceId, 'PJ Finder', 'write');
+        $aliceDavSecret = (string)($apAlice['app_password']['secret'] ?? '');
+        $davHomeBefore = \Atelier\Kernel\Dav\WebDavServer::handleRequest($pjRoot, $pjMedia, [
+            'method' => 'PROPFIND', 'dav_path' => 'home', 'depth' => '1',
+            'auth_user' => 'pj_alice', 'auth_pass' => $aliceDavSecret
+        ]);
+
+        // Share Bob's folder to Alice so we can verify user-rooted shares are also hidden in WebDAV under E2EE
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uBob['user'], $pjRoot);
+        \Atelier\Kernel\Auth\ShareManager::createUserShare($pjRoot, $pjMedia, [
+            'source_path' => 'users/pj_bob/Documents',
+            'mount_name'  => 'Bob Secret Share',
+            'target_type' => 'user',
+            'target_id'   => $aliceId,
+            'permission'  => 'read'
+        ]);
+
+        // 6. Switch instance to e2ee_encrypted via SuperAdmin API
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $pjRoot);
+        $switchRes = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_save_policy', [], [
+            'base_dir'     => $pjMedia,
+            'project_root' => $pjRoot,
+            'raw_body'     => [
+                'user_storage_mode' => 'e2ee_encrypted',
+                'active_suite_id'   => 'p521-mlkem1024-aes256gcm-sha512',
+                'chunk_size_mb'     => 2
+            ]
+        ]);
+        $switchData = $switchRes['data'] ?? [];
+        $backupOk = !class_exists('\ZipArchive')
+            || (!empty($switchData['backup_filename']) && strpos((string)$switchData['backup_filename'], 'pre-e2ee') !== false);
+        $aliceThumbPurged = !file_exists($aliceThumbDir . '/alice_thumb.webp');
+        $mediaThumbPreserved = file_exists($mediaThumbDir . '/pub_thumb.webp');
+
+        // Check SQLite file_index purge & E2EE indexing block on users/
+        $storeCheck = \Atelier\Kernel\Data\AtelierStore::forRoot($pjRoot);
+        $userRowsAfterPurge = array_filter($storeCheck->select('file_index', []), function ($r) {
+            return strpos((string)($r['path'] ?? ''), 'users/') === 0;
+        });
+        // Attempt to re-index user file vs public file while E2EE is active
+        \Atelier\Kernel\FS\FileIndexManager::upsertFile($pjRoot, $pjMedia, $aliceHome . '/Documents/secret.jpg');
+        \Atelier\Kernel\FS\FileIndexManager::upsertFile($pjRoot, $pjMedia, $pjMedia . '/public_photo.jpg');
+        $userRowsAfterAttempt = array_filter($storeCheck->select('file_index', []), function ($r) {
+            return strpos((string)($r['path'] ?? ''), 'users/') === 0;
+        });
+        $pubRowsAfterAttempt = array_filter($storeCheck->select('file_index', []), function ($r) {
+            return (string)($r['path'] ?? '') === 'public_photo.jpg';
+        });
+
+        $this->assert(
+            "Phase J Lot 1 Cloisonnement Miniatures & Transition E2EE: séparation physique media/users, backup pre-e2ee, purge miniatures+file_index users, préservation galerie publique",
+            $thumbSplitOk
+            && ($switchRes['status'] ?? 0) === 200
+            && $backupOk
+            && $aliceThumbPurged
+            && $mediaThumbPreserved
+            && count($userRowsAfterPurge) === 0
+            && count($userRowsAfterAttempt) === 0
+            && count($pubRowsAfterAttempt) >= 1
+        );
+
+        // 7. WebDAV gate in E2EE mode: /dav/home -> 403, root PROPFIND omits home & user shares, /dav/public -> 207
+        $davHomeAfter = \Atelier\Kernel\Dav\WebDavServer::handleRequest($pjRoot, $pjMedia, [
+            'method' => 'PROPFIND', 'dav_path' => 'home', 'depth' => '1',
+            'auth_user' => 'pj_alice', 'auth_pass' => $aliceDavSecret
+        ]);
+        $davSubAfter = \Atelier\Kernel\Dav\WebDavServer::handleRequest($pjRoot, $pjMedia, [
+            'method' => 'GET', 'dav_path' => 'home/Documents/secret.jpg',
+            'auth_user' => 'pj_alice', 'auth_pass' => $aliceDavSecret
+        ]);
+        $davRootAfter = \Atelier\Kernel\Dav\WebDavServer::handleRequest($pjRoot, $pjMedia, [
+            'method' => 'PROPFIND', 'dav_path' => '', 'depth' => '1',
+            'auth_user' => 'pj_alice', 'auth_pass' => $aliceDavSecret
+        ]);
+        $davPublicAfter = \Atelier\Kernel\Dav\WebDavServer::handleRequest($pjRoot, $pjMedia, [
+            'method' => 'PROPFIND', 'dav_path' => 'public', 'depth' => '1',
+            'auth_user' => 'pj_alice', 'auth_pass' => $aliceDavSecret
+        ]);
+        $thumbPhpSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/thumb.php');
+        $thumbGateOk = strpos($thumbPhpSrc, 'isUserE2eeEnabled') !== false
+            && strpos($thumbPhpSrc, 'X-Atelier-E2EE: locked') !== false
+            && strpos($thumbPhpSrc, 'getScopedThumbnailDir') !== false;
+
+        $this->assert(
+            "Phase J Lot 1 Garde-fous WebDAV & thumb.php: /dav/home bloqué (403) et masqué en E2EE, /dav/public maintenu (207), garde X-Atelier-E2EE: locked dans thumb.php",
+            ($davHomeBefore['status'] ?? 0) === 207
+            && ($davHomeAfter['status'] ?? 0) === 403
+            && ($davSubAfter['status'] ?? 0) === 403
+            && ($davRootAfter['status'] ?? 0) === 207
+            && strpos((string)($davRootAfter['body'] ?? ''), '/home/') === false
+            && strpos((string)($davRootAfter['body'] ?? ''), 'Bob Secret Share') === false
+            && ($davPublicAfter['status'] ?? 0) === 207
+            && $thumbGateOk
+        );
+
+        // 8. Zero-Knowledge vault registration, FolderKey ACL, migration status, suite re-wrap & admin overview
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uAlice['user'], $pjRoot);
+        $regOk = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_register_vault', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot,
+            'raw_body' => [
+                'suite_id' => 'p521-mlkem1024-aes256gcm-sha512',
+                'public_key' => [
+                    'suite_id' => 'p521-mlkem1024-aes256gcm-sha512',
+                    'mlkem1024_ek_b64' => $validEkB64,
+                    'ecdh_jwk' => ['kty' => 'EC', 'crv' => 'P-521', 'x' => 'abc123', 'y' => 'def456']
+                ],
+                'wrapped_private_key' => '{"ct":"opaque-priv"}',
+                'wrapped_recovery_key' => '{"ct":"opaque-rec"}',
+                'wrapped_home_folder_key' => '{"ct":"opaque-home"}',
+                'key_salt' => 'b64saltvalue',
+                'kdf_params' => ['kdf' => 'PBKDF2-SHA-512', 'iterations' => 600000],
+                'recovery_confirmed' => true
+            ]
+        ]);
+        $bundleBeforeRewrap = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_get_vault_bundle', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+        $fkOwnerOk = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_save_folder_key', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot,
+            'raw_body' => [
+                'target_user_id' => $bobId,
+                'folder_path' => 'users/pj_alice/Documents',
+                'wrapped_folder_key' => '{"ct":"opaque-fk-for-bob"}',
+                'suite_id' => 'p521-mlkem1024-aes256gcm-sha512'
+            ]
+        ]);
+        $migUpd = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_update_migration_status', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot,
+            'raw_body' => ['status' => 'completed', 'encrypted_files' => 12, 'total_files' => 12]
+        ]);
+        $pubList = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_list_user_public_keys', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+
+        // Bob tries to overwrite a FolderKey inside Alice's home -> 403
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uBob['user'], $pjRoot);
+        $fkHijackDenied = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_save_folder_key', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot,
+            'raw_body' => [
+                'target_user_id' => $bobId,
+                'folder_path' => 'users/pj_alice/Documents',
+                'wrapped_folder_key' => '{"ct":"hijack"}',
+                'suite_id' => 'p521-mlkem1024-aes256gcm-sha512'
+            ]
+        ]);
+
+        // SuperAdmin triggers suite re-wrap -> Alice's bundle reports needs_rewrap === true
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $pjRoot);
+        $rewrapRes = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_trigger_rewrap', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+        $overviewRes = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_get_admin_overview', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uAlice['user'], $pjRoot);
+        $bundleAfterRewrap = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_get_vault_bundle', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+
+        $ov = $overviewRes['data'] ?? [];
+        $this->assert(
+            "Phase J Lot 1 Coffre Zero-Knowledge: enregistrement P-521+ML-KEM-1024, FolderKey propriétaire/anti-hijack (403), suivi migration, orchestration re-wrap & tableau de bord SuperAdmin",
+            ($regOk['status'] ?? 0) === 200
+            && !empty($bundleBeforeRewrap['data']['initialized'])
+            && empty($bundleBeforeRewrap['data']['needs_rewrap'])
+            && ($fkOwnerOk['status'] ?? 0) === 200
+            && ($fkHijackDenied['status'] ?? 0) === 403
+            && ($migUpd['status'] ?? 0) === 200
+            && ($migUpd['data']['migration']['status'] ?? '') === 'completed'
+            && count($pubList['data']['users'] ?? []) === 1
+            && ($rewrapRes['status'] ?? 0) === 200
+            && !empty($bundleAfterRewrap['data']['needs_rewrap'])
+            && ($overviewRes['status'] ?? 0) === 200
+            && (int)($ov['summary']['initialized'] ?? 0) === 1
+            && (int)($ov['summary']['migrated'] ?? 0) === 1
+            && (int)($ov['summary']['needs_rewrap'] ?? 0) === 1
+            && (int)($ov['diagnostics']['user_thumbs_plaintext_count'] ?? -1) === 0
+        );
+
+        // 9. Phase J Lot 2: Size Padding policy, Sovereign AI Cloud Blocker (403), Audit Log Pseudonymization & ATE2 Upload Guard
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $pjRoot);
+        $badPad = \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($pjRoot, $pjMedia, [
+            'padding_mode' => 'invalid_pad'
+        ]);
+        $lot2Save = \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($pjRoot, $pjMedia, [
+            'user_storage_mode'          => 'e2ee_encrypted',
+            'padding_mode'               => 'block_64k',
+            'block_third_party_cloud_ai' => true,
+            'sovereign_ai_domains'       => 'tee.sovereign.fr, https://enclave.internal.org/v1',
+            'pseudonymize_logs'          => true,
+            'log_retention_days'         => 30
+        ]);
+        $lot2Pol = \Atelier\Kernel\Security\CryptoPolicyService::getPolicy($pjRoot);
+
+        $cloudOpenAiBlocked = !\Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($pjRoot, ['type' => 'openai_compat', 'base_url' => 'https://api.openai.com/v1']);
+        $cloudAnthropicBlocked = !\Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($pjRoot, ['type' => 'anthropic', 'base_url' => '']);
+        $cloudGeminiBlocked = !\Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($pjRoot, ['type' => 'gemini', 'base_url' => 'https://generativelanguage.googleapis.com']);
+        $sovOllamaAllowed = \Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($pjRoot, ['type' => 'ollama', 'base_url' => 'http://127.0.0.1:11434']);
+        $sovLanAllowed = \Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($pjRoot, ['type' => 'openai_compat', 'base_url' => 'http://192.168.1.42:8000/v1']);
+        $sovDomainAllowed = \Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($pjRoot, ['type' => 'openai_compat', 'base_url' => 'https://tee.sovereign.fr/v1']);
+
+        // End-to-end AiAgentActions::ai_chat 403 block on cloud OpenAI profile when E2EE Sovereign AI is active
+        \Atelier\Kernel\AI\AiSettings::saveAdminPolicy($pjRoot, ['enabled' => true, 'allow_private_lan' => true]);
+        \Atelier\Kernel\AI\AiSettings::saveUserConfig($pjRoot, [
+            'active_profile_id' => 'cloud_openai',
+            'profiles' => [[
+                'id'       => 'cloud_openai',
+                'label'    => 'OpenAI Cloud',
+                'type'     => 'openai_compat',
+                'base_url' => 'https://api.openai.com/v1',
+                'api_key'  => 'sk-test-1234',
+                'model'    => 'gpt-4o-mini'
+            ]]
+        ]);
+        $aiBlockedRes = \Atelier\Kernel\Actions\AiAgentActions::handle('ai_chat', [], [
+            'base_dir'     => $pjMedia,
+            'project_root' => $pjRoot,
+            'raw_body'     => [
+                'profile_id' => 'cloud_openai',
+                'messages'   => [['role' => 'user', 'content' => 'Résume mes fichiers privés']]
+            ]
+        ]);
+
+        // Audit log pseudonymization (user path redaction + IP masking)
+        $savedRemote = $_SERVER['REMOTE_ADDR'] ?? null;
+        $_SERVER['REMOTE_ADDR'] = '203.0.113.42';
+        \Atelier\Kernel\Auth\AuditLogger::log($pjRoot, 'lot2_test_op', 'users/pj_alice/Documents/contrat_secret.pdf', 'ok', ['file_path' => 'users/pj_alice/Documents/contrat_secret.pdf']);
+        if ($savedRemote === null) unset($_SERVER['REMOTE_ADDR']); else $_SERVER['REMOTE_ADDR'] = $savedRemote;
+        $recentLogs = \Atelier\Kernel\Auth\AuditLogger::recent($pjRoot, 10);
+        $pseudoLog = null;
+        foreach ($recentLogs as $lg) {
+            if (($lg['action'] ?? '') === 'lot2_test_op') { $pseudoLog = $lg; break; }
+        }
+        $logPseudoOk = is_array($pseudoLog)
+            && strpos((string)$pseudoLog['target_path'], 'contrat_secret.pdf') === false
+            && strpos((string)$pseudoLog['target_path'], '[redacted]') !== false
+            && strpos((string)$pseudoLog['details_json'], 'contrat_secret.pdf') === false
+            && (string)$pseudoLog['ip_address'] === '203.0.113.0';
+
+        $fileActionsSrc = (string)@file_get_contents($this->base_dir . '/system/kernel/Actions/FileActions.php');
+        $uploadE2eeGuardOk = strpos($fileActionsSrc, '$isIncomingE2ee') !== false
+            && strpos($fileActionsSrc, 'skipPlaintextSnapshot') !== false;
+
+        $this->assert(
+            "Phase J Lot 1.5 & Lot 2: padding (64K/pow2), blocage IA cloud tiers (403 e2ee_cloud_ai_blocked) + autorisation Ollama/LAN/enclave souveraine, pseudonymisation logs (chemins+IP) & garde upload ATE2",
+            ($badPad['status'] ?? 0) === 400
+            && ($lot2Save['status'] ?? 0) === 200
+            && ($lot2Pol['padding_mode'] ?? '') === 'block_64k'
+            && (int)($lot2Pol['log_retention_days'] ?? 0) === 30
+            && $cloudOpenAiBlocked && $cloudAnthropicBlocked && $cloudGeminiBlocked
+            && $sovOllamaAllowed && $sovLanAllowed && $sovDomainAllowed
+            && ($aiBlockedRes['status'] ?? 0) === 403
+            && ($aiBlockedRes['data']['code'] ?? '') === 'e2ee_cloud_ai_blocked'
+            && $logPseudoOk
+            && $uploadE2eeGuardOk
+        );
+
+        // 10. Regression: Legacy Admin session (without multi-user $_SESSION['atelier_user']) works on crypto vault actions, while guest still gets 401
+        $_SESSION = [];
+        $guestBundle = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_get_vault_bundle', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+        $_SESSION = ['atelier_admin_logged' => true, 'is_admin' => true];
+        $legacyBundle1 = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_get_vault_bundle', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+        $legacyReg = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_register_vault', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot,
+            'raw_body' => [
+                'suite_id' => 'p521-mlkem1024-aes256gcm-sha512',
+                'public_key' => [
+                    'suite_id' => 'p521-mlkem1024-aes256gcm-sha512',
+                    'mlkem1024_ek_b64' => $validEkB64,
+                    'ecdh_jwk' => ['kty' => 'EC', 'crv' => 'P-521', 'x' => 'legx', 'y' => 'legy']
+                ],
+                'wrapped_private_key' => '{"ct":"leg-priv"}',
+                'wrapped_recovery_key' => '{"ct":"leg-rec"}',
+                'wrapped_home_folder_key' => '{"ct":"leg-home"}',
+                'key_salt' => 'legsalt',
+                'recovery_confirmed' => true
+            ]
+        ]);
+        $legacyBundle2 = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_get_vault_bundle', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot
+        ]);
+        $legacyMig = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_update_migration_status', [], [
+            'base_dir' => $pjMedia, 'project_root' => $pjRoot,
+            'raw_body' => ['status' => 'completed', 'encrypted_files' => 3, 'total_files' => 3]
+        ]);
+        $this->assert(
+            "Phase J Régression Admin Legacy: invité bloqué (401), session admin legacy supportée (200) sur crypto_get_vault_bundle, crypto_register_vault & crypto_update_migration_status",
+            ($guestBundle['status'] ?? 0) === 401
+            && ($legacyBundle1['status'] ?? 0) === 200
+            && empty($legacyBundle1['data']['initialized'])
+            && ($legacyReg['status'] ?? 0) === 200
+            && ($legacyBundle2['status'] ?? 0) === 200
+            && !empty($legacyBundle2['data']['initialized'])
+            && ($legacyBundle2['data']['bundle']['key_salt'] ?? '') === 'legsalt'
+            && ($legacyMig['status'] ?? 0) === 200
+        );
+
+        // 11. Kernel `~` home expansion in PathValidator (multi-user, legacy admin, guest rejection, anti-traversal)
+        $_SESSION = [];
+        $tildeGuest = \Atelier\Kernel\Security\PathValidator::canonicalize('~', $pjMedia, false, true);
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uAlice['user'], $pjRoot);
+        $tildeAlice = \Atelier\Kernel\Security\PathValidator::canonicalize('~', $pjMedia, true, true);
+        $tildeAliceDoc = \Atelier\Kernel\Security\PathValidator::canonicalize('~/Documents/secret.jpg', $pjMedia, true, false);
+        $tildeTraversal = \Atelier\Kernel\Security\PathValidator::canonicalize('~/../pj_bob/Documents', $pjMedia, false, true);
+        $_SESSION = ['atelier_admin_logged' => true, 'is_admin' => true];
+        \Atelier\Kernel\Auth\UserManager::ensureUserHomeDir($pjMedia, 'admin', 'Admin');
+        $tildeAdmin = \Atelier\Kernel\Security\PathValidator::canonicalize('~', $pjMedia, true, true);
+
+        $this->assert(
+            "Kernel PathValidator `~` expansion: résout vers users/<me> (multi-user & admin legacy), refuse invité (null) et bloque ~/../ traversal",
+            $tildeGuest === null
+            && is_string($tildeAlice) && substr($tildeAlice, -strlen('/users/pj_alice')) === '/users/pj_alice'
+            && is_string($tildeAliceDoc) && substr($tildeAliceDoc, -strlen('/users/pj_alice/Documents/secret.jpg')) === '/users/pj_alice/Documents/secret.jpg'
+            && $tildeTraversal === null
+            && is_string($tildeAdmin) && substr($tildeAdmin, -strlen('/users/admin')) === '/users/admin'
+        );
+
+        $_SESSION = $saved_sess;
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+    }
+
+    /**
+     * 17. Phase J Lot 3: Kernel Hardening (TOE / Strict Nonce CSP / Origin Isolation),
+     *     Fail-Closed Crypto + KMS/HSM Connector, Tamper-Evident SHA-384 Audit Chain + SIEM WORM,
+     *     and Zero-Dependency Passkeys / WebAuthn FIDO2 (P-384 / ES384 + Anti-Cloning).
+     */
+    private function testPhaseJLot3HardeningAndWebAuthn(): void {
+        echo "\n[Test 17] Phase J Lot 3 : Durcissement Noyau (CSP Nonce, KMS/HSM, Audit Chaîné SHA-384, SIEM & Passkeys FIDO2)\n";
+
+        $saved_sess = $_SESSION ?? [];
+        $_SESSION = [];
+
+        $l3Root = $this->temp_test_dir . '/phase_j_lot3_root';
+        $l3Media = $l3Root . '/storage/media';
+        @mkdir($l3Media, 0755, true);
+        @mkdir($l3Root . '/storage', 0755, true);
+        @mkdir($l3Root . '/config', 0755, true);
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+
+        // 1. CSRF MUTATING_ACTIONS integrity for all Lot 3 authenticated mutating actions
+        $l3Mutating = [
+            'hardening_save_policy',
+            'hardening_test_kms',
+            'hardening_rotate_vault_key',
+            'hardening_test_siem',
+            'hardening_clear_csp_violations',
+            'webauthn_reg_begin',
+            'webauthn_reg_finish',
+            'webauthn_revoke_credential'
+        ];
+        $allL3Csrf = true;
+        foreach ($l3Mutating as $act) {
+            if (!\Atelier\Kernel\Actions\ActionRouter::isMutatingAction($act, $l3Root)) {
+                $allL3Csrf = false;
+            }
+        }
+        $this->assert(
+            "Phase J Lot 3 CSRF: Les 8 actions mutantes authentifiées (Hardening/KMS/SIEM/WebAuthn) sont dans MUTATING_ACTIONS",
+            $allL3Csrf
+        );
+
+        // Create SuperAdmin, regular Admin, and normal User
+        $uSuper = \Atelier\Kernel\Auth\UserManager::createUser($l3Root, $l3Media, [
+            'username' => 'l3_super', 'password' => 'SuperPass123!', 'role' => 'superadmin'
+        ]);
+        $uAdmin = \Atelier\Kernel\Auth\UserManager::createUser($l3Root, $l3Media, [
+            'username' => 'l3_admin', 'password' => 'AdminPass123!', 'role' => 'admin'
+        ]);
+        $uAlice = \Atelier\Kernel\Auth\UserManager::createUser($l3Root, $l3Media, [
+            'username' => 'l3_alice', 'password' => 'AlicePass123!', 'role' => 'user'
+        ]);
+        $uBob = \Atelier\Kernel\Auth\UserManager::createUser($l3Root, $l3Media, [
+            'username' => 'l3_bob', 'password' => 'BobPass123!', 'role' => 'user'
+        ]);
+
+        // 2. SuperAdmin-only RBAC on all hardening_* actions
+        $adminActions = [
+            'hardening_get_overview',
+            'hardening_save_policy',
+            'hardening_test_kms',
+            'hardening_rotate_vault_key',
+            'hardening_verify_audit_chain',
+            'hardening_test_siem',
+            'hardening_clear_csp_violations'
+        ];
+        $rbacAll403 = true;
+        foreach ([null, $uAlice['user'], $uAdmin['user']] as $actor) {
+            $_SESSION = [];
+            if ($actor !== null) {
+                \Atelier\Kernel\Auth\AuthManager::loginUserSession($actor, $l3Root);
+            }
+            foreach ($adminActions as $act) {
+                $r = \Atelier\Kernel\Actions\HardeningActions::handle($act, [], [
+                    'base_dir' => $l3Media, 'project_root' => $l3Root, 'raw_body' => []
+                ]);
+                if (($r['status'] ?? 0) !== 403) {
+                    $rbacAll403 = false;
+                }
+            }
+        }
+        $this->assert(
+            "Phase J Lot 3 RBAC: Invité, utilisateur & admin simple bloqués (403) sur toutes les actions hardening_*",
+            $rbacAll403
+        );
+
+        // 3. HardeningService: CSP Nonce headers (legacy / report_only / enforce), origin validation & CSP report collector
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $l3Root);
+        $badOrigin1 = \Atelier\Kernel\Actions\HardeningActions::handle('hardening_save_policy', [], [
+            'base_dir' => $l3Media, 'project_root' => $l3Root,
+            'raw_body' => ['policy' => ['external_apps_origin' => 'javascript:alert(1)']]
+        ]);
+        $badOrigin2 = \Atelier\Kernel\Actions\HardeningActions::handle('hardening_save_policy', [], [
+            'base_dir' => $l3Media, 'project_root' => $l3Root,
+            'raw_body' => ['policy' => ['external_apps_origin' => 'https://apps.example.org/with-path']]
+        ]);
+        $saveReport = \Atelier\Kernel\Actions\HardeningActions::handle('hardening_save_policy', [], [
+            'base_dir' => $l3Media, 'project_root' => $l3Root,
+            'raw_body' => ['policy' => [
+                'csp_mode'             => 'report_only',
+                'external_apps_origin' => 'https://apps.example.org',
+                'fail_closed_crypto'   => true,
+                'kms_token'            => 'kms-secret-tok-v1',
+                'siem_secret'          => 'siem-hmac-secret-v1'
+            ]]
+        ]);
+        $cspReportHdrsList = \Atelier\Kernel\Security\HardeningService::buildCspHeaders($l3Root, 'testNonce123');
+        $cspReportHdrs = [];
+        foreach ($cspReportHdrsList as $h) { $cspReportHdrs[$h['name']] = $h['value']; }
+        \Atelier\Kernel\Security\HardeningService::savePolicy($l3Root, ['csp_mode' => 'enforce']);
+        $cspEnforceHdrsList = \Atelier\Kernel\Security\HardeningService::buildCspHeaders($l3Root, 'testNonce456');
+        $cspEnforceHdrs = [];
+        foreach ($cspEnforceHdrsList as $h) { $cspEnforceHdrs[$h['name']] = $h['value']; }
+
+        // CSP report collector + clear
+        $cspRepRes = \Atelier\Kernel\Actions\HardeningActions::handle('csp_report', [], [
+            'base_dir' => $l3Media, 'project_root' => $l3Root,
+            'raw_body' => ['csp-report' => [
+                'violated-directive' => 'script-src',
+                'blocked-uri'        => 'inline',
+                'document-uri'       => 'https://atelier.local/'
+            ]]
+        ]);
+        $cspLogsBefore = \Atelier\Kernel\Security\HardeningService::getRecentCspViolations($l3Root, 10);
+        $cspClearRes = \Atelier\Kernel\Actions\HardeningActions::handle('hardening_clear_csp_violations', [], [
+            'base_dir' => $l3Media, 'project_root' => $l3Root, 'raw_body' => []
+        ]);
+        $cspLogsAfter = \Atelier\Kernel\Security\HardeningService::getRecentCspViolations($l3Root, 10);
+
+        $enforceScriptSrc = '';
+        if (preg_match('/script-src[^;]+/', (string)($cspEnforceHdrs['Content-Security-Policy'] ?? ''), $m)) {
+            $enforceScriptSrc = $m[0];
+        }
+        $this->assert(
+            "Phase J Lot 3 CSP Nonce & Isolation TOE: Origine invalide rejetée (400), Report-Only/Enforce émettent nonce- sans unsafe-inline en Enforce & collecteur csp_report",
+            ($badOrigin1['status'] ?? 0) === 400
+            && ($badOrigin2['status'] ?? 0) === 400
+            && ($saveReport['status'] ?? 0) === 200
+            && strpos((string)($cspReportHdrs['Content-Security-Policy-Report-Only'] ?? ''), "'nonce-testNonce123'") !== false
+            && strpos((string)($cspReportHdrs['Content-Security-Policy-Report-Only'] ?? ''), 'https://apps.example.org') !== false
+            && strpos($enforceScriptSrc, "'nonce-testNonce456'") !== false
+            && strpos($enforceScriptSrc, "'unsafe-inline'") === false
+            && ($cspRepRes['status'] ?? 0) === 200
+            && count($cspLogsBefore) === 1
+            && ($cspClearRes['status'] ?? 0) === 200
+            && count($cspLogsAfter) === 0
+        );
+
+        // 4. KMS/HSM Connector & Fail-Closed CredentialVault (anti-SSRF + local master key rotation preserving secrets)
+        $diag = \Atelier\Kernel\Security\KmsConnector::getCryptoDiagnostics($l3Root);
+        $kmsLocalOk = \Atelier\Kernel\Security\KmsConnector::testConnection($l3Root, ['kms_provider' => 'local_file']);
+        $kmsSsrfBlocked = \Atelier\Kernel\Security\KmsConnector::testConnection($l3Root, [
+            'kms_provider' => 'hashicorp_vault',
+            'kms_endpoint' => 'http://127.0.0.1:8200',
+            'kms_allow_lan' => false
+        ]);
+        $fcBlob = \Atelier\Kernel\Storage\CredentialVault::encryptJson($l3Root, ['secret' => 'fail-closed-ok']);
+        $fcDec = \Atelier\Kernel\Storage\CredentialVault::decryptJson($l3Root, $fcBlob);
+        $rotRes = \Atelier\Kernel\Security\KmsConnector::rotateLocalMasterKey($l3Root);
+        $polAfterRot = \Atelier\Kernel\Security\HardeningService::getPolicy($l3Root);
+        $kmsTokAfter = \Atelier\Kernel\Storage\CredentialVault::decryptJson($l3Root, (string)($polAfterRot['kms_token_enc'] ?? ''));
+        $siemSecAfter = \Atelier\Kernel\Storage\CredentialVault::decryptJson($l3Root, (string)($polAfterRot['siem_secret_enc'] ?? ''));
+
+        $this->assert(
+            "Phase J Lot 3 KMS/HSM & Fail-Closed Crypto: Diagnostic natif, round-trip AEAD fail-closed, anti-SSRF KMS (400) & rotation clé maître re-chiffrant KMS/SIEM sans perte",
+            !empty($diag['fail_closed_ready'])
+            && !empty($diag['fail_closed_crypto'])
+            && ($kmsLocalOk['status'] ?? 0) === 200
+            && ($kmsSsrfBlocked['status'] ?? 0) === 400
+            && ($fcDec['secret'] ?? '') === 'fail-closed-ok'
+            && (strpos($fcBlob, 'v1:gcm:') === 0 || strpos($fcBlob, 'v3:sodium:') === 0)
+            && ($rotRes['status'] ?? 0) === 200
+            && (int)($rotRes['key_generation'] ?? 0) >= 2
+            && ($kmsTokAfter['token'] ?? '') === 'kms-secret-tok-v1'
+            && ($siemSecAfter['secret'] ?? '') === 'siem-hmac-secret-v1'
+        );
+
+        // 5. Tamper-Evident Audit Chain (SHA-384) & SIEM WORM Export (CEF/OTel + anti-SSRF)
+        $auditRoot = $l3Root . '/audit_isolated';
+        @mkdir($auditRoot . '/storage', 0755, true);
+        @mkdir($auditRoot . '/config', 0755, true);
+        \Atelier\Kernel\Auth\AuditLogger::log($auditRoot, 'lot3_evt_1', 'docs/a.txt', 'ok', ['step' => 1]);
+        \Atelier\Kernel\Auth\AuditLogger::log($auditRoot, 'lot3_evt_2', 'docs/b.txt', 'ok', ['step' => 2]);
+        \Atelier\Kernel\Auth\AuditLogger::log($auditRoot, 'lot3_evt_3', 'docs/c.txt', 'ok', ['step' => 3]);
+        $chainOk = \Atelier\Kernel\Auth\AuditLogger::verifyChain($auditRoot, 100);
+
+        // Tamper with middle audit row directly in store -> verifyChain MUST detect the break
+        $auditStore = \Atelier\Kernel\Data\AtelierStore::forRoot($auditRoot);
+        $rows = $auditStore->select('audit_logs', [], ['order_by' => 'id ASC']);
+        $tamperId = isset($rows[1]['id']) ? (int)$rows[1]['id'] : 0;
+        if ($tamperId > 0) {
+            $auditStore->update('audit_logs', ['target_path' => 'docs/TAMPERED.txt'], ['id' => $tamperId]);
+        }
+        $chainBroken = \Atelier\Kernel\Auth\AuditLogger::verifyChain($auditRoot, 100);
+
+        $cefStr = \Atelier\Kernel\Auth\AuditLogger::formatCef([
+            'action' => 'login', 'actor' => 'l3_super', 'target_path' => 'auth', 'status' => 'ok', 'ip_address' => '198.51.100.5'
+        ]);
+        $otelArr = \Atelier\Kernel\Auth\AuditLogger::formatOtel([
+            'action' => 'login', 'actor' => 'l3_super', 'target_path' => 'auth', 'status' => 'ok', 'created_at' => time()
+        ]);
+        $siemSsrfBlocked = \Atelier\Kernel\Auth\AuditLogger::testSiemConnection($l3Root, [
+            'siem_endpoint' => 'http://127.0.0.1:9000/ingest',
+            'siem_allow_lan' => false
+        ]);
+
+        $this->assert(
+            "Phase J Lot 3 Audit Chaîné SHA-384 & SIEM WORM: Chaîne intègre vérifiée, altération d'une ligne détectée (valid=false), formats CEF/OTel & anti-SSRF SIEM (400)",
+            !empty($chainOk['valid'])
+            && (int)($chainOk['checked'] ?? 0) === 3
+            && (int)($chainOk['broken_count'] ?? -1) === 0
+            && empty($chainBroken['valid'])
+            && (int)($chainBroken['broken_count'] ?? 0) >= 1
+            && strpos($cefStr, 'CEF:0|GallusTech|Atelier|') === 0
+            && isset($otelArr['resourceLogs'][0]['scopeLogs'][0]['logRecords'][0])
+            && ($siemSsrfBlocked['status'] ?? 0) === 400
+        );
+
+        // 6. Real Cryptographic Passkeys / WebAuthn FIDO2 Ceremony (P-384 registration, ES256 rejection, ECDSA auth, anti-cloning & RBAC revoke)
+        $cborInt = static function (int $v): string {
+            if ($v >= 0) {
+                if ($v < 24) return chr($v);
+                if ($v < 256) return "\x18" . chr($v);
+                return "\x19" . pack('n', $v);
+            }
+            $n = -1 - $v;
+            if ($n < 24) return chr(0x20 | $n);
+            return "\x38" . chr($n);
+        };
+        $cborBytes = static function (string $b, int $major = 2): string {
+            $len = strlen($b);
+            $m = ($major << 5);
+            if ($len < 24) return chr($m | $len) . $b;
+            if ($len < 256) return chr($m | 24) . chr($len) . $b;
+            return chr($m | 25) . pack('n', $len) . $b;
+        };
+        $buildAttest = static function (string $rpId, string $credIdBin, int $alg, int $crv, string $x, string $y, int $signCount = 1) use ($cborInt, $cborBytes): string {
+            // COSE EC2 map (5 entries): {1:2, 3:alg, -1:crv, -2:x, -3:y}
+            $coseMap = chr(0xa5)
+                . $cborInt(1) . $cborInt(2)
+                . $cborInt(3) . $cborInt($alg)
+                . $cborInt(-1) . $cborInt($crv)
+                . $cborInt(-2) . $cborBytes($x, 2)
+                . $cborInt(-3) . $cborBytes($y, 2);
+            $authData = hash('sha256', $rpId, true)
+                . chr(0x41) // UP (0x01) + AT (0x40)
+                . pack('N', $signCount)
+                . str_repeat("\x00", 16) // aaguid
+                . pack('n', strlen($credIdBin))
+                . $credIdBin
+                . $coseMap;
+            // attestationObject map (3 entries): {"fmt":"none", "attStmt":{}, "authData": bstr}
+            return chr(0xa3)
+                . $cborBytes('fmt', 3) . $cborBytes('none', 3)
+                . $cborBytes('attStmt', 3) . chr(0xa0)
+                . $cborBytes('authData', 3) . $cborBytes($authData, 2);
+        };
+
+        $webauthnOk = false;
+        if (function_exists('openssl_pkey_new') && function_exists('openssl_sign')) {
+            $_SERVER['HTTP_HOST'] = 'atelier.test';
+            $_SERVER['HTTPS'] = 'on';
+
+            // Generate real P-384 keypair for Alice
+            $p384Key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+            $p384Det = openssl_pkey_get_details($p384Key);
+            $p384X = $p384Det['ec']['x'];
+            $p384Y = $p384Det['ec']['y'];
+
+            // Enforce >=384-bit policy first
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $l3Root);
+            \Atelier\Kernel\Security\HardeningService::savePolicy($l3Root, ['webauthn_enforce_p384' => true]);
+
+            // Alice registers P-384 Passkey -> MUST SUCCEED
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($uAlice['user'], $l3Root);
+            $regBeg = \Atelier\Kernel\Auth\WebAuthnService::beginRegistration($l3Root, 'atelier.test', 'https://atelier.test');
+            $credIdBin = random_bytes(16);
+            $credIdB64 = \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($credIdBin);
+            $cdCreate = json_encode([
+                'type'      => 'webauthn.create',
+                'challenge' => $regBeg['options']['challenge'],
+                'origin'    => 'https://atelier.test'
+            ]);
+            $attP384 = $buildAttest('atelier.test', $credIdBin, -35, 2, $p384X, $p384Y, 5);
+            $regFinOk = \Atelier\Kernel\Auth\WebAuthnService::finishRegistration($l3Root, [
+                'label'             => 'YubiKey P-384',
+                'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cdCreate),
+                'attestationObject' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($attP384)
+            ]);
+
+            // Alice tries registering P-256 (ES256) under enforce_p384=true -> MUST BE REJECTED (400)
+            $p256Key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
+            $p256Det = openssl_pkey_get_details($p256Key);
+            $regBeg256 = \Atelier\Kernel\Auth\WebAuthnService::beginRegistration($l3Root, 'atelier.test', 'https://atelier.test');
+            $cd256 = json_encode([
+                'type'      => 'webauthn.create',
+                'challenge' => $regBeg256['options']['challenge'],
+                'origin'    => 'https://atelier.test'
+            ]);
+            $attP256 = $buildAttest('atelier.test', random_bytes(16), -7, 1, $p256Det['ec']['x'], $p256Det['ec']['y'], 1);
+            $regFin256Reject = \Atelier\Kernel\Auth\WebAuthnService::finishRegistration($l3Root, [
+                'label'             => 'Weak P-256',
+                'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cd256),
+                'attestationObject' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($attP256)
+            ]);
+
+            // Authentication ceremony (logged out -> sign with real P-384 key -> logged in as l3_alice!)
+            $_SESSION = [];
+            $authBeg1 = \Atelier\Kernel\Auth\WebAuthnService::beginAuthentication($l3Root, 'l3_alice', 'atelier.test', 'https://atelier.test');
+            $cdGet1 = json_encode([
+                'type'      => 'webauthn.get',
+                'challenge' => $authBeg1['options']['challenge'],
+                'origin'    => 'https://atelier.test'
+            ]);
+            $adGet1 = hash('sha256', 'atelier.test', true) . chr(0x01) . pack('N', 6); // signCount 6 > 5
+            $sig1 = '';
+            openssl_sign($adGet1 . hash('sha256', $cdGet1, true), $sig1, $p384Key, OPENSSL_ALGO_SHA384);
+            $authFinOk = \Atelier\Kernel\Auth\WebAuthnService::finishAuthentication($l3Root, [
+                'credentialId'      => $credIdB64,
+                'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cdGet1),
+                'authenticatorData' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($adGet1),
+                'signature'         => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($sig1)
+            ]);
+            $loggedUserAfterAuth = \Atelier\Kernel\Auth\AuthManager::getCurrentUser();
+
+            // Tampered signature MUST fail (400)
+            $_SESSION = [];
+            $authBegBad = \Atelier\Kernel\Auth\WebAuthnService::beginAuthentication($l3Root, 'l3_alice', 'atelier.test', 'https://atelier.test');
+            $cdBad = json_encode(['type' => 'webauthn.get', 'challenge' => $authBegBad['options']['challenge'], 'origin' => 'https://atelier.test']);
+            $adBad = hash('sha256', 'atelier.test', true) . chr(0x01) . pack('N', 7);
+            $badSig = $sig1;
+            $badSig[strlen($badSig) - 1] = chr(ord($badSig[strlen($badSig) - 1]) ^ 0xff);
+            $authFinBadSig = \Atelier\Kernel\Auth\WebAuthnService::finishAuthentication($l3Root, [
+                'credentialId'      => $credIdB64,
+                'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cdBad),
+                'authenticatorData' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($adBad),
+                'signature'         => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($badSig)
+            ]);
+
+            // Anti-cloning signCount rollback (signCount=4 <= stored 6) MUST fail (403)
+            $authBegClone = \Atelier\Kernel\Auth\WebAuthnService::beginAuthentication($l3Root, 'l3_alice', 'atelier.test', 'https://atelier.test');
+            $cdClone = json_encode(['type' => 'webauthn.get', 'challenge' => $authBegClone['options']['challenge'], 'origin' => 'https://atelier.test']);
+            $adClone = hash('sha256', 'atelier.test', true) . chr(0x01) . pack('N', 4);
+            $sigClone = '';
+            openssl_sign($adClone . hash('sha256', $cdClone, true), $sigClone, $p384Key, OPENSSL_ALGO_SHA384);
+            $authFinClone = \Atelier\Kernel\Auth\WebAuthnService::finishAuthentication($l3Root, [
+                'credentialId'      => $credIdB64,
+                'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cdClone),
+                'authenticatorData' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($adClone),
+                'signature'         => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($sigClone)
+            ]);
+
+            // Revocation RBAC: Bob cannot revoke Alice's passkey (403), Alice can (200)
+            $fp = (string)($regFinOk['credential']['fingerprint'] ?? '');
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($uBob['user'], $l3Root);
+            $revBob403 = \Atelier\Kernel\Auth\WebAuthnService::revokeCredential($l3Root, $fp, (int)$uBob['user']['id'], false);
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($uAlice['user'], $l3Root);
+            $revAlice200 = \Atelier\Kernel\Auth\WebAuthnService::revokeCredential($l3Root, $fp, (int)$uAlice['user']['id'], false);
+
+            $webauthnOk = ($regFinOk['status'] ?? 0) === 200
+                && ($regFinOk['credential']['curve'] ?? '') === 'P-384'
+                && ($regFin256Reject['status'] ?? 0) === 400
+                && ($authFinOk['status'] ?? 0) === 200
+                && ($loggedUserAfterAuth['username'] ?? '') === 'l3_alice'
+                && ($authFinBadSig['status'] ?? 0) === 400
+                && ($authFinClone['status'] ?? 0) === 403
+                && ($revBob403['status'] ?? 0) === 403
+                && ($revAlice200['status'] ?? 0) === 200;
+        }
+
+        $this->assert(
+            "Phase J Lot 3 WebAuthn FIDO2: Enrôlement P-384 (200), rejet P-256 sous politique ≥384b (400), authentification ECDSA-SHA384 (200), rejet signature falsifiée (400), anti-clonage signCount (403) & révocation RBAC",
+            $webauthnOk
+        );
+
+        $_SESSION = $saved_sess;
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+    }
+
+    /**
+     * 18. Phase J Lot 4: SDLC Governance (SECURITY.md, Threat Model, SAST/Cosign CI, SBOM CycloneDX/SPDX),
+     *     Compliance Readiness Engine, Sealed Audit Evidence Dossier (SHA-384 + HMAC-SHA-384) & Zero Secret Leakage.
+     */
+    private function testPhaseJLot4ComplianceAndSdlc(): void {
+        echo "\n[Test 18] Phase J Lot 4 : Gouvernance SDLC, SBOM CycloneDX/SPDX & Dossier de Conformité Scellé SHA-384\n";
+
+        $saved_sess = $_SESSION ?? [];
+        $_SESSION = [];
+
+        $l4Root = $this->temp_test_dir . '/phase_j_lot4_root';
+        $l4Media = $l4Root . '/storage/media';
+        @mkdir($l4Media, 0755, true);
+        @mkdir($l4Root . '/storage', 0755, true);
+        @mkdir($l4Root . '/config', 0755, true);
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+
+        // 1. CSRF MUTATING_ACTIONS check
+        $csrfOk = \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('compliance_export_dossier', $l4Root)
+            && \Atelier\Kernel\Actions\ActionRouter::isMutatingAction('compliance_generate_sbom', $l4Root);
+        $this->assert(
+            "Phase J Lot 4 CSRF: compliance_export_dossier & compliance_generate_sbom protégées dans MUTATING_ACTIONS",
+            $csrfOk
+        );
+
+        // 2. SuperAdmin-only RBAC on all compliance_* actions
+        $uSuper = \Atelier\Kernel\Auth\UserManager::createUser($l4Root, $l4Media, [
+            'username' => 'l4_super', 'password' => 'SuperPass123!', 'role' => 'superadmin'
+        ]);
+        $uAdmin = \Atelier\Kernel\Auth\UserManager::createUser($l4Root, $l4Media, [
+            'username' => 'l4_admin', 'password' => 'AdminPass123!', 'role' => 'admin'
+        ]);
+        $uUser = \Atelier\Kernel\Auth\UserManager::createUser($l4Root, $l4Media, [
+            'username' => 'l4_user', 'password' => 'UserPass123!', 'role' => 'user'
+        ]);
+
+        $compActions = ['compliance_get_dashboard', 'compliance_export_dossier', 'compliance_generate_sbom'];
+        $rbac403 = true;
+        foreach ([null, $uUser['user'], $uAdmin['user']] as $actor) {
+            $_SESSION = [];
+            if ($actor !== null) {
+                \Atelier\Kernel\Auth\AuthManager::loginUserSession($actor, $l4Root);
+            }
+            foreach ($compActions as $act) {
+                $res = \Atelier\Kernel\Actions\HardeningActions::handle($act, [], [
+                    'base_dir' => $l4Media, 'project_root' => $l4Root, 'raw_body' => []
+                ]);
+                if (($res['status'] ?? 0) !== 403) {
+                    $rbac403 = false;
+                }
+            }
+        }
+        $this->assert(
+            "Phase J Lot 4 RBAC: Invité, utilisateur & admin simple bloqués (403) sur compliance_*",
+            $rbac403
+        );
+
+        // 3. Readiness score progression (baseline vs hardened) & SDLC artifact checks
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $l4Root);
+        $baseDash = \Atelier\Kernel\Security\ComplianceService::evaluateReadiness($l4Root, ['HTTPS' => 'off']);
+
+        // Configure hardened secrets & policies to verify score increase AND zero secret leakage in exports
+        $secretKms = 'SUPER_SECRET_KMS_TOKEN_DO_NOT_LEAK_999';
+        $secretSiem = 'SUPER_SECRET_SIEM_HMAC_DO_NOT_LEAK_888';
+        \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($l4Root, $l4Media, [
+            'user_storage_mode'          => 'e2ee_encrypted',
+            'padding_mode'               => 'pow2',
+            'block_third_party_cloud_ai' => true,
+            'pseudonymize_logs'          => true
+        ]);
+        \Atelier\Kernel\Security\HardeningService::savePolicy($l4Root, [
+            'csp_mode'              => 'enforce',
+            'external_apps_origin'  => 'https://apps.sovereign.example',
+            'fail_closed_crypto'    => true,
+            'kms_provider'          => 'hashicorp_vault',
+            'kms_endpoint'          => 'https://vault.sovereign.example:8200',
+            'kms_token'             => $secretKms,
+            'siem_enabled'          => true,
+            'siem_format'           => 'otel',
+            'siem_endpoint'         => 'https://siem.sovereign.example/ingest',
+            'siem_secret'           => $secretSiem
+        ]);
+
+        $hardDash = \Atelier\Kernel\Security\ComplianceService::evaluateReadiness($l4Root, [
+            'HTTPS' => 'on',
+            'HTTP_X_TLS_GROUP' => 'SecP384r1MLKEM1024'
+        ]);
+        $sdlcAllTrue = !empty($hardDash['sdlc_files']) && count(array_filter($hardDash['sdlc_files'])) === count($hardDash['sdlc_files']);
+
+        $this->assert(
+            "Phase J Lot 4 Readiness: Score progresse fortement après durcissement (E2EE/CSP Enforce/KMS/SIEM/TLS PQ) et 5/5 artefacts SDLC détectés",
+            ($baseDash['status'] ?? 0) === 200
+            && ($hardDash['status'] ?? 0) === 200
+            && (int)$hardDash['score_pct'] > (int)$baseDash['score_pct']
+            && (int)$hardDash['score_pct'] >= 85
+            && $sdlcAllTrue
+            && isset($hardDash['tiers']['tier1_passi_iso27001'], $hardDash['tiers']['tier2_cspn_eucc'], $hardDash['tiers']['tier3_secnumcloud'])
+        );
+
+        // 4. Sealed Evidence Dossier Export (JSON & Markdown), SHA-384+HMAC verification, tamper detection & ZERO secret leak
+        $badFmt = \Atelier\Kernel\Actions\HardeningActions::handle('compliance_export_dossier', [], [
+            'base_dir' => $l4Media, 'project_root' => $l4Root, 'raw_body' => ['format' => 'xml']
+        ]);
+        $expJson = \Atelier\Kernel\Actions\HardeningActions::handle('compliance_export_dossier', [], [
+            'base_dir' => $l4Media, 'project_root' => $l4Root, 'raw_body' => ['format' => 'json']
+        ]);
+        $expMd = \Atelier\Kernel\Actions\HardeningActions::handle('compliance_export_dossier', [], [
+            'base_dir' => $l4Media, 'project_root' => $l4Root, 'raw_body' => ['format' => 'markdown']
+        ]);
+
+        $jsonContent = (string)($expJson['data']['content'] ?? '');
+        $mdContent = (string)($expMd['data']['content'] ?? '');
+        $decodedEnv = @json_decode($jsonContent, true);
+        $sealValid = is_array($decodedEnv)
+            && \Atelier\Kernel\Security\ComplianceService::verifyDossierSeal($l4Root, (array)$decodedEnv['dossier'], (array)$decodedEnv['seal']);
+        $tamperedDossier = is_array($decodedEnv) ? $decodedEnv['dossier'] : [];
+        $tamperedDossier['readiness']['score_pct'] = 100;
+        $tamperedDossier['atelier_version'] = 'TAMPERED';
+        $sealTamperBlocked = is_array($decodedEnv)
+            && !\Atelier\Kernel\Security\ComplianceService::verifyDossierSeal($l4Root, $tamperedDossier, (array)$decodedEnv['seal']);
+        $zeroSecretLeak = strpos($jsonContent, $secretKms) === false
+            && strpos($jsonContent, $secretSiem) === false
+            && strpos($jsonContent, 'kms_token_enc') === false
+            && strpos($jsonContent, 'siem_secret_enc') === false
+            && strpos($mdContent, $secretKms) === false
+            && strpos($mdContent, $secretSiem) === false;
+
+        $this->assert(
+            "Phase J Lot 4 Dossier de Preuves Scellé (JSON & Markdown): Rejet format invalide (400), sceau SHA-384+HMAC valide, falsification détectée & zéro fuite de secrets KMS/SIEM",
+            ($badFmt['status'] ?? 0) === 400
+            && ($expJson['status'] ?? 0) === 200
+            && ($expMd['status'] ?? 0) === 200
+            && strpos($mdContent, 'Technical Compliance & Audit Evidence Dossier') !== false
+            && $sealValid
+            && $sealTamperBlocked
+            && $zeroSecretLeak
+        );
+
+        // 5. On-demand SBOM Generation (CycloneDX 1.5 & SPDX 2.3) + Governance / CI file content verification
+        $sbomCdx = \Atelier\Kernel\Actions\HardeningActions::handle('compliance_generate_sbom', [], [
+            'base_dir' => $l4Media, 'project_root' => $l4Root, 'raw_body' => ['format' => 'cyclonedx']
+        ]);
+        $sbomSpdx = \Atelier\Kernel\Actions\HardeningActions::handle('compliance_generate_sbom', [], [
+            'base_dir' => $l4Media, 'project_root' => $l4Root, 'raw_body' => ['format' => 'spdx']
+        ]);
+        $sbomBad = \Atelier\Kernel\Actions\HardeningActions::handle('compliance_generate_sbom', [], [
+            'base_dir' => $l4Media, 'project_root' => $l4Root, 'raw_body' => ['format' => 'invalid']
+        ]);
+
+        $secMdSrc = (string)@file_get_contents($this->base_dir . '/SECURITY.md');
+        $tmMdSrc = (string)@file_get_contents($this->base_dir . '/docs/threat-model.md');
+        $ciSdlcSrc = (string)@file_get_contents($this->base_dir . '/.github/workflows/security-sdlc.yml');
+        $ciDockerSrc = (string)@file_get_contents($this->base_dir . '/.github/workflows/docker-publish.yml');
+
+        $this->assert(
+            "Phase J Lot 4 SBOM & SDLC CI: CycloneDX 1.5 & SPDX 2.3 (>50 composants SHA-384), SECURITY.md, docs/threat-model.md, CI SAST (PHPStan/Semgrep/CodeQL) & Cosign/SLSA",
+            ($sbomCdx['status'] ?? 0) === 200
+            && ($sbomCdx['data']['sbom']['bomFormat'] ?? '') === 'CycloneDX'
+            && ($sbomCdx['data']['sbom']['specVersion'] ?? '') === '1.5'
+            && (int)($sbomCdx['data']['components_count'] ?? 0) >= 50
+            && strlen((string)($sbomCdx['data']['sha384'] ?? '')) === 96
+            && ($sbomSpdx['status'] ?? 0) === 200
+            && ($sbomSpdx['data']['sbom']['spdxVersion'] ?? '') === 'SPDX-2.3'
+            && ($sbomBad['status'] ?? 0) === 400
+            && strpos($secMdSrc, 'Coordinated Vulnerability Disclosure') !== false
+            && strpos($tmMdSrc, 'STRIDE Threat Matrix') !== false
+            && strpos($ciSdlcSrc, 'phpstan') !== false
+            && strpos($ciSdlcSrc, 'semgrep') !== false
+            && strpos($ciSdlcSrc, 'codeql-action') !== false
+            && strpos($ciSdlcSrc, 'generate_sbom.php') !== false
+            && strpos($ciDockerSrc, 'cosign sign') !== false
+            && strpos($ciDockerSrc, 'attest-build-provenance') !== false
+        );
+
+        $_SESSION = $saved_sess;
+        \Atelier\Kernel\Data\AtelierStore::resetCache();
+    }
+
+    /**
+     * 19. POST-PHASE J SECURITY AUDIT REMEDIATIONS (AUD-J-01 .. AUD-J-17)
+     */
+    private function testAuditPhaseJRemediations(): void {
+        echo "\n🛡️ [19/19] Audit de Sécurité Post-Phase J — Remédiations AUD-J-01..17...\n";
+
+        $saved_sess = $_SESSION ?? [];
+        $_SESSION = [];
+
+        $audRoot = $this->temp_test_dir . '/aud_j_sandbox';
+        $audMedia = $audRoot . '/storage/media';
+        @mkdir($audMedia, 0755, true);
+
+        $uSuper = \Atelier\Kernel\Auth\UserManager::createUser($audRoot, $audMedia, [
+            'username' => 'audj_super', 'password' => 'AudJSuper123!', 'email' => 'audj_super@example.test', 'role' => 'superadmin'
+        ]);
+        $uAdmin = \Atelier\Kernel\Auth\UserManager::createUser($audRoot, $audMedia, [
+            'username' => 'audj_admin', 'password' => 'AudJAdmin123!', 'email' => 'audj_admin@example.test', 'role' => 'admin'
+        ]);
+        $uBob = \Atelier\Kernel\Auth\UserManager::createUser($audRoot, $audMedia, [
+            'username' => 'audj_bob', 'password' => 'AudJBob123!', 'email' => 'audj_bob@example.test', 'role' => 'user'
+        ]);
+        $superId = (int)($uSuper['user']['id'] ?? 0);
+        $adminId = (int)($uAdmin['user']['id'] ?? 0);
+        $bobId   = (int)($uBob['user']['id'] ?? 0);
+
+        // AUD-J-01 & AUD-J-03 & AUD-J-11: Keyring rotation preserves TOTP, AuthSettings, AI profiles, Audit Chain & Compliance Seal; KMS origin check; SIEM async queue
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $audRoot);
+        $totpSetup = \Atelier\Kernel\Auth\TotpManager::beginSetup($audRoot, $superId);
+        $totpSecretOrig = (string)($totpSetup['secret'] ?? '');
+        $totpConf = \Atelier\Kernel\Auth\TotpManager::confirmSetup($audRoot, $superId, \Atelier\Kernel\Auth\TotpManager::getCode($totpSecretOrig));
+        \Atelier\Kernel\Auth\AuthSettings::save($audRoot, [
+            'smtp_password'      => 'SmtpRotateSecret99!',
+            'oidc_client_secret' => 'OidcRotateSecret88!'
+        ]);
+        \Atelier\Kernel\Security\HardeningService::savePolicy($audRoot, [
+            'kms_provider'  => 'hashicorp_vault',
+            'kms_endpoint'  => 'https://vault.corp.example:8200/v1/sys/health',
+            'kms_token'     => 'hvs.ROTATE_ME_SECRET_TOKEN',
+            'siem_enabled'  => true,
+            'siem_endpoint' => 'https://siem.corp.example/ingest',
+            'siem_secret'   => 'siem-rotate-secret-01'
+        ]);
+        \Atelier\Kernel\Auth\AuditLogger::log($audRoot, 'audj_pre_rotate_event', 'test/a', 'ok');
+        $dossierBefore = \Atelier\Kernel\Security\ComplianceService::generateEvidenceDossier($audRoot, 'json');
+        $dossierBeforeDec = @json_decode((string)($dossierBefore['content'] ?? ''), true);
+        // Check SIEM queue populated non-blockingly (AUD-J-11)
+        $siemQueuePath = \Atelier\Kernel\Config\ConfigStore::getStorageDir($audRoot) . '/cache/siem_queue.jsonl';
+        $siemQueuedOk = is_file($siemQueuePath) && filesize($siemQueuePath) > 20;
+
+        // Rotate master key TWICE to verify historical keyring continuity
+        $rot1 = \Atelier\Kernel\Security\KmsConnector::rotateLocalMasterKey($audRoot);
+        \Atelier\Kernel\Auth\AuditLogger::log($audRoot, 'audj_mid_rotate_event', 'test/b', 'ok');
+        $rot2 = \Atelier\Kernel\Security\KmsConnector::rotateLocalMasterKey($audRoot);
+        \Atelier\Kernel\Auth\AuditLogger::log($audRoot, 'audj_post_rotate_event', 'test/c', 'ok');
+
+        $chainAfterRot = \Atelier\Kernel\Auth\AuditLogger::verifyChain($audRoot, 500);
+        $sealAfterRot = is_array($dossierBeforeDec)
+            && \Atelier\Kernel\Security\ComplianceService::verifyDossierSeal($audRoot, (array)$dossierBeforeDec['dossier'], (array)$dossierBeforeDec['seal']);
+        $superRowAfter = \Atelier\Kernel\Auth\UserManager::findById($audRoot, $superId);
+        $totpRawAfter = (string)($superRowAfter['totp_secret'] ?? '');
+        $totpVerifyAfter = \Atelier\Kernel\Auth\TotpManager::verifyUserLoginCode($audRoot, $superRowAfter, \Atelier\Kernel\Auth\TotpManager::getCode($totpSecretOrig, time() + 30));
+        $totpDecAfter = \Atelier\Kernel\Storage\CredentialVault::decryptJson($audRoot, strpos($totpRawAfter, 'enc:') === 0 ? substr($totpRawAfter, 4) : $totpRawAfter);
+        $authAfter = \Atelier\Kernel\Auth\AuthSettings::load($audRoot);
+        $hardPolAfter = \Atelier\Kernel\Security\HardeningService::getPolicy($audRoot);
+        $kmsTokAfter = \Atelier\Kernel\Storage\CredentialVault::decryptJson($audRoot, (string)($hardPolAfter['kms_token_enc'] ?? ''));
+
+        // AUD-J-03: KMS testConnection refuses to send persisted token to a different origin & ComplianceService scores local key as warn (not pass)
+        $kmsOriginMismatch = \Atelier\Kernel\Security\KmsConnector::testConnection($audRoot, [
+            'kms_provider' => 'hashicorp_vault',
+            'kms_endpoint' => 'https://attacker.evil.example/steal-token'
+        ]);
+        $compDash = \Atelier\Kernel\Security\ComplianceService::evaluateReadiness($audRoot);
+        $kmsChkStatus = '';
+        foreach (($compDash['checks'] ?? []) as $c) {
+            if (($c['id'] ?? '') === 'kms_hsm_master_key') {
+                $kmsChkStatus = (string)($c['status'] ?? '');
+            }
+        }
+
+        $this->assert(
+            "AUD-J-01/03/11: Keyring versionné survit à 2 rotations (TOTP, AuthSettings, KMS token, chaîne d'audit SHA-384 & sceau dossier), KMS bloque changement d'origine (400), score KMS honnête (warn) & file SIEM asynchrone",
+            !empty($rot1['success']) && !empty($rot2['success'])
+            && ($rot2['active_kid'] ?? '') !== ($rot1['active_kid'] ?? '')
+            && !empty($chainAfterRot['valid']) && (int)($chainAfterRot['checked'] ?? 0) >= 3
+            && $sealAfterRot
+            && !empty($totpConf['success'])
+            && !empty($totpVerifyAfter['ok'])
+            && ($totpDecAfter['s'] ?? '') === $totpSecretOrig
+            && ($authAfter['smtp_password'] ?? '') === 'SmtpRotateSecret99!'
+            && ($kmsTokAfter['token'] ?? '') === 'hvs.ROTATE_ME_SECRET_TOKEN'
+            && ($kmsOriginMismatch['status'] ?? 0) === 400
+            && $kmsChkStatus === 'warn'
+            && $siemQueuedOk
+        );
+
+        // AUD-J-02 & AUD-J-10: WebAuthn enforcement (blocks password downgrade), UV bit enforcement, attestation attStmt/x5c check, anti-enumeration & CSRF
+        $waCsrfOk = in_array('webauthn_auth_begin', \Atelier\Kernel\Actions\ActionRouter::MUTATING_ACTIONS, true)
+            && in_array('webauthn_auth_finish', \Atelier\Kernel\Actions\ActionRouter::MUTATING_ACTIONS, true);
+
+        // Register a real P-384 WebAuthn passkey for audj_admin
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uAdmin['user'], $audRoot);
+        $ecKey384 = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+        $ecDet384 = openssl_pkey_get_details($ecKey384);
+        $x384 = str_pad((string)$ecDet384['ec']['x'], 48, "\x00", STR_PAD_LEFT);
+        $y384 = str_pad((string)$ecDet384['ec']['y'], 48, "\x00", STR_PAD_LEFT);
+        $cborBytes = static function (string $b): string {
+            $n = strlen($b);
+            if ($n < 24) return chr(0x40 | $n) . $b;
+            if ($n < 256) return "\x58" . chr($n) . $b;
+            return "\x59" . pack('n', $n) . $b;
+        };
+        $cborStr = static function (string $s): string {
+            $n = strlen($s);
+            if ($n < 24) return chr(0x60 | $n) . $s;
+            return "\x78" . chr($n) . $s;
+        };
+        $cose384 = "\xa5\x01\x02\x03\x38\x22\x20\x02\x21" . $cborBytes($x384) . "\x22" . $cborBytes($y384);
+        $credIdBin = random_bytes(16);
+        $credIdB64u = \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($credIdBin);
+
+        // First test AUD-J-10: webauthn_require_attestation rejects fake fmt='packed' with empty attStmt
+        \Atelier\Kernel\Security\HardeningService::savePolicy($audRoot, ['webauthn_require_attestation' => true]);
+        $regAttBegin = \Atelier\Kernel\Auth\WebAuthnService::beginRegistration($audRoot, 'audj.local', 'https://audj.local');
+        $cdAtt = json_encode(['type' => 'webauthn.create', 'challenge' => $regAttBegin['options']['challenge'], 'origin' => 'https://audj.local']);
+        $adAtt = hash('sha256', 'audj.local', true) . chr(0x45) . pack('N', 1) . str_repeat("\x00", 16) . pack('n', strlen($credIdBin)) . $credIdBin . $cose384;
+        $fakePackedAttObj = "\xa3" . $cborStr('fmt') . $cborStr('packed') . $cborStr('attStmt') . "\xa0" . $cborStr('authData') . $cborBytes($adAtt);
+        $fakeAttRejected = \Atelier\Kernel\Auth\WebAuthnService::finishRegistration($audRoot, [
+            'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cdAtt),
+            'attestationObject' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($fakePackedAttObj),
+            'label'             => 'FakePacked'
+        ]);
+
+        // Now register legitimately with attestation disabled and enforce webauthn_policy='required_admins'
+        \Atelier\Kernel\Security\HardeningService::savePolicy($audRoot, ['webauthn_require_attestation' => false, 'webauthn_policy' => 'required_admins']);
+        $regBegin = \Atelier\Kernel\Auth\WebAuthnService::beginRegistration($audRoot, 'audj.local', 'https://audj.local');
+        $cdReg = json_encode(['type' => 'webauthn.create', 'challenge' => $regBegin['options']['challenge'], 'origin' => 'https://audj.local']);
+        $attObj = "\xa2" . $cborStr('fmt') . $cborStr('none') . $cborStr('authData') . $cborBytes($adAtt);
+        $regDone = \Atelier\Kernel\Auth\WebAuthnService::finishRegistration($audRoot, [
+            'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cdReg),
+            'attestationObject' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($attObj),
+            'label'             => 'AdminKey384'
+        ]);
+
+        // Empty username beginAuthentication must NOT enumerate credentials (allowCredentials === [])
+        $authEnumCheck = \Atelier\Kernel\Auth\WebAuthnService::beginAuthentication($audRoot, '', 'audj.local', 'https://audj.local');
+        // Targeted username returns allowCredentials & userVerification='required'
+        $authBegin = \Atelier\Kernel\Auth\WebAuthnService::beginAuthentication($audRoot, 'audj_admin', 'audj.local', 'https://audj.local');
+        $cdGet = json_encode(['type' => 'webauthn.get', 'challenge' => $authBegin['options']['challenge'], 'origin' => 'https://audj.local']);
+        // Try assertion with UP=1 but UV=0 (flags 0x01) -> MUST BE BLOCKED (403) under required_admins!
+        $adNoUv = hash('sha256', 'audj.local', true) . chr(0x01) . pack('N', 2);
+        openssl_sign($adNoUv . hash('sha256', $cdGet, true), $sigNoUv, $ecKey384, OPENSSL_ALGO_SHA384);
+        $noUvBlocked = \Atelier\Kernel\Auth\WebAuthnService::finishAuthentication($audRoot, [
+            'credentialId'      => $credIdB64u,
+            'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cdGet),
+            'authenticatorData' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($adNoUv),
+            'signature'         => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($sigNoUv)
+        ]);
+
+        // Now try assertion WITH UV=1 (flags 0x05) -> MUST SUCCEED (200)
+        $authBegin2 = \Atelier\Kernel\Auth\WebAuthnService::beginAuthentication($audRoot, 'audj_admin', 'audj.local', 'https://audj.local');
+        $cdGet2 = json_encode(['type' => 'webauthn.get', 'challenge' => $authBegin2['options']['challenge'], 'origin' => 'https://audj.local']);
+        $adWithUv = hash('sha256', 'audj.local', true) . chr(0x05) . pack('N', 3);
+        openssl_sign($adWithUv . hash('sha256', $cdGet2, true), $sigWithUv, $ecKey384, OPENSSL_ALGO_SHA384);
+        $withUvOk = \Atelier\Kernel\Auth\WebAuthnService::finishAuthentication($audRoot, [
+            'credentialId'      => $credIdB64u,
+            'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cdGet2),
+            'authenticatorData' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($adWithUv),
+            'signature'         => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($sigWithUv)
+        ]);
+
+        // Password downgrade attempt for audj_admin (enrolled + required_admins) -> MUST BE BLOCKED (403 webauthn_required)
+        \Atelier\Kernel\Auth\AuthManager::logoutSession();
+        $pwdDowngrade = \Atelier\Kernel\Actions\AuthActions::handle('login', [], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot,
+            'raw_body' => ['username' => 'audj_admin', 'password' => 'AudJAdmin123!']
+        ]);
+        // Standard user audj_bob under required_admins -> still allowed via password (200)
+        $bobLoginOk = \Atelier\Kernel\Actions\AuthActions::handle('login', [], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot,
+            'raw_body' => ['username' => 'audj_bob', 'password' => 'AudJBob123!']
+        ]);
+
+        $this->assert(
+            "AUD-J-02 & AUD-J-10: WebAuthn bloque downgrade mot de passe admin (403), exige UV (0x04), rejette attStmt vide, supprime énumération allowCredentials & CSRF sur webauthn_auth_*",
+            $waCsrfOk
+            && ($fakeAttRejected['status'] ?? 0) === 400
+            && ($regDone['status'] ?? 0) === 200
+            && empty($authEnumCheck['options']['allowCredentials'])
+            && ($authBegin['options']['userVerification'] ?? '') === 'required'
+            && ($noUvBlocked['status'] ?? 0) === 403
+            && ($withUvOk['status'] ?? 0) === 200
+            && ($pwdDowngrade['status'] ?? 0) === 403
+            && ($pwdDowngrade['data']['code'] ?? '') === 'webauthn_required'
+            && ($bobLoginOk['status'] ?? 0) === 200
+        );
+
+        // AUD-J-05: Sovereign AI blocks ai_test_profile, ai_count_tokens, AutomationEngine & 169.254.169.254 cloud metadata IP
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $audRoot);
+        \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($audRoot, $audMedia, [
+            'user_storage_mode'          => 'e2ee_encrypted',
+            'block_third_party_cloud_ai' => true
+        ]);
+        \Atelier\Kernel\AI\AiSettings::saveUserConfig($audRoot, [
+            'active_profile_id' => 'cloud_openai',
+            'profiles' => [[
+                'id'       => 'cloud_openai',
+                'label'    => 'Cloud OpenAI',
+                'type'     => 'openai',
+                'base_url' => 'https://api.openai.com/v1',
+                'model'    => 'gpt-4o-mini',
+                'api_key'  => 'sk-dummy-test-key'
+            ]]
+        ]);
+        $aiTestBlocked = \Atelier\Kernel\Actions\AiAgentActions::handle('ai_test_profile', [], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot,
+            'raw_body' => ['profile_id' => 'cloud_openai']
+        ]);
+        $aiCountBlocked = \Atelier\Kernel\Actions\AiAgentActions::handle('ai_count_tokens', [], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot,
+            'raw_body' => ['profile_id' => 'cloud_openai', 'messages' => [['role' => 'user', 'content' => 'secret']]]
+        ]);
+        $metaBlocked = !\Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($audRoot, [
+            'type' => 'openai_compat', 'base_url' => 'http://169.254.169.254/latest/meta-data/'
+        ]);
+        $lanStillOk = \Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($audRoot, [
+            'type' => 'ollama', 'base_url' => 'http://192.168.1.50:11434'
+        ]);
+        $autoSrc = (string)@file_get_contents($this->base_dir . '/system/kernel/Automation/AutomationEngine.php');
+
+        $this->assert(
+            "AUD-J-05: Cloisonnement IA Souveraine bloque ai_test_profile (403), ai_count_tokens (403), AutomationEngine & IP metadata cloud (169.254.169.254)",
+            ($aiTestBlocked['status'] ?? 0) === 403
+            && ($aiTestBlocked['data']['code'] ?? '') === 'e2ee_cloud_ai_blocked'
+            && ($aiCountBlocked['status'] ?? 0) === 403
+            && ($aiCountBlocked['data']['code'] ?? '') === 'e2ee_cloud_ai_blocked'
+            && $metaBlocked
+            && $lanStillOk
+            && strpos($autoSrc, 'isSovereignAiProfile') !== false
+        );
+
+        // AUD-J-06: WebDAV preAuthenticatePut rejects unauthenticated & read-only PUT BEFORE disk I/O
+        $roTok = \Atelier\Kernel\Auth\AppPasswordManager::createForUser($audRoot, $bobId, 'ReadOnlyDav', 'read');
+        $rwTok = \Atelier\Kernel\Auth\AppPasswordManager::createForUser($audRoot, $bobId, 'ReadWriteDav', 'write');
+        $preAnon = \Atelier\Kernel\Dav\WebDavServer::preAuthenticatePut($audRoot, $audMedia, ['authorization' => '']);
+        $preRo = \Atelier\Kernel\Dav\WebDavServer::preAuthenticatePut($audRoot, $audMedia, [
+            'auth_user' => 'audj_bob', 'auth_pass' => (string)($roTok['app_password']['secret'] ?? '')
+        ]);
+        $preRw = \Atelier\Kernel\Dav\WebDavServer::preAuthenticatePut($audRoot, $audMedia, [
+            'auth_user' => 'audj_bob', 'auth_pass' => (string)($rwTok['app_password']['secret'] ?? '')
+        ]);
+        $davPhpSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/dav.php');
+
+        $this->assert(
+            "AUD-J-06: WebDAV PUT pré-authentifie avant lecture php://input (anonyme 401, read-only 403, write OK avec plafond max_bytes)",
+            empty($preAnon['ok']) && ($preAnon['response']['status'] ?? 0) === 401
+            && empty($preRo['ok']) && ($preRo['response']['status'] ?? 0) === 403
+            && !empty($preRw['ok']) && (int)($preRw['max_bytes'] ?? 0) > 0
+            && strpos($davPhpSrc, 'preAuthenticatePut') !== false
+        );
+
+        // AUD-J-07: ArchiveEngine blocks double extensions (shell.php.jpg) AND sanitizes extracted SVGs
+        $zipBadPath = $audRoot . '/storage/audj_test.zip';
+        $zipOutDir  = $audRoot . '/storage/audj_zip_out';
+        $zipOk = true;
+        if (class_exists('ZipArchive')) {
+            $z = new \ZipArchive();
+            $z->open($zipBadPath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+            $z->addFromString('shell.php.jpg', '<?php system($_GET["c"]); ?>');
+            $z->addFromString('evil.svg', '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>alert(2)</script><rect width="10" height="10"/></svg>');
+            $z->addFromString('safe.txt', 'hello world');
+            $z->close();
+            $extRes = \Atelier\Kernel\FS\ArchiveEngine::extractZipEntries($zipBadPath, $zipOutDir);
+            $svgContent = is_file($zipOutDir . '/evil.svg') ? (string)@file_get_contents($zipOutDir . '/evil.svg') : '';
+            $zipOk = !empty($extRes['success'])
+                && !file_exists($zipOutDir . '/shell.php.jpg')
+                && file_exists($zipOutDir . '/safe.txt')
+                && file_exists($zipOutDir . '/evil.svg')
+                && stripos($svgContent, '<script') === false
+                && stripos($svgContent, 'onload') === false;
+        }
+        $this->assert(
+            "AUD-J-07: ArchiveEngine rejette les doubles extensions dangereuses (shell.php.jpg) et assainit les SVG extraits (<script>/onload supprimés)",
+            $zipOk
+        );
+
+        // AUD-J-13: DotfileManager isolates users/ even if .private deleted; saveWrappedFolderKey fail-closed when home_dir empty; registerUserVault concurrency check
+        \Atelier\Kernel\Auth\AuthManager::logoutSession();
+        $bobHomeDir = \Atelier\Kernel\Security\PathValidator::getUsersRoot($audMedia) . '/audj_bob';
+        @mkdir($bobHomeDir, 0755, true);
+        @unlink($bobHomeDir . '/.private');
+        @unlink(\Atelier\Kernel\Security\PathValidator::getUsersRoot($audMedia) . '/.private');
+        $bobEffGuest = \Atelier\Kernel\FS\DotfileManager::getEffectiveAccessInfo($bobHomeDir, $audMedia);
+        // Empty home_dir user cannot save wrapped folder key anywhere
+        $storeAud = \Atelier\Kernel\Data\AtelierStore::forRoot($audRoot);
+        $storeAud->update('users', ['home_dir' => ''], ['id' => $bobId]);
+        $emptyHomeDenied = \Atelier\Kernel\Security\CryptoPolicyService::saveWrappedFolderKey($audRoot, $bobId, [
+            'target_user_id' => $bobId, 'folder_path' => 'users/audj_admin/Secret',
+            'wrapped_folder_key' => '{"ct":"x"}', 'suite_id' => 'p384-mlkem1024-aes256gcm-sha384'
+        ]);
+        // Concurrent vault identity rotation rejected (409) on fingerprint mismatch
+        $ekB64 = base64_encode(str_repeat("\x01", 1568));
+        $v1Reg = \Atelier\Kernel\Security\CryptoPolicyService::registerUserVaultIdentity($audRoot, $superId, [
+            'suite_id' => 'mlkem1024-pure-aes256gcm-sha512',
+            'public_key' => ['suite_id' => 'mlkem1024-pure-aes256gcm-sha512', 'mlkem1024_ek_b64' => $ekB64],
+            'wrapped_private_key' => '{"v":2}', 'wrapped_recovery_key' => '{"v":2}',
+            'wrapped_home_folder_key' => '{"v":1}', 'key_salt' => 'salt1', 'recovery_confirmed' => true
+        ]);
+        $vConflict = \Atelier\Kernel\Security\CryptoPolicyService::registerUserVaultIdentity($audRoot, $superId, [
+            'suite_id' => 'mlkem1024-pure-aes256gcm-sha512',
+            'public_key' => ['suite_id' => 'mlkem1024-pure-aes256gcm-sha512', 'mlkem1024_ek_b64' => $ekB64],
+            'wrapped_private_key' => '{"v":2}', 'wrapped_recovery_key' => '{"v":2}',
+            'wrapped_home_folder_key' => '{"v":1}', 'key_salt' => 'salt2', 'recovery_confirmed' => true,
+            'expected_previous_fingerprint' => 'uid:1:wrong_fingerprint_value'
+        ]);
+
+        $this->assert(
+            "AUD-J-13: DotfileManager isole users/ même sans .private, saveWrappedFolderKey fail-closed si home_dir vide (403) & registerUserVault rejette concurrence (409)",
+            empty($bobEffGuest['is_accessible'])
+            && ($bobEffGuest['mode'] ?? '') === 'private'
+            && ($emptyHomeDenied['status'] ?? 0) === 403
+            && ($v1Reg['status'] ?? 0) === 200
+            && ($vConflict['status'] ?? 0) === 409
+        );
+
+        // AUD-J-08/09/12/15/16/17: Strict CSP drops jsDelivr, webapp.php enforces external_apps_origin, HSTS X-Forwarded-Proto, Nginx sandbox+/book/+/cal/, P-384 catalog sigs, Dockerfile .build-deps+sodium, api.php 16MB cap, calendar_public CSRF
+        \Atelier\Kernel\Security\HardeningService::savePolicy($audRoot, ['csp_mode' => 'enforce']);
+        $strictHdrs = \Atelier\Kernel\Security\HardeningService::buildCspHeaders($audRoot, 'testnonce123');
+        $strictVal = (string)($strictHdrs[0]['value'] ?? '');
+
+        // P-384 ECDSA catalog signature verification (AUD-J-15)
+        $catKey384 = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+        $catPubPem = (string)(openssl_pkey_get_details($catKey384)['key'] ?? '');
+        $catManifest = ['schema' => 1, 'sig_alg' => 'ecdsa-p384-sha384', 'packages' => [['id' => 'demo', 'version' => '1.0.0']]];
+        $catCanon = \Atelier\Kernel\PackageManagerService::canonicalizeCatalogPayload($catManifest);
+        openssl_sign($catCanon, $catSigBin, $catKey384, OPENSSL_ALGO_SHA384);
+        $catManifest['signature'] = base64_encode($catSigBin);
+        $catVerOk = \Atelier\Kernel\PackageManagerService::verifyCatalogSignature($catManifest, $catPubPem);
+        $catTampered = $catManifest;
+        $catTampered['packages'][0]['version'] = '9.9.9';
+        $catVerTamper = \Atelier\Kernel\PackageManagerService::verifyCatalogSignature($catTampered, $catPubPem);
+        // Reject weak P-256 ECDSA catalog key
+        $catKey256 = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
+        $catPub256 = (string)(openssl_pkey_get_details($catKey256)['key'] ?? '');
+        $catVerWeak = \Atelier\Kernel\PackageManagerService::verifyCatalogSignature($catManifest, $catPub256);
+
+        $indexSrc = (string)@file_get_contents($this->base_dir . '/index.php');
+        $webappSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/webapp.php');
+        $nginxSrc = (string)@file_get_contents($this->base_dir . '/docker/nginx.conf');
+        $dockerSrc = (string)@file_get_contents($this->base_dir . '/Dockerfile');
+        $apiSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/api.php');
+        $calPubSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/calendar_public.php');
+
+        $this->assert(
+            "AUD-J-08/09/12/15/16/17: CSP strict sans jsDelivr, webapp.php SOP, HSTS X-Forwarded-Proto, Nginx sandbox+/book/+/cal/, signatures catalogue P-384 (rejet P-256), Dockerfile .build-deps+sodium, api.php 16 Mo & calendar_public CSRF",
+            preg_match("/script-src[^;]*cdn\.jsdelivr\.net/", $strictVal) !== 1
+            && strpos($webappSrc, 'external_apps_origin') !== false
+            && strpos($webappSrc, 'frame-ancestors') !== false
+            && strpos($indexSrc, 'HTTP_X_FORWARDED_PROTO') !== false
+            && strpos($nginxSrc, "script-src 'none'; sandbox;") !== false
+            && strpos($nginxSrc, 'plugin-types') === false
+            && strpos($nginxSrc, '/book/') !== false
+            && strpos($nginxSrc, '/cal/') !== false
+            && !empty($catVerOk['verified']) && ($catVerOk['alg'] ?? '') === 'ecdsa-p384-sha384'
+            && empty($catVerTamper['verified'])
+            && ($catVerWeak['status'] ?? '') === 'weak_key_rejected'
+            && strpos($dockerSrc, '--virtual .build-deps') !== false
+            && strpos($dockerSrc, 'apk del .build-deps') !== false
+            && strpos($dockerSrc, 'libsodium') !== false
+            && strpos($apiSrc, '16777216') !== false
+            && strpos($apiSrc, 'payload_too_large') !== false
+            && strpos($calPubSrc, 'CsrfManager::verifyToken') !== false
+            && strpos($calPubSrc, 'name="csrf_token"') !== false
+        );
+
+        $_SESSION = $saved_sess;
+        \Atelier\Kernel\Security\RateLimiter::reset('login_' . \Atelier\Kernel\Security\RateLimiter::getClientIp());
         \Atelier\Kernel\Data\AtelierStore::resetCache();
     }
 }

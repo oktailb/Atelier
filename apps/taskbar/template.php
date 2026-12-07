@@ -27,8 +27,13 @@
   <!-- Center: Running Applications & Pinned Apps -->
   <div class="taskbar-apps-container" id="taskbarAppsContainer"></div>
 
-  <!-- Right: System Tray (Focus/Pomodoro, Telemetry, Clock, Show Desktop) -->
+  <!-- Right: System Tray (E2EE Vault, Focus/Pomodoro, Telemetry, Clock, Show Desktop) -->
   <div class="taskbar-tray-container" id="taskbarTrayContainer">
+    <button type="button" class="taskbar-tray-btn" id="taskbarE2eeBtn" style="display: none;" title="<?php echo htmlspecialchars(__t('crypto.vault_mgr_title'), ENT_QUOTES, 'UTF-8'); ?>" data-i18n-title="crypto.vault_mgr_title">
+      <span id="taskbarE2eeIcon" class="taskbar-tray-icon">🔒</span>
+      <span id="taskbarE2eePill" class="taskbar-tray-pill">E2EE</span>
+    </button>
+
     <button type="button" class="taskbar-tray-btn" id="taskbarFocusBtn" title="<?php echo htmlspecialchars(__t('focus.title'), ENT_QUOTES, 'UTF-8'); ?>" data-i18n-title="focus.title">
       <span class="taskbar-tray-icon">🍅</span>
       <span id="taskbarFocusPill" class="taskbar-tray-pill" style="display: none;"></span>

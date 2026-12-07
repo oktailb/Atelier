@@ -1167,6 +1167,19 @@
                 if (!continueOnErr) break;
                 continue;
               }
+              // Gracefully handle LLMs placing `craft_save_to_vfs` as a step inside `craft_execute_batch`
+              if (cmd.toLowerCase() === 'craft_save_to_vfs') {
+                const savePath = s.params && (s.params.path || s.params.target || s.params.file);
+                const savedRes = await this._executeCraftSaveToVfs(t, savePath);
+                if (!savedRes.success) {
+                  results.push({ step: i, command: cmd, success: false, error: savedRes.error || 'VFS save failed.' });
+                  allOk = false;
+                  if (!continueOnErr) break;
+                } else {
+                  results.push({ step: i, command: cmd, success: true, result: savedRes });
+                }
+                continue;
+              }
               const isDocOpenStep = /^(file|design|document|workbook|presentation)\.(new|open|newFromTemplate|newMm|newInches)$/i.test(cmd);
               if (isDocOpenStep) ranDocOpen = true;
               if (/^(solid|surface)\.(extrude|box|cylinder|sphere|torus|cone|revolve|sweep|loft|fillet|chamfer|hole)/i.test(cmd)) ranSolidOp = true;
@@ -1237,57 +1250,7 @@
           handler: async (args, ctx) => {
             const resolved = this._resolveCraftTarget(args.app_id, ctx.disabledApps, args.window_id);
             if (resolved.error) return { success: false, error: resolved.error };
-            const t = resolved.target;
-            if (!t.inst || typeof t.inst.armProgrammaticSave !== 'function') {
-              return { success: false, error: `Host bridge for '${t.appId}' does not support programmatic VFS save.` };
-            }
-            let targetPath = String(args.path || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
-            if (!targetPath) return { success: false, error: 'Destination VFS path is required.' };
-            const homeDir = (window.ATELIER_CURRENT_USER && window.ATELIER_CURRENT_USER.home_dir)
-              || window.ATELIER_USER_HOME
-              || (window.IS_ADMIN ? 'users/admin' : '');
-            if (homeDir) {
-              const cleanHome = String(homeDir).replace(/^\/+|\/+$/g, '');
-              if (targetPath === '~' || targetPath.startsWith('~/')) {
-                targetPath = cleanHome + targetPath.slice(1);
-              } else if (targetPath === 'home' || targetPath.startsWith('home/')) {
-                targetPath = cleanHome + targetPath.slice(4);
-              }
-            }
-
-            const enabled = await this._getEnabledCommands(t, false);
-            const saveCandidates = ['file.save', 'file.saveas', 'file.save_as', 'file.export'];
-            let saveCmd = 'file.save';
-            for (const cand of saveCandidates) {
-              const hit = enabled.find((it) => String((it && (it.id || it.name)) || '').toLowerCase() === cand);
-              if (hit) {
-                saveCmd = String(hit.id || hit.name);
-                break;
-              }
-            }
-
-            const savePromise = t.inst.armProgrammaticSave(targetPath, 15000);
-            try {
-              const execRaw = await withTimeout(t.api.execute(saveCmd, {}), RPC_TIMEOUT_MS, `${t.prefix}.execute(${saveCmd})`);
-              const execUnwrapped = unwrapCraftResult(execRaw);
-              if (!execUnwrapped.success) {
-                // Cancel armed promise cleanly if command itself failed
-                if (t.inst._programmaticSave) {
-                  clearTimeout(t.inst._programmaticSave.timer);
-                  t.inst._programmaticSave = null;
-                }
-                return { success: false, app_id: t.appId, command: saveCmd, error: execUnwrapped.error };
-              }
-            } catch (err) {
-              if (t.inst._programmaticSave) {
-                clearTimeout(t.inst._programmaticSave.timer);
-                t.inst._programmaticSave = null;
-              }
-              return { success: false, app_id: t.appId, command: saveCmd, error: err && err.message ? err.message : String(err) };
-            }
-
-            const saved = await savePromise;
-            return Object.assign({ app_id: t.appId, window_id: t.windowId, command: saveCmd }, saved);
+            return this._executeCraftSaveToVfs(resolved.target, args.path);
           }
         });
 
@@ -1351,19 +1314,41 @@
       return tools;
     }
 
+    _isAllowedOrigin(origin, inst) {
+      if (!origin || origin === 'null') return false;
+      const selfOrigin = (window.location && window.location.origin && window.location.origin !== 'null')
+        ? window.location.origin
+        : '';
+      if (selfOrigin && origin === selfOrigin) return true;
+      const rawExt = window.ATELIER_HARDENING_POLICY && window.ATELIER_HARDENING_POLICY.external_apps_origin;
+      if (!rawExt || typeof rawExt !== 'string') return false;
+      let extOrigin = '';
+      try {
+        const u = new URL(rawExt.trim());
+        if (u.protocol === 'http:' || u.protocol === 'https:') extOrigin = u.origin;
+      } catch (e) {
+        extOrigin = rawExt.trim().replace(/\/+$/, '');
+      }
+      if (!extOrigin) return false;
+      const isExternalInst = (inst && typeof inst.isExternalApp === 'function')
+        ? inst.isExternalApp()
+        : Boolean(inst && ((inst.htmlEntry && String(inst.htmlEntry).includes('apps/external/')) || (inst.manifest && inst.manifest.source === 'external')));
+      return Boolean(isExternalInst && origin === extOrigin);
+    }
+
     /**
-     * Resolves which mounted WebAppHost instance owns a given `postMessage` event.source (strictly same-origin).
+     * Resolves which mounted WebAppHost instance owns a given `postMessage` event.source
+     * (strictly pinned to main origin OR configured dedicated `external_apps_origin` for external apps, AUD-J-09).
      */
     _resolveSourceApp(event) {
       if (!event || !event.source) return null;
-      const expectedOrigin = window.location && window.location.origin;
-      if (expectedOrigin && event.origin && event.origin !== expectedOrigin) {
-        return null;
-      }
       for (const inst of this._getHostInstances()) {
         const iframe = typeof inst.getIframeElement === 'function' ? inst.getIframeElement() : null;
         if (iframe && iframe.contentWindow && iframe.contentWindow === event.source) {
-          return { appId: inst.id, inst, iframe };
+          if (!this._isAllowedOrigin(event.origin, inst)) {
+            return null;
+          }
+          return { appId: inst.id, inst, iframe, origin: event.origin };
         }
       }
       return null;
@@ -1429,6 +1414,78 @@
       }
     }
 
+    async _executeCraftSaveToVfs(t, rawPath) {
+      if (!t || !t.inst || typeof t.inst.armProgrammaticSave !== 'function') {
+        return { success: false, error: `Host bridge for '${(t && t.appId) || 'craft'}' does not support programmatic VFS save.` };
+      }
+      let targetPath = String(rawPath || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!targetPath) return { success: false, error: 'Destination VFS path is required.' };
+
+      const homeDir = (window.ATELIER_CURRENT_USER && window.ATELIER_CURRENT_USER.home_dir)
+        || window.ATELIER_USER_HOME
+        || (window.IS_ADMIN ? 'users/admin' : '');
+      const cleanHome = String(homeDir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      if (cleanHome) {
+        if (targetPath === '~' || targetPath.startsWith('~/')) {
+          targetPath = cleanHome + targetPath.slice(1);
+        } else if (targetPath === 'home' || targetPath.startsWith('home/')) {
+          targetPath = cleanHome + targetPath.slice(4);
+        } else if (/^users\/(<me>|<username>|me|current_user)(\/.*)?$/i.test(targetPath)) {
+          const rest = targetPath.replace(/^users\/(?:<me>|<username>|me|current_user)\/?/i, '');
+          targetPath = rest ? `${cleanHome}/${rest}` : cleanHome;
+        }
+      }
+
+      // Auto-create missing parent subfolders strictly inside the authenticated user's own home directory
+      const lastSlash = targetPath.lastIndexOf('/');
+      const parentDir = lastSlash > 0 ? targetPath.slice(0, lastSlash) : '';
+      if (cleanHome && parentDir && parentDir.startsWith(cleanHome + '/') && window.sys && window.sys.api && window.sys.api.fs && typeof window.sys.api.fs.createFolder === 'function') {
+        const relSub = parentDir.slice(cleanHome.length + 1);
+        const parts = relSub.split('/').filter(Boolean);
+        let cur = cleanHome;
+        for (const seg of parts) {
+          if (seg === '.' || seg === '..') break;
+          try {
+            await window.sys.api.fs.createFolder(cur, seg);
+          } catch (_e) { /* already exists or denied — upload will report cleanly */ }
+          cur = `${cur}/${seg}`;
+        }
+      }
+
+      const enabled = await this._getEnabledCommands(t, false);
+      const saveCandidates = ['file.save', 'file.saveas', 'file.save_as', 'file.export'];
+      let saveCmd = 'file.save';
+      for (const cand of saveCandidates) {
+        const hit = enabled.find((it) => String((it && (it.id || it.name)) || '').toLowerCase() === cand);
+        if (hit) {
+          saveCmd = String(hit.id || hit.name);
+          break;
+        }
+      }
+
+      const savePromise = t.inst.armProgrammaticSave(targetPath, 15000);
+      try {
+        const execRaw = await withTimeout(t.api.execute(saveCmd, {}), RPC_TIMEOUT_MS, `${t.prefix}.execute(${saveCmd})`);
+        const execUnwrapped = unwrapCraftResult(execRaw);
+        if (!execUnwrapped.success) {
+          if (t.inst._programmaticSave) {
+            clearTimeout(t.inst._programmaticSave.timer);
+            t.inst._programmaticSave = null;
+          }
+          return { success: false, app_id: t.appId, command: saveCmd, error: execUnwrapped.error };
+        }
+      } catch (err) {
+        if (t.inst._programmaticSave) {
+          clearTimeout(t.inst._programmaticSave.timer);
+          t.inst._programmaticSave = null;
+        }
+        return { success: false, app_id: t.appId, command: saveCmd, error: err && err.message ? err.message : String(err) };
+      }
+
+      const saved = await savePromise;
+      return Object.assign({ app_id: t.appId, window_id: t.windowId, command: saveCmd }, saved);
+    }
+
     _invokePostMessageTool(appId, iframe, toolName, args) {
       return new Promise((resolve, reject) => {
         if (!iframe || !iframe.contentWindow) {
@@ -1442,7 +1499,10 @@
         }, RPC_TIMEOUT_MS);
 
         this.pendingCalls.set(callId, { resolve, reject, timer, appId });
-        const targetOrigin = (window.location && window.location.origin) ? window.location.origin : '*';
+        const hostInst = this._getHostInstances().find((x) => x && x.id === appId) || null;
+        const targetOrigin = (hostInst && typeof hostInst.getTargetOrigin === 'function')
+          ? hostInst.getTargetOrigin()
+          : ((window.location && window.location.origin) ? window.location.origin : '*');
         try {
           iframe.contentWindow.postMessage({
             type: 'webos:agent-call',

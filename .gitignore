@@ -31,10 +31,15 @@
 /storage/cache/
 /storage/mail_outbox/
 /storage/.vault_master.key
+/storage/.vault_keyring.json
 /storage/desktop_admin.json
 /storage/auth_settings.json
 /storage/external_apps_registry.json
 /storage/external_apps_policy.json
+/storage/crypto_policy.json
+/storage/hardening_policy.json
+/storage/csp_violations.json
+/storage/sbom/
 /storage/update_settings.json
 /storage/maintenance.json
 /storage/schema_state.json

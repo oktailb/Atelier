@@ -68,6 +68,24 @@ class SyscallClient {
   }
 
   /**
+   * Perform HTTP GET request returning raw binary ArrayBuffer (for E2EE blobs, media decryption, WASM VFS).
+   * Always includes same-origin credentials and optional cache control.
+   */
+  async getArrayBuffer(rawUrl, options = {}) {
+    const fetchOpts = {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      ...options
+    };
+    const res = await fetch(rawUrl, fetchOpts);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return await res.arrayBuffer();
+  }
+
+  /**
    * Perform HTTP GET request to API
    */
   async get(action, params = {}) {

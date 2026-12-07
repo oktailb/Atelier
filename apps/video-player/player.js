@@ -58,6 +58,8 @@
       const playlist = allVids.length > 0 ? allVids : [file];
       const currentIndex = Math.max(0, playlist.findIndex((f) => f && f.path === file.path));
 
+      const isE2eeVideo = Boolean(window.sys && window.sys.e2ee && typeof window.sys.e2ee.resolveFileObjectUrl === 'function' && window.sys.e2ee.isUserSpacePath(file.path));
+      const initialVidSrc = (isE2eeVideo && window.sys.e2ee.isE2eeActive()) ? '' : file.file_url;
       const canDownloadItem = effectiveCtx.state.isAdmin || (effectiveCtx.state.userRights ? effectiveCtx.state.userRights.can_download_item !== false : true);
       const controlsListAttr = canDownloadItem ? '' : 'controlsList="nodownload"';
       const cleanPathId = encodeURIComponent(file.path).replace(/%/g, '_');
@@ -80,7 +82,7 @@
           height: 480,
           content: `
             <div class="webos-video-container" id="videoContainer-${cleanPathId}" style="width:100%;height:100%;background:#000;display:flex;align-items:center;justify-content:center;position:relative;">
-              <video id="video-${cleanPathId}" src="${file.file_url}" controls ${controlsListAttr} autoplay playsinline style="width:100%;height:100%;object-fit:contain;"></video>
+              <video id="video-${cleanPathId}" src="${initialVidSrc}" controls ${controlsListAttr} autoplay playsinline style="width:100%;height:100%;object-fit:contain;"></video>
             </div>
           `,
           onClose: () => {
@@ -133,6 +135,16 @@
           currentIndex,
           getVideo: () => document.getElementById(`video-${cleanPathId}`)
         });
+
+        if (isE2eeVideo) {
+          window.sys.e2ee.resolveFileObjectUrl(file.file_url, file.path).then((resolvedUrl) => {
+            const vid = document.getElementById(`video-${cleanPathId}`);
+            if (vid && resolvedUrl) {
+              vid.src = resolvedUrl;
+              try { const p = vid.play(); if (p && p.catch) p.catch(() => {}); } catch (_e) {}
+            }
+          }).catch(() => {});
+        }
 
         // Shortcut I
         const keyHandler = (e) => {
@@ -417,7 +429,14 @@
           inst.currentIndex = nextIdx;
           inst.file = nextVid;
           if (!nextVid.file_url && nextVid.path) nextVid.file_url = `system/endpoints/thumb.php?file=${encodeURIComponent(nextVid.path)}&raw=1`;
-          if (vid) { vid.src = nextVid.file_url; if (vid.play) { const p = vid.play(); if (p && p.catch) p.catch(() => {}); } }
+          if (vid) {
+            const assignAndPlay = (srcUrl) => { vid.src = srcUrl; if (vid.play) { const p = vid.play(); if (p && p.catch) p.catch(() => {}); } };
+            if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.resolveFileObjectUrl === 'function' && window.sys.e2ee.isUserSpacePath(nextVid.path)) {
+              window.sys.e2ee.resolveFileObjectUrl(nextVid.file_url, nextVid.path).then(assignAndPlay).catch(() => {});
+            } else {
+              assignAndPlay(nextVid.file_url);
+            }
+          }
         } else {
           return { success: false, rejected: true, error: `Unknown video control action '${act}'.` };
         }

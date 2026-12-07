@@ -715,7 +715,10 @@
     async importIcsFromVfsPath(vfsPath) {
       if (!this.api || typeof this.api.getText !== 'function') return;
       try {
-        const icsText = await this.api.getText(`system/endpoints/thumb.php?file=${encodeURIComponent(vfsPath)}&raw=1`);
+        const rawUrl = `system/endpoints/thumb.php?file=${encodeURIComponent(vfsPath)}&raw=1`;
+        const icsText = (window.sys && window.sys.e2ee && typeof window.sys.e2ee.fetchDecryptedText === 'function' && window.sys.e2ee.isUserSpacePath(vfsPath))
+          ? await window.sys.e2ee.fetchDecryptedText(rawUrl, vfsPath)
+          : await this.api.getText(rawUrl);
         if (!icsText || !icsText.includes('BEGIN:VCALENDAR')) {
           if (this.toast) this.toast.error(this.t('cal.error_generic'));
           return;

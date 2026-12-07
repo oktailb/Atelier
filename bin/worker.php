@@ -23,6 +23,7 @@ $maxJobs = isset($opts['max-jobs']) ? max(1, (int)$opts['max-jobs']) : ($isDaemo
 $defaultRoot = rtrim(str_replace('\\', '/', dirname(__DIR__)), '/');
 require_once $defaultRoot . '/system/boot/bootstrap.php';
 
+use Atelier\Kernel\Auth\AuditLogger;
 use Atelier\Kernel\Automation\AutomationEngine;
 use Atelier\Kernel\Jobs\JobQueueManager;
 
@@ -70,6 +71,14 @@ while ($running) {
             }
         } catch (\Throwable $e) {
             // Never crash worker loop on calendar reminder failure
+        }
+        try {
+            $siemRes = AuditLogger::flushSiemQueue($projectRoot, 25);
+            if (($siemRes['sent'] ?? 0) > 0) {
+                echo sprintf("[%s] siem => forwarded %d queued audit event(s)\n", gmdate('Y-m-d H:i:s'), (int)$siemRes['sent']);
+            }
+        } catch (\Throwable $e) {
+            // Never crash worker loop on SIEM flush failure
         }
     }
 

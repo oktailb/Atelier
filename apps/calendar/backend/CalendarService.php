@@ -1612,7 +1612,9 @@ class CalendarService {
             }
             $subDir = trim(str_replace('\\', '/', (string)($cfg['dir'] ?? 'Documents')), '/');
             if ($subDir === '' || strpos($subDir, '..') !== false) $subDir = 'Documents';
-            $slug = trim((string)preg_replace('/[^a-zA-Z0-9_-]+/', '-', iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', (string)($ev['title'] ?? 'reunion')) ?: 'reunion'), '-');
+            $rawTitle = (string)($ev['title'] ?? 'reunion');
+            $asciiTitle = function_exists('iconv') ? (@iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $rawTitle) ?: $rawTitle) : $rawTitle;
+            $slug = trim((string)preg_replace('/[^a-zA-Z0-9_-]+/', '-', $asciiTitle), '-');
             if ($slug === '') $slug = 'reunion';
             $slug = mb_substr($slug, 0, 48);
             $filename = "MoM_{$dateIso}_{$slug}.md";

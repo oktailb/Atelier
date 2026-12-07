@@ -621,9 +621,14 @@
     async exportGraphToGallery() {
       if (!this.plotter) return;
       try {
-        const blob = await this.plotter.toPngBlob();
-        const defaultDir = (window.explorerApp && window.explorerApp.state && window.explorerApp.state.currentDir) || '';
+        let blob = await this.plotter.toPngBlob();
+        const defaultDir = (window.explorerApp && window.explorerApp.state && (window.explorerApp.state.currentPath || window.explorerApp.state.currentDir)) || '';
         const filename = `graph_${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.png`;
+        if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.encryptBlobForPath === 'function'
+            && window.sys.e2ee.isE2eeActive() && window.sys.e2ee.isUserSpacePath(defaultDir)) {
+          const encRes = await window.sys.e2ee.encryptBlobForPath(blob, defaultDir, filename);
+          if (encRes && encRes.blob) blob = encRes.blob;
+        }
         const fd = new FormData();
         fd.append('dir', defaultDir);
         fd.append('file', blob, filename);

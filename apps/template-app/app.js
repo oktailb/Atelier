@@ -181,10 +181,10 @@
 
               ${file ? `
                 <div class="template-file-preview">
-                  ${(file.category === 'image' || file.category === 'video') ? `
+                  ${(file.category === 'image' || file.category === 'video') && !(window.sys && window.sys.e2ee && window.sys.e2ee.isE2eeActive() && window.sys.e2ee.isUserSpacePath(file.path)) ? `
                     <img src="system/endpoints/thumb.php?file=${encodeURIComponent(file.path)}" class="template-file-thumb" alt="${this.escapeHtml(file.name)}" />
                   ` : `
-                    <div class="template-file-thumb">📄</div>
+                    <div class="template-file-thumb">${(window.sys && window.sys.e2ee && window.sys.e2ee.isE2eeActive() && window.sys.e2ee.isUserSpacePath(file.path)) ? '🔐' : '📄'}</div>
                   `}
                   <div class="template-file-info">
                     <div class="template-file-name">${this.escapeHtml(file.name)}</div>

@@ -365,6 +365,13 @@
       if (canDownload) {
         this._addItem(menu, '⬇️', this.inst.t('explorer.ctx_download'), () => {
           const url = `system/endpoints/thumb.php?file=${encodeURIComponent(file.path)}&download=1`;
+          if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.downloadDecryptedFile === 'function'
+              && window.sys.e2ee.isUserSpacePath(file.path)) {
+            window.sys.e2ee.downloadDecryptedFile(file.path, file.name || '', url).catch((err) => {
+              if (this.inst.showToast) this.inst.showToast('⚠️ ' + (err && err.message ? err.message : this.inst.t('explorer.err_unknown')), 'error');
+            });
+            return;
+          }
           const a = document.createElement('a');
           a.href = url;
           a.download = file.name || '';

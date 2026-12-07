@@ -157,6 +157,19 @@ class AiAgentActions {
                 ];
             }
 
+            // AUD-J-05: Enforce E2EE Sovereign AI isolation on profile connectivity tests as well
+            if (!\Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($project_root, $effective)) {
+                AuditLogger::log($project_root, 'ai_cloud_blocked_e2ee', (string)($effective['type'] ?? 'cloud'), 'blocked', ['action' => 'ai_test_profile']);
+                return [
+                    'status' => 403,
+                    'data'   => [
+                        'success' => false,
+                        'code'    => 'e2ee_cloud_ai_blocked',
+                        'error'   => 'Third-party cloud LLM providers are blocked while E2EE Sovereign AI isolation is active. Use a local/LAN provider (Ollama, vLLM, LM Studio) or allowlist a sovereign enclave domain.'
+                    ]
+                ];
+            }
+
             $res = LlmGateway::testAndDiscoverModels(
                 $effective,
                 (bool)$policy['allow_private_lan'],
@@ -191,6 +204,19 @@ class AiAgentActions {
             $profile = AiSettings::resolveProfileForExecution($project_root, $profileId, $model);
             if ($profile === null) {
                 return ['status' => 400, 'data' => ['success' => false, 'error' => 'No AI provider profile configured. Configure one in Control Panel → AI & Agent.']];
+            }
+
+            // Phase J, Lot 2: Block third-party cloud LLM providers when E2EE Sovereign AI isolation is enabled
+            if (!\Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($project_root, $profile)) {
+                AuditLogger::log($project_root, 'ai_cloud_blocked_e2ee', (string)($profile['type'] ?? 'cloud'), 'blocked');
+                return [
+                    'status' => 403,
+                    'data'   => [
+                        'success' => false,
+                        'code'    => 'e2ee_cloud_ai_blocked',
+                        'error'   => 'Third-party cloud LLM providers are blocked while E2EE Sovereign AI isolation is active. Use a local/LAN provider (Ollama, vLLM, LM Studio) or allowlist a sovereign enclave domain.'
+                    ]
+                ];
             }
 
             $userCfg = AiSettings::getUserConfigForUi($project_root);
@@ -294,6 +320,19 @@ class AiAgentActions {
             $profile = AiSettings::resolveProfileForExecution($project_root, $profileId, $model);
             if ($profile === null) {
                 return ['status' => 400, 'data' => ['success' => false, 'error' => 'No AI provider profile configured.']];
+            }
+
+            // AUD-J-05: Enforce E2EE Sovereign AI isolation on token counting (prompts are transmitted to provider)
+            if (!\Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($project_root, $profile)) {
+                AuditLogger::log($project_root, 'ai_cloud_blocked_e2ee', (string)($profile['type'] ?? 'cloud'), 'blocked', ['action' => 'ai_count_tokens']);
+                return [
+                    'status' => 403,
+                    'data'   => [
+                        'success' => false,
+                        'code'    => 'e2ee_cloud_ai_blocked',
+                        'error'   => 'Third-party cloud LLM providers are blocked while E2EE Sovereign AI isolation is active. Use a local/LAN provider (Ollama, vLLM, LM Studio) or allowlist a sovereign enclave domain.'
+                    ]
+                ];
             }
 
             $tools = is_array($in['tools'] ?? null) ? array_slice($in['tools'], 0, 50) : [];

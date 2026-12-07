@@ -80,6 +80,16 @@ class PathValidator {
         $clean_path = str_replace('\\', '/', trim($user_path));
         $trimmed_left = ltrim($clean_path, '/');
 
+        // Expand shell-style `~` / `~/...` to the authenticated user's personal home directory (`users/<me>` or `users/admin`)
+        if ($trimmed_left === '~' || strpos($trimmed_left, '~/') === 0) {
+            $effHome = \Atelier\Kernel\Auth\AuthManager::getEffectiveHomeDir();
+            if ($effHome === '') {
+                return null;
+            }
+            $rest = ($trimmed_left === '~') ? '' : ltrim(substr($trimmed_left, 2), '/');
+            $trimmed_left = ($rest === '') ? $effHome : ($effHome . '/' . $rest);
+        }
+
         // Reject any path containing `..` traversal segments early for virtual namespace safety
         if (strcasecmp($trimmed_left, 'users') === 0 || stripos($trimmed_left, 'users/') === 0) {
             $segments = explode('/', $trimmed_left);

@@ -3,7 +3,9 @@ namespace Atelier\Kernel\FS;
 
 use Atelier\Kernel\Auth\AuthManager;
 use Atelier\Kernel\Media\BinaryLocator;
+use Atelier\Kernel\Media\FormatRegistry;
 use Atelier\Kernel\Security\PathValidator;
+use Atelier\Kernel\Security\SecurityManager;
 use RecursiveIteratorIterator;
 use RecursiveDirectoryIterator;
 use RecursiveCallbackFilterIterator;
@@ -331,7 +333,11 @@ class ArchiveEngine {
                 }
 
                 $ext = strtolower(pathinfo($clean_rel, PATHINFO_EXTENSION));
-                if ($ext === '' || in_array($ext, self::FORBIDDEN_EXTS, true)) {
+                $baseEntryName = basename($clean_rel);
+                // AUD-J-07: Enforce full forbidden-extension list AND dangerous double-extension blocking (e.g. shell.php.jpg)
+                if ($ext === '' || in_array($ext, self::FORBIDDEN_EXTS, true)
+                    || FormatRegistry::isForbiddenExtension($ext)
+                    || FormatRegistry::hasForbiddenDoubleExtension($baseEntryName)) {
                     $skipped[] = ['entry' => $norm_name, 'reason' => 'forbidden_extension'];
                     continue;
                 }
@@ -391,6 +397,11 @@ class ArchiveEngine {
                     @unlink($out_path);
                     $skipped[] = ['entry' => $norm_name, 'reason' => 'max_bytes_or_quota_limit'];
                     break;
+                }
+
+                // AUD-J-07: Sanitize extracted SVG files to strip <script>, on* handlers, XXE & javascript: URIs
+                if ($ext === 'svg') {
+                    SecurityManager::sanitizeSvgContent($out_path);
                 }
 
                 $total_bytes += $entry_bytes;

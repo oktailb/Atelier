@@ -19,7 +19,26 @@ $request_method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 if ($request_method === 'POST') {
     $content_type = $_SERVER['CONTENT_TYPE'] ?? '';
     if (stripos($content_type, 'application/json') !== false) {
-        $raw_input = file_get_contents('php://input');
+        // AUD-J-17: Enforce 16 MiB JSON body cap before decoding to prevent RAM exhaustion DoS
+        $maxJsonBytes = 16777216;
+        $declaredLen = isset($_SERVER['CONTENT_LENGTH']) ? (int)$_SERVER['CONTENT_LENGTH'] : 0;
+        if ($declaredLen > $maxJsonBytes) {
+            http_response_code(413);
+            if (!headers_sent()) {
+                header('Content-Type: application/json; charset=utf-8');
+            }
+            echo json_encode(['success' => false, 'code' => 'payload_too_large', 'error' => 'JSON request payload exceeds 16 MB limit.']);
+            exit;
+        }
+        $raw_input = file_get_contents('php://input', false, null, 0, $maxJsonBytes + 1);
+        if (is_string($raw_input) && strlen($raw_input) > $maxJsonBytes) {
+            http_response_code(413);
+            if (!headers_sent()) {
+                header('Content-Type: application/json; charset=utf-8');
+            }
+            echo json_encode(['success' => false, 'code' => 'payload_too_large', 'error' => 'JSON request payload exceeds 16 MB limit.']);
+            exit;
+        }
         if ($raw_input) {
             $raw_body = (array)@json_decode($raw_input, true);
             if (empty($action) && isset($raw_body['action'])) {

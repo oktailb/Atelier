@@ -136,6 +136,15 @@ class DotfileManager {
             }
         }
 
+        // AUD-J-13: User spaces (`users` / `users/*`) are unconditionally private by default even if `.private` is absent on disk.
+        if ($is_users_ns) {
+            $inherited_private = true;
+            if (!$is_admin && $blocking_mode === null) {
+                $blocking_mode = 'private';
+                $blocking_rel = 'users';
+            }
+        }
+
         $leaf = self::getDirAccessInfo($dir_path, $base_dir);
 
         // Phase 1 Multi-User / Share override: if blocked by a .private/.password ancestor,

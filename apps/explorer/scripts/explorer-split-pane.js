@@ -127,8 +127,10 @@
           return;
         }
         const norm = (u) => this.inst.stateManager ? this.inst.stateManager.normalizeThumbUrl(u) : u;
-        this.directories = (json.directories || []).map(d => ({ ...d, cover: norm(d.cover) }));
-        this.files = (json.files || []).map(f => ({ ...f, thumb_url: norm(f.thumb_url), file_url: norm(f.file_url) }));
+        const e2eeSvc = window.sys && window.sys.e2ee;
+        const e2eeActive = Boolean(e2eeSvc && typeof e2eeSvc.isE2eeActive === 'function' && e2eeSvc.isE2eeActive());
+        this.directories = (json.directories || []).map(d => ({ ...d, cover: (e2eeActive && e2eeSvc.isUserSpacePath(d.path)) ? null : norm(d.cover) }));
+        this.files = (json.files || []).map(f => ({ ...f, thumb_url: (f.e2ee_thumb || (e2eeActive && e2eeSvc.isUserSpacePath(f.path))) ? '' : norm(f.thumb_url), file_url: norm(f.file_url) }));
         this.renderList();
       } catch (e) {
         this.renderList(e.message);

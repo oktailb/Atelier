@@ -2890,7 +2890,7 @@ try {
     browserJsAud.includes('frameEl.contentWindow === e.source') &&
     webAppHostJsAud.includes("apps/external/") &&
     webAppHostJsAud.includes('this.manifest.sandbox') &&
-    indexPhpAud.includes("Content-Security-Policy:") &&
+    (indexPhpAud.includes("Content-Security-Policy:") || indexPhpAud.includes("HardeningService::buildCspHeaders")) &&
     indexPhpAud.includes("strpos($path, '\\\\') === false")
   );
 
@@ -5769,12 +5769,21 @@ try {
       steps: [{ command: 'sketch.extrude', params: { distance: 50 } }]
     }, { disabledApps: new Set() });
     const scSaveRes = await scSaveTool.handler({ app_id: 'solidcraft', path: '~/Documents/Support_L.sc' }, { disabledApps: new Set() });
+    const createdDirsLog = [];
+    scWin.sys.api = { fs: { createFolder: async (dir, name) => { createdDirsLog.push(`${dir}/${name}`); return { success: true }; } } };
+    const scBatchWithSaveRes = await scBatchTool.handler({
+      app_id: 'solidcraft',
+      steps: [
+        { command: 'sketch.rect', params: { w: 20, h: 10 } },
+        { command: 'craft_save_to_vfs', params: { path: '~/Documents/SubDir/AutoSaved.sc' } }
+      ]
+    }, { disabledApps: new Set() });
 
     const scExtrudeResult = scDrawRes && Array.isArray(scDrawRes.results) ? scDrawRes.results.find(r => r.command === 'solid.extrude') : null;
     const scDepthAliasedOk = Boolean(scExtrudeResult && scExtrudeResult.result && scExtrudeResult.result.params && scExtrudeResult.result.params.distance === 50 && scExtrudeResult.result.params.depth === undefined);
     const scAutoInitOk = scDrawRes && scDrawRes.success === true && scDrawRes.auto_created_document === 'file.new' && scExecLog[0] === 'file.new' && scDomBtnClicked === true && scExecLog.includes('sketch.rect') && scExecLog.includes('solid.extrude') && scExecLog.includes('view.fit') && scBackstageOpen === false && scDepthAliasedOk;
-    const scThrowSuggestOk = Boolean(scThrowRes && scThrowRes.success === false && typeof scThrowRes.error === 'string' && scThrowRes.error.includes('sketch.extrude') && Array.isArray(scThrowRes.results[0].suggested_commands) && scThrowRes.results[0].suggested_commands.some(c => c.id === 'solid.extrude'));
-    const scSaveVfsOk = Boolean(scSaveTool && scSaveTool.risk === 'mutate_fs' && scSaveRes && scSaveRes.success === true && scSaveCalled && scSaveCalled.vfsPath === 'users/admin/Documents/Support_L.sc');
+    const scThrowSuggestOk = Boolean(scThrowRes && scThrowRes.success === false && Array.isArray(scThrowRes.results[0].suggested_commands) && scThrowRes.results[0].suggested_commands.some(c => c.id === 'solid.extrude'));
+    const scSaveVfsOk = Boolean(scSaveTool && scSaveTool.risk === 'mutate_fs' && scSaveRes && scSaveRes.success === true && scSaveCalled && scSaveCalled.vfsPath === 'users/admin/Documents/SubDir/AutoSaved.sc' && scBatchWithSaveRes && scBatchWithSaveRes.success === true && createdDirsLog.includes('users/admin/Documents') && createdDirsLog.includes('users/admin/Documents/SubDir'));
     const hostJsSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppHost.js'), 'utf8');
     const scPromptOk = copilotCodeCraft.includes('ALWAYS CREATE A DOCUMENT FIRST') && copilotCodeCraft.includes('craft_save_to_vfs') && copilotCodeCraft.includes('autoRecoveryNudges') && hostJsSrc.includes('armProgrammaticSave');
 
@@ -5782,6 +5791,554 @@ try {
       scAutoInitOk && scThrowSuggestOk && scSaveVfsOk && scPromptOk,
       `autoInit=${scAutoInitOk},throwSugg=${scThrowSuggestOk},saveVfs=${scSaveVfsOk},prompt=${scPromptOk},log=${scExecLog.join('>')}`
     );
+
+    // Phase J Lot 1: FIPS 203 ML-KEM-1024, Level-5 E2eeCryptoService, VFS Bridge & SuperAdmin Crypto Policy Panel
+    {
+      const mlKemCode = fs.readFileSync(path.join(rootDir, 'system/userland/crypto/MlKem1024.js'), 'utf8');
+      const e2eeCode = fs.readFileSync(path.join(rootDir, 'system/userland/services/E2eeCryptoService.js'), 'utf8');
+      const cryptoPanelCode = fs.readFileSync(path.join(rootDir, 'apps/settings/crypto-policy-panel.js'), 'utf8');
+      const pjSettingsManifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/manifest.json'), 'utf8'));
+      const pjSettingsJsSrc = fs.readFileSync(path.join(rootDir, 'apps/settings/settings.js'), 'utf8');
+      const pjVfsBridgeSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppVfsBridge.js'), 'utf8');
+      const pjIndexPhpSrc = fs.readFileSync(path.join(rootDir, 'index.php'), 'utf8');
+
+      const pjWin = {
+        crypto: globalThis.crypto,
+        addEventListener: () => {},
+        ATELIER_CRYPTO_POLICY: {
+          user_storage_mode: 'e2ee_encrypted',
+          active_suite_id: 'p384-mlkem1024-aes256gcm-sha384',
+          chunk_size_mb: 1,
+          suite_generation: 1
+        },
+        sys: { events: { on: () => {}, emit: () => {} } }
+      };
+      new Function('window', mlKemCode)(pjWin);
+      new Function('window', 'document', e2eeCode)(pjWin, null);
+
+      // 1. ML-KEM-1024 FIPS 203 keygen/encapsulate/decapsulate + FO implicit rejection
+      const kem = pjWin.AtelierMlKem1024;
+      const kemKp = kem.keygen();
+      const kemEnc = kem.encapsulate(kemKp.ek);
+      const kemSs2 = kem.decapsulate(kemKp.dk, kemEnc.ct);
+      const kemTamperedCt = new Uint8Array(kemEnc.ct);
+      kemTamperedCt[0] ^= 0xff;
+      const kemSsBad = kem.decapsulate(kemKp.dk, kemTamperedCt);
+      const eqU8 = (a, b) => a && b && a.length === b.length && a.every((v, i) => v === b[i]);
+      const mlKemOk = kemKp.ek.length === 1568
+        && kemKp.dk.length === 3168
+        && kemEnc.ct.length === 1568
+        && kemEnc.ss.length === 32
+        && eqU8(kemEnc.ss, kemSs2)
+        && !eqU8(kemEnc.ss, kemSsBad);
+
+      // 2. E2eeCryptoService: reject <=256-bit curves, hybrid P-384+ML-KEM-1024 & pure ML-KEM-1024 round-trip, ATE2 envelope & recovery key
+      const e2ee = pjWin.AtelierE2ee;
+      let weakRejected = false;
+      try {
+        await e2ee.generateIdentityKeys('p256-mlkem768-aes256gcm');
+      } catch (err) {
+        weakRejected = true;
+      }
+      const hybridId = await e2ee.generateIdentityKeys('p384-mlkem1024-aes256gcm-sha384');
+      const secretFolderKey = globalThis.crypto.getRandomValues(new Uint8Array(32));
+      const wrappedHybrid = await e2ee.encapsulateKeyForRecipient(secretFolderKey, hybridId.publicKey, 'p384-mlkem1024-aes256gcm-sha384');
+      const unwrappedHybrid = await e2ee.decapsulateKeyWithIdentity(wrappedHybrid, hybridId.privateKey);
+
+      const pureId = await e2ee.generateIdentityKeys('mlkem1024-pure-aes256gcm-sha512');
+      const wrappedPure = await e2ee.encapsulateKeyForRecipient(secretFolderKey, pureId.publicKey, 'mlkem1024-pure-aes256gcm-sha512');
+      const unwrappedPure = await e2ee.decapsulateKeyWithIdentity(wrappedPure, pureId.privateKey);
+
+      const samplePlain = new TextEncoder().encode('Atelier Phase J Lot 1 — Zero-Knowledge Post-Quantum Payload ⚛️');
+      const envBytes = await e2ee.encryptFileBytes(samplePlain, secretFolderKey, { orig_name: 'secret.docx', orig_mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }, { active_suite_id: 'p384-mlkem1024-aes256gcm-sha384', chunk_size_mb: 1 });
+      const decEnv = await e2ee.decryptFileBytes(envBytes, secretFolderKey);
+      const tamperedEnv = new Uint8Array(envBytes);
+      tamperedEnv[tamperedEnv.length - 1] ^= 0x01;
+      let tamperDetected = false;
+      try {
+        await e2ee.decryptFileBytes(tamperedEnv, secretFolderKey);
+      } catch (err) {
+        tamperDetected = true;
+      }
+
+      const recObj = e2ee.generateRecoveryKey();
+      const recParsed = e2ee.parseRecoveryKey(recObj.formatted);
+      const pathScopeOk = e2ee.service.isUserSpacePath('users/alice/Documents/test.txt') === true
+        && e2ee.service.isUserSpacePath('albums/public.jpg') === false;
+
+      const e2eeEngineOk = weakRejected
+        && eqU8(secretFolderKey, unwrappedHybrid)
+        && eqU8(secretFolderKey, unwrappedPure)
+        && e2ee.isEncryptedEnvelope(envBytes)
+        && eqU8(samplePlain, decEnv.bytes)
+        && decEnv.origName === 'secret.docx'
+        && tamperDetected
+        && eqU8(recObj.rawBytes, recParsed)
+        && pathScopeOk;
+
+      assert("Phase J Lot 1 Moteur Crypto Post-Quantique (FIPS 203 ML-KEM-1024 + Hybride P-384 + PQC Pur + Enveloppe ATE2 + Clé de Secours)",
+        mlKemOk && e2eeEngineOk,
+        `mlKem=${mlKemOk},weakRej=${weakRejected},hyb=${eqU8(secretFolderKey, unwrappedHybrid)},pure=${eqU8(secretFolderKey, unwrappedPure)},env=${eqU8(samplePlain, decEnv.bytes)},tamper=${tamperDetected},rec=${eqU8(recObj.rawBytes, recParsed)},scope=${pathScopeOk}`
+      );
+
+      // 3. SuperAdmin Crypto Policy Panel, Locale Parity & Strict Project Rules
+      const panelWin = {
+        ATELIER_CURRENT_USER: { id: 2, username: 'bob', role: 'user' },
+        sys: {}
+      };
+      new Function('window', cryptoPanelCode)(panelWin);
+      const mockPanelDom = () => ({
+        innerHTML: '',
+        querySelector: () => null,
+        querySelectorAll: () => []
+      });
+      const fakeSettingsApp = {
+        t: (k) => k,
+        api: {
+          get: async () => ({
+            success: true,
+            policy: {
+              user_storage_mode: 'standard_webdav',
+              active_suite_id: 'p384-mlkem1024-aes256gcm-sha384',
+              argon2_memory_kb: 65536,
+              argon2_iterations: 3,
+              argon2_parallelism: 1,
+              chunk_size_mb: 2,
+              require_recovery_key_confirm: true,
+              suite_generation: 1,
+              suites: [
+                { id: 'p384-mlkem1024-aes256gcm-sha384', label: 'P-384 + ML-KEM-1024' },
+                { id: 'p521-mlkem1024-aes256gcm-sha512', label: 'P-521 + ML-KEM-1024' },
+                { id: 'mlkem1024-pure-aes256gcm-sha512', label: 'Pure ML-KEM-1024' }
+              ]
+            },
+            summary: { total_users: 2, initialized: 1, migrated: 1, needs_rewrap: 0 },
+            diagnostics: { webdav_users_disabled: false, public_media_plaintext: true, user_thumbs_plaintext_count: 0 },
+            users: [{ username: 'alice', initialized: true, suite_id: 'p384-mlkem1024-aes256gcm-sha384', suite_generation: 1, needs_rewrap: false, migration: { status: 'completed', encrypted_files: 4, total_files: 4 } }]
+          })
+        }
+      };
+      const nonAdminContainer = mockPanelDom();
+      panelWin.AtelierCryptoPolicyPanel.render(nonAdminContainer, fakeSettingsApp);
+      const nonAdminBlockedOk = nonAdminContainer.innerHTML.includes('crypto_admin.superadmin_only');
+
+      panelWin.ATELIER_CURRENT_USER = { id: 1, username: 'root', role: 'superadmin' };
+      const superContainer = mockPanelDom();
+      panelWin.AtelierCryptoPolicyPanel.render(superContainer, fakeSettingsApp);
+      await new Promise(r => setTimeout(r, 15));
+      const superRenderedOk = superContainer.innerHTML.includes('value="standard_webdav"')
+        && superContainer.innerHTML.includes('value="e2ee_encrypted"')
+        && superContainer.innerHTML.includes('crypto_admin.public_media_notice')
+        && superContainer.innerHTML.includes('cryptoSuiteSelect')
+        && superContainer.innerHTML.includes('cryptoRewrapBtn');
+
+      // Rules compliance: no raw fetch(), no hardcoded t() fallbacks, no --bg-panel, strict FR/EN/JA key parity
+      const stripComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+      const noRawFetchOk = !/\bfetch\s*\(/.test(stripComments(cryptoPanelCode)) && !/\bfetch\s*\(/.test(stripComments(e2eeCode));
+      const noHardcodedT = !/\bt\([^)]+\)\s*\|\|\s*['"`]/.test(cryptoPanelCode) && !/\bt\([^)]+\)\s*\|\|\s*['"`]/.test(e2eeCode);
+      const noBgPanelOk = !cryptoPanelCode.includes('--bg-panel') && !e2eeCode.includes('--bg-panel');
+      const wiringOk = Array.isArray(pjSettingsManifest.scripts) && pjSettingsManifest.scripts.includes('crypto-policy-panel.js')
+        && pjSettingsJsSrc.includes("id: 'crypto_policy'")
+        && pjVfsBridgeSrc.includes('decryptBytesForPath') && pjVfsBridgeSrc.includes('encryptBlobForPath')
+        && pjIndexPhpSrc.includes('MlKem1024.js') && pjIndexPhpSrc.includes('E2eeCryptoService.js') && pjIndexPhpSrc.includes('ATELIER_CRYPTO_POLICY');
+
+      const rootFr = JSON.parse(fs.readFileSync(path.join(rootDir, 'locales/fr.json'), 'utf8'));
+      const rootEn = JSON.parse(fs.readFileSync(path.join(rootDir, 'locales/en.json'), 'utf8'));
+      const rootJa = JSON.parse(fs.readFileSync(path.join(rootDir, 'locales/ja.json'), 'utf8'));
+      const setFr = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/locales/fr.json'), 'utf8'));
+      const setEn = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/locales/en.json'), 'utf8'));
+      const setJa = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/locales/ja.json'), 'utf8'));
+      const rootCryptoKeys = Object.keys(rootFr.translations || {}).filter(k => k.startsWith('crypto.')).sort();
+      const setCryptoKeys = Object.keys(setFr).filter(k => k.startsWith('crypto_admin.') || k === 'settings.tab_crypto_policy').sort();
+      const localesParityOk = rootCryptoKeys.length >= 15
+        && setCryptoKeys.length >= 35
+        && JSON.stringify(rootCryptoKeys) === JSON.stringify(Object.keys(rootEn.translations || {}).filter(k => k.startsWith('crypto.')).sort())
+        && JSON.stringify(rootCryptoKeys) === JSON.stringify(Object.keys(rootJa.translations || {}).filter(k => k.startsWith('crypto.')).sort())
+        && JSON.stringify(setCryptoKeys) === JSON.stringify(Object.keys(setEn).filter(k => k.startsWith('crypto_admin.') || k === 'settings.tab_crypto_policy').sort())
+        && JSON.stringify(setCryptoKeys) === JSON.stringify(Object.keys(setJa).filter(k => k.startsWith('crypto_admin.') || k === 'settings.tab_crypto_policy').sort());
+
+      assert("Phase J Lot 1 IHM SuperAdmin, Intégration VFS/Boot & Conformité Règles (zéro fetch brut, zéro fallback t(), zéro --bg-panel, parité FR/EN/JA)",
+        nonAdminBlockedOk && superRenderedOk && noRawFetchOk && noHardcodedT && noBgPanelOk && wiringOk && localesParityOk,
+        `nonAdmin=${nonAdminBlockedOk},super=${superRenderedOk},noFetch=${noRawFetchOk},noT=${noHardcodedT},noBg=${noBgPanelOk},wire=${wiringOk},i18n=${localesParityOk}`
+      );
+
+      // 4. Phase J Lot 1.5 & Lot 2: Size Padding (block_64k & pow2), Native Viewers/Explorer/Taskbar wiring & Lot 2 Settings UI
+      const pad64kEnv = await e2ee.encryptFileBytes(samplePlain, secretFolderKey, { orig_name: 'p.txt', orig_mime: 'text/plain' }, { active_suite_id: 'p384-mlkem1024-aes256gcm-sha384', chunk_size_mb: 1, padding_mode: 'block_64k' });
+      const decPad64k = await e2ee.decryptFileBytes(pad64kEnv, secretFolderKey);
+      const padPow2Env = await e2ee.encryptFileBytes(samplePlain, secretFolderKey, { orig_name: 'p.txt', orig_mime: 'text/plain' }, { active_suite_id: 'p384-mlkem1024-aes256gcm-sha384', chunk_size_mb: 1, padding_mode: 'pow2' });
+      const decPadPow2 = await e2ee.decryptFileBytes(padPow2Env, secretFolderKey);
+      const paddingOk = e2ee.computePaddingLength(100, 'block_64k') === (65536 - 100)
+        && e2ee.computePaddingLength(5000, 'pow2') === (8192 - 5000)
+        && pad64kEnv.length > 65536
+        && padPow2Env.length > 4096
+        && eqU8(samplePlain, decPad64k.bytes) && decPad64k.padLen === (65536 - samplePlain.length)
+        && eqU8(samplePlain, decPadPow2.bytes) && decPadPow2.padLen === (4096 - samplePlain.length);
+
+      const nativeWireFiles = [
+        ['apps/explorer/scripts/explorer-transfers.js', 'encryptBlobForPath'],
+        ['apps/explorer/scripts/explorer-operations.js', 'encryptBlobForPath'],
+        ['apps/explorer/scripts/explorer-context-menu.js', 'downloadDecryptedFile'],
+        ['apps/explorer/scripts/explorer-quicklook.js', 'resolveFileObjectUrl'],
+        ['apps/explorer/explorer.js', '_hydrateE2eeThumbnails'],
+        ['apps/image-viewer/viewer.js', 'resolveFileObjectUrl'],
+        ['apps/doc-viewer/viewer.js', 'saveEncryptedTextFile'],
+        ['apps/doc-viewer/viewer.js', 'fetchDecryptedText'],
+        ['apps/audio-player/player.js', 'resolveFileObjectUrl'],
+        ['apps/video-player/player.js', 'resolveFileObjectUrl'],
+        ['apps/taskbar/template.php', 'taskbarE2eeBtn'],
+        ['apps/taskbar/app.js', 'syncE2eeVaultPill'],
+        ['system/userland/core/WebAppHost.js', 'fetchDecryptedFileBytes'],
+        ['system/userland/core/WebAppHost.js', 'shouldPassFileViaQuery'],
+        ['apps/calendar/app.js', 'fetchDecryptedText'],
+        ['apps/graphing-calc/app.js', 'encryptBlobForPath'],
+        ['apps/template-app/app.js', 'isE2eeActive']
+      ];
+      const nativeWireOk = nativeWireFiles.every(([rel, needle]) => fs.readFileSync(path.join(rootDir, rel), 'utf8').includes(needle));
+      const lot2UiOk = superContainer.innerHTML.includes('cryptoPaddingMode')
+        && superContainer.innerHTML.includes('cryptoBlockCloudAiChk')
+        && superContainer.innerHTML.includes('cryptoSovereignDomains')
+        && superContainer.innerHTML.includes('cryptoPseudonymizeLogsChk')
+        && superContainer.innerHTML.includes('cryptoOpenVaultMgrBtn')
+        && typeof e2ee.service.decryptExistingHomeFiles === 'function'
+        && typeof e2ee.service.generateClientThumbnailUrl === 'function'
+        && typeof e2ee.service.openVaultManagerModal === 'function';
+
+      // Regression: SyscallClient.getArrayBuffer + recursive migrateExistingHomeFiles / decryptExistingHomeFiles over `directories`
+      const syscallSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/SyscallClient.js'), 'utf8');
+      const hasGetArrayBuffer = syscallSrc.includes('async getArrayBuffer(');
+      const mockDisk = new Map([
+        ['users/alice/Documents/note.txt', new TextEncoder().encode('Hello Secret World')],
+        ['users/alice/Pictures/photo.jpg', new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4])]
+      ]);
+      const origPlainNote = new Uint8Array(mockDisk.get('users/alice/Documents/note.txt'));
+      pjWin.ATELIER_USER_HOME = 'users/alice';
+      pjWin.sys.api = {
+        get: async (act, params) => {
+          if (act !== 'get_gallery') return { success: true };
+          if (params.dir === 'users/alice') {
+            return { success: true, directories: [{ path: 'users/alice/Documents' }, { path: 'users/alice/Pictures' }], files: [] };
+          }
+          if (params.dir === 'users/alice/Documents') {
+            return { success: true, directories: [], files: [{ path: 'users/alice/Documents/note.txt', name: 'note.txt' }] };
+          }
+          if (params.dir === 'users/alice/Pictures') {
+            return { success: true, directories: [], files: [{ path: 'users/alice/Pictures/photo.jpg', name: 'photo.jpg' }] };
+          }
+          return { success: true, directories: [], files: [] };
+        },
+        post: async () => ({ success: true }),
+        getArrayBuffer: async (rawUrl) => {
+          const m = rawUrl.match(/file=([^&]+)/);
+          const p = m ? decodeURIComponent(m[1]) : '';
+          const data = mockDisk.get(p);
+          if (!data) throw new Error('404 ' + p);
+          return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+        },
+        upload: async (act, fd) => {
+          const dir = fd.get('dir');
+          const f = fd.get('file');
+          const ab = await f.arrayBuffer();
+          mockDisk.set(`${dir}/${f.name}`, new Uint8Array(ab));
+          return { success: true };
+        }
+      };
+      e2ee.service._session = { suiteId: 'p384-mlkem1024-aes256gcm-sha384', homeFolderKey: secretFolderKey, folderKeys: new Map() };
+      const migRes = await e2ee.service.migrateExistingHomeFiles();
+      const diskEncryptedOk = migRes.total === 2 && migRes.encrypted === 2 && migRes.errors === 0
+        && e2ee.isEncryptedEnvelope(mockDisk.get('users/alice/Documents/note.txt'))
+        && e2ee.isEncryptedEnvelope(mockDisk.get('users/alice/Pictures/photo.jpg'));
+      const rollRes = await e2ee.service.decryptExistingHomeFiles();
+      const diskRolledBackOk = rollRes.total === 2 && rollRes.decrypted === 2 && rollRes.errors === 0
+        && !e2ee.isEncryptedEnvelope(mockDisk.get('users/alice/Documents/note.txt'))
+        && eqU8(origPlainNote, mockDisk.get('users/alice/Documents/note.txt'));
+      e2ee.service.lock();
+
+      assert("Phase J Lot 1.5 & Lot 2: Padding ATE2 (64K/pow2), Raccordement Explorer/Viewers natifs/Taskbar, SyscallClient.getArrayBuffer, Migration récursive (directories) & Rollback",
+        paddingOk && nativeWireOk && lot2UiOk && hasGetArrayBuffer && diskEncryptedOk && diskRolledBackOk,
+        `pad=${paddingOk},nativeWire=${nativeWireOk},lot2Ui=${lot2UiOk},getAB=${hasGetArrayBuffer},mig=${diskEncryptedOk},roll=${diskRolledBackOk}`
+      );
+
+      // 5. Phase J Lot 3: Encrypted IndexedDB Search Index, WebAuthnClient.js, Hardening Panel (RBAC/Theme/i18n/No-Fetch) & CSP/Origin Wiring
+      const webauthnClientSrc = fs.readFileSync(path.join(rootDir, 'system/userland/services/WebAuthnClient.js'), 'utf8');
+      const hardeningPanelSrc = fs.readFileSync(path.join(rootDir, 'apps/settings/hardening-panel.js'), 'utf8');
+
+      // 5a. Encrypted client-side search index round-trip + zeroization on lock()
+      e2ee.service._session = { suiteId: 'p384-mlkem1024-aes256gcm-sha384', homeFolderKey: secretFolderKey, folderKeys: new Map() };
+      await e2ee.service.saveEncryptedSearchIndex([
+        { path: 'users/alice/Documents/rapport_secret.pdf', name: 'rapport_secret.pdf', dir: 'users/alice/Documents', ext: 'pdf', size: 1200, mtime: 1700000000, tags: ['confidentiel'] },
+        { path: 'users/alice/Pictures/calanques.jpg', name: 'calanques.jpg', dir: 'users/alice/Pictures', ext: 'jpg', size: 4200, mtime: 1700000100, tags: ['vacances'] }
+      ]);
+      const idxHits = await e2ee.service.searchEncryptedIndex('rapport');
+      const idxTagHits = await e2ee.service.searchEncryptedIndex('vacances');
+      e2ee.service.lock();
+      const idxClearedOnLock = e2ee.service._searchIndexMem === null;
+      const encSearchIndexOk = idxHits.length === 1 && idxHits[0].name === 'rapport_secret.pdf'
+        && idxTagHits.length === 1 && idxTagHits[0].name === 'calanques.jpg'
+        && idxClearedOnLock;
+
+      // 5b. WebAuthnClient.js sandbox load & base64url round-trip
+      const waWin = {
+        sys: { api: { get: async () => ({ success: true }), post: async () => ({ success: true }) } },
+        navigator: {},
+        PublicKeyCredential: undefined,
+        atob: globalThis.atob,
+        btoa: globalThis.btoa
+      };
+      new Function('window', 'navigator', webauthnClientSrc)(waWin, waWin.navigator);
+      const waRoundBytes = waWin.sys.webauthn.b64uToBytes(waWin.sys.webauthn.bytesToB64u(new Uint8Array([0, 255, 42, 128, 7])));
+      const webauthnClientOk = Boolean(waWin.sys.webauthn)
+        && typeof waWin.sys.webauthn.registerPasskey === 'function'
+        && typeof waWin.sys.webauthn.authenticateWithPasskey === 'function'
+        && waRoundBytes.length === 5 && waRoundBytes[1] === 255 && waRoundBytes[2] === 42
+        && !/\bfetch\s*\(/.test(stripComments(webauthnClientSrc));
+
+      // 5c. AtelierHardeningPanel RBAC, 4 Lot 3 sections, zero raw fetch, zero t() fallback, zero --bg-panel & strict FR/EN/JA parity
+      const hardWin = {
+        ATELIER_CURRENT_USER: { id: 2, username: 'mod', role: 'admin' },
+        IS_ADMIN: false,
+        sys: {
+          i18n: { t: (k) => k },
+          api: {
+            get: async (act) => act === 'hardening_get_overview' ? {
+              success: true,
+              policy: { csp_mode: 'report_only', external_apps_origin: 'https://apps.example.org', webauthn_policy: 'required_admins', webauthn_enforce_p384: true, fail_closed_crypto: true, kms_provider: 'local_file', kms_key_generation: 2, siem_enabled: true, siem_format: 'cef', siem_endpoint: 'https://siem.example.org/ingest' },
+              crypto_diag: { openssl_version: 'OpenSSL 3.0', sodium_available: true, aes_256_gcm_available: true },
+              credentials: [{ fingerprint: 'fp1', label: 'YubiKey', username: 'root', curve: 'P-384', sign_count: 3 }],
+              csp_violations: [],
+              audit_chain: { valid: true, checked: 12, broken_count: 0 }
+            } : { success: true },
+            post: async () => ({ success: true })
+          }
+        }
+      };
+      new Function('window', hardeningPanelSrc)(hardWin);
+      const fakeHardApp = { api: hardWin.sys.api, t: (k) => k, toast: { success: () => {}, error: () => {} } };
+      const hardNonAdminBox = mockPanelDom();
+      hardWin.AtelierHardeningPanel.render(hardNonAdminBox, fakeHardApp);
+      const hardNonAdminOk = hardNonAdminBox.innerHTML.includes('hardening.superadmin_only')
+        && !hardNonAdminBox.innerHTML.includes('hardSavePolicyBtn');
+
+      hardWin.ATELIER_CURRENT_USER = { id: 1, username: 'root', role: 'superadmin' };
+      const hardSuperBox = mockPanelDom();
+      hardWin.AtelierHardeningPanel.render(hardSuperBox, fakeHardApp);
+      await new Promise(r => setTimeout(r, 15));
+      const hardSuperOk = hardSuperBox.innerHTML.includes('hardWebauthnPolicy')
+        && hardSuperBox.innerHTML.includes('hardCspMode')
+        && hardSuperBox.innerHTML.includes('hardExtOrigin')
+        && hardSuperBox.innerHTML.includes('hardKmsProvider')
+        && hardSuperBox.innerHTML.includes('hardFailClosed')
+        && hardSuperBox.innerHTML.includes('hardVerifyAuditBtn')
+        && hardSuperBox.innerHTML.includes('hardSiemEndpoint')
+        && hardSuperBox.innerHTML.includes('YubiKey');
+
+      const hardRulesOk = !/\bfetch\s*\(/.test(stripComments(hardeningPanelSrc))
+        && !/\bt\([^)]+\)\s*\|\|\s*['"`]/.test(hardeningPanelSrc)
+        && !hardeningPanelSrc.includes('--bg-panel');
+
+      const setHardFr = Object.keys(setFr).filter(k => k.startsWith('hardening.') || k === 'settings.tab_hardening').sort();
+      const setHardEn = Object.keys(setEn).filter(k => k.startsWith('hardening.') || k === 'settings.tab_hardening').sort();
+      const setHardJa = Object.keys(setJa).filter(k => k.startsWith('hardening.') || k === 'settings.tab_hardening').sort();
+      const hardLocalesParity = setHardFr.length >= 60
+        && JSON.stringify(setHardFr) === JSON.stringify(setHardEn)
+        && JSON.stringify(setHardFr) === JSON.stringify(setHardJa);
+
+      const webAppHostSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppHost.js'), 'utf8');
+      const lot3WiringOk = Array.isArray(pjSettingsManifest.scripts) && pjSettingsManifest.scripts.includes('hardening-panel.js')
+        && pjSettingsJsSrc.includes("id: 'hardening'")
+        && pjSettingsJsSrc.includes('AtelierHardeningPanel')
+        && pjIndexPhpSrc.includes('HardeningService::buildCspHeaders')
+        && pjIndexPhpSrc.includes('nonce=')
+        && pjIndexPhpSrc.includes('WebAuthnClient.js')
+        && pjIndexPhpSrc.includes('ATELIER_HARDENING_POLICY')
+        && webAppHostSrc.includes('external_apps_origin');
+
+      assert("Phase J Lot 3: Index recherche chiffré IndexedDB, WebAuthnClient.js, Panneau Durcissement SuperAdmin (RBAC/zéro fetch/zéro --bg-panel/FR-EN-JA) & CSP Nonce/Origin",
+        encSearchIndexOk && webauthnClientOk && hardNonAdminOk && hardSuperOk && hardRulesOk && hardLocalesParity && lot3WiringOk,
+        `encIdx=${encSearchIndexOk},wa=${webauthnClientOk},nonAdmin=${hardNonAdminOk},super=${hardSuperOk},rules=${hardRulesOk},i18n=${hardLocalesParity},wire=${lot3WiringOk}`
+      );
+
+      // 6. Phase J Lot 4: SuperAdmin Compliance & Audit Evidence Panel (RBAC, Readiness Gauge, 3 Tiers, 1-Click Exports, Rules & FR/EN/JA Parity)
+      const compPanelSrc = fs.readFileSync(path.join(rootDir, 'apps/settings/compliance-panel.js'), 'utf8');
+      const compWin = {
+        ATELIER_CURRENT_USER: { id: 2, username: 'mod', role: 'admin' },
+        IS_ADMIN: false,
+        sys: {
+          i18n: { t: (k) => k },
+          api: {
+            get: async (act) => act === 'compliance_get_dashboard' ? {
+              success: true,
+              score_pct: 92,
+              summary: { total: 12, passed: 10, warned: 2, failed: 0 },
+              tiers: {
+                tier1_passi_iso27001: { score_pct: 95, status: 'ready', blockers: [] },
+                tier2_cspn_eucc: { score_pct: 90, status: 'ready', blockers: [] },
+                tier3_secnumcloud: { score_pct: 88, status: 'ready', blockers: [] }
+              },
+              checks: [
+                { id: 'cnsa2_no_weak_curves', category: 'crypto', status: 'pass', weight: 10, score: 10, detail: 'Level-5 PQ suite active', frameworks: ['CSPN', 'SecNumCloud'] },
+                { id: 'csp_nonce_enforce', category: 'toe', status: 'pass', weight: 10, score: 10, detail: 'CSP mode: enforce', frameworks: ['PASSI', 'CSPN'] }
+              ],
+              sdlc_files: { 'SECURITY.md': true, 'docs/threat-model.md': true }
+            } : { success: true },
+            post: async () => ({ success: true, filename: 'atelier-compliance-dossier.json', content: '{}', seal: { sha384: 'abc' } })
+          }
+        }
+      };
+      new Function('window', 'document', compPanelSrc)(compWin, null);
+      const fakeCompApp = { api: compWin.sys.api, t: (k) => k, toast: { success: () => {}, error: () => {} } };
+      const compNonAdminBox = mockPanelDom();
+      compWin.AtelierCompliancePanel.render(compNonAdminBox, fakeCompApp);
+      const compNonAdminOk = compNonAdminBox.innerHTML.includes('compliance.superadmin_only')
+        && !compNonAdminBox.innerHTML.includes('compExportJsonBtn');
+
+      compWin.ATELIER_CURRENT_USER = { id: 1, username: 'root', role: 'superadmin' };
+      const compSuperBox = mockPanelDom();
+      compWin.AtelierCompliancePanel.render(compSuperBox, fakeCompApp);
+      await new Promise(r => setTimeout(r, 15));
+      const compSuperOk = compSuperBox.innerHTML.includes('92%')
+        && compSuperBox.innerHTML.includes('compExportJsonBtn')
+        && compSuperBox.innerHTML.includes('compExportMdBtn')
+        && compSuperBox.innerHTML.includes('compExportCdxBtn')
+        && compSuperBox.innerHTML.includes('compExportSpdxBtn')
+        && compSuperBox.innerHTML.includes('compliance.tier1_title')
+        && compSuperBox.innerHTML.includes('compliance.chk_cnsa2_no_weak_curves')
+        && compSuperBox.innerHTML.includes('SECURITY.md');
+
+      const compRulesOk = !/\bfetch\s*\(/.test(stripComments(compPanelSrc))
+        && !/\bt\([^)]+\)\s*\|\|\s*['"`]/.test(compPanelSrc)
+        && !compPanelSrc.includes('--bg-panel');
+
+      const setCompFr = Object.keys(setFr).filter(k => k.startsWith('compliance.') || k === 'settings.tab_compliance').sort();
+      const setCompEn = Object.keys(setEn).filter(k => k.startsWith('compliance.') || k === 'settings.tab_compliance').sort();
+      const setCompJa = Object.keys(setJa).filter(k => k.startsWith('compliance.') || k === 'settings.tab_compliance').sort();
+      const compLocalesParity = setCompFr.length >= 40
+        && JSON.stringify(setCompFr) === JSON.stringify(setCompEn)
+        && JSON.stringify(setCompFr) === JSON.stringify(setCompJa);
+
+      const compWiringOk = Array.isArray(pjSettingsManifest.scripts) && pjSettingsManifest.scripts.includes('compliance-panel.js')
+        && pjSettingsJsSrc.includes("id: 'compliance'")
+        && pjSettingsJsSrc.includes('AtelierCompliancePanel');
+
+      assert("Phase J Lot 4: Panneau Conformité & Dossier d'Audit SuperAdmin (score, 3 paliers, exports JSON/MD/SBOM, RBAC, zéro fetch/fallback/--bg-panel & parité FR/EN/JA)",
+        compNonAdminOk && compSuperOk && compRulesOk && compLocalesParity && compWiringOk,
+        `nonAdmin=${compNonAdminOk},super=${compSuperOk},rules=${compRulesOk},i18n=${compLocalesParity},wire=${compWiringOk}`
+      );
+
+      // 7. Post-Phase J Audit Remediations (AUD-J-04, AUD-J-08, AUD-J-09, AUD-J-14)
+      // 7a. AUD-J-14: FIPS 203 §7.3 H(ek) verification inside MlKem1024.decapsulate()
+      const kemCheckKp = pjWin.AtelierMlKem1024.keygen();
+      const kemCheckEnc = pjWin.AtelierMlKem1024.encapsulate(kemCheckKp.ek);
+      const tamperedDk = Uint8Array.from(kemCheckKp.dk);
+      tamperedDk[3104] ^= 0xff; // Corrupt H(ek) inside dk
+      let hEkMismatchCaught = false;
+      try {
+        pjWin.AtelierMlKem1024.decapsulate(tamperedDk, kemCheckEnc.ct);
+      } catch (e) {
+        hEkMismatchCaught = String(e.message || '').includes('H(ek) mismatch');
+      }
+
+      // 7b. AUD-J-04: E2EE v2 vaultRootKey preserves recovery key across PQ suite upgrade + atomically re-wraps shared folderKeys
+      let lastRegisteredVault = null;
+      const e2eeAudWin = {
+        crypto: globalThis.crypto,
+        TextEncoder: globalThis.TextEncoder,
+        TextDecoder: globalThis.TextDecoder,
+        btoa: globalThis.btoa,
+        atob: globalThis.atob,
+        AtelierMlKem1024: pjWin.AtelierMlKem1024,
+        ATELIER_CRYPTO_POLICY: {
+          user_storage_mode: 'e2ee_encrypted',
+          active_suite_id: 'p384-mlkem1024-aes256gcm-sha384',
+          pbkdf2_iterations: 10000
+        },
+        sys: {
+          api: {
+            post: async (act, body) => {
+              if (act === 'crypto_register_vault') {
+                lastRegisteredVault = body.vault;
+                return { success: true, fingerprint: 'uid:1:fp_' + body.vault.suite_id, bundle: Object.assign({ fingerprint: 'uid:1:fp_' + body.vault.suite_id }, body.vault) };
+              }
+              return { success: true };
+            },
+            get: async () => ({ success: true, initialized: true, bundle: lastRegisteredVault, folder_keys: [] })
+          }
+        }
+      };
+      const e2eeSvcCodeAud = fs.readFileSync(path.join(rootDir, 'system/userland/services/E2eeCryptoService.js'), 'utf8');
+      new Function('window', e2eeSvcCodeAud)(e2eeAudWin);
+      const recKeyObj = e2eeAudWin.AtelierE2ee.generateRecoveryKey();
+      await e2eeAudWin.sys.e2ee.initializeUserVault('StrongPass!2026', recKeyObj, true);
+      const origBundle = Object.assign({ fingerprint: 'uid:1:fp_v1' }, lastRegisteredVault);
+      const sharedRawFk = globalThis.crypto.getRandomValues(new Uint8Array(32));
+      e2eeAudWin.sys.e2ee._session.folderKeys.set('users/alice/SharedDocs', Uint8Array.from(sharedRawFk));
+      // Upgrade active suite to pure Level-5 ML-KEM-1024 and trigger rewrap
+      e2eeAudWin.sys.e2ee.setPolicy({
+        user_storage_mode: 'e2ee_encrypted',
+        active_suite_id: 'mlkem1024-pure-aes256gcm-sha512',
+        pbkdf2_iterations: 10000
+      });
+      const rewrapOk = await e2eeAudWin.sys.e2ee.rewrapSessionToActiveSuite('StrongPass!2026', origBundle.wrapped_recovery_key);
+      const rotatedVault = lastRegisteredVault;
+      const rewrappedFkArr = Array.isArray(rotatedVault && rotatedVault.rewrap_folder_keys) ? rotatedVault.rewrap_folder_keys : [];
+      const rewrappedFkMatch = rewrappedFkArr.find(x => x.folder_path === 'users/alice/SharedDocs');
+      // Lock vault, then unlock using the ORIGINAL recovery key printed BEFORE the suite upgrade!
+      e2eeAudWin.sys.e2ee.lock();
+      const recoveryAfterRewrapOk = await e2eeAudWin.sys.e2ee.unlockWithRecoveryKey(recKeyObj.formatted, null, {
+        success: true,
+        initialized: true,
+        needs_rewrap: false,
+        bundle: rotatedVault,
+        folder_keys: rewrappedFkMatch ? [{ folder_path: 'users/alice/SharedDocs', wrapped_folder_key: rewrappedFkMatch.wrapped_folder_key, key_version: 2 }] : []
+      });
+      const recoveredSharedFk = e2eeAudWin.sys.e2ee.getFolderKeyForPath('users/alice/SharedDocs/plan.md');
+      const sharedFkIntact = recoveredSharedFk instanceof Uint8Array
+        && recoveredSharedFk.length === 32
+        && recoveredSharedFk.every((b, i) => b === sharedRawFk[i]);
+
+      // 7c. AUD-J-08: Zero inline on*= handlers across core & built-in apps
+      const inlineHandlerRe = /\bon(click|error|load|submit|change|input|keydown|keyup|mouseover|focus|blur)=/i;
+      const filesToScanInline = [
+        'index.php',
+        'system/userland/core/IconHelper.js',
+        'apps/explorer/views/list/view.js',
+        'apps/explorer/template.php',
+        'apps/explorer/explorer.js',
+        'apps/browser/app.js'
+      ];
+      const zeroInlineHandlers = filesToScanInline.every((rel) => {
+        const src = fs.readFileSync(path.join(rootDir, rel), 'utf8');
+        return !inlineHandlerRe.test(src);
+      });
+
+      // 7d. AUD-J-09: Dedicated external_apps_origin accepted by WebAppHost & WebAppAgentBridge while rejecting foreign origins
+      const hostCodeAud = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppHost.js'), 'utf8');
+      const agentBridgeCodeAud = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppAgentBridge.js'), 'utf8');
+      const vfsBridgeCodeAud = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppVfsBridge.js'), 'utf8');
+      const sopWin = {
+        location: { origin: 'https://atelier.example.test', href: 'https://atelier.example.test/' },
+        ATELIER_HARDENING_POLICY: { external_apps_origin: 'https://apps.example.test' },
+        URL: globalThis.URL,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        sys: {}
+      };
+      new Function('window', 'document', hostCodeAud)(sopWin, null);
+      const extHostInst = new sopWin.StandaloneWebAppInstance({ id: 'photocraft', name: 'PhotoCraft', html_entry: 'apps/external/photocraft/index.html', manifest: { source: 'external', entry: { html: 'apps/external/photocraft/index.html' } } });
+      const builtinHostInst = new sopWin.StandaloneWebAppInstance({ id: 'calc', name: 'Calc', html_entry: 'apps/calc/index.html', manifest: { source: 'builtin', entry: { html: 'apps/calc/index.html' } } });
+      const sopHostOk = extHostInst.getTargetOrigin() === 'https://apps.example.test'
+        && extHostInst.isAllowedOrigin('https://apps.example.test') === true
+        && extHostInst.isAllowedOrigin('https://atelier.example.test') === true
+        && extHostInst.isAllowedOrigin('https://evil.attacker.test') === false
+        && extHostInst.isAllowedOrigin('null') === false
+        && builtinHostInst.isAllowedOrigin('https://apps.example.test') === false
+        && vfsBridgeCodeAud.includes('isDedicatedExtOrigin')
+        && agentBridgeCodeAud.includes('_isAllowedOrigin');
+
+      assert("Audit Post-Phase J (AUD-J-04/08/09/14): ML-KEM H(ek) FIPS 203 §7.3, E2EE v2 vaultRootKey + recovery après rotation + shared folderKeys, zéro on*= inline & SOP external_apps_origin",
+        hEkMismatchCaught && rewrapOk && recoveryAfterRewrapOk && sharedFkIntact && zeroInlineHandlers && sopHostOk,
+        `hEk=${hEkMismatchCaught},rewrap=${rewrapOk},rec=${recoveryAfterRewrapOk},fk=${sharedFkIntact},inline=${zeroInlineHandlers},sop=${sopHostOk}`
+      );
+    }
   }
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);

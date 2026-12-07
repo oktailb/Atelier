@@ -76,7 +76,7 @@
       ].filter(Boolean).join('');
 
       const previewHtml = (!isLocked && folder.cover)
-        ? `<img src="${ctx.escapeHtml(folder.cover)}" alt="" loading="lazy" draggable="false" onerror="this.style.display='none';if(this.nextElementSibling){this.nextElementSibling.style.display='flex';}" /><span class="list-preview-fallback" style="display:none;" aria-hidden="true">${icon}</span>`
+        ? `<img src="${ctx.escapeHtml(folder.cover)}" class="atelier-fallback-img" data-fallback-display="flex" alt="" loading="lazy" draggable="false" /><span class="list-preview-fallback" style="display:none;" aria-hidden="true">${icon}</span>`
         : `<span class="list-preview-fallback" aria-hidden="true">${icon}</span>`;
 
       return `
@@ -139,7 +139,7 @@
 
       const dateFormatted = file.mtime_formatted || file.date_formatted || (file.mtime ? new Date(file.mtime * 1000).toLocaleDateString() : '—');
       const previewHtml = file.thumb_url
-        ? `<img src="${ctx.escapeHtml(file.thumb_url)}" alt="" loading="lazy" draggable="false" onerror="this.style.display='none';if(this.nextElementSibling){this.nextElementSibling.style.display='flex';}" /><span class="list-preview-fallback" style="display:none;" aria-hidden="true">${categoryIcon}</span>`
+        ? `<img src="${ctx.escapeHtml(file.thumb_url)}" class="atelier-fallback-img" data-fallback-display="flex" alt="" loading="lazy" draggable="false" /><span class="list-preview-fallback" style="display:none;" aria-hidden="true">${categoryIcon}</span>`
         : `<span class="list-preview-fallback" aria-hidden="true">${categoryIcon}</span>`;
 
       return `

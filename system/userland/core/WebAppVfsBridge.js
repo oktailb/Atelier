@@ -139,6 +139,22 @@
     } catch (e) {}
   }
 
+  function resolveDefaultSaveDir(appInstance, explicitDir = '') {
+    if (explicitDir && typeof explicitDir === 'string') return explicitDir;
+    if (appInstance && appInstance.activeFile && appInstance.activeFile.path) {
+      const split = splitVfsPath(appInstance.activeFile.path);
+      if (split && typeof split.dir === 'string' && split.dir !== '') {
+        return split.dir;
+      }
+    }
+    const expDir = getCurrentExplorerDir();
+    if (expDir) return expDir;
+    const u = (window.sys && window.sys.shares && typeof window.sys.shares.getCurrentUser === 'function')
+      ? window.sys.shares.getCurrentUser()
+      : window.ATELIER_CURRENT_USER;
+    return (u && u.home_dir) || window.ATELIER_USER_HOME || '';
+  }
+
   async function fetchVfsFileAsBlob(appInstance, file) {
     const fileUrl = appInstance && typeof appInstance.resolveFileUrl === 'function'
       ? appInstance.resolveFileUrl(file)
@@ -147,11 +163,25 @@
     const fetchFn = (window && typeof window.fetch === 'function') ? window.fetch.bind(window) : fetch;
     const resp = await fetchFn(fileUrl, { credentials: 'same-origin' });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const blob = await resp.blob();
-    const mime = (appInstance && typeof appInstance.guessMimeType === 'function' && appInstance.guessMimeType(file))
+    let blob = await resp.blob();
+    let mime = (appInstance && typeof appInstance.guessMimeType === 'function' && appInstance.guessMimeType(file))
       || blob.type
       || 'application/octet-stream';
-    const fileName = file.name || (file.path ? file.path.split('/').pop() : 'document');
+    let fileName = file.name || (file.path ? file.path.split('/').pop() : 'document');
+
+    // Phase J (Lot 1): Transparent in-memory E2EE decryption before handing bytes to client-side WASM Craft apps
+    if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.decryptBytesForPath === 'function') {
+      const rawBytes = new Uint8Array(await blob.arrayBuffer());
+      if (window.AtelierE2ee && window.AtelierE2ee.isEncryptedEnvelope(rawBytes)) {
+        const dec = await window.sys.e2ee.decryptBytesForPath(rawBytes, file.path || '');
+        if (dec && dec.encrypted) {
+          mime = dec.origMime || mime;
+          fileName = dec.origName || fileName;
+          const BlobCtor = (window && window.Blob) || Blob;
+          blob = new BlobCtor([dec.bytes], { type: mime });
+        }
+      }
+    }
     return { blob, mime, fileName, fileUrl };
   }
 
@@ -160,16 +190,30 @@
     if (!api || typeof api.upload !== 'function') {
       return { success: false, error: translate('vfs.upload_unavailable') };
     }
+
+    // Phase J (Lot 1): Transparent in-memory E2EE encryption before saving back to an encrypted user space
+    let finalBlob = blob;
+    if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.encryptBlobForPath === 'function') {
+      const encRes = await window.sys.e2ee.encryptBlobForPath(blob, dir || '', filename);
+      if (encRes && encRes.blob) {
+        finalBlob = encRes.blob;
+      }
+    }
+
     const FormDataCtor = (window && window.FormData) || FormData;
     const fd = new FormDataCtor();
     fd.append('dir', dir || '');
     fd.append('overwrite', overwrite ? '1' : '0');
-    fd.append('file', blob, filename);
+    fd.append('file', finalBlob, filename);
 
     const res = await api.upload('upload_file', fd);
     if (res && res.success) {
+      const savedPath = dir ? `${dir}/${filename}` : filename;
+      if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.invalidatePathCache === 'function') {
+        window.sys.e2ee.invalidatePathCache(savedPath);
+      }
       refreshExplorerIfVisible(dir || '');
-      return { success: true, path: dir ? `${dir}/${filename}` : filename, data: res };
+      return { success: true, path: savedPath, data: res };
     }
     const serverErr = (res && res.error)
       || (res && Array.isArray(res.errors) && res.errors.length > 0 ? res.errors.join(' ') : '')
@@ -482,7 +526,7 @@
 
           const dest = await window.sys.pickSaveLocation({
             title: translate('vfs.save_for_app', { app: appTitle }),
-            initialPath: getCurrentExplorerDir(),
+            initialPath: resolveDefaultSaveDir(appInstance),
             suggestedName,
             allowLocalFallback: Boolean(origShowSaveFilePicker)
           });
@@ -532,7 +576,7 @@
           blobPromise.then(async (capturedBlob) => {
             const dest = await window.sys.pickSaveLocation({
               title: translate('vfs.save_for_app', { app: appTitle }),
-              initialPath: getCurrentExplorerDir(),
+              initialPath: resolveDefaultSaveDir(appInstance),
               suggestedName,
               allowLocalFallback: true
             });
@@ -744,14 +788,28 @@
       }
       if (!matchedInstance || !matchedIframe) return;
 
-      // Strictly require same-origin (defeats cross-origin iframe navigation hijacking)
+      // AUD-J-09: Strictly allow main origin OR configured dedicated `external_apps_origin` for external apps (still pinned to event.source === iframe.contentWindow)
       const expectedOrigin = (window.location && window.location.origin && window.location.origin !== 'null')
         ? window.location.origin
         : null;
-      if (!expectedOrigin || !event.origin || event.origin !== expectedOrigin) {
+      let extOrigin = '';
+      const rawExt = window.ATELIER_HARDENING_POLICY && window.ATELIER_HARDENING_POLICY.external_apps_origin;
+      if (rawExt && typeof rawExt === 'string') {
+        try {
+          const u = new URL(rawExt.trim());
+          if (u.protocol === 'http:' || u.protocol === 'https:') extOrigin = u.origin;
+        } catch (e) {
+          extOrigin = rawExt.trim().replace(/\/+$/, '');
+        }
+      }
+      const isExternalInst = typeof matchedInstance.isExternalApp === 'function'
+        ? matchedInstance.isExternalApp()
+        : Boolean((matchedInstance.htmlEntry && String(matchedInstance.htmlEntry).includes('apps/external/')) || (matchedInstance.manifest && matchedInstance.manifest.source === 'external'));
+      const isDedicatedExtOrigin = Boolean(extOrigin && isExternalInst && event.origin === extOrigin);
+      if (!expectedOrigin || !event.origin || event.origin === 'null' || (event.origin !== expectedOrigin && !isDedicatedExtOrigin)) {
         return;
       }
-      const targetOrigin = expectedOrigin;
+      const targetOrigin = event.origin;
 
       if (isCloseMsg) {
         if (typeof matchedInstance.requestCloseFromApp === 'function') {
@@ -819,7 +877,7 @@
 
         const dest = await window.sys.pickSaveLocation({
           title: msg.title || translate('vfs.save_for_app', { app: appTitle }),
-          initialPath: msg.dir || getCurrentExplorerDir(),
+          initialPath: resolveDefaultSaveDir(matchedInstance, msg.dir || ''),
           suggestedName,
           allowLocalFallback: false
         });

@@ -122,12 +122,23 @@
               <p style="color: var(--text-muted, #94a3b8); font-size: 0.9rem; max-width: 480px; margin: 0 auto 1.5rem auto;">
                 ${this.escapeHtml(this.t('explorer.err_template_missing_desc'))}
               </p>
-              <button type="button" onclick="location.reload()" style="padding: 0.5rem 1.25rem; border-radius: 8px; border: 1px solid rgba(255,255,255,0.2); background: rgba(99,102,241,0.2); color: #fff; cursor: pointer;">
+              <button type="button" class="explorer-missing-template-reload-btn" style="padding: 0.5rem 1.25rem; border-radius: 8px; border: 1px solid rgba(255,255,255,0.2); background: rgba(99,102,241,0.2); color: #fff; cursor: pointer;">
                 ${this.escapeHtml(this.t('explorer.refresh_page'))}
               </button>
             </div>
           `;
+          const reloadBtn = this.containerEl.querySelector('.explorer-missing-template-reload-btn');
+          if (reloadBtn) {
+            reloadBtn.addEventListener('click', () => window.location.reload());
+          }
         }
+      }
+      const diagCloseBtn = this.containerEl.querySelector('.storage-diagnostic-close-btn');
+      if (diagCloseBtn) {
+        diagCloseBtn.addEventListener('click', () => {
+          const banner = diagCloseBtn.closest('.storage-diagnostic-banner');
+          if (banner) banner.style.display = 'none';
+        });
       }
       this.containerEl.id = `explorer-container-${this.id}`;
     }
@@ -496,16 +507,22 @@
         if (this.el.searchResultsBanner) this.el.searchResultsBanner.style.display = 'none';
 
         const norm = (url) => this.stateManager ? this.stateManager.normalizeThumbUrl(url) : url;
+        const e2eeSvc = window.sys && window.sys.e2ee;
+        const e2eeActive = Boolean(e2eeSvc && typeof e2eeSvc.isE2eeActive === 'function' && e2eeSvc.isE2eeActive());
 
         this.state.directories = (json.directories || []).map(d => ({
           ...d,
-          cover: norm(d.cover)
+          cover: (e2eeActive && e2eeSvc.isUserSpacePath(d.path)) ? null : norm(d.cover)
         }));
-        this.state.files = (json.files || []).map(f => ({
-          ...f,
-          thumb_url: norm(f.thumb_url),
-          file_url: norm(f.file_url)
-        }));
+        this.state.files = (json.files || []).map(f => {
+          const isE2eeItem = Boolean(f.e2ee_thumb || (e2eeActive && e2eeSvc.isUserSpacePath(f.path)));
+          return {
+            ...f,
+            e2ee_thumb: isE2eeItem,
+            thumb_url: isE2eeItem ? this._getE2eePlaceholderThumb(f) : norm(f.thumb_url),
+            file_url: norm(f.file_url)
+          };
+        });
         this.state.overrides = json.overrides || {};
         if (this.state.overrides.background) {
           this.state.overrides.background = norm(this.state.overrides.background);
@@ -997,6 +1014,40 @@
       }
 
       this.bindMediaCardEvents();
+      this._hydrateE2eeThumbnails(initialSlice, renderGen);
+    }
+
+    _getE2eePlaceholderThumb(file) {
+      const icon = (file && file.category === 'image') ? '🔐' : (window.IconHelper ? window.IconHelper.getFileIcon(file) : '🔒');
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="240" viewBox="0 0 320 240"><rect width="320" height="240" rx="12" fill="#1e293b"/><text x="160" y="132" text-anchor="middle" font-size="56">${icon}</text></svg>`;
+      return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+    }
+
+    _hydrateE2eeThumbnails(slice, renderGen) {
+      const e2ee = window.sys && window.sys.e2ee;
+      if (!e2ee || !e2ee.isE2eeActive() || !this.el || !this.el.mediaGrid) return;
+      if (!Array.isArray(slice) || slice.length === 0) return;
+      if (!e2ee.isUnlocked()) return;
+
+      const imgs = slice
+        .map((file, idx) => ({ file, idx }))
+        .filter(({ file }) => file && file.category === 'image' && file.extension !== 'svg' && e2ee.isUserSpacePath(file.path));
+      if (imgs.length === 0) return;
+
+      (async () => {
+        for (const { file, idx } of imgs) {
+          if (renderGen !== this._renderGeneration) return;
+          const card = this.el.mediaGrid.querySelector(`[data-index="${idx}"]`);
+          const imgEl = card ? card.querySelector('img') : null;
+          if (!imgEl) continue;
+          const thumbBlobUrl = await e2ee.generateClientThumbnailUrl(file.path, file.file_url || '', file.mtime || 0);
+          if (renderGen !== this._renderGeneration) return;
+          if (thumbBlobUrl && imgEl.isConnected) {
+            imgEl.src = thumbBlobUrl;
+            imgEl.style.display = '';
+          }
+        }
+      })().catch(() => {});
     }
 
     _setupChunkedRendering(list, batchSize, viewPlugin, context, renderGen) {
@@ -2301,6 +2352,22 @@
             if (inst.navigationManager) inst.navigationManager.updateStatusBar();
           });
           this.updateViewModeUI();
+        });
+
+        window.EventBus.on('e2ee:unlocked', () => {
+          this.instances.forEach(inst => {
+            if (inst && inst.state && Array.isArray(inst.state.filteredFiles) && typeof inst._hydrateE2eeThumbnails === 'function') {
+              inst._hydrateE2eeThumbnails(inst.state.filteredFiles.slice(0, 80), inst._renderGeneration);
+            }
+          });
+        });
+
+        window.EventBus.on('e2ee:locked', () => {
+          this.instances.forEach(inst => {
+            if (inst && inst.state && Array.isArray(inst.state.filteredFiles) && typeof inst.renderGallery === 'function') {
+              inst.renderGallery();
+            }
+          });
         });
 
         window.EventBus.on('fs:changed', () => {

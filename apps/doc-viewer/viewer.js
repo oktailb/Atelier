@@ -1056,7 +1056,10 @@
           if (saveBtn) saveBtn.disabled = true;
 
           try {
-            const json = await window.sys.api.fs.saveTextFile(file.path, newContent);
+            const json = (window.sys && window.sys.e2ee && typeof window.sys.e2ee.saveEncryptedTextFile === 'function'
+                && window.sys.e2ee.isE2eeActive() && window.sys.e2ee.isUserSpacePath(file.path))
+              ? await window.sys.e2ee.saveEncryptedTextFile(file.path, newContent)
+              : await window.sys.api.fs.saveTextFile(file.path, newContent);
             if (saveBtn) saveBtn.disabled = false;
 
             if (json.success) {
@@ -1419,11 +1422,29 @@
         };
         window.addEventListener('keydown', keyHandler);
 
+        // Phase J Lot 1.5: Transparently decrypt E2EE PDFs in RAM for user spaces
+        if (ext === 'pdf' && window.sys && window.sys.e2ee && typeof window.sys.e2ee.resolveFileObjectUrl === 'function'
+            && window.sys.e2ee.isUserSpacePath(file.path)) {
+          const pdfRawUrl = file.file_url + (file.file_url.includes('?') ? '&' : '?') + 'v=' + (file.mtime || Date.now());
+          window.sys.e2ee.resolveFileObjectUrl(pdfRawUrl, file.path, 'application/pdf').then((resolvedPdfUrl) => {
+            if (!resolvedPdfUrl || resolvedPdfUrl === pdfRawUrl || !win.element) return;
+            const obj = win.element.querySelector('object.doc-pdf-iframe');
+            const ifr = win.element.querySelector('iframe.doc-pdf-iframe');
+            if (obj) obj.setAttribute('data', resolvedPdfUrl);
+            if (ifr) ifr.setAttribute('src', resolvedPdfUrl);
+            win.element.querySelectorAll('a[download], a[target="_blank"]').forEach((a) => {
+              a.setAttribute('href', resolvedPdfUrl);
+            });
+          }).catch(() => {});
+        }
+
         // Load Text / Markdown / HTML / LaTeX Asynchronously
         if (isText) {
           try {
             const fetchUrl = file.file_url + (file.file_url.includes('?') ? '&' : '?') + 't=' + Date.now();
-            const text = await window.sys.api.getText(fetchUrl, { cache: 'no-store' });
+            const text = (window.sys && window.sys.e2ee && typeof window.sys.e2ee.fetchDecryptedText === 'function' && window.sys.e2ee.isUserSpacePath(file.path))
+              ? await window.sys.e2ee.fetchDecryptedText(fetchUrl, file.path)
+              : await window.sys.api.getText(fetchUrl, { cache: 'no-store' });
             currentRawText = text;
             updateReaderDisplay();
 
