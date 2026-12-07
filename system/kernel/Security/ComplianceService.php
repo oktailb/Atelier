@@ -152,12 +152,16 @@ class ComplianceService {
             [
                 'id'            => 'sovereign_ai_guard',
                 'category'      => 'crypto',
-                'status'        => $cloudAiBlocked ? 'pass' : 'warn',
+                'status'        => ($cryptoPol['ai_e2ee_mode'] ?? ($cloudAiBlocked ? 'sovereign_only' : 'allow_cloud_with_warning')) === 'sovereign_only' ? 'pass' : 'warn',
                 'weight'        => 7,
-                'detail'        => $cloudAiBlocked
+                'detail'        => ($cryptoPol['ai_e2ee_mode'] ?? ($cloudAiBlocked ? 'sovereign_only' : 'allow_cloud_with_warning')) === 'sovereign_only'
                     ? 'Third-party cloud LLMs strictly blocked in E2EE mode (sovereign/local AI only)'
-                    : 'Cloud AI blocker disabled',
-                'detail_key'    => $cloudAiBlocked ? 'compliance.det_ai_ok' : 'compliance.det_ai_warn',
+                    : (($cryptoPol['ai_e2ee_mode'] ?? '') === 'cloud_no_e2ee_context'
+                        ? 'Hybrid E2EE AI policy: cloud LLMs allowed without E2EE vault context (no E2EE files sent)'
+                        : 'Cloud AI allowed with risk warning in E2EE mode'),
+                'detail_key'    => ($cryptoPol['ai_e2ee_mode'] ?? ($cloudAiBlocked ? 'sovereign_only' : 'allow_cloud_with_warning')) === 'sovereign_only'
+                    ? 'compliance.det_ai_ok'
+                    : (($cryptoPol['ai_e2ee_mode'] ?? '') === 'cloud_no_e2ee_context' ? 'compliance.det_ai_hybrid' : 'compliance.det_ai_warn'),
                 'detail_params' => [],
                 'action_tab'    => 'crypto_policy',
                 'frameworks'    => ['HDS', 'SecNumCloud']

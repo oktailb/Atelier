@@ -490,14 +490,39 @@
       const seq = ++this._searchSeq;
       this._searchTimer = setTimeout(async () => {
         try {
-          const res = await window.sys.api.get('search_file_index', { q, limit: 10 });
+          const e2eeSvc = window.sys && window.sys.e2ee;
+          const useE2eeIdx = Boolean(
+            e2eeSvc && typeof e2eeSvc.isE2eeActive === 'function' && e2eeSvc.isE2eeActive()
+            && typeof e2eeSvc.isUnlocked === 'function' && e2eeSvc.isUnlocked()
+            && typeof e2eeSvc.searchEncryptedIndex === 'function'
+          );
+          const [res, e2eeHits] = await Promise.all([
+            window.sys.api.get('search_file_index', { q, limit: 10 }),
+            useE2eeIdx ? e2eeSvc.searchEncryptedIndex(q).catch(() => []) : Promise.resolve([])
+          ]);
           if (!this.isOpen || seq !== this._searchSeq) return;
-          const rows = (res && res.success && Array.isArray(res.results)) ? res.results : [];
+          const rows = (res && res.success && Array.isArray(res.results)) ? res.results.slice() : [];
+          const seenPaths = new Set(rows.map((r) => String((r && (r.path || r.rel_path)) || '').toLowerCase()));
+          for (const eh of (Array.isArray(e2eeHits) ? e2eeHits.slice(0, 10) : [])) {
+            const ep = String((eh && eh.path) || '').replace(/^\/+/, '');
+            if (!ep || seenPaths.has(ep.toLowerCase())) continue;
+            const em = String((eh && eh.mime) || '');
+            const eCat = em.startsWith('image/') ? 'image' : (em.startsWith('video/') ? 'video' : (em.startsWith('audio/') ? 'audio' : 'doc'));
+            rows.push({
+              path: ep,
+              name: (eh && eh.name) || ep.split('/').pop() || ep,
+              category: eCat,
+              e2ee: true,
+              file_url: `system/endpoints/thumb.php?file=${encodeURIComponent(ep)}&raw=1`
+            });
+            seenPaths.add(ep.toLowerCase());
+          }
           const catFiles = t('palette.cat_files');
-          this.fileItems = rows.map((f) => {
+          this.fileItems = rows.slice(0, 15).map((f) => {
             const p = f.path || f.rel_path || '';
             const name = f.name || p.split('/').pop() || p;
-            const icon = f.category === 'image' ? '🖼️' : (f.category === 'video' ? '🎬' : (f.category === 'audio' ? '🎵' : (f.category === 'archive' ? '📦' : '📄')));
+            const baseIcon = f.category === 'image' ? '🖼️' : (f.category === 'video' ? '🎬' : (f.category === 'audio' ? '🎵' : (f.category === 'archive' ? '📦' : '📄')));
+            const icon = f.e2ee ? '🔐' : baseIcon;
             return {
               id: `file:${p}`,
               category: catFiles,

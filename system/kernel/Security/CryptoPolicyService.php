@@ -130,6 +130,15 @@ class CryptoPolicyService {
 
     public const ALLOWED_PADDING_MODES = ['none', 'block_64k', 'pow2'];
 
+    public const AI_E2EE_SOVEREIGN_ONLY = 'sovereign_only';
+    public const AI_E2EE_CLOUD_NO_CONTEXT = 'cloud_no_e2ee_context';
+    public const AI_E2EE_ALLOW_WITH_WARNING = 'allow_cloud_with_warning';
+    public const ALLOWED_AI_E2EE_MODES = [
+        self::AI_E2EE_SOVEREIGN_ONLY,
+        self::AI_E2EE_CLOUD_NO_CONTEXT,
+        self::AI_E2EE_ALLOW_WITH_WARNING
+    ];
+
     /** Well-known third-party cloud LLM provider types/hosts blocked under Sovereign AI E2EE mode */
     private const THIRD_PARTY_CLOUD_AI_TYPES = ['anthropic', 'gemini'];
     private const THIRD_PARTY_CLOUD_AI_HOSTS = [
@@ -150,8 +159,9 @@ class CryptoPolicyService {
             'chunk_size_mb'                   => 2,       // 1..4 MB streaming E2EE chunks
             'require_recovery_key_confirm'    => true,
             'suite_generation'                => 1,
-            // Phase J, Lot 2: Metadata / Size Padding, Sovereign AI & Audit Log Minimization
+            // Phase J, Lot 2: Metadata / Size Padding, Sovereign AI (3-level) & Audit Log Minimization
             'padding_mode'                    => 'none',  // 'none' | 'block_64k' | 'pow2'
+            'ai_e2ee_mode'                    => self::AI_E2EE_SOVEREIGN_ONLY,
             'block_third_party_cloud_ai'      => true,
             'sovereign_ai_domains'            => [],
             'pseudonymize_logs'               => false,
@@ -204,7 +214,14 @@ class CryptoPolicyService {
         if (!in_array((string)($merged['padding_mode'] ?? 'none'), self::ALLOWED_PADDING_MODES, true)) {
             $merged['padding_mode'] = 'none';
         }
-        $merged['block_third_party_cloud_ai'] = !empty($merged['block_third_party_cloud_ai']);
+        $rawAiMode = isset($merged['ai_e2ee_mode']) ? trim((string)$merged['ai_e2ee_mode']) : '';
+        if (!in_array($rawAiMode, self::ALLOWED_AI_E2EE_MODES, true)) {
+            $rawAiMode = !empty($merged['block_third_party_cloud_ai'])
+                ? self::AI_E2EE_SOVEREIGN_ONLY
+                : self::AI_E2EE_ALLOW_WITH_WARNING;
+        }
+        $merged['ai_e2ee_mode'] = $rawAiMode;
+        $merged['block_third_party_cloud_ai'] = ($rawAiMode === self::AI_E2EE_SOVEREIGN_ONLY);
         $merged['sovereign_ai_domains'] = self::normalizeDomainList($merged['sovereign_ai_domains'] ?? []);
         $merged['pseudonymize_logs'] = !empty($merged['pseudonymize_logs']);
         $merged['log_retention_days'] = max(7, min(3650, (int)($merged['log_retention_days'] ?? 90)));
@@ -229,19 +246,11 @@ class CryptoPolicyService {
     }
 
     /**
-     * Checks whether an LLM provider profile is allowed under Sovereign AI E2EE isolation.
-     * Allowed when:
-     *   - Instance is NOT in E2EE mode, OR `block_third_party_cloud_ai` is disabled, OR
-     *   - Provider type is `ollama`, OR
-     *   - Endpoint host is loopback / private RFC1918 LAN / `.local` / `.lan` / `.internal`, OR
-     *   - Endpoint host matches `sovereign_ai_domains` SuperAdmin allowlist.
+     * Checks whether a given LLM profile endpoint is inherently sovereign (Ollama, loopback/RFC1918 LAN,
+     * `.local`/`.lan`/`.internal`, or explicitly allowlisted in `sovereign_ai_domains`).
      */
-    public static function isSovereignAiProfile(string $projectRoot, array $profile): bool {
+    public static function isProfileInherentlySovereign(string $projectRoot, array $profile): bool {
         $policy = self::getPolicy($projectRoot);
-        if ($policy['user_storage_mode'] !== self::MODE_E2EE_ENCRYPTED || empty($policy['block_third_party_cloud_ai'])) {
-            return true;
-        }
-
         $type = strtolower(trim((string)($profile['type'] ?? 'openai_compat')));
         $baseUrl = trim((string)($profile['base_url'] ?? ''));
 
@@ -262,7 +271,7 @@ class CryptoPolicyService {
             }
         }
 
-        // Known third-party cloud LLM hosts are strictly blocked
+        // Known third-party cloud LLM hosts are never sovereign
         foreach (self::THIRD_PARTY_CLOUD_AI_HOSTS as $cloudHost) {
             if ($host === $cloudHost || substr($host, -(strlen($cloudHost) + 1)) === '.' . $cloudHost) {
                 return false;
@@ -291,6 +300,79 @@ class CryptoPolicyService {
         }
 
         return false;
+    }
+
+    /**
+     * Checks whether an LLM provider profile is allowed under Sovereign AI E2EE isolation.
+     * Allowed when:
+     *   - Instance is NOT in E2EE mode, OR `ai_e2ee_mode` is not `sovereign_only`, OR
+     *   - The profile endpoint is inherently sovereign (Ollama / LAN / allowlisted domain).
+     */
+    public static function isSovereignAiProfile(string $projectRoot, array $profile): bool {
+        $policy = self::getPolicy($projectRoot);
+        if ($policy['user_storage_mode'] !== self::MODE_E2EE_ENCRYPTED || ($policy['ai_e2ee_mode'] ?? self::AI_E2EE_SOVEREIGN_ONLY) !== self::AI_E2EE_SOVEREIGN_ONLY) {
+            return true;
+        }
+        return self::isProfileInherentlySovereign($projectRoot, $profile);
+    }
+
+    /**
+     * Evaluates the 3-level E2EE AI policy for an outgoing LLM request.
+     *   - `sovereign_only`           : blocks all third-party cloud LLMs (403 `e2ee_cloud_ai_blocked`)
+     *   - `cloud_no_e2ee_context`    : allows cloud LLMs for OS/public tasks, blocks requests carrying E2EE context (403 `e2ee_context_blocked_for_cloud_ai`)
+     *   - `allow_cloud_with_warning` : allows cloud LLMs with explicit risk warning & audit trail
+     */
+    public static function evaluateAiRequestPolicy(string $projectRoot, array $profile, bool $hasE2eeContext = false): array {
+        $policy = self::getPolicy($projectRoot);
+        $e2eeActive = ($policy['user_storage_mode'] === self::MODE_E2EE_ENCRYPTED);
+        $mode = (string)($policy['ai_e2ee_mode'] ?? self::AI_E2EE_SOVEREIGN_ONLY);
+        $sovereign = self::isProfileInherentlySovereign($projectRoot, $profile);
+
+        if (!$e2eeActive || $sovereign) {
+            return [
+                'allowed'              => true,
+                'e2ee_active'          => $e2eeActive,
+                'mode'                 => $mode,
+                'is_sovereign_profile' => $sovereign,
+                'cloud_e2ee_warning'   => false,
+                'code'                 => '',
+                'error'                => ''
+            ];
+        }
+
+        if ($mode === self::AI_E2EE_SOVEREIGN_ONLY) {
+            return [
+                'allowed'              => false,
+                'e2ee_active'          => true,
+                'mode'                 => $mode,
+                'is_sovereign_profile' => false,
+                'cloud_e2ee_warning'   => false,
+                'code'                 => 'e2ee_cloud_ai_blocked',
+                'error'                => 'Third-party cloud LLM providers are blocked while E2EE Sovereign AI isolation is active. Use a local/LAN provider (Ollama, vLLM, LM Studio) or allowlist a sovereign enclave domain.'
+            ];
+        }
+
+        if ($mode === self::AI_E2EE_CLOUD_NO_CONTEXT && $hasE2eeContext) {
+            return [
+                'allowed'              => false,
+                'e2ee_active'          => true,
+                'mode'                 => $mode,
+                'is_sovereign_profile' => false,
+                'cloud_e2ee_warning'   => true,
+                'code'                 => 'e2ee_context_blocked_for_cloud_ai',
+                'error'                => 'Sending E2EE vault files/context to third-party cloud LLMs is blocked by instance policy (cloud_no_e2ee_context). Switch to a local/sovereign model or detach E2EE files.'
+            ];
+        }
+
+        return [
+            'allowed'              => true,
+            'e2ee_active'          => true,
+            'mode'                 => $mode,
+            'is_sovereign_profile' => false,
+            'cloud_e2ee_warning'   => true,
+            'code'                 => '',
+            'error'                => ''
+        ];
     }
 
     public static function getPublicPolicy(string $projectRoot): array {
@@ -389,9 +471,19 @@ class CryptoPolicyService {
         $sovereignDomains = array_key_exists('sovereign_ai_domains', $input)
             ? self::normalizeDomainList($input['sovereign_ai_domains'])
             : (array)($current['sovereign_ai_domains'] ?? []);
-        $blockCloudAi = array_key_exists('block_third_party_cloud_ai', $input)
-            ? !empty($input['block_third_party_cloud_ai'])
-            : !empty($current['block_third_party_cloud_ai']);
+        if (isset($input['ai_e2ee_mode'])) {
+            $aiE2eeMode = trim((string)$input['ai_e2ee_mode']);
+            if (!in_array($aiE2eeMode, self::ALLOWED_AI_E2EE_MODES, true)) {
+                return ['success' => false, 'status' => 400, 'error' => 'Invalid ai_e2ee_mode (expected sovereign_only, cloud_no_e2ee_context or allow_cloud_with_warning).'];
+            }
+            $blockCloudAi = ($aiE2eeMode === self::AI_E2EE_SOVEREIGN_ONLY);
+        } elseif (array_key_exists('block_third_party_cloud_ai', $input)) {
+            $blockCloudAi = !empty($input['block_third_party_cloud_ai']);
+            $aiE2eeMode = $blockCloudAi ? self::AI_E2EE_SOVEREIGN_ONLY : self::AI_E2EE_ALLOW_WITH_WARNING;
+        } else {
+            $aiE2eeMode = (string)($current['ai_e2ee_mode'] ?? self::AI_E2EE_SOVEREIGN_ONLY);
+            $blockCloudAi = ($aiE2eeMode === self::AI_E2EE_SOVEREIGN_ONLY);
+        }
         $pseudonymizeLogs = array_key_exists('pseudonymize_logs', $input)
             ? !empty($input['pseudonymize_logs'])
             : ($switchingToE2ee ? true : !empty($current['pseudonymize_logs']));
@@ -410,6 +502,7 @@ class CryptoPolicyService {
                 : !empty($current['require_recovery_key_confirm']),
             'suite_generation'             => $nextGen,
             'padding_mode'                 => $paddingMode,
+            'ai_e2ee_mode'                 => $aiE2eeMode,
             'block_third_party_cloud_ai'   => $blockCloudAi,
             'sovereign_ai_domains'         => $sovereignDomains,
             'pseudonymize_logs'            => $pseudonymizeLogs,

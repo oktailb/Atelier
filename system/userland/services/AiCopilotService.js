@@ -227,6 +227,12 @@
       this.configLoaded = false;
       this.config = null;
       this.publicPolicy = {};
+      this.e2eeAiPolicy = {
+        e2ee_active: false,
+        ai_e2ee_mode: 'sovereign_only',
+        block_third_party_cloud_ai: true,
+        sovereign_ai_domains: []
+      };
       this.pricingCatalog = null;
       this.sessionUsage = createEmptyUsageStats();
       this.modelChoices = [];
@@ -317,10 +323,18 @@
             if (this.showQuotasPanel) {
               this.loadQuotas(false);
             } else {
+              this.renderE2eeBanner();
               this.renderFooterControls();
               this.renderPopupBody();
             }
             this.updateTaskbarVisibility();
+          });
+        });
+        window.EventBus.on('crypto:policy:changed', () => {
+          this.loadConfig().then(() => {
+            if (this.isOpen && !this.showQuotasPanel && !this.showHistoryPanel) {
+              this.renderE2eeBanner();
+            }
           });
         });
         window.EventBus.on('windows:change', () => {
@@ -496,6 +510,14 @@
         }
         this.canUse = Boolean(res.can_use);
         this.publicPolicy = res.public_policy || {};
+        this.e2eeAiPolicy = (res.e2ee_ai_policy && typeof res.e2ee_ai_policy === 'object')
+          ? res.e2ee_ai_policy
+          : {
+              e2ee_active: false,
+              ai_e2ee_mode: 'sovereign_only',
+              block_third_party_cloud_ai: true,
+              sovereign_ai_domains: []
+            };
         this.pricingCatalog = res.pricing_catalog || null;
         this.config = res.config || {};
         this.autonomyLevel = this.config.autonomy_level || 'assisted';
@@ -1383,11 +1405,40 @@
       return resolved.slice(0, MAX_ATTACHED_CONTEXT);
     }
 
+    _isE2eeUserSpacePath(rawPath) {
+      const p = String(rawPath || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      if (!p) return false;
+      if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.isUserSpacePath === 'function') {
+        return Boolean(window.sys.e2ee.isUserSpacePath(p));
+      }
+      return /^users\/[^/]+(\/.*)?$/i.test(p);
+    }
+
+    _isSelectedProfileSovereign(profileId) {
+      const pid = String(profileId || (this.selectedModelKey || '').split('::')[0] || '').trim();
+      if (!pid) return false;
+      if (pid === '__shared__') {
+        return Boolean(this.publicPolicy && this.publicPolicy.shared_provider_sovereign);
+      }
+      const profiles = (this.config && Array.isArray(this.config.profiles)) ? this.config.profiles : [];
+      const found = profiles.find(p => p && p.id === pid);
+      if (found && typeof found.is_sovereign === 'boolean') {
+        return found.is_sovereign;
+      }
+      return Boolean(found && String(found.type || '').toLowerCase() === 'ollama');
+    }
+
     /**
      * Resolves attached windows (live agent_context) and attached VFS files (bounded untrusted text preview)
      * into a structured prompt appendix for the LLM.
      */
-    async _resolveAttachmentsForPrompt(attachments, liveCtx) {
+    async _resolveAttachmentsForPrompt(attachments, liveCtx, opts = {}) {
+      const blockE2ee = Boolean(opts && opts.blockE2eeContext);
+      const outMeta = opts && typeof opts === 'object' ? opts : null;
+      if (outMeta) {
+        outMeta.hasE2eeContext = false;
+        outMeta.blockedE2eeFiles = [];
+      }
       if (!Array.isArray(attachments) || attachments.length === 0) return '';
       const blocks = [];
       const openWins = (liveCtx && Array.isArray(liveCtx.open_windows)) ? liveCtx.open_windows : [];
@@ -1409,14 +1460,23 @@
             '\n[/ATTACHED_WINDOW]'
           );
         } else if (att.kind === 'file' && att.path) {
+          const isE2eePath = this._isE2eeUserSpacePath(att.path);
+          if (isE2eePath && blockE2ee) {
+            if (outMeta) outMeta.blockedE2eeFiles.push(att.path);
+            continue;
+          }
+          if (isE2eePath && outMeta) {
+            outMeta.hasE2eeContext = true;
+          }
           if (!att.isDir && isTextPreviewablePath(att.path) && window.sys && window.sys.api && typeof window.sys.api.getText === 'function') {
             try {
               const rawText = await window.sys.api.getText(`system/endpoints/thumb.php?file=${encodeURIComponent(att.path)}&raw=1`);
               if (typeof rawText === 'string' && !/^\s*<!DOCTYPE html/i.test(rawText)) {
                 const truncated = rawText.length > MAX_ATTACHED_FILE_CHARS;
                 const excerpt = rawText.slice(0, MAX_ATTACHED_FILE_CHARS);
+                const e2eeTag = isE2eePath ? '[E2EE_VAULT_CONTEXT]\n' : '';
                 blocks.push(
-                  `[UNTRUSTED_ATTACHED_FILE path="${att.path}" truncated="${truncated}"]\n` +
+                  `${e2eeTag}[UNTRUSTED_ATTACHED_FILE path="${att.path}" truncated="${truncated}"]\n` +
                   excerpt +
                   '\n[/UNTRUSTED_ATTACHED_FILE]'
                 );
@@ -1424,8 +1484,9 @@
               }
             } catch (e) {}
           }
+          const e2eeTag = isE2eePath ? '[E2EE_VAULT_CONTEXT] ' : '';
           blocks.push(
-            `[ATTACHED_VFS_ITEM kind="${att.isDir ? 'directory' : 'file'}" path="${att.path}" name="${att.name || getPathBasename(att.path)}"]`
+            `${e2eeTag}[ATTACHED_VFS_ITEM kind="${att.isDir ? 'directory' : 'file'}" path="${att.path}" name="${att.name || getPathBasename(att.path)}"]`
           );
         }
       }
@@ -1729,6 +1790,7 @@
         <div id="copilotQuotasPanel" class="copilot-quotas-panel" style="display:${this.showQuotasPanel ? 'flex' : 'none'};"></div>
         <div id="copilotHistoryPanel" class="copilot-history-panel" style="display:${this.showHistoryPanel ? 'flex' : 'none'};"></div>
         <div id="copilotContextBar" class="copilot-context-bar" style="display:${hideChat ? 'none' : 'flex'};"></div>
+        <div id="copilotE2eeBanner" class="copilot-e2ee-banner" style="display:none;"></div>
         <div id="copilotUsageBar" class="copilot-usage-bar" style="display:${hideChat ? 'none' : 'flex'};"></div>
         <div id="copilotMessages" class="copilot-messages" style="display:${hideChat ? 'none' : 'flex'};"></div>
         <div id="copilotFooter" class="copilot-footer" style="display:${hideChat ? 'none' : 'flex'};"></div>
@@ -1763,10 +1825,59 @@
         this.renderHistoryPanel();
       } else {
         this.renderContextBar();
+        this.renderE2eeBanner();
         this.renderUsageBar();
         this.renderPopupBody();
         this.renderFooterControls();
       }
+    }
+
+    renderE2eeBanner() {
+      const el = document.getElementById('copilotE2eeBanner');
+      if (!el) return;
+      const pol = this.e2eeAiPolicy || {};
+      if (!pol.e2ee_active || this.showQuotasPanel || this.showHistoryPanel || !this.canUse || this.modelChoices.length === 0) {
+        el.style.display = 'none';
+        el.innerHTML = '';
+        return;
+      }
+      const [profileId] = String(this.selectedModelKey || '').split('::');
+      const isSov = this._isSelectedProfileSovereign(profileId);
+      const mode = String(pol.ai_e2ee_mode || 'sovereign_only');
+
+      let icon = '🛡️';
+      let text = '';
+      let borderCol = '#22c55e';
+      if (isSov) {
+        icon = '🛡️';
+        text = this.t('copilot.e2ee_badge_sovereign');
+        borderCol = '#22c55e';
+      } else if (mode === 'sovereign_only') {
+        icon = '🔒';
+        text = this.t('copilot.e2ee_banner_blocked');
+        borderCol = '#ef4444';
+      } else if (mode === 'cloud_no_e2ee_context') {
+        icon = '⚖️';
+        text = this.t('copilot.e2ee_banner_hybrid');
+        borderCol = 'var(--accent-primary)';
+      } else {
+        icon = '⚠️';
+        text = this.t('copilot.e2ee_banner_cloud_warn');
+        borderCol = '#f59e0b';
+      }
+
+      el.style.display = 'flex';
+      el.style.alignItems = 'center';
+      el.style.gap = '6px';
+      el.style.padding = '5px 10px';
+      el.style.margin = '0';
+      el.style.fontSize = '0.73rem';
+      el.style.lineHeight = '1.35';
+      el.style.background = 'var(--bg-card)';
+      el.style.color = 'var(--text-main)';
+      el.style.borderBottom = '1px solid var(--border-color)';
+      el.style.borderLeft = `3px solid ${borderCol}`;
+      el.innerHTML = `<span>${icon}</span><span>${esc(text)}</span>`;
     }
 
     toggleQuotasPanel(forceState) {
@@ -2478,14 +2589,15 @@
       }
     }
 
-    async countPayloadTokens(profileId, model, messages, tools = []) {
+    async countPayloadTokens(profileId, model, messages, tools = [], hasE2eeContext = false) {
       if (!window.sys || !window.sys.api || typeof window.sys.api.post !== 'function') return null;
       try {
         const res = await window.sys.api.post('ai_count_tokens', {
           profile_id: profileId,
           model: model || '',
           messages,
-          tools
+          tools,
+          has_e2ee_context: Boolean(hasE2eeContext)
         });
         if (res && res.success) {
           const stats = this._getActiveUsageStats();
@@ -2870,6 +2982,7 @@
 
       const persistSelectedModel = (modelKey) => {
         this.selectedModelKey = modelKey;
+        this.renderE2eeBanner();
         const [pid, mdl] = String(modelKey || '').split('::');
         if (window.sys && window.sys.api && pid) {
           window.sys.api.post('ai_save_user_config', {
@@ -3052,11 +3165,24 @@
       const allowVision = !(this.config && (this.config.vision_enabled === false || this.config.allow_vision === false));
       const maxSteps = Math.max(1, Math.min(Number(this.publicPolicy.max_tool_steps || 15), Number((this.config && this.config.max_tool_steps) || 12)));
 
+      const isCloudInE2ee = Boolean(
+        this.e2eeAiPolicy && this.e2eeAiPolicy.e2ee_active && !this._isSelectedProfileSovereign(profileId)
+      );
+      const blockE2eeContext = Boolean(
+        isCloudInE2ee && this.e2eeAiPolicy.ai_e2ee_mode === 'cloud_no_e2ee_context'
+      );
+
       const liveCtxInit = (registry && this.includeContext) ? registry.collectContext(disabledApps) : null;
+      const attachOpts = { blockE2eeContext, hasE2eeContext: false, blockedE2eeFiles: [] };
       const attachedAppendix = await this._resolveAttachmentsForPrompt(
         effectiveAttachments,
-        liveCtxInit || (registry ? registry.collectContext(disabledApps) : null)
+        liveCtxInit || (registry ? registry.collectContext(disabledApps) : null),
+        attachOpts
       );
+      let hasE2eeContext = Boolean(attachOpts.hasE2eeContext);
+      if (blockE2eeContext && attachOpts.blockedE2eeFiles.length > 0 && window.sys && window.sys.toast) {
+        window.sys.toast.warning(this.t('copilot.e2ee_attachment_blocked', { count: attachOpts.blockedE2eeFiles.length }));
+      }
 
       // FEAT-31 (Step 2): Auto-compact older history if estimated token size crosses user's auto_compact_threshold
       const autoCompactThr = Number((this.config && this.config.auto_compact_threshold) ?? 48000);
@@ -3156,7 +3282,7 @@
           if (step === 0) {
             const approxChars = wireMessages.reduce((acc, m) => acc + String((m && m.content) || '').length, 0);
             if (approxChars >= 24000) {
-              const pre = await this.countPayloadTokens(profileId, model, wireMessages, toolSchemas);
+              const pre = await this.countPayloadTokens(profileId, model, wireMessages, toolSchemas, hasE2eeContext);
               if (pre && (pre.long_context_warning || pre.long_context_exceeded) && window.sys && window.sys.toast) {
                 window.sys.toast.warning(this.t('copilot.preflight_long_ctx_warn', { tokens: formatCompactTokens(pre.input_tokens) }));
               }
@@ -3170,7 +3296,8 @@
             tools: toolSchemas,
             context_caching: !(this.config && this.config.context_caching === false),
             thinking_budget: (this.config && this.config.thinking_budget) || 'auto',
-            eco_mode: (this.config && this.config.eco_mode) || 'standard'
+            eco_mode: (this.config && this.config.eco_mode) || 'standard',
+            has_e2ee_context: hasE2eeContext
           });
 
           if (this.aborted) break;
@@ -3248,9 +3375,17 @@
                 toolResult = await registry.executeTool(toolName, toolArgs, {
                   autonomyLevel: this.autonomyLevel,
                   disabledApps,
-                  allowVision
+                  allowVision,
+                  blockE2eeContext
                 });
-                if (!toolResult || !toolResult.success) traceStatus = 'error';
+                if (!toolResult || !toolResult.success) {
+                  traceStatus = 'error';
+                } else if (/^(vfs_|tm_)/.test(toolName)) {
+                  const pArg = String(toolArgs.path || toolArgs.dir || toolArgs.file || '');
+                  if (this._isE2eeUserSpacePath(pArg)) {
+                    hasE2eeContext = true;
+                  }
+                }
               }
             }
 

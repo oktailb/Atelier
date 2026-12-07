@@ -5995,7 +5995,7 @@ try {
       ];
       const nativeWireOk = nativeWireFiles.every(([rel, needle]) => fs.readFileSync(path.join(rootDir, rel), 'utf8').includes(needle));
       const lot2UiOk = superContainer.innerHTML.includes('cryptoPaddingMode')
-        && superContainer.innerHTML.includes('cryptoBlockCloudAiChk')
+        && superContainer.innerHTML.includes('cryptoAiE2eeMode')
         && superContainer.innerHTML.includes('cryptoSovereignDomains')
         && superContainer.innerHTML.includes('cryptoPseudonymizeLogsChk')
         && superContainer.innerHTML.includes('cryptoOpenVaultMgrBtn')
@@ -6337,6 +6337,79 @@ try {
       assert("Audit Post-Phase J (AUD-J-04/08/09/14): ML-KEM H(ek) FIPS 203 §7.3, E2EE v2 vaultRootKey + recovery après rotation + shared folderKeys, zéro on*= inline & SOP external_apps_origin",
         hEkMismatchCaught && rewrapOk && recoveryAfterRewrapOk && sharedFkIntact && zeroInlineHandlers && sopHostOk,
         `hEk=${hEkMismatchCaught},rewrap=${rewrapOk},rec=${recoveryAfterRewrapOk},fk=${sharedFkIntact},inline=${zeroInlineHandlers},sop=${sopHostOk}`
+      );
+
+      // 8. Phase J Lot 2 (Bloc 1): Encrypted IndexedDB Thumb Cache, Explorer/Palette Encrypted Search, 3-level E2EE AI Policy & Padding Estimator
+      const expSearchSrc = fs.readFileSync(path.join(rootDir, 'apps/explorer/scripts/explorer-search.js'), 'utf8');
+      const cmdPalSrc = fs.readFileSync(path.join(rootDir, 'system/userland/services/CommandPaletteService.js'), 'utf8');
+      const copilotSrcJ2 = fs.readFileSync(path.join(rootDir, 'system/userland/services/AiCopilotService.js'), 'utf8');
+      const toolRegSrcJ2 = fs.readFileSync(path.join(rootDir, 'system/userland/services/AgentToolRegistry.js'), 'utf8');
+      const cryptoPanelSrcJ2 = fs.readFileSync(path.join(rootDir, 'apps/settings/crypto-policy-panel.js'), 'utf8');
+
+      // 8a. Runtime test of AgentToolRegistry hybrid E2EE context guard (`blockE2eeContext: true`)
+      const regWinJ2 = {
+        ATELIER_CURRENT_USER: { username: 'alice', role: 'user', home_dir: 'users/alice' },
+        sys: {
+          e2ee: { isUserSpacePath: (p) => /^users\/[^/]+(\/.*)?$/i.test(String(p || '').replace(/^\/+/, '')) },
+          api: {
+            get: async () => ({ success: true, results: [{ path: 'public/photo.jpg', name: 'photo.jpg' }, { path: 'users/alice/secret.txt', name: 'secret.txt' }] }),
+            getText: async () => 'plaintext'
+          }
+        }
+      };
+      new Function('window', toolRegSrcJ2)(regWinJ2);
+      const regInstJ2 = regWinJ2.sys.agentTools;
+      const blockedE2eeRead = await regInstJ2.executeTool('vfs_read_text_file', { path: 'users/alice/secret.txt' }, { autonomyLevel: 'assisted', blockE2eeContext: true });
+      const blockedE2eeTilde = await regInstJ2.executeTool('vfs_read_text_file', { path: '~/Notes/private.md' }, { autonomyLevel: 'assisted', blockE2eeContext: true });
+      const filteredRootSearch = await regInstJ2.executeTool('vfs_search', { query: 'test' }, { autonomyLevel: 'assisted', blockE2eeContext: true });
+      const toolGuardOk = blockedE2eeRead && blockedE2eeRead.success === false && blockedE2eeRead.code === 'e2ee_context_blocked_for_cloud_ai'
+        && blockedE2eeTilde && blockedE2eeTilde.success === false && blockedE2eeTilde.code === 'e2ee_context_blocked_for_cloud_ai'
+        && filteredRootSearch && filteredRootSearch.success === true
+        && Array.isArray(filteredRootSearch.results) && filteredRootSearch.results.length === 1
+        && filteredRootSearch.results[0].path === 'public/photo.jpg'
+        && filteredRootSearch.e2ee_results_filtered === true;
+
+      // 8b. Check encrypted IndexedDB thumb cache, Explorer & Palette search wiring, Compagnon banner, Settings 3-mode selector & padding estimator
+      const thumbIdbOk = e2eeSvcCodeAud.includes("createObjectStore('thumbs'")
+        && e2eeSvcCodeAud.includes('_saveEncryptedThumbToIdb')
+        && e2eeSvcCodeAud.includes('_loadEncryptedThumbFromIdb')
+        && e2eeSvcCodeAud.includes('clearEncryptedThumbCache');
+      const searchWiredOk = expSearchSrc.includes('searchEncryptedIndex')
+        && cmdPalSrc.includes('searchEncryptedIndex');
+      const copilotWiredOk = copilotSrcJ2.includes('renderE2eeBanner')
+        && copilotSrcJ2.includes('copilotE2eeBanner')
+        && copilotSrcJ2.includes('has_e2ee_context')
+        && copilotSrcJ2.includes('blockE2eeContext')
+        && copilotSrcJ2.includes("crypto:policy:changed");
+      const panelWiredOk = cryptoPanelSrcJ2.includes('cryptoAiE2eeMode')
+        && cryptoPanelSrcJ2.includes('cryptoAiModeWarnBox')
+        && cryptoPanelSrcJ2.includes('cryptoPaddingEstimate')
+        && cryptoPanelSrcJ2.includes("crypto:policy:changed");
+
+      // 8c. Check strict FR/EN/JA parity for all new Lot 2 Bloc 1 keys + no var(--bg-panel) + no raw fetch() + no hardcoded this.t(...) ||
+      const settingsLocKeysRequired = [
+        'crypto_admin.padding_est_none', 'crypto_admin.padding_est_64k', 'crypto_admin.padding_est_pow2',
+        'crypto_admin.ai_mode_label', 'crypto_admin.ai_mode_sovereign_only', 'crypto_admin.ai_mode_cloud_no_e2ee',
+        'crypto_admin.ai_mode_allow_warn', 'crypto_admin.ai_mode_warn_notice', 'crypto_admin.confirm_allow_cloud_ai_e2ee',
+        'compliance.det_ai_hybrid'
+      ];
+      const coreLocKeysRequired = [
+        'copilot.e2ee_badge_sovereign', 'copilot.e2ee_banner_blocked', 'copilot.e2ee_banner_hybrid',
+        'copilot.e2ee_banner_cloud_warn', 'copilot.e2ee_attachment_blocked'
+      ];
+      const locParityJ2 = ['fr', 'en', 'ja'].every((lang) => {
+        const sLoc = JSON.parse(fs.readFileSync(path.join(rootDir, `apps/settings/locales/${lang}.json`), 'utf8'));
+        const cLoc = JSON.parse(fs.readFileSync(path.join(rootDir, `locales/${lang}.json`), 'utf8')).translations || {};
+        return settingsLocKeysRequired.every((k) => typeof sLoc[k] === 'string' && sLoc[k].length > 0)
+          && coreLocKeysRequired.every((k) => typeof cLoc[k] === 'string' && cLoc[k].length > 0);
+      });
+      const hygieneJ2 = ![copilotSrcJ2, cryptoPanelSrcJ2, expSearchSrc, cmdPalSrc].some((s) => s.includes('var(--bg-panel)'))
+        && !/\bthis\.t\([^)]*\)\s*\|\|\s*['"`]/.test(copilotSrcJ2)
+        && !/\bt\([^)]*\)\s*\|\|\s*['"`]/.test(cryptoPanelSrcJ2);
+
+      assert("Phase J (Lot 2 — Bloc 1): Cache miniatures chiffré IndexedDB, recherche chiffrée Explorer+Palette, garde-fou hybride AgentToolRegistry, bandeau Compagnon, sélecteur 3 modes + estimateur padding & parité FR/EN/JA",
+        toolGuardOk && thumbIdbOk && searchWiredOk && copilotWiredOk && panelWiredOk && locParityJ2 && hygieneJ2,
+        `tool=${toolGuardOk},thumb=${thumbIdbOk},search=${searchWiredOk},copilot=${copilotWiredOk},panel=${panelWiredOk},loc=${locParityJ2},hyg=${hygieneJ2}`
       );
     }
   }

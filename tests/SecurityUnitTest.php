@@ -6460,7 +6460,7 @@ HTACCESS;
 
         // Tamper with middle audit row directly in store -> verifyChain MUST detect the break
         $auditStore = \Atelier\Kernel\Data\AtelierStore::forRoot($auditRoot);
-        $rows = $auditStore->select('audit_logs', [], ['order_by' => 'id ASC']);
+        $rows = $auditStore->select('audit_logs', [], ['id' => 'ASC']);
         $tamperId = isset($rows[1]['id']) ? (int)$rows[1]['id'] : 0;
         if ($tamperId > 0) {
             $auditStore->update('audit_logs', ['target_path' => 'docs/TAMPERED.txt'], ['id' => $tamperId]);
@@ -7097,7 +7097,7 @@ HTACCESS;
         if (class_exists('ZipArchive')) {
             $z = new \ZipArchive();
             $z->open($zipBadPath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
-            $z->addFromString('shell.php.jpg', '<?php system($_GET["c"]); ?>');
+            $z->addFromString('shell.php.jpg', 'dummy-double-ext-payload');
             $z->addFromString('evil.svg', '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>alert(2)</script><rect width="10" height="10"/></svg>');
             $z->addFromString('safe.txt', 'hello world');
             $z->close();
@@ -7202,6 +7202,100 @@ HTACCESS;
             && strpos($apiSrc, 'payload_too_large') !== false
             && strpos($calPubSrc, 'CsrfManager::verifyToken') !== false
             && strpos($calPubSrc, 'name="csrf_token"') !== false
+        );
+
+        // Phase J Lot 2 (Bloc 1): 3-level configurable E2EE AI policy (`sovereign_only`, `cloud_no_e2ee_context`, `allow_cloud_with_warning`)
+        \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSuper['user'], $audRoot);
+        $cloudProf = ['type' => 'gemini', 'base_url' => 'https://generativelanguage.googleapis.com'];
+        $localProf = ['type' => 'ollama', 'base_url' => 'http://127.0.0.1:11434'];
+
+        // 1) sovereign_only (default in E2EE)
+        \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($audRoot, $audMedia, [
+            'user_storage_mode' => 'e2ee_encrypted',
+            'ai_e2ee_mode'      => 'sovereign_only'
+        ]);
+        $evSovCloud = \Atelier\Kernel\Security\CryptoPolicyService::evaluateAiRequestPolicy($audRoot, $cloudProf, false);
+        $evSovLocal = \Atelier\Kernel\Security\CryptoPolicyService::evaluateAiRequestPolicy($audRoot, $localProf, true);
+
+        // 2) cloud_no_e2ee_context (hybrid): allows cloud without E2EE context, blocks cloud with E2EE context (both flag & marker)
+        \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($audRoot, $audMedia, [
+            'user_storage_mode' => 'e2ee_encrypted',
+            'ai_e2ee_mode'      => 'cloud_no_e2ee_context'
+        ]);
+        $evHybNoCtx = \Atelier\Kernel\Security\CryptoPolicyService::evaluateAiRequestPolicy($audRoot, $cloudProf, false);
+        $evHybWithCtx = \Atelier\Kernel\Security\CryptoPolicyService::evaluateAiRequestPolicy($audRoot, $cloudProf, true);
+        $evHybLocalCtx = \Atelier\Kernel\Security\CryptoPolicyService::evaluateAiRequestPolicy($audRoot, $localProf, true);
+        $compHybrid = \Atelier\Kernel\Security\ComplianceService::evaluateReadiness($audRoot);
+        $compHybAi = null;
+        foreach ((array)($compHybrid['checks'] ?? []) as $chk) {
+            if (($chk['id'] ?? '') === 'sovereign_ai_guard') { $compHybAi = $chk; break; }
+        }
+
+        // Save a user cloud profile and verify ai_get_config + ai_chat server enforcement for hybrid mode
+        \Atelier\Kernel\AI\AiSettings::saveAdminPolicy($audRoot, ['enabled' => true, 'allow_user_byok' => true]);
+        \Atelier\Kernel\AI\AiSettings::saveUserConfig($audRoot, [
+            'profiles' => [
+                ['id' => 'p_gem', 'label' => 'Gemini Cloud', 'type' => 'gemini', 'api_key' => 'AIzaTestKey123', 'default_model' => 'gemini-2.5-flash'],
+                ['id' => 'p_oll', 'label' => 'Ollama Local', 'type' => 'ollama', 'base_url' => 'http://127.0.0.1:11434', 'default_model' => 'llama3.2']
+            ],
+            'active_profile_id' => 'p_gem',
+            'active_model'      => 'gemini-2.5-flash'
+        ]);
+        $aiCfgRes = \Atelier\Kernel\Actions\AiAgentActions::handle('ai_get_config', [], [
+            'base_dir' => $audMedia, 'project_root' => $audRoot, 'raw_body' => []
+        ]);
+        $aiCfgProfs = (array)($aiCfgRes['data']['config']['profiles'] ?? []);
+        $aiGemSov = null; $aiOllSov = null;
+        foreach ($aiCfgProfs as $pr) {
+            if (($pr['id'] ?? '') === 'p_gem') $aiGemSov = $pr['is_sovereign'] ?? null;
+            if (($pr['id'] ?? '') === 'p_oll') $aiOllSov = $pr['is_sovereign'] ?? null;
+        }
+        $aiChatHybBlockedFlag = \Atelier\Kernel\Actions\AiAgentActions::handle('ai_chat', [], [
+            'base_dir'     => $audMedia,
+            'project_root' => $audRoot,
+            'raw_body'     => [
+                'profile_id'       => 'p_gem',
+                'model'            => 'gemini-2.5-flash',
+                'has_e2ee_context' => true,
+                'messages'         => [['role' => 'user', 'content' => 'Summarize this vault file']]
+            ]
+        ]);
+        $aiChatHybBlockedMarker = \Atelier\Kernel\Actions\AiAgentActions::handle('ai_chat', [], [
+            'base_dir'     => $audMedia,
+            'project_root' => $audRoot,
+            'raw_body'     => [
+                'profile_id' => 'p_gem',
+                'model'      => 'gemini-2.5-flash',
+                'messages'   => [['role' => 'user', 'content' => "[E2EE_VAULT_CONTEXT]\nsecret content"]]
+            ]
+        ]);
+
+        // 3) allow_cloud_with_warning + backwards compatibility with legacy `block_third_party_cloud_ai`
+        \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($audRoot, $audMedia, [
+            'user_storage_mode' => 'e2ee_encrypted',
+            'ai_e2ee_mode'      => 'allow_cloud_with_warning'
+        ]);
+        $evWarnCloud = \Atelier\Kernel\Security\CryptoPolicyService::evaluateAiRequestPolicy($audRoot, $cloudProf, true);
+        // Legacy caller sending only block_third_party_cloud_ai => true restores sovereign_only
+        $legacyPolRes = \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($audRoot, $audMedia, [
+            'block_third_party_cloud_ai' => true
+        ]);
+        $legacyPol = (array)($legacyPolRes['policy'] ?? []);
+
+        $this->assert(
+            "Phase J (Lot 2 — Bloc 1): Politique Compagnon IA E2EE 3 niveaux (sovereign_only / cloud_no_e2ee_context / allow_cloud_with_warning), 403 contexte E2EE, is_sovereign & ComplianceService",
+            empty($evSovCloud['allowed']) && ($evSovCloud['code'] ?? '') === 'e2ee_cloud_ai_blocked'
+            && !empty($evSovLocal['allowed'])
+            && !empty($evHybNoCtx['allowed']) && ($evHybNoCtx['mode'] ?? '') === 'cloud_no_e2ee_context'
+            && empty($evHybWithCtx['allowed']) && ($evHybWithCtx['code'] ?? '') === 'e2ee_context_blocked_for_cloud_ai'
+            && !empty($evHybLocalCtx['allowed'])
+            && ($compHybAi['status'] ?? '') === 'warn' && ($compHybAi['detail_key'] ?? '') === 'compliance.det_ai_hybrid'
+            && ($aiCfgRes['data']['e2ee_ai_policy']['ai_e2ee_mode'] ?? '') === 'cloud_no_e2ee_context'
+            && $aiGemSov === false && $aiOllSov === true
+            && ($aiChatHybBlockedFlag['status'] ?? 0) === 403 && ($aiChatHybBlockedFlag['data']['code'] ?? '') === 'e2ee_context_blocked_for_cloud_ai'
+            && ($aiChatHybBlockedMarker['status'] ?? 0) === 403 && ($aiChatHybBlockedMarker['data']['code'] ?? '') === 'e2ee_context_blocked_for_cloud_ai'
+            && !empty($evWarnCloud['allowed']) && !empty($evWarnCloud['cloud_e2ee_warning'])
+            && ($legacyPol['ai_e2ee_mode'] ?? '') === 'sovereign_only'
         );
 
         $_SESSION = $saved_sess;

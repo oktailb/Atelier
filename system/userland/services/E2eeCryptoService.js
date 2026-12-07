@@ -1031,7 +1031,8 @@
     }
 
     /**
-     * Generates a 100% client-side resized thumbnail (Canvas) in RAM for E2EE images (Lot 2).
+     * Generates a 100% client-side resized thumbnail (Canvas) for E2EE images (Lot 2),
+     * backed by an AES-256-GCM encrypted IndexedDB cache so reloads do not re-download HD images.
      * Never prompts for unlock while scrolling — returns null if vault is still locked.
      */
     async generateClientThumbnailUrl(filePath, fileUrl = '', mtime = 0) {
@@ -1039,6 +1040,16 @@
       if (typeof document === 'undefined' || typeof Image === 'undefined') return null;
       const cacheKey = `${filePath}|${mtime}`;
       if (this._thumbUrls.has(cacheKey)) return this._thumbUrls.get(cacheKey);
+
+      // 1. Try persistent AES-256-GCM encrypted IndexedDB thumbnail cache first
+      try {
+        const cached = await this._loadEncryptedThumbFromIdb(filePath, mtime);
+        if (cached && cached.bytes && cached.bytes.length > 0) {
+          const cachedUrl = URL.createObjectURL(new Blob([cached.bytes], { type: cached.mime || 'image/webp' }));
+          this._thumbUrls.set(cacheKey, cachedUrl);
+          return cachedUrl;
+        }
+      } catch (e) {}
 
       const api = window.sys && window.sys.api;
       if (!api || typeof api.getArrayBuffer !== 'function') return null;
@@ -1051,7 +1062,7 @@
         const mime = this._guessMimeFromPath(filePath);
         const srcUrl = URL.createObjectURL(new Blob([plainBytes], { type: mime }));
         try {
-          const thumbUrl = await new Promise((resolve) => {
+          const thumbBlob = await new Promise((resolve) => {
             const img = new Image();
             img.onload = () => {
               try {
@@ -1065,16 +1076,21 @@
                 const ctx = canvas.getContext('2d');
                 if (!ctx) { resolve(null); return; }
                 ctx.drawImage(img, 0, 0, w, h);
-                canvas.toBlob((tb) => {
-                  resolve(tb ? URL.createObjectURL(tb) : null);
-                }, 'image/webp', 0.8);
+                canvas.toBlob((tb) => resolve(tb || null), 'image/webp', 0.8);
               } catch (e) { resolve(null); }
             };
             img.onerror = () => resolve(null);
             img.src = srcUrl;
           });
-          if (thumbUrl) {
+          if (thumbBlob) {
+            const thumbUrl = URL.createObjectURL(thumbBlob);
             this._thumbUrls.set(cacheKey, thumbUrl);
+            // Persist encrypted thumbnail asynchronously in IndexedDB (never blocks render)
+            if (typeof thumbBlob.arrayBuffer === 'function') {
+              thumbBlob.arrayBuffer()
+                .then((ab) => this._saveEncryptedThumbToIdb(filePath, mtime, new Uint8Array(ab), thumbBlob.type || 'image/webp'))
+                .catch(() => {});
+            }
             return thumbUrl;
           }
           return null;
@@ -1427,17 +1443,122 @@
       if (typeof indexedDB === 'undefined') return null;
       return new Promise((resolve) => {
         try {
-          const req = indexedDB.open('atelier_e2ee_search_v1', 1);
+          const req = indexedDB.open('atelier_e2ee_search_v1', 2);
           req.onupgradeneeded = () => {
             const db = req.result;
             if (!db.objectStoreNames.contains('indices')) {
               db.createObjectStore('indices', { keyPath: 'scope' });
+            }
+            if (!db.objectStoreNames.contains('thumbs')) {
+              const tStore = db.createObjectStore('thumbs', { keyPath: 'id' });
+              tStore.createIndex('by_ts', 'ts', { unique: false });
             }
           };
           req.onsuccess = () => resolve(req.result);
           req.onerror = () => resolve(null);
         } catch (e) { resolve(null); }
       });
+    }
+
+    async _deriveThumbCacheKey(scope) {
+      const suite = assertAllowedSuite(this.getPolicy().active_suite_id || 'p384-mlkem1024-aes256gcm-sha384');
+      return hkdfDeriveBytes(this._session.homeFolderKey, utf8Encode('atelier-thumb-cache-v1'), scope, suite.hash, 32);
+    }
+
+    async _thumbRecordId(scope, filePath, mtime) {
+      const digest = await crypto.subtle.digest('SHA-256', utf8Encode(`${scope}|${filePath}|${mtime || 0}`));
+      return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('').slice(0, 32);
+    }
+
+    async _saveEncryptedThumbToIdb(filePath, mtime, thumbBytes, mime = 'image/webp') {
+      if (!this.isUnlocked() || !thumbBytes || thumbBytes.length === 0) return false;
+      const scope = this._resolveCurrentHomeDir() || 'default';
+      const id = await this._thumbRecordId(scope, filePath, mtime);
+      const tKey = await this._deriveThumbCacheKey(scope);
+      try {
+        const enc = await aesGcmEncrypt(tKey, thumbBytes, utf8Encode(`thumb|${scope}|${filePath}|${mtime || 0}`));
+        const record = { id, scope, mime, iv: toBase64(enc.iv), ct: toBase64(enc.ct), ts: Date.now() };
+        const db = await this._openSearchDb();
+        if (!db || !db.objectStoreNames.contains('thumbs')) {
+          if (db) db.close();
+          return false;
+        }
+        await new Promise((resolve) => {
+          const tx = db.transaction('thumbs', 'readwrite');
+          const store = tx.objectStore('thumbs');
+          store.put(record);
+          // Lightweight LRU eviction above 250 encrypted thumbnails
+          const countReq = store.count();
+          countReq.onsuccess = () => {
+            if (countReq.result > 250 && store.indexNames.contains('by_ts')) {
+              let toDrop = countReq.result - 220;
+              const curReq = store.index('by_ts').openCursor();
+              curReq.onsuccess = () => {
+                const cursor = curReq.result;
+                if (cursor && toDrop > 0) {
+                  cursor.delete();
+                  toDrop--;
+                  cursor.continue();
+                }
+              };
+            }
+          };
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+        });
+        db.close();
+        return true;
+      } catch (e) {
+        return false;
+      } finally {
+        zeroize(tKey);
+      }
+    }
+
+    async _loadEncryptedThumbFromIdb(filePath, mtime) {
+      if (!this.isUnlocked()) return null;
+      const scope = this._resolveCurrentHomeDir() || 'default';
+      const id = await this._thumbRecordId(scope, filePath, mtime);
+      const db = await this._openSearchDb();
+      if (!db || !db.objectStoreNames.contains('thumbs')) {
+        if (db) db.close();
+        return null;
+      }
+      const record = await new Promise((resolve) => {
+        const tx = db.transaction('thumbs', 'readonly');
+        const req = tx.objectStore('thumbs').get(id);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+      });
+      db.close();
+      if (!record || !record.iv || !record.ct) return null;
+      const tKey = await this._deriveThumbCacheKey(scope);
+      try {
+        const plain = await aesGcmDecrypt(tKey, fromBase64(record.iv), fromBase64(record.ct), utf8Encode(`thumb|${scope}|${filePath}|${mtime || 0}`));
+        return { bytes: plain, mime: record.mime || 'image/webp' };
+      } catch (e) {
+        return null;
+      } finally {
+        zeroize(tKey);
+      }
+    }
+
+    async clearEncryptedThumbCache() {
+      this._thumbUrls.forEach((u) => { try { URL.revokeObjectURL(u); } catch (e) {} });
+      this._thumbUrls.clear();
+      const db = await this._openSearchDb();
+      if (!db || !db.objectStoreNames.contains('thumbs')) {
+        if (db) db.close();
+        return false;
+      }
+      await new Promise((resolve) => {
+        const tx = db.transaction('thumbs', 'readwrite');
+        tx.objectStore('thumbs').clear();
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      });
+      db.close();
+      return true;
     }
 
     async saveEncryptedSearchIndex(entries) {
@@ -1511,10 +1632,16 @@
       return { indexed: entries.length };
     }
 
-    async searchEncryptedIndex(query) {
+    async searchEncryptedIndex(query, options = {}) {
       const q = String(query || '').trim().toLowerCase();
       if (!q || !this.isUnlocked()) return [];
-      const entries = await this.loadEncryptedSearchIndex();
+      let entries = await this.loadEncryptedSearchIndex();
+      if (entries.length === 0 && options && options.autoRebuild !== false) {
+        try {
+          await this.rebuildEncryptedSearchIndex();
+          entries = await this.loadEncryptedSearchIndex();
+        } catch (e) {}
+      }
       const terms = q.split(/\s+/).filter(Boolean);
       return entries.filter((e) => {
         const tagStr = Array.isArray(e.tags) ? e.tags.join(' ') : '';

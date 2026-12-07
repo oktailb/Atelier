@@ -301,20 +301,58 @@
       return list.find(t => t.name === name) || null;
     }
 
+    _isE2eeUserSpacePath(rawPath) {
+      const norm = this._normalizeVfsPath(rawPath, { defaultToHome: false });
+      if (!norm) return false;
+      if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.isUserSpacePath === 'function') {
+        return Boolean(window.sys.e2ee.isUserSpacePath(norm));
+      }
+      return /^users\/[^/]+(\/.*)?$/i.test(norm);
+    }
+
     async executeTool(name, args = {}, opts = {}) {
       const autonomyLevel = opts.autonomyLevel || 'assisted';
       const disabledApps = Array.isArray(opts.disabledApps) ? opts.disabledApps : [];
+      const blockE2eeContext = Boolean(opts.blockE2eeContext);
       const tool = this.findTool(name, autonomyLevel, disabledApps, opts);
       if (!tool) {
         return { success: false, error: `Tool '${name}' is unavailable or disallowed in mode '${autonomyLevel}'.` };
       }
 
+      const safeArgs = args && typeof args === 'object' ? args : {};
+
+      // Phase J, Lot 2: Hybrid cloud_no_e2ee_context guard — block VFS/TimeMachine access to E2EE user spaces (`users/...`)
+      if (blockE2eeContext && /^(vfs_|tm_|craft_save_to_vfs)/.test(name)) {
+        const pathFields = ['path', 'dir', 'source', 'target', 'dest', 'destination', 'file', 'folder'];
+        for (const field of pathFields) {
+          if (typeof safeArgs[field] === 'string' && safeArgs[field].trim() !== '') {
+            if (this._isE2eeUserSpacePath(safeArgs[field])) {
+              return {
+                success: false,
+                code: 'e2ee_context_blocked_for_cloud_ai',
+                error: `Access to E2EE user-space path '${safeArgs[field]}' is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.`
+              };
+            }
+          }
+        }
+      }
+
       try {
-        const res = await tool.handler(args && typeof args === 'object' ? args : {}, {
+        const res = await tool.handler(safeArgs, {
           autonomyLevel,
           disabledApps: new Set(disabledApps),
+          blockE2eeContext,
           api: window.sys && window.sys.api ? window.sys.api : null
         });
+        // Strip E2EE user-space hits from root-level search results when cloud_no_e2ee_context is active
+        if (blockE2eeContext && (name === 'vfs_search' || name === 'vfs_search_files') && res && Array.isArray(res.results)) {
+          const filtered = res.results.filter(r => !r || !this._isE2eeUserSpacePath(r.path || ''));
+          return Object.assign({}, res, {
+            results: filtered,
+            count: filtered.length,
+            e2ee_results_filtered: filtered.length !== res.results.length
+          });
+        }
         return res && typeof res === 'object' ? res : { success: true, result: res };
       } catch (err) {
         return { success: false, error: err && err.message ? err.message : String(err) };

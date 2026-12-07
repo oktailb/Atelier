@@ -102,10 +102,25 @@
     const chunkInp = container.querySelector('#cryptoChunkMb');
     const recChk = container.querySelector('#cryptoRequireRecoveryChk');
     const padSel = container.querySelector('#cryptoPaddingMode');
-    const cloudAiChk = container.querySelector('#cryptoBlockCloudAiChk');
+    const aiModeSel = container.querySelector('#cryptoAiE2eeMode');
     const sovDomInp = container.querySelector('#cryptoSovereignDomains');
     const pseudoChk = container.querySelector('#cryptoPseudonymizeLogsChk');
     const retInp = container.querySelector('#cryptoLogRetentionDays');
+
+    const aiE2eeMode = aiModeSel ? aiModeSel.value : 'sovereign_only';
+    const prevAiMode = (state.overview && state.overview.policy && state.overview.policy.ai_e2ee_mode) || 'sovereign_only';
+
+    if (mode === 'e2ee_encrypted' && aiE2eeMode === 'allow_cloud_with_warning' && prevAiMode !== 'allow_cloud_with_warning') {
+      const warnConfirm = t(settingsApp, 'crypto_admin.confirm_allow_cloud_ai_e2ee');
+      const okWarn = settingsApp && settingsApp.dialog && typeof settingsApp.dialog.confirm === 'function'
+        ? await settingsApp.dialog.confirm({
+            title: t(settingsApp, 'crypto_admin.ai_mode_allow_warn'),
+            message: warnConfirm,
+            confirmText: t(settingsApp, 'crypto_admin.save_btn')
+          })
+        : window.confirm(warnConfirm);
+      if (!okWarn) return;
+    }
 
     const policy = {
       user_storage_mode: mode,
@@ -116,7 +131,8 @@
       chunk_size_mb: chunkInp ? Number(chunkInp.value) : 2,
       require_recovery_key_confirm: recChk ? recChk.checked : true,
       padding_mode: padSel ? padSel.value : 'none',
-      block_third_party_cloud_ai: cloudAiChk ? cloudAiChk.checked : true,
+      ai_e2ee_mode: aiE2eeMode,
+      block_third_party_cloud_ai: aiE2eeMode === 'sovereign_only',
       sovereign_ai_domains: sovDomInp ? sovDomInp.value : '',
       pseudonymize_logs: pseudoChk ? pseudoChk.checked : false,
       log_retention_days: retInp ? Number(retInp.value) : 90
@@ -130,6 +146,9 @@
       if (res && res.success) {
         if (res.policy && window.sys && window.sys.e2ee && typeof window.sys.e2ee.setPolicy === 'function') {
           window.sys.e2ee.setPolicy(res.policy);
+        }
+        if (window.EventBus && typeof window.EventBus.emit === 'function') {
+          window.EventBus.emit('crypto:policy:changed', res.policy || policy);
         }
         if (settingsApp && settingsApp.toast) {
           settingsApp.toast.success(
@@ -220,6 +239,9 @@
     ];
 
     const isE2ee = pol.user_storage_mode === 'e2ee_encrypted';
+    const curPadMode = pol.padding_mode || 'none';
+    const curAiMode = pol.ai_e2ee_mode || (pol.block_third_party_cloud_ai === false ? 'allow_cloud_with_warning' : 'sovereign_only');
+    const padEstimateKey = (m) => (m === 'block_64k' ? 'crypto_admin.padding_est_64k' : (m === 'pow2' ? 'crypto_admin.padding_est_pow2' : 'crypto_admin.padding_est_none'));
     const inputStyle = 'padding:7px 10px;border-radius:8px;border:1px solid var(--border-color);background:var(--bg-main);color:var(--text-main);font-size:0.82rem;width:100%;box-sizing:border-box;';
     const cardStyle = 'padding:16px;border-radius:12px;background:var(--bg-card);border:1px solid var(--border-color);color:var(--text-main);';
 
@@ -331,25 +353,33 @@
             <label style="display:flex;flex-direction:column;gap:4px;font-size:0.8rem;">
               <span>${esc(t(settingsApp, 'crypto_admin.padding_label'))}</span>
               <select id="cryptoPaddingMode" style="${inputStyle}">
-                <option value="none" ${(pol.padding_mode || 'none') === 'none' ? 'selected' : ''}>${esc(t(settingsApp, 'crypto_admin.padding_none'))}</option>
-                <option value="block_64k" ${pol.padding_mode === 'block_64k' ? 'selected' : ''}>${esc(t(settingsApp, 'crypto_admin.padding_64k'))}</option>
-                <option value="pow2" ${pol.padding_mode === 'pow2' ? 'selected' : ''}>${esc(t(settingsApp, 'crypto_admin.padding_pow2'))}</option>
+                <option value="none" ${curPadMode === 'none' ? 'selected' : ''}>${esc(t(settingsApp, 'crypto_admin.padding_none'))}</option>
+                <option value="block_64k" ${curPadMode === 'block_64k' ? 'selected' : ''}>${esc(t(settingsApp, 'crypto_admin.padding_64k'))}</option>
+                <option value="pow2" ${curPadMode === 'pow2' ? 'selected' : ''}>${esc(t(settingsApp, 'crypto_admin.padding_pow2'))}</option>
               </select>
+              <span id="cryptoPaddingEstimate" style="font-size:0.74rem;color:var(--text-muted);padding:3px 2px;">${esc(t(settingsApp, padEstimateKey(curPadMode)))}</span>
             </label>
             <label style="display:flex;flex-direction:column;gap:4px;font-size:0.8rem;">
               <span>${esc(t(settingsApp, 'crypto_admin.log_retention_label'))}</span>
               <input type="number" id="cryptoLogRetentionDays" min="7" max="3650" step="1" value="${esc(pol.log_retention_days || 90)}" style="${inputStyle}" />
             </label>
             <label style="display:flex;flex-direction:column;gap:4px;font-size:0.8rem;grid-column:1 / -1;">
+              <span>${esc(t(settingsApp, 'crypto_admin.ai_mode_label'))}</span>
+              <select id="cryptoAiE2eeMode" style="${inputStyle}">
+                <option value="sovereign_only" ${curAiMode === 'sovereign_only' ? 'selected' : ''}>🛡️ ${esc(t(settingsApp, 'crypto_admin.ai_mode_sovereign_only'))}</option>
+                <option value="cloud_no_e2ee_context" ${curAiMode === 'cloud_no_e2ee_context' ? 'selected' : ''}>⚖️ ${esc(t(settingsApp, 'crypto_admin.ai_mode_cloud_no_e2ee'))}</option>
+                <option value="allow_cloud_with_warning" ${curAiMode === 'allow_cloud_with_warning' ? 'selected' : ''}>⚠️ ${esc(t(settingsApp, 'crypto_admin.ai_mode_allow_warn'))}</option>
+              </select>
+            </label>
+            <div id="cryptoAiModeWarnBox" style="grid-column:1 / -1;display:${curAiMode === 'allow_cloud_with_warning' ? 'block' : 'none'};padding:9px 12px;border-radius:8px;background:var(--bg-main);border:1px solid #f59e0b;color:var(--text-main);font-size:0.78rem;line-height:1.45;">
+              ⚠️ ${esc(t(settingsApp, 'crypto_admin.ai_mode_warn_notice'))}
+            </div>
+            <label style="display:flex;flex-direction:column;gap:4px;font-size:0.8rem;grid-column:1 / -1;">
               <span>${esc(t(settingsApp, 'crypto_admin.sovereign_domains_label'))}</span>
               <input type="text" id="cryptoSovereignDomains" value="${esc(Array.isArray(pol.sovereign_ai_domains) ? pol.sovereign_ai_domains.join(', ') : '')}" placeholder="llm.mon-domaine.fr, tee.enclave.local" style="${inputStyle}" />
             </label>
           </div>
           <label style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:0.82rem;cursor:pointer;">
-            <input type="checkbox" id="cryptoBlockCloudAiChk" ${pol.block_third_party_cloud_ai !== false ? 'checked' : ''} />
-            <span>${esc(t(settingsApp, 'crypto_admin.block_cloud_ai_label'))}</span>
-          </label>
-          <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:0.82rem;cursor:pointer;">
             <input type="checkbox" id="cryptoPseudonymizeLogsChk" ${pol.pseudonymize_logs ? 'checked' : ''} />
             <span>${esc(t(settingsApp, 'crypto_admin.pseudonymize_logs_label'))}</span>
           </label>
@@ -405,6 +435,20 @@
     });
     const refBtn = container.querySelector('#cryptoRefreshBtn');
     if (refBtn) refBtn.addEventListener('click', () => loadOverview(container, settingsApp));
+    const padSelEl = container.querySelector('#cryptoPaddingMode');
+    const padEstEl = container.querySelector('#cryptoPaddingEstimate');
+    if (padSelEl && padEstEl) {
+      padSelEl.addEventListener('change', () => {
+        padEstEl.textContent = t(settingsApp, padEstimateKey(padSelEl.value));
+      });
+    }
+    const aiModeSelEl = container.querySelector('#cryptoAiE2eeMode');
+    const aiWarnBoxEl = container.querySelector('#cryptoAiModeWarnBox');
+    if (aiModeSelEl && aiWarnBoxEl) {
+      aiModeSelEl.addEventListener('change', () => {
+        aiWarnBoxEl.style.display = aiModeSelEl.value === 'allow_cloud_with_warning' ? 'block' : 'none';
+      });
+    }
   }
 
   function render(container, settingsApp) {

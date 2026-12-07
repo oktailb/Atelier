@@ -39,6 +39,20 @@ class AiAgentActions {
             $policy = AiSettings::loadAdminPolicy($project_root);
             $canUse = AiSettings::canCurrentUserUseAgent($project_root, $base_dir);
 
+            $userUiCfg = AiSettings::getUserConfigForUi($project_root);
+            $cryptoPol = \Atelier\Kernel\Security\CryptoPolicyService::getPolicy($project_root);
+            if (isset($userUiCfg['profiles']) && is_array($userUiCfg['profiles'])) {
+                foreach ($userUiCfg['profiles'] as &$profUi) {
+                    if (is_array($profUi)) {
+                        $profUi['is_sovereign'] = \Atelier\Kernel\Security\CryptoPolicyService::isProfileInherentlySovereign($project_root, $profUi);
+                    }
+                }
+                unset($profUi);
+            }
+            $sharedProfSov = !empty($policy['shared_provider_enabled'])
+                ? \Atelier\Kernel\Security\CryptoPolicyService::isProfileInherentlySovereign($project_root, (array)($policy['shared_provider'] ?? []))
+                : false;
+
             $data = [
                 'success'          => true,
                 'can_use'          => $canUse,
@@ -53,10 +67,17 @@ class AiAgentActions {
                     'shared_provider_enabled' => $policy['shared_provider_enabled'],
                     'shared_provider_label'   => $policy['shared_provider']['label'],
                     'shared_provider_model'   => $policy['shared_provider']['default_model'],
-                    'shared_provider_models'  => $policy['shared_provider']['models']
+                    'shared_provider_models'  => $policy['shared_provider']['models'],
+                    'shared_provider_sovereign' => $sharedProfSov
+                ],
+                'e2ee_ai_policy'   => [
+                    'e2ee_active'                => ($cryptoPol['user_storage_mode'] === \Atelier\Kernel\Security\CryptoPolicyService::MODE_E2EE_ENCRYPTED),
+                    'ai_e2ee_mode'               => (string)($cryptoPol['ai_e2ee_mode'] ?? \Atelier\Kernel\Security\CryptoPolicyService::AI_E2EE_SOVEREIGN_ONLY),
+                    'block_third_party_cloud_ai' => !empty($cryptoPol['block_third_party_cloud_ai']),
+                    'sovereign_ai_domains'       => (array)($cryptoPol['sovereign_ai_domains'] ?? [])
                 ],
                 'pricing_catalog'  => LlmPricingCatalog::getPublicCatalog(),
-                'config'           => AiSettings::getUserConfigForUi($project_root)
+                'config'           => $userUiCfg
             ];
             if ($isAdmin) {
                 $data['admin_policy'] = AiSettings::getAdminPolicyForUi($project_root);
@@ -206,17 +227,37 @@ class AiAgentActions {
                 return ['status' => 400, 'data' => ['success' => false, 'error' => 'No AI provider profile configured. Configure one in Control Panel → AI & Agent.']];
             }
 
-            // Phase J, Lot 2: Block third-party cloud LLM providers when E2EE Sovereign AI isolation is enabled
-            if (!\Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($project_root, $profile)) {
-                AuditLogger::log($project_root, 'ai_cloud_blocked_e2ee', (string)($profile['type'] ?? 'cloud'), 'blocked');
+            // Phase J, Lot 2: Enforce 3-level E2EE AI policy (`sovereign_only`, `cloud_no_e2ee_context`, `allow_cloud_with_warning`)
+            $hasE2eeContext = !empty($in['has_e2ee_context']);
+            if (!$hasE2eeContext) {
+                foreach ($messages as $mCheck) {
+                    $mContent = is_array($mCheck) ? (string)($mCheck['content'] ?? '') : '';
+                    if ($mContent !== '' && strpos($mContent, '[E2EE_VAULT_CONTEXT]') !== false) {
+                        $hasE2eeContext = true;
+                        break;
+                    }
+                }
+            }
+            $aiEval = \Atelier\Kernel\Security\CryptoPolicyService::evaluateAiRequestPolicy($project_root, $profile, $hasE2eeContext);
+            if (empty($aiEval['allowed'])) {
+                AuditLogger::log($project_root, 'ai_cloud_blocked_e2ee', (string)($profile['type'] ?? 'cloud'), 'blocked', [
+                    'mode'             => $aiEval['mode'],
+                    'has_e2ee_context' => $hasE2eeContext
+                ]);
                 return [
                     'status' => 403,
                     'data'   => [
                         'success' => false,
-                        'code'    => 'e2ee_cloud_ai_blocked',
-                        'error'   => 'Third-party cloud LLM providers are blocked while E2EE Sovereign AI isolation is active. Use a local/LAN provider (Ollama, vLLM, LM Studio) or allowlist a sovereign enclave domain.'
+                        'code'    => (string)$aiEval['code'],
+                        'error'   => (string)$aiEval['error']
                     ]
                 ];
+            }
+            if (!empty($aiEval['cloud_e2ee_warning'])) {
+                AuditLogger::log($project_root, 'ai_cloud_e2ee_with_warning', (string)($profile['type'] ?? 'cloud'), 'ok', [
+                    'mode'             => $aiEval['mode'],
+                    'has_e2ee_context' => $hasE2eeContext
+                ]);
             }
 
             $userCfg = AiSettings::getUserConfigForUi($project_root);
@@ -322,15 +363,30 @@ class AiAgentActions {
                 return ['status' => 400, 'data' => ['success' => false, 'error' => 'No AI provider profile configured.']];
             }
 
-            // AUD-J-05: Enforce E2EE Sovereign AI isolation on token counting (prompts are transmitted to provider)
-            if (!\Atelier\Kernel\Security\CryptoPolicyService::isSovereignAiProfile($project_root, $profile)) {
-                AuditLogger::log($project_root, 'ai_cloud_blocked_e2ee', (string)($profile['type'] ?? 'cloud'), 'blocked', ['action' => 'ai_count_tokens']);
+            // Phase J, Lot 2: Enforce 3-level E2EE AI policy on token counting (prompts are transmitted to provider)
+            $hasE2eeContext = !empty($in['has_e2ee_context']);
+            if (!$hasE2eeContext) {
+                foreach ($messages as $mCheck) {
+                    $mContent = is_array($mCheck) ? (string)($mCheck['content'] ?? '') : '';
+                    if ($mContent !== '' && strpos($mContent, '[E2EE_VAULT_CONTEXT]') !== false) {
+                        $hasE2eeContext = true;
+                        break;
+                    }
+                }
+            }
+            $aiEval = \Atelier\Kernel\Security\CryptoPolicyService::evaluateAiRequestPolicy($project_root, $profile, $hasE2eeContext);
+            if (empty($aiEval['allowed'])) {
+                AuditLogger::log($project_root, 'ai_cloud_blocked_e2ee', (string)($profile['type'] ?? 'cloud'), 'blocked', [
+                    'action'           => 'ai_count_tokens',
+                    'mode'             => $aiEval['mode'],
+                    'has_e2ee_context' => $hasE2eeContext
+                ]);
                 return [
                     'status' => 403,
                     'data'   => [
                         'success' => false,
-                        'code'    => 'e2ee_cloud_ai_blocked',
-                        'error'   => 'Third-party cloud LLM providers are blocked while E2EE Sovereign AI isolation is active. Use a local/LAN provider (Ollama, vLLM, LM Studio) or allowlist a sovereign enclave domain.'
+                        'code'    => (string)$aiEval['code'],
+                        'error'   => (string)$aiEval['error']
                     ]
                 ];
             }

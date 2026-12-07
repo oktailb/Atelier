@@ -213,6 +213,49 @@
 
         const json = await window.sys.api.get('search_file_index', params);
         let results = (json && json.success && Array.isArray(json.results)) ? json.results : [];
+
+        // Phase J (Lot 2): Merge client-side encrypted IndexedDB search matches when E2EE vault is unlocked
+        const e2eeSvc = window.sys && window.sys.e2ee;
+        if (e2eeSvc && typeof e2eeSvc.isE2eeActive === 'function' && e2eeSvc.isE2eeActive() && typeof e2eeSvc.isUnlocked === 'function' && e2eeSvc.isUnlocked() && typeof e2eeSvc.searchEncryptedIndex === 'function') {
+          try {
+            const qTerm = String(params.q || '').trim();
+            const e2eeHits = qTerm
+              ? await e2eeSvc.searchEncryptedIndex(qTerm)
+              : await e2eeSvc.loadEncryptedSearchIndex();
+            const seen = new Set(results.map((r) => String(r && r.path || '').toLowerCase()));
+            const scopeDir = (params.scope === 'current' && params.dir) ? String(params.dir).replace(/^\/+|\/+$/g, '').toLowerCase() : '';
+            const wantedCat = String(params.category || 'all').toLowerCase();
+            for (const entry of (Array.isArray(e2eeHits) ? e2eeHits : [])) {
+              const p = String(entry && entry.path || '').replace(/^\/+/, '');
+              if (!p || seen.has(p.toLowerCase())) continue;
+              if (scopeDir && !p.toLowerCase().startsWith(scopeDir + '/') && p.toLowerCase() !== scopeDir) continue;
+              const name = entry.name || p.split('/').pop() || p;
+              const ext = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
+              const mime = String(entry.mime || '');
+              const cat = mime.startsWith('image/') ? 'image'
+                : (mime.startsWith('video/') ? 'video'
+                  : (mime.startsWith('audio/') ? 'audio'
+                    : (['zip', 'tar', 'gz', '7z', 'rar', 'tgz'].includes(ext) ? 'archive' : 'doc')));
+              if (wantedCat !== 'all' && wantedCat !== cat) continue;
+              const fObj = {
+                name,
+                path: p,
+                dir: entry.dir || (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : ''),
+                extension: ext,
+                category: cat,
+                mime,
+                e2ee_thumb: true,
+                file_url: `system/endpoints/thumb.php?file=${encodeURIComponent(p)}&raw=1`
+              };
+              fObj.thumb_url = typeof this.inst._getE2eePlaceholderThumb === 'function'
+                ? this.inst._getE2eePlaceholderThumb(fObj)
+                : '';
+              results.push(fObj);
+              seen.add(p.toLowerCase());
+            }
+          } catch (e2eeErr) {}
+        }
+
         if (criteria.favOnly) {
           results = results.filter(f => (this.inst.state.favorites || []).includes(f.path));
         }
