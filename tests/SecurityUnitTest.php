@@ -7476,6 +7476,7 @@ HTACCESS;
         $audStore2 = \Atelier\Kernel\Data\AtelierStore::forRoot($audRoot);
         $roShareId = $audStore2->insert('user_shares', [
             'owner_user_id' => $superId, 'source_path' => $supHome . '/Documents',
+            'mount_name' => 'SharedDocs', 'mount_icon' => '📁',
             'target_type' => 'user', 'target_id' => $bobId, 'permission' => 'read',
             'created_at' => time(), 'expires_at' => null
         ]);
