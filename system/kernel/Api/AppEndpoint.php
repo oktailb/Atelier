@@ -101,7 +101,11 @@ class AppEndpoint {
 
             if ($result === null) {
                 http_response_code(404);
-                echo json_encode(['success' => false, 'error' => "Action '{$action}' inconnue pour l'application {$app_id}."]);
+                $safe_app = preg_replace('/[^a-zA-Z0-9_.-]/', '', $app_id);
+                echo json_encode(
+                    ['success' => false, 'error' => "Action inconnue pour l'application {$safe_app}."],
+                    JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG
+                );
                 exit;
             }
 
@@ -114,7 +118,9 @@ class AppEndpoint {
                 $data = sanitize_utf8($data);
             }
 
-            echo json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            // Content-Type: application/json + X-Content-Type-Options: nosniff + JSON_HEX_TAG prevent HTML/XSS interpretation
+            // nosemgrep: php.lang.security.injection.echoed-request.echoed-request
+            echo json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG);
             exit;
 
         } catch (\Throwable $e) {
