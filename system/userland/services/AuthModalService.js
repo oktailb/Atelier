@@ -52,11 +52,29 @@
   }
 
   function getBrandInfo() {
+    const wl = (window.ATELIER_BRANDING && typeof window.ATELIER_BRANDING === 'object') ? window.ATELIER_BRANDING : null;
     const titleEl = document.querySelector('.brand-title');
     const subEl = document.querySelector('.brand-subtitle');
+    const title = (wl && wl.enabled && wl.brand_name) ? String(wl.brand_name) : ((titleEl && titleEl.textContent.trim()) || 'Atelier');
+    const subtitle = (wl && wl.enabled)
+      ? (wl.hide_powered_by ? '' : String(wl.brand_subtitle || ''))
+      : ((subEl && subEl.textContent.trim()) || 'by GallusTech');
     return {
-      title: (titleEl && titleEl.textContent.trim()) || 'Atelier',
-      subtitle: (subEl && subEl.textContent.trim()) || 'by GallusTech'
+      title,
+      subtitle,
+      initial: (title.trim()[0] || 'A').toUpperCase(),
+      logoUrl: (wl && wl.enabled && wl.logo_url) ? String(wl.logo_url) : '',
+      accent: (wl && wl.enabled && wl.accent_color) ? String(wl.accent_color) : '#4f46e5',
+      accentSecondary: (wl && wl.enabled && wl.accent_secondary) ? String(wl.accent_secondary) : '#2563eb',
+      loginTitle: (wl && wl.enabled && wl.login_title) ? String(wl.login_title) : '',
+      loginMessage: (wl && wl.enabled && wl.login_message) ? String(wl.login_message) : '',
+      legalCompany: (wl && wl.enabled && wl.legal_company) ? String(wl.legal_company) : '',
+      legalEmail: (wl && wl.enabled && wl.legal_email) ? String(wl.legal_email) : '',
+      legalUrl: (wl && wl.enabled && wl.legal_url) ? String(wl.legal_url) : '',
+      privacyUrl: (wl && wl.enabled && wl.privacy_url) ? String(wl.privacy_url) : '',
+      termsUrl: (wl && wl.enabled && wl.terms_url) ? String(wl.terms_url) : '',
+      legalNotice: (wl && wl.enabled && wl.legal_notice) ? String(wl.legal_notice) : '',
+      hasLegalInfo: Boolean(wl && wl.enabled && wl.has_legal_info)
     };
   }
 
@@ -253,8 +271,8 @@
       const rememberPref = Boolean(savedUser);
 
       // Special modal views that work both pre-login & post-login
-      let heading = loggedIn ? t('auth_modal.account_title') : t('auth_modal.title');
-      let subtitle = loggedIn ? t('auth_modal.account_subtitle') : t('auth_modal.subtitle');
+      let heading = loggedIn ? t('auth_modal.account_title') : (brand.loginTitle || t('auth_modal.title'));
+      let subtitle = loggedIn ? t('auth_modal.account_subtitle') : (brand.loginMessage || t('auth_modal.subtitle'));
       let bodyHtml = '';
 
       if (this.activeMode === 'totp_setup') {
@@ -327,15 +345,33 @@
         `;
       }
 
+      const brandLogoHtml = brand.logoUrl
+        ? `<img src="${esc(brand.logoUrl)}" alt="${esc(brand.title)}" class="atelier-auth-logo atelier-auth-logo-img" style="object-fit:contain;background:transparent;" />`
+        : `<div class="atelier-auth-logo" aria-hidden="true" style="background:linear-gradient(135deg,${esc(brand.accent)},${esc(brand.accentSecondary)});">${esc(brand.initial)}</div>`;
+
+      const safeUrl = (u) => (typeof u === 'string' && /^https?:\/\//i.test(u.trim())) ? u.trim() : '';
+      const legalLinks = [];
+      if (safeUrl(brand.legalUrl)) legalLinks.push(`<a href="${esc(safeUrl(brand.legalUrl))}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-primary);text-decoration:none;">${esc(t('branding.legal_link_label'))}</a>`);
+      if (safeUrl(brand.privacyUrl)) legalLinks.push(`<a href="${esc(safeUrl(brand.privacyUrl))}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-primary);text-decoration:none;">${esc(t('branding.privacy_link_label'))}</a>`);
+      if (safeUrl(brand.termsUrl)) legalLinks.push(`<a href="${esc(safeUrl(brand.termsUrl))}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-primary);text-decoration:none;">${esc(t('branding.terms_link_label'))}</a>`);
+
+      const legalFooterHtml = brand.hasLegalInfo ? `
+        <div class="atelier-auth-legal-footer" style="margin-top:14px;padding-top:10px;border-top:1px solid var(--border-color);font-size:0.74rem;color:var(--text-muted);text-align:center;display:flex;flex-direction:column;gap:5px;">
+          ${brand.legalCompany ? `<div style="font-weight:600;color:var(--text-main);">${esc(brand.legalCompany)}${brand.legalEmail ? ' · ' + esc(brand.legalEmail) : ''}</div>` : (brand.legalEmail ? `<div>${esc(brand.legalEmail)}</div>` : '')}
+          ${legalLinks.length > 0 ? `<div style="display:flex;justify-content:center;gap:12px;flex-wrap:wrap;">${legalLinks.join('')}</div>` : ''}
+          ${brand.legalNotice ? `<details style="text-align:left;margin-top:4px;"><summary style="cursor:pointer;text-align:center;">${esc(t('branding.legal_notice_toggle'))}</summary><div style="margin-top:6px;padding:8px;border-radius:8px;background:var(--bg-card);border:1px solid var(--border-color);white-space:pre-wrap;line-height:1.4;">${esc(brand.legalNotice)}</div></details>` : ''}
+        </div>
+      ` : '';
+
       this.overlayEl.innerHTML = `
         <div class="atelier-auth-box">
           <button type="button" class="atelier-auth-close" id="authModalCloseBtn" title="${esc(t('common.close'))}" aria-label="${esc(t('common.close'))}">✕</button>
           <div class="atelier-auth-brand">
-            <div class="atelier-auth-logo" aria-hidden="true">A</div>
+            ${brandLogoHtml}
             <div class="atelier-auth-brand-text">
               <div class="atelier-auth-brand-row">
                 <span class="atelier-auth-brand-name">${esc(brand.title)}</span>
-                <span class="atelier-auth-brand-sub">${esc(brand.subtitle)}</span>
+                ${brand.subtitle ? `<span class="atelier-auth-brand-sub">${esc(brand.subtitle)}</span>` : ''}
               </div>
               <h2 id="atelierAuthHeading" class="atelier-auth-heading">${esc(heading)}</h2>
               <p class="atelier-auth-subtitle">${esc(subtitle)}</p>
@@ -343,6 +379,7 @@
           </div>
           <div class="atelier-auth-body">
             ${bodyHtml}
+            ${legalFooterHtml}
           </div>
         </div>
       `;

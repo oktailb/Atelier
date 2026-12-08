@@ -20,6 +20,8 @@ Options -Indexes
     RewriteRule ^thumb\.php$ system/endpoints/thumb.php [L,QSA]
     RewriteRule ^archive\.php$ system/endpoints/archive.php [L,QSA]
     RewriteRule ^export\.php$ system/endpoints/export.php [L,QSA]
+    RewriteRule ^branding_asset\.php$ system/endpoints/branding_asset.php [L,QSA]
+    RewriteRule ^delivery\.php$ system/endpoints/delivery.php [L,QSA]
     RewriteRule ^setup/?$ system/endpoints/setup.php [L,QSA]
 
     # Pass Authorization header through CGI/FastCGI/PHP-FPM for WebDAV Basic Auth

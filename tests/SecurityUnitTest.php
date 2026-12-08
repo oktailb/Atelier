@@ -126,6 +126,7 @@ class SecurityUnitTestSuite {
         $this->testPhaseJLot4ComplianceAndSdlc();
         $this->testAuditPhaseJRemediations();
         $this->testPhaseBExtensionsSuite();
+        $this->testPhaseDDeliveryAndWhiteLabel();
 
         $_SESSION = $saved_session;
 
@@ -7831,6 +7832,244 @@ HTACCESS;
                 "Lot B.5: GooglePickerService allowlist stricte Google (bloque HTTP/IP/domaines tiers) & garde E2EE 403",
                 $gpAllow1 && $gpAllow2 && !$gpDenyHttp && !$gpDenyMeta && !$gpDenyEvil
                 && empty($gpE2eeBlock['success']) && ($gpE2eeBlock['code'] ?? '') === 'e2ee_server_import_blocked'
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) {
+                $rmIt = new \RecursiveIteratorIterator(
+                    new \RecursiveDirectoryIterator($tmpRoot, \FilesystemIterator::SKIP_DOTS),
+                    \RecursiveIteratorIterator::CHILD_FIRST
+                );
+                foreach ($rmIt as $rmF) {
+                    if ($rmF->isDir()) @rmdir($rmF->getPathname());
+                    else @unlink($rmF->getPathname());
+                }
+                @rmdir($tmpRoot);
+            }
+        }
+    }
+
+    /**
+     * 21. PHASE D (FIN): WHITE-LABEL BRANDING & CLIENT DELIVERY GALLERIES (Proofing, Watermark, Selective HD ZIP)
+     */
+    private function testPhaseDDeliveryAndWhiteLabel(): void {
+        echo "🏷️ [21/21] Phase D (Fin) — Marque Blanche (White-Label) & Galeries de Livraison Client...\n";
+
+        $savedSess = $_SESSION;
+        $tmpRoot = sys_get_temp_dir() . '/atelier_phased_' . bin2hex(random_bytes(4));
+        $tmpMedia = $tmpRoot . '/storage/media';
+        $albumDir = $tmpMedia . '/Shootings/Mariage2026';
+        @mkdir($albumDir, 0755, true);
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpRoot . '/storage/cache', 0755, true);
+
+        try {
+            // 1. CSRF MUTATING_ACTIONS completeness for Phase D
+            $mut = \Atelier\Kernel\Actions\ActionRouter::MUTATING_ACTIONS;
+            $reqMut = [
+                'save_branding', 'upload_branding_asset', 'delete_branding_asset', 'reset_branding',
+                'delivery_toggle_favorite', 'delivery_set_rating', 'delivery_add_comment',
+                'delivery_submit_selection', 'delivery_update_settings'
+            ];
+            $mutOk = true;
+            foreach ($reqMut as $a) {
+                if (!in_array($a, $mut, true)) $mutOk = false;
+            }
+
+            // 2. White-Label BrandingService: RBAC, validation, SVG sanitization & persistence
+            $_SESSION = [];
+            $guestSave = \Atelier\Kernel\Actions\SystemActions::handle('save_branding', [], [
+                'base_dir' => $tmpMedia, 'project_root' => $tmpRoot, 'raw_body' => ['enabled' => true, 'brand_name' => 'Hack']
+            ]);
+
+            $_SESSION = ['is_admin' => true, 'username' => 'admin'];
+            $badHex = \Atelier\Kernel\BrandingService::saveConfig($tmpRoot, ['enabled' => true, 'accent_color' => 'red;background:url(x)']);
+            $badUrl = \Atelier\Kernel\BrandingService::saveConfig($tmpRoot, ['enabled' => true, 'legal_url' => 'javascript:alert(1)']);
+            $badDom = \Atelier\Kernel\BrandingService::saveConfig($tmpRoot, ['enabled' => true, 'custom_domain' => 'not a valid host/path']);
+
+            $goodSave = \Atelier\Kernel\BrandingService::saveConfig($tmpRoot, [
+                'enabled'          => true,
+                'brand_name'       => 'Studio Lumière',
+                'brand_subtitle'   => 'Client Portal',
+                'hide_powered_by'  => true,
+                'custom_domain'    => 'cloud.studiolumiere.fr',
+                'accent_color'     => '#0ea5e9',
+                'accent_secondary' => '#6366f1',
+                'login_title'      => 'Bienvenue au Studio',
+                'legal_company'    => 'Studio Lumière SAS',
+                'legal_email'      => 'contact@studiolumiere.fr',
+                'legal_url'        => 'https://studiolumiere.fr/mentions',
+                'legal_notice'     => 'SIRET 123456789'
+            ]);
+
+            // Upload SVG logo containing <script> and verify it gets sanitized
+            $svgUpload = \Atelier\Kernel\BrandingService::uploadAsset(
+                $tmpRoot,
+                'logo',
+                '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect width="10" height="10"/></svg>',
+                'logo.svg'
+            );
+            $resolvedLogo = \Atelier\Kernel\BrandingService::resolveAssetPath($tmpRoot, 'logo');
+            $logoBody = ($resolvedLogo && is_file($resolvedLogo['path'])) ? (string)file_get_contents($resolvedLogo['path']) : '';
+            $badUpload = \Atelier\Kernel\BrandingService::uploadAsset($tmpRoot, 'logo', 'NOT_AN_IMAGE_PAYLOAD', 'bad.php');
+            $pubBrand = \Atelier\Kernel\BrandingService::getPublicBranding($tmpRoot);
+
+            $this->assert(
+                "Phase D (Marque Blanche): CSRF, RBAC (invité 403), validation couleur/URL/domaine, upload logo SVG sanitisé, rejet faux fichier & persistance",
+                $mutOk
+                && ($guestSave['status'] ?? 0) === 403
+                && empty($badHex['success']) && empty($badUrl['success']) && empty($badDom['success'])
+                && !empty($goodSave['success'])
+                && !empty($svgUpload['success'])
+                && strpos($logoBody, '<script') === false && strpos($logoBody, '<rect') !== false
+                && empty($badUpload['success'])
+                && $pubBrand['enabled'] === true
+                && $pubBrand['brand_name'] === 'Studio Lumière'
+                && $pubBrand['brand_subtitle'] === ''
+                && $pubBrand['custom_domain'] === 'cloud.studiolumiere.fr'
+                && $pubBrand['has_logo'] === true
+                && $pubBrand['has_legal_info'] === true
+            );
+
+            // 3. Client Delivery Gallery: create sample images + watermark GD + HD protection + proofing + selective ZIP
+            $hasGd = extension_loaded('gd') && function_exists('imagecreatetruecolor');
+            $photo1 = $albumDir . '/DSC_0001.jpg';
+            $photo2 = $albumDir . '/DSC_0002.jpg';
+            if ($hasGd) {
+                $im = imagecreatetruecolor(400, 300);
+                $bg = imagecolorallocate($im, 40, 80, 140);
+                imagefilledrectangle($im, 0, 0, 400, 300, $bg);
+                imagejpeg($im, $photo1, 90);
+                imagejpeg($im, $photo2, 90);
+                if (PHP_VERSION_ID < 80000) { imagedestroy($im); }
+            } else {
+                file_put_contents($photo1, 'FAKE_JPG_1');
+                file_put_contents($photo2, 'FAKE_JPG_2');
+            }
+            // Private subfolder inside album must NEVER be exposed
+            @mkdir($albumDir . '/SecretRaw', 0755, true);
+            file_put_contents($albumDir . '/SecretRaw/.private', '');
+            file_put_contents($albumDir . '/SecretRaw/hidden.jpg', 'HIDDEN');
+
+            $created = \Atelier\Kernel\Auth\ShareManager::createShareLink($tmpRoot, $tmpMedia, [
+                'target_path'        => 'Shootings/Mariage2026',
+                'label'              => 'Mariage Claire & Paul',
+                'mode'               => 'gallery',
+                'password'           => 'SecretGallery2026!',
+                'delivery_layout'    => 'polaroid',
+                'watermark_text'     => '© Studio Lumière',
+                'watermark_position' => 'tiled',
+                'watermark_opacity'  => 45,
+                'allow_proofing'     => 1,
+                'allow_hd_download'  => 0,
+                'allow_zip'          => 1,
+                'client_message'     => 'Sélectionnez vos 20 photos favorites !'
+            ]);
+            $linkRow = $created['link'] ?? [];
+            $token = (string)($linkRow['token'] ?? '');
+            $linkId = (int)($linkRow['id'] ?? 0);
+
+            // Guest without unlocking password must get 401 on delivery_get_gallery
+            $_SESSION = [];
+            $lockedGet = \Atelier\Kernel\Actions\UserActions::handle('delivery_get_gallery', [], [
+                'base_dir' => $tmpMedia, 'project_root' => $tmpRoot, 'raw_body' => ['token' => $token]
+            ]);
+
+            // Unlock with password
+            $unlockRes = \Atelier\Kernel\Auth\ShareManager::accessShareLink($tmpRoot, $token, 'SecretGallery2026!');
+            $unlockedGet = \Atelier\Kernel\Actions\UserActions::handle('delivery_get_gallery', [], [
+                'base_dir' => $tmpMedia, 'project_root' => $tmpRoot, 'raw_body' => ['token' => $token]
+            ]);
+            $items = $unlockedGet['data']['items'] ?? [];
+
+            // Dynamic GD watermark preview test
+            $wmFile = $hasGd
+                ? \Atelier\Kernel\Media\DeliveryGalleryService::renderPreviewImage($tmpRoot, $photo1, '© Studio Lumière', 45, 'tiled', 640)
+                : $photo1;
+            $wmOk = is_string($wmFile) && is_file($wmFile) && filesize($wmFile) > 0;
+
+            // Traversal item outside share must be rejected
+            $resolvedFull = \Atelier\Kernel\Media\DeliveryGalleryService::resolveLink($tmpRoot, $token);
+            $travBlocked = \Atelier\Kernel\Media\DeliveryGalleryService::resolveItemInsideShare($tmpMedia, $resolvedFull['link'], '../../config/branding.json');
+            $privBlocked = \Atelier\Kernel\Media\DeliveryGalleryService::resolveItemInsideShare($tmpMedia, $resolvedFull['link'], 'SecretRaw/hidden.jpg');
+
+            // HD ZIP must be strictly blocked (403 hd_download_locked) while allow_hd_download = 0
+            $zipLocked = \Atelier\Kernel\Media\DeliveryGalleryService::buildSelectedZip($tmpRoot, $tmpMedia, $resolvedFull['link'], [], true);
+
+            // Client proofing: favorite + 5 stars + timestamped comment + submission
+            $favRes = \Atelier\Kernel\Actions\UserActions::handle('delivery_toggle_favorite', [], [
+                'base_dir' => $tmpMedia, 'project_root' => $tmpRoot,
+                'raw_body' => ['token' => $token, 'item' => 'DSC_0001.jpg', 'is_favorite' => 1, 'client_name' => 'Claire']
+            ]);
+            $rateRes = \Atelier\Kernel\Actions\UserActions::handle('delivery_set_rating', [], [
+                'base_dir' => $tmpMedia, 'project_root' => $tmpRoot,
+                'raw_body' => ['token' => $token, 'item' => 'DSC_0001.jpg', 'rating' => 5, 'client_name' => 'Claire']
+            ]);
+            $cmtRes = \Atelier\Kernel\Actions\UserActions::handle('delivery_add_comment', [], [
+                'base_dir' => $tmpMedia, 'project_root' => $tmpRoot,
+                'raw_body' => ['token' => $token, 'item' => 'DSC_0001.jpg', 'comment' => 'Superbe lumière, tirage 30x45 !', 'client_name' => 'Claire']
+            ]);
+            $subRes = \Atelier\Kernel\Actions\UserActions::handle('delivery_submit_selection', [], [
+                'base_dir' => $tmpMedia, 'project_root' => $tmpRoot,
+                'raw_body' => ['token' => $token, 'client_name' => 'Claire', 'note' => 'Merci beaucoup !', 'lock_selection' => 1]
+            ]);
+
+            // After locking, further proofing edits must be rejected (423)
+            $lockedFavEdit = \Atelier\Kernel\Actions\UserActions::handle('delivery_toggle_favorite', [], [
+                'base_dir' => $tmpMedia, 'project_root' => $tmpRoot,
+                'raw_body' => ['token' => $token, 'item' => 'DSC_0002.jpg', 'is_favorite' => 1]
+            ]);
+
+            // Guest cannot inspect photographer proofing summary (403)
+            $guestSummary = \Atelier\Kernel\Actions\UserActions::handle('delivery_get_proofing_summary', [], [
+                'base_dir' => $tmpMedia, 'project_root' => $tmpRoot, 'raw_body' => ['link_id' => $linkId]
+            ]);
+
+            // Photographer (admin) views summary, Lightroom list & unlocks HD download
+            $_SESSION = ['is_admin' => true, 'username' => 'admin'];
+            $ownerSummary = \Atelier\Kernel\Actions\UserActions::handle('delivery_get_proofing_summary', [], [
+                'base_dir' => $tmpMedia, 'project_root' => $tmpRoot, 'raw_body' => ['link_id' => $linkId]
+            ]);
+            $unlockHd = \Atelier\Kernel\Actions\UserActions::handle('delivery_update_settings', [], [
+                'base_dir' => $tmpMedia, 'project_root' => $tmpRoot,
+                'raw_body' => ['link_id' => $linkId, 'allow_hd_download' => 1]
+            ]);
+
+            // Now selective favorites-only HD ZIP succeeds and contains ONLY DSC_0001.jpg (not DSC_0002.jpg)
+            $resolvedUnlocked = \Atelier\Kernel\Media\DeliveryGalleryService::resolveLink($tmpRoot, $token);
+            $zipOkRes = \Atelier\Kernel\Media\DeliveryGalleryService::buildSelectedZip($tmpRoot, $tmpMedia, $resolvedUnlocked['link'], [], true);
+            $zipContainsOnlyFav = false;
+            if (!empty($zipOkRes['success']) && !empty($zipOkRes['zip_path']) && is_file($zipOkRes['zip_path']) && class_exists('\ZipArchive')) {
+                $za = new \ZipArchive();
+                if ($za->open($zipOkRes['zip_path']) === true) {
+                    $zipContainsOnlyFav = ($za->numFiles === 1 && $za->locateName('DSC_0001.jpg') !== false && $za->locateName('DSC_0002.jpg') === false);
+                    $za->close();
+                }
+                @unlink($zipOkRes['zip_path']);
+            }
+
+            $this->assert(
+                "Phase D (Galerie Livraison Client): mot de passe (401->200), filigrane GD, isolation .private/traversal, verrouillage HD (403), proofing favoris/étoiles/commentaires/soumission+verrou (423), revue Lightroom & ZIP HD sélectif",
+                !empty($created['success']) && $token !== ''
+                && ($lockedGet['status'] ?? 0) === 401
+                && !empty($unlockRes['success'])
+                && ($unlockedGet['status'] ?? 0) === 200 && count($items) === 2
+                && ($unlockedGet['data']['gallery']['delivery_layout'] ?? '') === 'polaroid'
+                && $wmOk
+                && $travBlocked === null && $privBlocked === null
+                && empty($zipLocked['success']) && ($zipLocked['code'] ?? '') === 'hd_download_locked'
+                && !empty($favRes['data']['is_favorite'])
+                && ($rateRes['data']['rating'] ?? 0) === 5
+                && !empty($cmtRes['data']['comment']['id'])
+                && !empty($subRes['data']['locked'])
+                && ($lockedFavEdit['status'] ?? 0) === 423
+                && ($guestSummary['status'] ?? 0) === 403
+                && ($ownerSummary['data']['favorites_count'] ?? 0) === 1
+                && ($ownerSummary['data']['comments_count'] ?? 0) === 1
+                && ($ownerSummary['data']['lightroom_filter'] ?? '') === 'DSC_0001.jpg'
+                && !empty($unlockHd['data']['success'])
+                && !empty($zipOkRes['success']) && $zipContainsOnlyFav
             );
         } finally {
             $_SESSION = $savedSess;

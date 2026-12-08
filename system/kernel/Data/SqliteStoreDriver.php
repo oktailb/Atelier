@@ -44,7 +44,8 @@ class SqliteStoreDriver implements AtelierStoreInterface {
         'storage_meta',
         'calendars',
         'calendar_shares',
-        'calendar_events'
+        'calendar_events',
+        'share_proofing'
     ];
 
     public function __construct(string $dbPath) {
@@ -690,6 +691,60 @@ class SqliteStoreDriver implements AtelierStoreInterface {
 
                 $ins = $this->pdo->prepare("INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)");
                 $ins->execute([12, 'atelier_user_avatar_path', time()]);
+                $this->pdo->commit();
+            } catch (\Throwable $e) {
+                $this->pdo->rollBack();
+                throw $e;
+            }
+        }
+
+        if (empty($applied[13])) {
+            $this->pdo->beginTransaction();
+            try {
+                $slCols = [];
+                $stSl = $this->pdo->query("PRAGMA table_info(share_links)");
+                if ($stSl) {
+                    foreach ($stSl->fetchAll(PDO::FETCH_ASSOC) as $c) {
+                        $slCols[(string)$c['name']] = true;
+                    }
+                }
+                $addShareCols = [
+                    'delivery_layout'    => "ALTER TABLE share_links ADD COLUMN delivery_layout TEXT NOT NULL DEFAULT 'mosaic'",
+                    'allow_proofing'     => "ALTER TABLE share_links ADD COLUMN allow_proofing INTEGER NOT NULL DEFAULT 1",
+                    'allow_hd_download'  => "ALTER TABLE share_links ADD COLUMN allow_hd_download INTEGER NOT NULL DEFAULT 1",
+                    'watermark_opacity'  => "ALTER TABLE share_links ADD COLUMN watermark_opacity INTEGER NOT NULL DEFAULT 35",
+                    'watermark_position' => "ALTER TABLE share_links ADD COLUMN watermark_position TEXT NOT NULL DEFAULT 'diagonal'",
+                    'client_message'     => "ALTER TABLE share_links ADD COLUMN client_message TEXT DEFAULT ''",
+                    'proofing_locked'    => "ALTER TABLE share_links ADD COLUMN proofing_locked INTEGER NOT NULL DEFAULT 0"
+                ];
+                foreach ($addShareCols as $col => $sql) {
+                    if (empty($slCols[$col])) {
+                        $this->pdo->exec($sql);
+                    }
+                }
+
+                $this->pdo->exec("
+                    CREATE TABLE IF NOT EXISTS share_proofing (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        share_link_id INTEGER NOT NULL,
+                        item_rel_path TEXT NOT NULL,
+                        entry_type TEXT NOT NULL DEFAULT 'favorite',
+                        client_name TEXT NOT NULL DEFAULT '',
+                        is_favorite INTEGER NOT NULL DEFAULT 0,
+                        rating INTEGER NOT NULL DEFAULT 0,
+                        comment TEXT NOT NULL DEFAULT '',
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        FOREIGN KEY (share_link_id) REFERENCES share_links(id) ON DELETE CASCADE
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_share_proofing_link ON share_proofing(share_link_id, item_rel_path);
+                ");
+
+                $metaIns = $this->pdo->prepare("INSERT OR REPLACE INTO storage_meta (meta_key, meta_value, updated_at) VALUES (?, ?, ?)");
+                $metaIns->execute(['storage_schema_version', '13', time()]);
+
+                $ins = $this->pdo->prepare("INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)");
+                $ins->execute([13, 'atelier_phase_d_delivery_gallery', time()]);
                 $this->pdo->commit();
             } catch (\Throwable $e) {
                 $this->pdo->rollBack();

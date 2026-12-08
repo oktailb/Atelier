@@ -482,21 +482,43 @@ class ShareManager {
         $label = trim((string)($input['label'] ?? basename($targetRel)));
         $token = bin2hex(random_bytes(16));
 
+        $deliveryLayout = strtolower(trim((string)($input['delivery_layout'] ?? 'mosaic')));
+        if (!in_array($deliveryLayout, ['mosaic', 'polaroid', 'cinema'], true)) {
+            $deliveryLayout = 'mosaic';
+        }
+        $wmPos = strtolower(trim((string)($input['watermark_position'] ?? 'diagonal')));
+        if (!in_array($wmPos, ['diagonal', 'tiled', 'center', 'bottom_right'], true)) {
+            $wmPos = 'diagonal';
+        }
+        $wmOpacity = max(10, min(90, (int)($input['watermark_opacity'] ?? 35)));
+        $wmText = isset($input['watermark_text']) ? mb_substr(trim((string)$input['watermark_text']), 0, 120, 'UTF-8') : null;
+        if ($wmText === '') $wmText = null;
+        $allowProofing = array_key_exists('allow_proofing', $input) ? (!empty($input['allow_proofing']) ? 1 : 0) : 1;
+        $allowHdDownload = array_key_exists('allow_hd_download', $input) ? (!empty($input['allow_hd_download']) ? 1 : 0) : 1;
+        $clientMessage = mb_substr(trim((string)($input['client_message'] ?? '')), 0, 1000, 'UTF-8');
+
         $store = AtelierStore::forRoot($projectRoot);
         $id = $store->insert('share_links', [
-            'token'          => $token,
-            'owner_user_id'  => $user ? (int)$user['id'] : 0,
-            'target_path'    => $targetRel,
-            'label'          => $label,
-            'mode'           => $mode,
-            'password_hash'  => $passwordHash,
-            'expires_at'     => $expiresAt,
-            'max_downloads'  => $maxDownloads,
-            'download_count' => 0,
-            'allow_zip'      => isset($input['allow_zip']) ? (!empty($input['allow_zip']) ? 1 : 0) : 1,
-            'watermark_text' => isset($input['watermark_text']) ? trim((string)$input['watermark_text']) : null,
-            'created_at'     => time(),
-            'revoked_at'     => null
+            'token'              => $token,
+            'owner_user_id'      => $user ? (int)$user['id'] : 0,
+            'target_path'        => $targetRel,
+            'label'              => $label,
+            'mode'               => $mode,
+            'password_hash'      => $passwordHash,
+            'expires_at'         => $expiresAt,
+            'max_downloads'      => $maxDownloads,
+            'download_count'     => 0,
+            'allow_zip'          => isset($input['allow_zip']) ? (!empty($input['allow_zip']) ? 1 : 0) : 1,
+            'watermark_text'     => $wmText,
+            'delivery_layout'    => $deliveryLayout,
+            'allow_proofing'     => $allowProofing,
+            'allow_hd_download'  => $allowHdDownload,
+            'watermark_opacity'  => $wmOpacity,
+            'watermark_position' => $wmPos,
+            'client_message'     => $clientMessage,
+            'proofing_locked'    => 0,
+            'created_at'         => time(),
+            'revoked_at'         => null
         ]);
 
         AuditLogger::log($projectRoot, 'share_link_create', $targetRel, 'ok', ['link_id' => $id, 'mode' => $mode]);

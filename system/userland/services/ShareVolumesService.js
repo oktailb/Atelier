@@ -352,6 +352,39 @@
             </select>
             <input type="number" id="shareLinkMaxDownloadsInput" min="1" step="1" placeholder="${escapeHtml(t('shares.link_max_downloads_placeholder'))}" style="padding:7px 9px;border-radius:7px;border:1px solid ${border};background:${inputBg};color:${fg};" />
           </div>
+
+          <div id="shareDeliveryOptionsBox" style="display:none;flex-direction:column;gap:8px;padding:10px;border-radius:8px;border:1px solid ${border};background:${inputBg};">
+            <div style="font-size:0.78rem;font-weight:700;color:${fg};">📸 ${escapeHtml(t('delivery.options_title'))}</div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+              <select id="shareDeliveryLayoutSelect" style="padding:6px 8px;border-radius:7px;border:1px solid ${border};background:${bg};color:${fg};font-size:0.8rem;">
+                <option value="mosaic">▦ ${escapeHtml(t('delivery.layout_mosaic'))}</option>
+                <option value="polaroid">🖼️ ${escapeHtml(t('delivery.layout_polaroid'))}</option>
+                <option value="cinema">🎬 ${escapeHtml(t('delivery.layout_cinema'))}</option>
+              </select>
+              <select id="shareDeliveryWmPosSelect" style="padding:6px 8px;border-radius:7px;border:1px solid ${border};background:${bg};color:${fg};font-size:0.8rem;">
+                <option value="diagonal">${escapeHtml(t('delivery.wm_pos_diagonal'))}</option>
+                <option value="tiled">${escapeHtml(t('delivery.wm_pos_tiled'))}</option>
+                <option value="center">${escapeHtml(t('delivery.wm_pos_center'))}</option>
+                <option value="bottom_right">${escapeHtml(t('delivery.wm_pos_bottom_right'))}</option>
+              </select>
+            </div>
+            <div style="display:grid;grid-template-columns:2fr 1fr;gap:8px;">
+              <input type="text" id="shareDeliveryWmText" maxlength="120" placeholder="${escapeHtml(t('delivery.wm_text_placeholder'))}" style="padding:6px 8px;border-radius:7px;border:1px solid ${border};background:${bg};color:${fg};font-size:0.8rem;" />
+              <input type="number" id="shareDeliveryWmOpacity" min="10" max="90" value="35" title="${escapeHtml(t('delivery.wm_opacity_label'))}" style="padding:6px 8px;border-radius:7px;border:1px solid ${border};background:${bg};color:${fg};font-size:0.8rem;" />
+            </div>
+            <input type="text" id="shareDeliveryClientMsg" maxlength="500" placeholder="${escapeHtml(t('delivery.client_msg_placeholder'))}" style="padding:6px 8px;border-radius:7px;border:1px solid ${border};background:${bg};color:${fg};font-size:0.8rem;" />
+            <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:0.78rem;color:${fg};">
+              <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+                <input type="checkbox" id="shareDeliveryAllowProofing" checked />
+                <span>${escapeHtml(t('delivery.allow_proofing_label'))}</span>
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+                <input type="checkbox" id="shareDeliveryAllowHd" checked />
+                <span>${escapeHtml(t('delivery.allow_hd_label'))}</span>
+              </label>
+            </div>
+          </div>
+
           <button type="button" id="shareCreateLinkBtn" style="align-self:flex-start;padding:7px 14px;border-radius:7px;border:none;background:#0ea5e9;color:#fff;font-weight:600;cursor:pointer;">
             🔗 ${escapeHtml(t('shares.create_link_btn'))}
           </button>
@@ -359,14 +392,18 @@
           ${existingLinks.length > 0 ? `
             <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
               ${existingLinks.map(l => {
-                const url = `${window.location.origin}${window.location.pathname}?share=${encodeURIComponent(l.token)}`;
-                const modeTag = l.mode === 'drop' ? '📥 drop' : (l.mode === 'gallery' ? '🖼️ gallery' : '👁️ read');
+                const url = l.mode === 'gallery'
+                  ? `${window.location.origin}${window.location.pathname.replace(/\/[^/]*$/, '')}/s/${encodeURIComponent(l.token)}`
+                  : `${window.location.origin}${window.location.pathname}?share=${encodeURIComponent(l.token)}`;
+                const modeTag = l.mode === 'drop' ? '📥 drop' : (l.mode === 'gallery' ? `🖼️ ${l.delivery_layout || 'gallery'}` : '👁️ read');
                 const dlBadge = l.max_downloads ? ` · ${escapeHtml(t('shares.link_downloads_badge', { used: l.download_count || 0, max: l.max_downloads }))}` : '';
+                const hdBadge = (l.mode === 'gallery' && !Number(l.allow_hd_download ?? 1)) ? ' · 🛡️' : '';
                 const expBadge = l.expires_at ? ` · ⏱️ ${new Date(l.expires_at * 1000).toLocaleDateString()}` : '';
                 return `
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border-radius:7px;background:${inputBg};font-size:0.78rem;">
-                    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${l.has_password ? '🔒 ' : '🔗 '}<code>?share=${escapeHtml(l.token.slice(0, 12))}…</code> <span style="opacity:0.75;">[${modeTag}${dlBadge}${expBadge}]</span></span>
+                    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${l.has_password ? '🔒 ' : '🔗 '}<code>${l.mode === 'gallery' ? '/s/' : '?share='}${escapeHtml(l.token.slice(0, 12))}…</code> <span style="opacity:0.75;">[${modeTag}${hdBadge}${dlBadge}${expBadge}]</span></span>
                     <div style="display:flex;gap:6px;flex-shrink:0;">
+                      ${l.mode === 'gallery' ? `<button type="button" class="share-proofing-review-btn" data-id="${l.id}" title="${escapeHtml(t('delivery.review_proofing_btn'))}" style="padding:3px 8px;border-radius:5px;border:1px solid ${border};background:transparent;color:${fg};cursor:pointer;font-size:0.75rem;">❤️ ${escapeHtml(t('delivery.review_short_btn'))}</button>` : ''}
                       <button type="button" class="share-copy-link-btn" data-url="${escapeHtml(url)}" style="padding:3px 8px;border-radius:5px;border:1px solid ${border};background:transparent;color:${fg};cursor:pointer;font-size:0.75rem;">📋</button>
                       <button type="button" class="share-revoke-link-btn" data-id="${l.id}" style="padding:3px 8px;border-radius:5px;border:1px solid rgba(239,68,68,0.4);background:rgba(239,68,68,0.12);color:#ef4444;cursor:pointer;font-size:0.75rem;">${escapeHtml(t('shares.revoke_btn'))}</button>
                     </div>
@@ -422,6 +459,16 @@
         });
       });
 
+      const modeSelect = modal.querySelector('#shareLinkModeSelect');
+      const deliveryBox = modal.querySelector('#shareDeliveryOptionsBox');
+      const syncDeliveryBox = () => {
+        if (deliveryBox && modeSelect) {
+          deliveryBox.style.display = modeSelect.value === 'gallery' ? 'flex' : 'none';
+        }
+      };
+      modeSelect?.addEventListener('change', syncDeliveryBox);
+      syncDeliveryBox();
+
       modal.querySelector('#shareCreateLinkBtn')?.addEventListener('click', async () => {
         const password = modal.querySelector('#shareLinkPassInput')?.value || '';
         const ttl = parseInt(modal.querySelector('#shareLinkExpireSelect')?.value || '0', 10);
@@ -429,15 +476,27 @@
         const maxDlRaw = modal.querySelector('#shareLinkMaxDownloadsInput')?.value || '';
         const maxDownloads = parseInt(maxDlRaw, 10) > 0 ? parseInt(maxDlRaw, 10) : null;
         const expiresAt = ttl > 0 ? Math.floor(Date.now() / 1000) + ttl : null;
-        const res = await window.sys.api.post('create_share_link', {
+        const linkPayload = {
           target_path: cleanPath,
           password,
           mode,
           max_downloads: maxDownloads,
           expires_at: expiresAt
-        });
+        };
+        if (mode === 'gallery') {
+          linkPayload.delivery_layout = modal.querySelector('#shareDeliveryLayoutSelect')?.value || 'mosaic';
+          linkPayload.watermark_text = modal.querySelector('#shareDeliveryWmText')?.value.trim() || '';
+          linkPayload.watermark_position = modal.querySelector('#shareDeliveryWmPosSelect')?.value || 'diagonal';
+          linkPayload.watermark_opacity = parseInt(modal.querySelector('#shareDeliveryWmOpacity')?.value || '35', 10) || 35;
+          linkPayload.client_message = modal.querySelector('#shareDeliveryClientMsg')?.value.trim() || '';
+          linkPayload.allow_proofing = modal.querySelector('#shareDeliveryAllowProofing')?.checked ? 1 : 0;
+          linkPayload.allow_hd_download = modal.querySelector('#shareDeliveryAllowHd')?.checked ? 1 : 0;
+        }
+        const res = await window.sys.api.post('create_share_link', linkPayload);
         if (res && res.success && res.link) {
-          const shareUrl = `${window.location.origin}${window.location.pathname}?share=${encodeURIComponent(res.link.token)}`;
+          const shareUrl = mode === 'gallery'
+            ? `${window.location.origin}${window.location.pathname.replace(/\/[^/]*$/, '')}/s/${encodeURIComponent(res.link.token)}`
+            : `${window.location.origin}${window.location.pathname}?share=${encodeURIComponent(res.link.token)}`;
           if (navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(shareUrl).catch(() => {});
           }
@@ -447,6 +506,15 @@
         } else {
           showToast('error', (res && res.error) || t('shares.action_error'));
         }
+      });
+
+      modal.querySelectorAll('.share-proofing-review-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.openProofingSummaryDialog(parseInt(btn.dataset.id, 10), () => {
+            close();
+            this.openShareDialog(cleanPath, options);
+          });
+        });
       });
 
       modal.querySelectorAll('.share-copy-link-btn').forEach((btn) => {
@@ -466,6 +534,115 @@
             this.openShareDialog(cleanPath);
           }
         });
+      });
+    }
+
+    /**
+     * Opens the photographer/studio Proofing Review Dialog for a Client Delivery Gallery link.
+     * Displays client favorites, ratings, timestamped comments, Lightroom filter copy, and 1-click HD unlock.
+     */
+    async openProofingSummaryDialog(linkId, onUpdated = null) {
+      if (!linkId || !window.sys || !window.sys.api) return;
+      const res = await window.sys.api.get('delivery_get_proofing_summary', { link_id: linkId });
+      if (!res || !res.success) {
+        showToast('error', (res && res.error) || t('shares.action_error'));
+        return;
+      }
+
+      const ov = document.createElement('div');
+      ov.style.cssText = 'position:fixed;inset:0;z-index:100200;background:rgba(15,23,42,0.75);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:16px;';
+
+      const box = document.createElement('div');
+      box.style.cssText = 'width:620px;max-width:96vw;max-height:86vh;overflow-y:auto;background:var(--window-bg);color:var(--text-main);border:1px solid var(--border-color);border-radius:14px;padding:20px;display:flex;flex-direction:column;gap:14px;box-shadow:0 24px 50px rgba(0,0,0,0.45);';
+
+      const favs = Array.isArray(res.favorites) ? res.favorites : [];
+      const comments = Array.isArray(res.comments) ? res.comments : [];
+      const subs = Array.isArray(res.submissions) ? res.submissions : [];
+
+      box.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--border-color);padding-bottom:10px;">
+          <div>
+            <div style="font-weight:700;font-size:1rem;">❤️ ${escapeHtml(t('delivery.review_modal_title'))} — ${escapeHtml(res.label || '')}</div>
+            <div style="font-size:0.76rem;color:var(--text-muted);">${escapeHtml(t('delivery.review_stats', { favs: favs.length, comments: comments.length }))}</div>
+          </div>
+          <button type="button" id="pfReviewClose" style="background:none;border:none;color:var(--text-muted);font-size:1.3rem;cursor:pointer;">✕</button>
+        </div>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:10px 12px;border-radius:9px;border:1px solid var(--border-color);background:var(--bg-card);">
+          <button type="button" id="pfToggleHdBtn" style="padding:6px 12px;border-radius:7px;border:none;background:${res.allow_hd_download ? '#16a34a' : 'var(--accent-primary)'};color:#fff;font-weight:600;font-size:0.79rem;cursor:pointer;">
+            ${res.allow_hd_download ? '🔓 ' + escapeHtml(t('delivery.hd_currently_unlocked')) : '🔑 ' + escapeHtml(t('delivery.unlock_hd_now_btn'))}
+          </button>
+          <button type="button" id="pfToggleLockBtn" style="padding:6px 12px;border-radius:7px;border:1px solid var(--border-color);background:var(--bg-main);color:var(--text-main);font-weight:600;font-size:0.79rem;cursor:pointer;">
+            ${res.proofing_locked ? '🔓 ' + escapeHtml(t('delivery.unlock_proofing_btn')) : '🔒 ' + escapeHtml(t('delivery.lock_proofing_btn'))}
+          </button>
+          ${res.lightroom_filter ? `
+            <button type="button" id="pfCopyLightroomBtn" style="padding:6px 12px;border-radius:7px;border:1px solid var(--border-color);background:var(--bg-main);color:var(--text-main);font-weight:600;font-size:0.79rem;cursor:pointer;">
+              📋 ${escapeHtml(t('delivery.copy_lightroom_btn'))}
+            </button>
+          ` : ''}
+        </div>
+
+        ${subs.length > 0 ? `
+          <div style="padding:10px 12px;border-radius:9px;border:1px solid rgba(34,197,94,0.35);background:rgba(34,197,94,0.1);font-size:0.8rem;">
+            <div style="font-weight:700;margin-bottom:4px;">✅ ${escapeHtml(t('delivery.submissions_title'))}</div>
+            ${subs.map(s => `<div><strong>${escapeHtml(s.client_name || 'Client')}</strong> (${new Date((s.created_at || 0) * 1000).toLocaleString()})${s.note ? ' — ' + escapeHtml(s.note) : ''}</div>`).join('')}
+          </div>
+        ` : ''}
+
+        <div>
+          <div style="font-weight:700;font-size:0.84rem;margin-bottom:6px;">❤️ ${escapeHtml(t('delivery.favorites_list_title'))} (${favs.length})</div>
+          ${favs.length === 0
+            ? `<div style="font-size:0.8rem;color:var(--text-muted);">${escapeHtml(t('delivery.empty_favorites'))}</div>`
+            : `<div style="display:flex;flex-wrap:wrap;gap:6px;">
+                ${favs.map(f => `<span style="padding:4px 9px;border-radius:99px;border:1px solid var(--border-color);background:var(--bg-card);font-size:0.76rem;font-family:monospace;">${escapeHtml(f.name)}${f.rating > 0 ? ' · ' + '★'.repeat(f.rating) : ''}</span>`).join('')}
+              </div>`}
+        </div>
+
+        <div>
+          <div style="font-weight:700;font-size:0.84rem;margin-bottom:6px;">💬 ${escapeHtml(t('delivery.comments_title'))} (${comments.length})</div>
+          ${comments.length === 0
+            ? `<div style="font-size:0.8rem;color:var(--text-muted);">${escapeHtml(t('delivery.no_comments'))}</div>`
+            : `<div style="display:flex;flex-direction:column;gap:6px;">
+                ${comments.map(c => `
+                  <div style="padding:8px 10px;border-radius:8px;border:1px solid var(--border-color);background:var(--bg-card);font-size:0.8rem;">
+                    <div style="font-size:0.72rem;color:var(--text-muted);margin-bottom:3px;"><code>${escapeHtml(c.name)}</code> · <strong>${escapeHtml(c.client_name || 'Client')}</strong> · ${new Date((c.created_at || 0) * 1000).toLocaleString()}</div>
+                    <div>${escapeHtml(c.comment)}</div>
+                  </div>
+                `).join('')}
+              </div>`}
+        </div>
+      `;
+
+      ov.appendChild(box);
+      document.body.appendChild(ov);
+      const closeOv = () => ov.remove();
+      box.querySelector('#pfReviewClose')?.addEventListener('click', closeOv);
+      ov.addEventListener('click', (e) => { if (e.target === ov) closeOv(); });
+
+      box.querySelector('#pfCopyLightroomBtn')?.addEventListener('click', () => {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(res.lightroom_filter).then(() => showToast('success', t('delivery.lightroom_copied_toast')));
+        }
+      });
+
+      box.querySelector('#pfToggleHdBtn')?.addEventListener('click', async () => {
+        const nextHd = res.allow_hd_download ? 0 : 1;
+        const up = await window.sys.api.post('delivery_update_settings', { link_id: linkId, allow_hd_download: nextHd });
+        if (up && up.success) {
+          showToast('success', t('delivery.settings_updated_toast'));
+          closeOv();
+          if (typeof onUpdated === 'function') onUpdated();
+        }
+      });
+
+      box.querySelector('#pfToggleLockBtn')?.addEventListener('click', async () => {
+        const nextLock = res.proofing_locked ? 0 : 1;
+        const up = await window.sys.api.post('delivery_update_settings', { link_id: linkId, proofing_locked: nextLock });
+        if (up && up.success) {
+          showToast('success', t('delivery.settings_updated_toast'));
+          closeOv();
+          if (typeof onUpdated === 'function') onUpdated();
+        }
       });
     }
 

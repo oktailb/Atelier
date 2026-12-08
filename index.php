@@ -2,6 +2,17 @@
 require_once __DIR__ . '/system/boot/bootstrap.php';
 require_once __DIR__ . '/system/kernel/functions.php';
 
+// Phase D: Route Client Delivery Gallery links (`/s/<token>` or `?share=<token>` with mode='gallery')
+// directly to the streamlined White-Label Delivery Portal (without WebOS chrome).
+if (isset($_GET['share']) && is_string($_GET['share']) && trim($_GET['share']) !== '') {
+    $_dlCheck = \Atelier\Kernel\Media\DeliveryGalleryService::resolveLink(__DIR__, (string)$_GET['share']);
+    if (!empty($_dlCheck['ok']) && (string)($_dlCheck['link']['mode'] ?? '') === 'gallery') {
+        $_GET['token'] = (string)$_dlCheck['link']['token'];
+        require __DIR__ . '/system/endpoints/delivery.php';
+        exit;
+    }
+}
+
 // Set HTTP Security Headers (SEC-AUD-19 + Phase J Lot 3 Dynamic Nonce CSP)
 $atelier_csp_nonce = base64_encode(random_bytes(16));
 header('X-Content-Type-Options: nosniff');
@@ -33,6 +44,28 @@ if (is_string($path) && $path !== '' && strpos($path, '\\') === false && strpos(
 $available_locales = get_available_locales($real_base_dir);
 $default_locale = detect_browser_locale($available_locales, 'fr');
 $initial_translations = load_locale_translations($real_base_dir, $default_locale);
+
+// Phase D: White-Label & Instance Branding
+$atelier_branding = \Atelier\Kernel\BrandingService::getPublicBranding(
+    __DIR__,
+    (string)($gallery_title ?? 'Atelier'),
+    (string)($gallery_brand_subtitle ?? '')
+);
+if (!empty($atelier_branding['enabled']) && empty($_COOKIE['atelier_theme']) && !empty($atelier_branding['default_theme'])) {
+    $wlTheme = (string)$atelier_branding['default_theme'];
+    if (isset($theme_colors[$wlTheme])) {
+        $theme_preset = $wlTheme;
+        $active_theme = $theme_colors[$theme_preset];
+    }
+}
+$effective_brand_title = (string)$atelier_branding['brand_name'];
+$effective_brand_subtitle = (string)$atelier_branding['brand_subtitle'];
+$effective_accent_primary = !empty($atelier_branding['enabled']) ? (string)$atelier_branding['accent_color'] : (string)($active_theme['accent'] ?? '#4f46e5');
+$effective_accent_secondary = !empty($atelier_branding['enabled']) ? (string)$atelier_branding['accent_secondary'] : '#2563eb';
+$effective_favicon_href = !empty($atelier_branding['favicon_url'])
+    ? (string)$atelier_branding['favicon_url']
+    : "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0%25' stop-color='" . rawurlencode($effective_accent_primary) . "'/><stop offset='100%25' stop-color='" . rawurlencode($effective_accent_secondary) . "'/></linearGradient></defs><rect width='64' height='64' rx='16' fill='url(%23g)'/><path d='M32 14L48 50H40.5L37 41.5H27L23.5 50H16L32 14ZM32 24.5L29.2 35.5H34.8L32 24.5Z' fill='%23ffffff'/></svg>";
+$effective_brand_initial = mb_strtoupper(mb_substr($effective_brand_title !== '' ? $effective_brand_title : 'A', 0, 1, 'UTF-8'), 'UTF-8');
 ?>
 <!DOCTYPE html>
 <html lang="<?php echo htmlspecialchars($default_locale, ENT_QUOTES, 'UTF-8'); ?>">
@@ -42,14 +75,14 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
   <meta name="csrf-token" content="<?php echo get_csrf_token(); ?>">
   <meta name="cookie-consent-enabled" content="<?php echo !empty($enable_cookie_consent) ? '1' : '0'; ?>">
   <meta name="default-locale" content="<?php echo htmlspecialchars($default_locale, ENT_QUOTES, 'UTF-8'); ?>">
-  <meta name="description" content="Atelier by GallusTech — Sovereign Web Desktop, Media Cloud & Creative Studio">
-  <meta name="theme-color" content="#4f46e5">
+  <meta name="description" content="<?php echo htmlspecialchars($effective_brand_title . ' — ' . (string)$atelier_branding['tagline'], ENT_QUOTES, 'UTF-8'); ?>">
+  <meta name="theme-color" content="<?php echo htmlspecialchars($effective_accent_primary, ENT_QUOTES, 'UTF-8'); ?>">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="apple-touch-icon" href="docs/assets/atelier-icon.svg">
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0%25' stop-color='%234f46e5'/><stop offset='100%25' stop-color='%232563eb'/></linearGradient></defs><rect width='64' height='64' rx='16' fill='url(%23g)'/><path d='M32 14L48 50H40.5L37 41.5H27L23.5 50H16L32 14ZM32 24.5L29.2 35.5H34.8L32 24.5Z' fill='%23ffffff'/></svg>">
-  <title><?php echo htmlspecialchars($gallery_title . (!empty($gallery_brand_subtitle) ? ' ' . $gallery_brand_subtitle : ''), ENT_QUOTES, 'UTF-8'); ?></title>
+  <link rel="apple-touch-icon" href="<?php echo htmlspecialchars(!empty($atelier_branding['favicon_url']) ? (string)$atelier_branding['favicon_url'] : 'docs/assets/atelier-icon.svg', ENT_QUOTES, 'UTF-8'); ?>">
+  <link rel="icon" id="atelierFaviconLink" href="<?php echo htmlspecialchars($effective_favicon_href, ENT_QUOTES, 'UTF-8'); ?>">
+  <title><?php echo htmlspecialchars($effective_brand_title . ($effective_brand_subtitle !== '' ? ' ' . $effective_brand_subtitle : ''), ENT_QUOTES, 'UTF-8'); ?></title>
 
 
   <!-- Initial i18n Locales Configuration Payload -->
@@ -143,8 +176,8 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
       --polaroid-bg: <?php echo $active_theme['polaroid_bg']; ?>;
       --polaroid-text: <?php echo $active_theme['polaroid_text']; ?>;
       --polaroid-sub: <?php echo $active_theme['polaroid_sub']; ?>;
-      --accent-primary: <?php echo $active_theme['accent']; ?>;
-      --accent: <?php echo $active_theme['accent']; ?>;
+      --accent-primary: <?php echo htmlspecialchars($effective_accent_primary, ENT_QUOTES, 'UTF-8'); ?>;
+      --accent: <?php echo htmlspecialchars($effective_accent_primary, ENT_QUOTES, 'UTF-8'); ?>;
       --bg-card: <?php echo $active_theme['card_bg']; ?>;
       --card-bg: <?php echo $active_theme['card_bg']; ?>;
       --border-color: <?php echo $active_theme['border_color'] ?? 'rgba(255, 255, 255, 0.08)'; ?>;
@@ -232,6 +265,7 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
     window.ATELIER_USER_PREFERENCES = <?php echo json_encode($atelier_boot_prefs, JSON_HEX_TAG | JSON_HEX_AMP); ?>;
     window.ATELIER_MOUNTED_VOLUMES = <?php echo json_encode(\Atelier\Kernel\Auth\ShareManager::getMountedVolumesForCurrentUser($real_base_dir), JSON_HEX_TAG | JSON_HEX_AMP); ?>;
     window.ATELIER_AUTH_POLICY = <?php echo json_encode(\Atelier\Kernel\Auth\AuthSettings::getPublicPolicy(__DIR__), JSON_HEX_TAG | JSON_HEX_AMP); ?>;
+    window.ATELIER_BRANDING = <?php echo json_encode($atelier_branding, JSON_HEX_TAG | JSON_HEX_AMP); ?>;
   </script>
 
   <!-- WebOS Desktop Host Environment -->
@@ -246,10 +280,14 @@ $initial_translations = load_locale_translations($real_base_dir, $default_locale
       <!-- 1. OS Brand Section (Apple-menu style Application Launcher) -->
       <div class="brand-section" id="brandSection">
         <button type="button" id="appLauncherBtn" class="app-launcher-btn" title="Menu des Applications" data-i18n-title="nav.apps_menu">
-          <span class="brand-logo" aria-hidden="true" style="display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:7px;background:linear-gradient(135deg,#4f46e5,#2563eb);color:#fff;font-weight:800;font-size:0.85rem;letter-spacing:-0.02em;flex-shrink:0;">A</span>
-          <h1 class="brand-title"><?php echo htmlspecialchars($gallery_title, ENT_QUOTES, 'UTF-8'); ?></h1>
-          <?php if (!empty($gallery_brand_subtitle)): ?>
-            <span class="brand-subtitle" style="font-size:0.72rem;font-weight:500;opacity:0.68;margin-left:2px;white-space:nowrap;"><?php echo htmlspecialchars($gallery_brand_subtitle, ENT_QUOTES, 'UTF-8'); ?></span>
+          <?php if (!empty($atelier_branding['logo_url'])): ?>
+            <img src="<?php echo htmlspecialchars((string)$atelier_branding['logo_url'], ENT_QUOTES, 'UTF-8'); ?>" alt="" class="brand-logo brand-logo-img" id="atelierBrandLogo" style="width:24px;height:24px;border-radius:7px;object-fit:contain;flex-shrink:0;" />
+          <?php else: ?>
+            <span class="brand-logo" id="atelierBrandLogo" aria-hidden="true" style="display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:7px;background:linear-gradient(135deg,<?php echo htmlspecialchars($effective_accent_primary, ENT_QUOTES, 'UTF-8'); ?>,<?php echo htmlspecialchars($effective_accent_secondary, ENT_QUOTES, 'UTF-8'); ?>);color:#fff;font-weight:800;font-size:0.85rem;letter-spacing:-0.02em;flex-shrink:0;"><?php echo htmlspecialchars($effective_brand_initial, ENT_QUOTES, 'UTF-8'); ?></span>
+          <?php endif; ?>
+          <h1 class="brand-title"><?php echo htmlspecialchars($effective_brand_title, ENT_QUOTES, 'UTF-8'); ?></h1>
+          <?php if ($effective_brand_subtitle !== ''): ?>
+            <span class="brand-subtitle" style="font-size:0.72rem;font-weight:500;opacity:0.68;margin-left:2px;white-space:nowrap;"><?php echo htmlspecialchars($effective_brand_subtitle, ENT_QUOTES, 'UTF-8'); ?></span>
           <?php endif; ?>
           <span class="brand-arrow">▾</span>
         </button>

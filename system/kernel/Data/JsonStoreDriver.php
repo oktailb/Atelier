@@ -36,7 +36,8 @@ class JsonStoreDriver implements AtelierStoreInterface {
         'storage_meta',
         'calendars',
         'calendar_shares',
-        'calendar_events'
+        'calendar_events',
+        'share_proofing'
     ];
 
     private const UNIQUE_COLUMNS = [

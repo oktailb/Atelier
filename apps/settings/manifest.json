@@ -30,6 +30,7 @@
     "ai-panel.js",
     "automations-panel.js",
     "explorer-panel.js",
+    "branding-panel.js",
     "packages-panel.js",
     "updates-panel.js"
   ],

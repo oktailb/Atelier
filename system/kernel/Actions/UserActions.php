@@ -382,6 +382,158 @@ class UserActions {
             return ['status' => $res['status'], 'data' => $res];
         }
 
+        // 5b. Phase D: Client Delivery Gallery & Proofing API
+        if ($action === 'delivery_get_gallery') {
+            $token = trim((string)($in['token'] ?? ''));
+            $resolved = \Atelier\Kernel\Media\DeliveryGalleryService::resolveLink($project_root, $token);
+            if (empty($resolved['ok'])) {
+                return ['status' => (int)$resolved['status'], 'data' => ['success' => false, 'error' => (string)$resolved['error']]];
+            }
+            $link = $resolved['link'];
+            if (!\Atelier\Kernel\Media\DeliveryGalleryService::isUnlockedForSession($link)) {
+                return ['status' => 401, 'data' => [
+                    'success'           => false,
+                    'requires_password' => true,
+                    'label'             => (string)($link['label'] ?? ''),
+                    'error'             => 'Password required.'
+                ]];
+            }
+            $ignore = is_array($context) && is_array($context['ignore_list'] ?? null) ? $context['ignore_list'] : [];
+            $items = \Atelier\Kernel\Media\DeliveryGalleryService::listGalleryItems($project_root, $base_dir, $link, $ignore);
+            return ['status' => 200, 'data' => [
+                'success' => true,
+                'gallery' => [
+                    'id'                 => (int)$link['id'],
+                    'label'              => (string)($link['label'] ?? ''),
+                    'mode'               => (string)($link['mode'] ?? 'gallery'),
+                    'delivery_layout'    => (string)($link['delivery_layout'] ?? 'mosaic'),
+                    'allow_proofing'     => !isset($link['allow_proofing']) || !empty($link['allow_proofing']),
+                    'allow_hd_download'  => !isset($link['allow_hd_download']) || !empty($link['allow_hd_download']),
+                    'allow_zip'          => !isset($link['allow_zip']) || !empty($link['allow_zip']),
+                    'proofing_locked'    => !empty($link['proofing_locked']),
+                    'watermark_text'     => (string)($link['watermark_text'] ?? ''),
+                    'watermark_opacity'  => (int)($link['watermark_opacity'] ?? 35),
+                    'watermark_position' => (string)($link['watermark_position'] ?? 'diagonal'),
+                    'client_message'     => (string)($link['client_message'] ?? ''),
+                    'max_downloads'      => !empty($link['max_downloads']) ? (int)$link['max_downloads'] : null,
+                    'download_count'     => (int)($link['download_count'] ?? 0)
+                ],
+                'items'   => $items
+            ]];
+        }
+
+        if ($action === 'delivery_toggle_favorite' || $action === 'delivery_set_rating') {
+            $token = trim((string)($in['token'] ?? ''));
+            $resolved = \Atelier\Kernel\Media\DeliveryGalleryService::resolveLink($project_root, $token);
+            if (empty($resolved['ok'])) {
+                return ['status' => (int)$resolved['status'], 'data' => ['success' => false, 'error' => (string)$resolved['error']]];
+            }
+            $link = $resolved['link'];
+            if (!\Atelier\Kernel\Media\DeliveryGalleryService::isUnlockedForSession($link)) {
+                return ['status' => 401, 'data' => ['success' => false, 'requires_password' => true, 'error' => 'Password required.']];
+            }
+            $rlKey = 'delivery_pf_' . md5($token . '|' . RateLimiter::getClientIp());
+            if (!RateLimiter::check($rlKey, 180, 300)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => __t('api.err_rate_limit')]];
+            }
+            RateLimiter::increment($rlKey);
+            $itemRel = (string)($in['item'] ?? $in['rel_item'] ?? '');
+            $clientName = (string)($in['client_name'] ?? '');
+            $isFav = $action === 'delivery_toggle_favorite'
+                ? (array_key_exists('is_favorite', $in) ? !empty($in['is_favorite']) : null)
+                : null;
+            $rating = $action === 'delivery_set_rating' ? (int)($in['rating'] ?? 0) : null;
+            $res = \Atelier\Kernel\Media\DeliveryGalleryService::updateItemProofingState(
+                $project_root,
+                $base_dir,
+                $link,
+                $itemRel,
+                $isFav,
+                $rating,
+                $clientName,
+                $action === 'delivery_toggle_favorite'
+            );
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'delivery_add_comment') {
+            $token = trim((string)($in['token'] ?? ''));
+            $resolved = \Atelier\Kernel\Media\DeliveryGalleryService::resolveLink($project_root, $token);
+            if (empty($resolved['ok'])) {
+                return ['status' => (int)$resolved['status'], 'data' => ['success' => false, 'error' => (string)$resolved['error']]];
+            }
+            $link = $resolved['link'];
+            if (!\Atelier\Kernel\Media\DeliveryGalleryService::isUnlockedForSession($link)) {
+                return ['status' => 401, 'data' => ['success' => false, 'requires_password' => true, 'error' => 'Password required.']];
+            }
+            $rlKey = 'delivery_cmt_' . md5($token . '|' . RateLimiter::getClientIp());
+            if (!RateLimiter::check($rlKey, 40, 300)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => __t('api.err_rate_limit')]];
+            }
+            RateLimiter::increment($rlKey);
+            $res = \Atelier\Kernel\Media\DeliveryGalleryService::addItemComment(
+                $project_root,
+                $base_dir,
+                $link,
+                (string)($in['item'] ?? $in['rel_item'] ?? ''),
+                (string)($in['comment'] ?? ''),
+                (string)($in['client_name'] ?? '')
+            );
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'delivery_submit_selection') {
+            $token = trim((string)($in['token'] ?? ''));
+            $resolved = \Atelier\Kernel\Media\DeliveryGalleryService::resolveLink($project_root, $token);
+            if (empty($resolved['ok'])) {
+                return ['status' => (int)$resolved['status'], 'data' => ['success' => false, 'error' => (string)$resolved['error']]];
+            }
+            $link = $resolved['link'];
+            if (!\Atelier\Kernel\Media\DeliveryGalleryService::isUnlockedForSession($link)) {
+                return ['status' => 401, 'data' => ['success' => false, 'requires_password' => true, 'error' => 'Password required.']];
+            }
+            $rlKey = 'delivery_sub_' . md5($token . '|' . RateLimiter::getClientIp());
+            if (!RateLimiter::check($rlKey, 10, 600)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => __t('api.err_rate_limit')]];
+            }
+            RateLimiter::increment($rlKey);
+            $res = \Atelier\Kernel\Media\DeliveryGalleryService::submitSelection(
+                $project_root,
+                $link,
+                (string)($in['client_name'] ?? ''),
+                (string)($in['note'] ?? ''),
+                !empty($in['lock_selection'])
+            );
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'delivery_get_proofing_summary') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $linkId = (int)($in['link_id'] ?? $in['id'] ?? 0);
+            $store = \Atelier\Kernel\Data\AtelierStore::forRoot($project_root);
+            $link = $store->selectOne('share_links', ['id' => $linkId]);
+            if (!$link) {
+                return ['status' => 404, 'data' => ['success' => false, 'error' => 'Share link not found.']];
+            }
+            $curUser = AuthManager::getCurrentUser();
+            if (!AuthManager::isAdminLoggedIn() && (!$curUser || (int)$link['owner_user_id'] !== (int)$curUser['id'])) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $res = \Atelier\Kernel\Media\DeliveryGalleryService::getProofingSummary($project_root, $link);
+            return ['status' => 200, 'data' => $res];
+        }
+
+        if ($action === 'delivery_update_settings') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $linkId = (int)($in['link_id'] ?? $in['id'] ?? 0);
+            $res = \Atelier\Kernel\Media\DeliveryGalleryService::updateDeliverySettings($project_root, $linkId, $in);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
         // 6. Future-Proof Tagging, Classification & Crypto Metadata Endpoints
         if ($action === 'list_tags') {
             if (!AuthManager::isLoggedIn()) {

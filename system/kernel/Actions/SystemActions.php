@@ -683,6 +683,73 @@ class SystemActions {
             return ['status' => !empty($res['success']) ? 200 : 502, 'data' => $res];
         }
 
+        // ---------------------------------------------------------------------
+        // PHASE D — WHITE-LABEL & INSTANCE BRANDING
+        // ---------------------------------------------------------------------
+        if ($action === 'get_branding') {
+            global $gallery_title, $gallery_brand_subtitle;
+            return ['status' => 200, 'data' => [
+                'success'  => true,
+                'branding' => \Atelier\Kernel\BrandingService::getPublicBranding(
+                    $project_root,
+                    (string)($gallery_title ?? 'Atelier'),
+                    (string)($gallery_brand_subtitle ?? 'by GallusTech')
+                ),
+                'raw'      => AuthManager::isAdminLoggedIn() ? \Atelier\Kernel\BrandingService::getConfig($project_root) : null
+            ]];
+        }
+
+        if ($action === 'save_branding') {
+            if (!AuthManager::isAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $res = \Atelier\Kernel\BrandingService::saveConfig($project_root, is_array($raw_body) ? $raw_body : $_POST);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'upload_branding_asset') {
+            if (!AuthManager::isAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $kind = trim((string)($raw_body['kind'] ?? $_POST['kind'] ?? 'logo'));
+            $origName = trim((string)($raw_body['filename'] ?? $_POST['filename'] ?? ''));
+            $rawBytes = '';
+            if (isset($_FILES['file']['tmp_name']) && is_string($_FILES['file']['tmp_name']) && is_file($_FILES['file']['tmp_name'])) {
+                $rawBytes = (string)@file_get_contents($_FILES['file']['tmp_name']);
+                if ($origName === '') {
+                    $origName = (string)($_FILES['file']['name'] ?? '');
+                }
+            } elseif (!empty($raw_body['data_base64']) && is_string($raw_body['data_base64'])) {
+                $b64 = $raw_body['data_base64'];
+                if (strpos($b64, ',') !== false) {
+                    $b64 = substr($b64, strpos($b64, ',') + 1);
+                }
+                $dec = base64_decode($b64, true);
+                if (is_string($dec)) {
+                    $rawBytes = $dec;
+                }
+            }
+            $res = \Atelier\Kernel\BrandingService::uploadAsset($project_root, $kind, $rawBytes, $origName);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'delete_branding_asset') {
+            if (!AuthManager::isAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $kind = trim((string)($raw_body['kind'] ?? $_POST['kind'] ?? ''));
+            $res = \Atelier\Kernel\BrandingService::deleteAsset($project_root, $kind);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'reset_branding') {
+            if (!AuthManager::isAdminLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            $res = \Atelier\Kernel\BrandingService::resetConfig($project_root);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
         return null;
     }
 }

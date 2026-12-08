@@ -25,7 +25,7 @@ use Atelier\Kernel\SystemUpdateService;
 
 class MaintenanceAndMigrationService {
 
-    public const TARGET_SCHEMA_VERSION = 12;
+    public const TARGET_SCHEMA_VERSION = 13;
     public const DEFAULT_MAINTENANCE_TTL = 600; // 10 minutes safety auto-expiry
     public const MAX_MAINTENANCE_TTL = 86400;   // 24 hours max
 
@@ -67,7 +67,8 @@ class MaintenanceAndMigrationService {
         9 => 'atelier_feat12_calendar',
         10 => 'atelier_feat12_calendar_enhancements',
         11 => 'atelier_feat12_calendar_polish',
-        12 => 'atelier_user_avatar_path'
+        12 => 'atelier_user_avatar_path',
+        13 => 'atelier_phase_d_delivery_gallery'
     ];
 
     private static function normalizeRoot(string $projectRoot): string {

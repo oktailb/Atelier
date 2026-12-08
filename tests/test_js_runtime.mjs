@@ -6533,6 +6533,66 @@ try {
         `drv=${hasAllDriversUi},gcs=${hasGcsPreset},df=${hasGdriveFileScope},oa=${hasOauthActions},sftp=${hasSftpPinUi},imp=${hasImporterUi},gp=${hasGpickerUi},clean=${noRawFetchOrBgPanel && noHardcodedFallbackT},loc=${phaseBParity && exactSettingsLocaleParity}`
       );
     }
+
+    // Phase D (Fin): White-Label Branding Panel + Client Delivery Gallery UI + Share Dialog Proofing + FR/EN/JA parity
+    {
+      const brandingPanelSrc = fs.readFileSync(path.join(rootDir, 'apps/settings/branding-panel.js'), 'utf8');
+      const deliveryJsSrc = fs.readFileSync(path.join(rootDir, 'system/userland/delivery/delivery-gallery.js'), 'utf8');
+      const deliveryCssSrc = fs.readFileSync(path.join(rootDir, 'system/userland/delivery/delivery-gallery.css'), 'utf8');
+      const shareSvcSrcD = fs.readFileSync(path.join(rootDir, 'system/userland/services/ShareVolumesService.js'), 'utf8');
+      const authModalSrcD = fs.readFileSync(path.join(rootDir, 'system/userland/services/AuthModalService.js'), 'utf8');
+      const settingsJsSrcD = fs.readFileSync(path.join(rootDir, 'apps/settings/settings.js'), 'utf8');
+
+      const brandingPanelOk = brandingPanelSrc.includes('save_branding')
+        && brandingPanelSrc.includes('upload_branding_asset')
+        && brandingPanelSrc.includes('delete_branding_asset')
+        && brandingPanelSrc.includes('reset_branding')
+        && brandingPanelSrc.includes('applyLiveBrandingToDom')
+        && !brandingPanelSrc.includes('fetch(')
+        && !brandingPanelSrc.includes('var(--bg-panel)')
+        && settingsJsSrcD.includes("id: 'branding'")
+        && settingsJsSrcD.includes('AtelierBrandingPanel')
+        && authModalSrcD.includes('window.ATELIER_BRANDING');
+
+      const deliveryUiOk = deliveryJsSrc.includes('delivery_get_gallery')
+        && deliveryJsSrc.includes('delivery_toggle_favorite')
+        && deliveryJsSrc.includes('delivery_set_rating')
+        && deliveryJsSrc.includes('delivery_add_comment')
+        && deliveryJsSrc.includes('delivery_submit_selection')
+        && deliveryJsSrc.includes('layout-mosaic') === false // class is dynamic `layout-${esc(state.layout)}`
+        && deliveryJsSrc.includes('data-dl-layout="mosaic"')
+        && deliveryJsSrc.includes('data-dl-layout="polaroid"')
+        && deliveryJsSrc.includes('data-dl-layout="cinema"')
+        && !deliveryJsSrc.includes('fetch(')
+        && deliveryCssSrc.includes('.layout-mosaic')
+        && deliveryCssSrc.includes('.layout-polaroid')
+        && deliveryCssSrc.includes('.layout-cinema');
+
+      const shareDialogOk = shareSvcSrcD.includes('shareDeliveryOptionsBox')
+        && shareSvcSrcD.includes('openProofingSummaryDialog')
+        && shareSvcSrcD.includes('delivery_get_proofing_summary')
+        && shareSvcSrcD.includes('delivery_update_settings')
+        && shareSvcSrcD.includes('pfCopyLightroomBtn')
+        && !shareSvcSrcD.includes('fetch(')
+        && !shareSvcSrcD.includes('var(--bg-panel)');
+
+      const coreFrK = Object.keys(JSON.parse(fs.readFileSync(path.join(rootDir, 'locales/fr.json'), 'utf8')).translations).sort();
+      const coreEnK = Object.keys(JSON.parse(fs.readFileSync(path.join(rootDir, 'locales/en.json'), 'utf8')).translations).sort();
+      const coreJaK = Object.keys(JSON.parse(fs.readFileSync(path.join(rootDir, 'locales/ja.json'), 'utf8')).translations).sort();
+      const coreParity = JSON.stringify(coreFrK) === JSON.stringify(coreEnK) && JSON.stringify(coreFrK) === JSON.stringify(coreJaK)
+        && coreFrK.includes('delivery.layout_cinema') && coreFrK.includes('branding.legal_link_label');
+
+      const setFrK = Object.keys(JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/locales/fr.json'), 'utf8'))).sort();
+      const setEnK = Object.keys(JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/locales/en.json'), 'utf8'))).sort();
+      const setJaK = Object.keys(JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/locales/ja.json'), 'utf8'))).sort();
+      const setParity = JSON.stringify(setFrK) === JSON.stringify(setEnK) && JSON.stringify(setFrK) === JSON.stringify(setJaK)
+        && setFrK.includes('settings.tab_branding') && setFrK.includes('branding.save_btn');
+
+      assert("Phase D (Fin): Panneau Marque Blanche, Galerie Livraison Client (Mosaïque/Polaroid/Cinéma + Proofing + ZIP HD), Modale Partager/Lightroom, zéro fetch/--bg-panel & parité exacte FR/EN/JA",
+        brandingPanelOk && deliveryUiOk && shareDialogOk && coreParity && setParity,
+        `wl=${brandingPanelOk},dl=${deliveryUiOk},sh=${shareDialogOk},coreLoc=${coreParity},setLoc=${setParity}`
+      );
+    }
   }
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);
