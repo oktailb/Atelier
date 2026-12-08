@@ -3,7 +3,7 @@
 
 FROM php:8.3-fpm-alpine AS runtime
 
-# AUD-J-16: Separate runtime libs from temporary .build-deps and enable libsodium
+# AUD-J-16 & Phase B.3: Separate runtime libs from temporary .build-deps; enable libsodium, ext-ftp & ext-ssh2
 RUN apk add --no-cache \
       nginx \
       supervisor \
@@ -18,6 +18,7 @@ RUN apk add --no-cache \
       oniguruma \
       icu-libs \
       libsodium \
+      libssh2 \
     && apk add --no-cache --virtual .build-deps \
       $PHPIZE_DEPS \
       libpng-dev \
@@ -30,10 +31,14 @@ RUN apk add --no-cache \
       oniguruma-dev \
       icu-dev \
       libsodium-dev \
+      openssl-dev \
+      libssh2-dev \
     && docker-php-ext-configure gd --with-freetype --with-jpeg --with-webp \
-    && docker-php-ext-install -j$(nproc) gd exif zip pdo_sqlite curl mbstring intl opcache sodium \
+    && docker-php-ext-install -j$(nproc) gd exif zip pdo_sqlite curl mbstring intl opcache sodium ftp \
+    && pecl install ssh2-1.4.1 \
+    && docker-php-ext-enable ssh2 \
     && apk del .build-deps \
-    && rm -rf /var/cache/apk/*
+    && rm -rf /var/cache/apk/* /tmp/pear
 
 ARG ATELIER_BUILD_SHA=unknown
 ARG ATELIER_BUILD_REF=main

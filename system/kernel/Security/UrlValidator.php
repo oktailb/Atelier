@@ -312,6 +312,52 @@ class UrlValidator {
     }
 
     /**
+     * Validates an external HTTP(S) URL against SSRF rules (with optional admin-only private LAN allowlist)
+     * and returns DNS-pinned connection metadata ready for `CURLOPT_RESOLVE`.
+     *
+     * @return array{valid: bool, ok: bool, url: string, host: string, port: int, ip: string, resolved_ip: string, curl_resolve: string, error: string}
+     */
+    public static function validateExternalUrl(string $url, bool $allowPrivateLan = false): array {
+        $resolved = $allowPrivateLan
+            ? self::resolveAndValidateLanUrl($url)
+            : self::resolveAndValidateUrl($url);
+
+        if ($resolved === null) {
+            return [
+                'valid'        => false,
+                'ok'           => false,
+                'url'          => $url,
+                'host'         => '',
+                'port'         => 0,
+                'ip'           => '',
+                'resolved_ip'  => '',
+                'curl_resolve' => '',
+                'error'        => 'Blocked external URL (SSRF / private network / metadata protection).'
+            ];
+        }
+
+        $host = (string)($resolved['host'] ?? '');
+        $port = (int)($resolved['port'] ?? 443);
+        $ips = is_array($resolved['ips'] ?? null) ? $resolved['ips'] : [];
+        $pinnedIp = !empty($ips) ? (string)$ips[0] : '';
+        $curlResolve = ($host !== '' && $port > 0 && $pinnedIp !== '')
+            ? ($host . ':' . $port . ':' . (strpos($pinnedIp, ':') !== false ? '[' . $pinnedIp . ']' : $pinnedIp))
+            : '';
+
+        return [
+            'valid'        => true,
+            'ok'           => true,
+            'url'          => (string)($resolved['url'] ?? $url),
+            'host'         => $host,
+            'port'         => $port,
+            'ip'           => $pinnedIp,
+            'resolved_ip'  => $pinnedIp,
+            'curl_resolve' => $curlResolve,
+            'error'        => ''
+        ];
+    }
+
+    /**
      * Resolves a potentially relative HTTP Location header against a base URL.
      */
     public static function resolveRedirectUrl(string $base_url, string $location): ?string {

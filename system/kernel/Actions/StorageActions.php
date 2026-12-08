@@ -47,10 +47,14 @@ class StorageActions {
             $isGoogleOidc = !empty($authCfg['oidc_client_id'])
                 && stripos((string)($authCfg['oidc_issuer_url'] ?? ''), 'accounts.google.com') !== false;
             return ['status' => 200, 'data' => [
-                'success'                  => true,
-                'mounts'                   => ExternalMountManager::listAccessibleMounts($project_root),
-                'gdrive_oauth_redirect_uri' => $baseUrl . '/api.php?action=gdrive_oauth_callback',
-                'gdrive_has_server_client' => $isGoogleOidc
+                'success'                     => true,
+                'mounts'                      => ExternalMountManager::listAccessibleMounts($project_root),
+                'gdrive_oauth_redirect_uri'   => $baseUrl . '/api.php?action=gdrive_oauth_callback',
+                'dropbox_oauth_redirect_uri'  => $baseUrl . '/api.php?action=dropbox_oauth_callback',
+                'onedrive_oauth_redirect_uri' => $baseUrl . '/api.php?action=onedrive_oauth_callback',
+                'gpicker_oauth_redirect_uri'  => $baseUrl . '/api.php?action=gpicker_oauth_callback',
+                'gdrive_has_server_client'    => $isGoogleOidc,
+                'capabilities'                => ExternalMountManager::getCapabilities()
             ]];
         }
 
@@ -107,9 +111,14 @@ class StorageActions {
             $challenge = rtrim(strtr(base64_encode(hash('sha256', $verifier, true)), '+/', '-_'), '=');
             $redirectUri = AuthSettings::resolvePublicBaseUrl($authCfg) . '/api.php?action=gdrive_oauth_callback';
             $permission = strtolower(trim((string)($in['permission'] ?? 'write'))) === 'read' ? 'read' : 'write';
-            $scope = $permission === 'read'
-                ? 'https://www.googleapis.com/auth/drive.readonly'
-                : 'https://www.googleapis.com/auth/drive';
+            $scopeMode = strtolower(trim((string)($in['scope_mode'] ?? 'full')));
+            if ($scopeMode === 'drive_file') {
+                $scope = 'https://www.googleapis.com/auth/drive.file';
+            } else {
+                $scope = $permission === 'read'
+                    ? 'https://www.googleapis.com/auth/drive.readonly'
+                    : 'https://www.googleapis.com/auth/drive';
+            }
             $mountName = trim((string)($in['mount_name'] ?? '')) ?: 'Google Drive';
             $targetType = (string)($in['target_type'] ?? 'user');
             $showOnDesktop = !array_key_exists('show_on_desktop', $in) || !empty($in['show_on_desktop']);
@@ -239,6 +248,597 @@ class StorageActions {
 
             $payload['error'] = (string)($created['error'] ?? 'Could not create Google Drive mount.');
             return self::renderGdriveOauthCallbackResponse($payload, (int)($created['status'] ?? 500));
+        }
+
+        if ($action === 'dropbox_oauth_start') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $clientId = trim((string)($in['client_id'] ?? ''));
+            $clientSecret = trim((string)($in['client_secret'] ?? ''));
+            if ($clientId === '') {
+                return ['status' => 400, 'data' => [
+                    'success' => false,
+                    'error'   => 'Dropbox App Key (Client ID) is required to start OAuth2 sign-in.'
+                ]];
+            }
+            $authCfg = AuthSettings::load($project_root);
+            AuthManager::ensureSessionStarted();
+            $state = bin2hex(random_bytes(16));
+            $verifier = rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
+            $challenge = rtrim(strtr(base64_encode(hash('sha256', $verifier, true)), '+/', '-_'), '=');
+            $redirectUri = AuthSettings::resolvePublicBaseUrl($authCfg) . '/api.php?action=dropbox_oauth_callback';
+            $permission = strtolower(trim((string)($in['permission'] ?? 'write'))) === 'read' ? 'read' : 'write';
+            $mountName = trim((string)($in['mount_name'] ?? '')) ?: 'Dropbox';
+            $targetType = (string)($in['target_type'] ?? 'user');
+            $showOnDesktop = !array_key_exists('show_on_desktop', $in) || !empty($in['show_on_desktop']);
+            $rootPath = trim(str_replace('\\', '/', (string)($in['root_path'] ?? '')), '/');
+
+            $_SESSION['atelier_dropbox_oauth'] = [
+                'state'           => $state,
+                'code_verifier'   => $verifier,
+                'redirect_uri'    => $redirectUri,
+                'client_id'       => $clientId,
+                'client_secret'   => $clientSecret,
+                'mount_name'      => $mountName,
+                'permission'      => $permission,
+                'target_type'     => $targetType,
+                'show_on_desktop' => $showOnDesktop,
+                'root_path'       => $rootPath,
+                'expires_at'      => time() + 600
+            ];
+
+            $authUrl = 'https://www.dropbox.com/oauth2/authorize?' . http_build_query([
+                'client_id'             => $clientId,
+                'redirect_uri'          => $redirectUri,
+                'response_type'         => 'code',
+                'token_access_type'     => 'offline',
+                'state'                 => $state,
+                'code_challenge'        => $challenge,
+                'code_challenge_method' => 'S256'
+            ]);
+
+            return ['status' => 200, 'data' => [
+                'success'      => true,
+                'auth_url'     => $authUrl,
+                'redirect_uri' => $redirectUri
+            ]];
+        }
+
+        if ($action === 'dropbox_oauth_callback') {
+            AuthManager::ensureSessionStarted();
+            $saved = $_SESSION['atelier_dropbox_oauth'] ?? null;
+            unset($_SESSION['atelier_dropbox_oauth']);
+
+            $code = trim((string)($in['code'] ?? ''));
+            $state = trim((string)($in['state'] ?? ''));
+            $oauthErr = trim((string)($in['error'] ?? ''));
+
+            $payload = ['type' => 'atelier_dropbox_oauth_result', 'success' => false, 'error' => 'OAuth2 failed.'];
+
+            if (!AuthManager::isLoggedIn()) {
+                $payload['error'] = 'Authentication required.';
+                return self::renderOauthCallbackResponse($payload, 403, 'Dropbox');
+            }
+            if ($oauthErr !== '') {
+                $payload['error'] = 'Dropbox OAuth2 error: ' . preg_replace('/[^a-zA-Z0-9_.\- ]/', '', $oauthErr);
+                return self::renderOauthCallbackResponse($payload, 400, 'Dropbox');
+            }
+            if (!is_array($saved) || (int)($saved['expires_at'] ?? 0) < time()) {
+                $payload['error'] = 'OAuth2 session expired. Please try again.';
+                return self::renderOauthCallbackResponse($payload, 400, 'Dropbox');
+            }
+            if ($code === '' || $state === '' || !hash_equals((string)($saved['state'] ?? ''), $state)) {
+                $payload['error'] = 'Invalid OAuth2 state parameter.';
+                return self::renderOauthCallbackResponse($payload, 403, 'Dropbox');
+            }
+
+            $postFields = [
+                'grant_type'    => 'authorization_code',
+                'code'          => $code,
+                'redirect_uri'  => (string)$saved['redirect_uri'],
+                'client_id'     => (string)$saved['client_id'],
+                'code_verifier' => (string)$saved['code_verifier']
+            ];
+            if (!empty($saved['client_secret'])) {
+                $postFields['client_secret'] = (string)$saved['client_secret'];
+            }
+
+            $tokenData = self::exchangeOauthToken('https://api.dropboxapi.com/oauth2/token', $postFields);
+            if (!is_array($tokenData) || empty($tokenData['access_token'])) {
+                $payload['error'] = 'Failed to exchange Dropbox OAuth2 authorization code for tokens.';
+                return self::renderOauthCallbackResponse($payload, 502, 'Dropbox');
+            }
+
+            $created = ExternalMountManager::createMount($project_root, [
+                'driver'          => 'dropbox',
+                'mount_name'      => (string)($saved['mount_name'] ?? 'Dropbox'),
+                'permission'      => (string)($saved['permission'] ?? 'write'),
+                'target_type'     => (string)($saved['target_type'] ?? 'user'),
+                'show_on_desktop' => !empty($saved['show_on_desktop']),
+                'config'          => [
+                    'access_token'  => (string)$tokenData['access_token'],
+                    'refresh_token' => (string)($tokenData['refresh_token'] ?? ''),
+                    'client_id'     => (string)$saved['client_id'],
+                    'client_secret' => (string)($saved['client_secret'] ?? ''),
+                    'expires_at'    => time() + max(300, (int)($tokenData['expires_in'] ?? 14400)),
+                    'root_path'     => (string)($saved['root_path'] ?? '')
+                ]
+            ]);
+
+            if (!empty($created['success'])) {
+                $payload = [
+                    'type'    => 'atelier_dropbox_oauth_result',
+                    'success' => true,
+                    'mount'   => $created['mount'] ?? null
+                ];
+                return self::renderOauthCallbackResponse($payload, 200, 'Dropbox');
+            }
+
+            $payload['error'] = (string)($created['error'] ?? 'Could not create Dropbox mount.');
+            return self::renderOauthCallbackResponse($payload, (int)($created['status'] ?? 500), 'Dropbox');
+        }
+
+        if ($action === 'onedrive_oauth_start') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $clientId = trim((string)($in['client_id'] ?? ''));
+            $clientSecret = trim((string)($in['client_secret'] ?? ''));
+            if ($clientId === '') {
+                return ['status' => 400, 'data' => [
+                    'success' => false,
+                    'error'   => 'Microsoft Entra ID Client ID is required to start OAuth2 sign-in.'
+                ]];
+            }
+            $tenantRaw = trim((string)($in['tenant'] ?? 'common'));
+            $tenant = preg_match('/^[a-zA-Z0-9._-]{1,128}$/', $tenantRaw) ? $tenantRaw : 'common';
+
+            $authCfg = AuthSettings::load($project_root);
+            AuthManager::ensureSessionStarted();
+            $state = bin2hex(random_bytes(16));
+            $verifier = rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
+            $challenge = rtrim(strtr(base64_encode(hash('sha256', $verifier, true)), '+/', '-_'), '=');
+            $redirectUri = AuthSettings::resolvePublicBaseUrl($authCfg) . '/api.php?action=onedrive_oauth_callback';
+            $permission = strtolower(trim((string)($in['permission'] ?? 'write'))) === 'read' ? 'read' : 'write';
+            $driveId = trim((string)($in['drive_id'] ?? ''));
+            $siteId = trim((string)($in['site_id'] ?? ''));
+            $rootPath = trim(str_replace('\\', '/', (string)($in['root_path'] ?? '')), '/');
+
+            $scopes = ['offline_access'];
+            if ($driveId !== '' || $siteId !== '') {
+                $scopes[] = $permission === 'read' ? 'Sites.Read.All' : 'Sites.ReadWrite.All';
+            }
+            $scopes[] = $permission === 'read' ? 'Files.Read' : 'Files.ReadWrite';
+
+            $mountName = trim((string)($in['mount_name'] ?? '')) ?: (($driveId !== '' || $siteId !== '') ? 'SharePoint' : 'OneDrive');
+            $targetType = (string)($in['target_type'] ?? 'user');
+            $showOnDesktop = !array_key_exists('show_on_desktop', $in) || !empty($in['show_on_desktop']);
+
+            $_SESSION['atelier_onedrive_oauth'] = [
+                'state'           => $state,
+                'code_verifier'   => $verifier,
+                'redirect_uri'    => $redirectUri,
+                'client_id'       => $clientId,
+                'client_secret'   => $clientSecret,
+                'tenant'          => $tenant,
+                'drive_id'        => $driveId,
+                'site_id'         => $siteId,
+                'root_path'       => $rootPath,
+                'mount_name'      => $mountName,
+                'permission'      => $permission,
+                'target_type'     => $targetType,
+                'show_on_desktop' => $showOnDesktop,
+                'expires_at'      => time() + 600
+            ];
+
+            $authUrl = 'https://login.microsoftonline.com/' . rawurlencode($tenant) . '/oauth2/v2.0/authorize?' . http_build_query([
+                'client_id'             => $clientId,
+                'redirect_uri'          => $redirectUri,
+                'response_type'         => 'code',
+                'response_mode'         => 'query',
+                'scope'                 => implode(' ', $scopes),
+                'state'                 => $state,
+                'code_challenge'        => $challenge,
+                'code_challenge_method' => 'S256'
+            ]);
+
+            return ['status' => 200, 'data' => [
+                'success'      => true,
+                'auth_url'     => $authUrl,
+                'redirect_uri' => $redirectUri
+            ]];
+        }
+
+        if ($action === 'onedrive_oauth_callback') {
+            AuthManager::ensureSessionStarted();
+            $saved = $_SESSION['atelier_onedrive_oauth'] ?? null;
+            unset($_SESSION['atelier_onedrive_oauth']);
+
+            $code = trim((string)($in['code'] ?? ''));
+            $state = trim((string)($in['state'] ?? ''));
+            $oauthErr = trim((string)($in['error'] ?? ''));
+
+            $payload = ['type' => 'atelier_onedrive_oauth_result', 'success' => false, 'error' => 'OAuth2 failed.'];
+
+            if (!AuthManager::isLoggedIn()) {
+                $payload['error'] = 'Authentication required.';
+                return self::renderOauthCallbackResponse($payload, 403, 'OneDrive');
+            }
+            if ($oauthErr !== '') {
+                $payload['error'] = 'Microsoft OAuth2 error: ' . preg_replace('/[^a-zA-Z0-9_.\- ]/', '', $oauthErr);
+                return self::renderOauthCallbackResponse($payload, 400, 'OneDrive');
+            }
+            if (!is_array($saved) || (int)($saved['expires_at'] ?? 0) < time()) {
+                $payload['error'] = 'OAuth2 session expired. Please try again.';
+                return self::renderOauthCallbackResponse($payload, 400, 'OneDrive');
+            }
+            if ($code === '' || $state === '' || !hash_equals((string)($saved['state'] ?? ''), $state)) {
+                $payload['error'] = 'Invalid OAuth2 state parameter.';
+                return self::renderOauthCallbackResponse($payload, 403, 'OneDrive');
+            }
+
+            $tenant = (string)($saved['tenant'] ?? 'common');
+            $tokenUrl = 'https://login.microsoftonline.com/' . rawurlencode($tenant) . '/oauth2/v2.0/token';
+            $postFields = [
+                'grant_type'    => 'authorization_code',
+                'code'          => $code,
+                'redirect_uri'  => (string)$saved['redirect_uri'],
+                'client_id'     => (string)$saved['client_id'],
+                'code_verifier' => (string)$saved['code_verifier']
+            ];
+            if (!empty($saved['client_secret'])) {
+                $postFields['client_secret'] = (string)$saved['client_secret'];
+            }
+
+            $tokenData = self::exchangeOauthToken($tokenUrl, $postFields);
+            if (!is_array($tokenData) || empty($tokenData['access_token'])) {
+                $payload['error'] = 'Failed to exchange Microsoft OAuth2 authorization code for tokens.';
+                return self::renderOauthCallbackResponse($payload, 502, 'OneDrive');
+            }
+
+            $created = ExternalMountManager::createMount($project_root, [
+                'driver'          => 'onedrive',
+                'mount_name'      => (string)($saved['mount_name'] ?? 'OneDrive'),
+                'permission'      => (string)($saved['permission'] ?? 'write'),
+                'target_type'     => (string)($saved['target_type'] ?? 'user'),
+                'show_on_desktop' => !empty($saved['show_on_desktop']),
+                'config'          => [
+                    'access_token'  => (string)$tokenData['access_token'],
+                    'refresh_token' => (string)($tokenData['refresh_token'] ?? ''),
+                    'client_id'     => (string)$saved['client_id'],
+                    'client_secret' => (string)($saved['client_secret'] ?? ''),
+                    'tenant'        => $tenant,
+                    'drive_id'      => (string)($saved['drive_id'] ?? ''),
+                    'site_id'       => (string)($saved['site_id'] ?? ''),
+                    'root_path'     => (string)($saved['root_path'] ?? ''),
+                    'expires_at'    => time() + max(300, (int)($tokenData['expires_in'] ?? 3600))
+                ]
+            ]);
+
+            if (!empty($created['success'])) {
+                $payload = [
+                    'type'    => 'atelier_onedrive_oauth_result',
+                    'success' => true,
+                    'mount'   => $created['mount'] ?? null
+                ];
+                return self::renderOauthCallbackResponse($payload, 200, 'OneDrive');
+            }
+
+            $payload['error'] = (string)($created['error'] ?? 'Could not create OneDrive mount.');
+            return self::renderOauthCallbackResponse($payload, (int)($created['status'] ?? 500), 'OneDrive');
+        }
+
+        // ---------------------------------------------------------------------
+        // 1b. PHASE B (LOT B.4): OFFLINE CLOUD ARCHIVE IMPORTER (Takeout / Meta / Apple)
+        // ---------------------------------------------------------------------
+        if ($action === 'start_cloud_archive_import') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $isAdmin = AuthManager::isAdminLoggedIn();
+            $curUser = AuthManager::getCurrentUser();
+            $uid = ($curUser && !empty($curUser['id'])) ? (int)$curUser['id'] : null;
+
+            $archiveRel = trim(str_replace('\\', '/', (string)($in['archive_path'] ?? $in['file'] ?? '')), '/');
+            $archiveAbs = PathValidator::sanitizeFile($archiveRel, $base_dir);
+            if (!$archiveAbs || !is_file($archiveAbs)) {
+                return ['status' => 404, 'data' => ['success' => false, 'error' => __t('api.err_file_not_found')]];
+            }
+            if (strtolower(pathinfo($archiveAbs, PATHINFO_EXTENSION)) !== 'zip') {
+                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Cloud archive importer requires a .zip archive.']];
+            }
+            $srcRelNorm = PathValidator::getRelativePath($archiveAbs, $base_dir);
+            $srcIsUsers = (strcasecmp($srcRelNorm, 'users') === 0 || stripos($srcRelNorm, 'users/') === 0);
+            if (!DotfileManager::isDirAccessible(dirname($archiveAbs), $base_dir)
+                || ($srcIsUsers && !$isAdmin && !\Atelier\Kernel\Auth\ShareManager::canReadPath($srcRelNorm, $base_dir))) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+
+            $defaultTarget = ($curUser && !empty($curUser['home_dir']))
+                ? (trim((string)$curUser['home_dir'], '/') . '/Imports')
+                : 'Imports';
+            $targetDir = trim(str_replace('\\', '/', (string)($in['target_dir'] ?? '')), '/');
+            if ($targetDir === '') {
+                $targetDir = $defaultTarget;
+            }
+            if (strpos($targetDir, '..') !== false || strpos($targetDir, "\0") !== false) {
+                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Invalid target directory.']];
+            }
+            if (!$isAdmin
+                && !\Atelier\Kernel\Auth\ShareManager::canWritePath($targetDir, $base_dir)
+                && !PermissionsManager::hasPermission('can_upload', $base_dir, $targetDir)) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_save_denied')]];
+            }
+
+            // Early E2EE guard before enqueuing
+            if (strcasecmp($targetDir, 'users') === 0 || stripos($targetDir, 'users/') === 0) {
+                $cryptoPol = \Atelier\Kernel\Security\CryptoPolicyService::getPolicy($project_root);
+                if (($cryptoPol['user_storage_mode'] ?? '') === \Atelier\Kernel\Security\CryptoPolicyService::MODE_E2EE_ENCRYPTED) {
+                    return ['status' => 403, 'data' => [
+                        'success' => false,
+                        'code'    => 'e2ee_server_import_blocked',
+                        'error'   => 'Server-side archive import into encrypted user spaces is blocked while E2EE mode is active.'
+                    ]];
+                }
+            }
+
+            $format = strtolower(trim((string)($in['format'] ?? 'auto')));
+            $deduplicate = !array_key_exists('deduplicate', $in) || !empty($in['deduplicate']);
+            $async = !empty($in['async']) || ((int)@filesize($archiveAbs) > 52428800 && empty($in['run_now']));
+
+            if ($async) {
+                $jobRes = JobQueueManager::enqueue($project_root, 'import_cloud_archive', [
+                    'archive_path'    => $srcRelNorm,
+                    'target_dir'      => $targetDir,
+                    'format'          => $format,
+                    'deduplicate'     => $deduplicate,
+                    '_owner_is_admin' => $isAdmin
+                ], $uid, 35);
+                return ['status' => (int)($jobRes['status'] ?? 200), 'data' => array_merge($jobRes, ['queued' => true])];
+            }
+
+            $res = \Atelier\Kernel\FS\ArchiveImportService::importArchive($project_root, $base_dir, $archiveAbs, $targetDir, [
+                'format'      => $format,
+                'deduplicate' => $deduplicate,
+                'media_types' => $media_types
+            ]);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        // ---------------------------------------------------------------------
+        // 1c. PHASE B (LOT B.5): GOOGLE PHOTOS PICKER API
+        // ---------------------------------------------------------------------
+        if ($action === 'gpicker_oauth_start') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $authCfg = AuthSettings::load($project_root);
+            $clientId = trim((string)($in['client_id'] ?? ''));
+            $clientSecret = trim((string)($in['client_secret'] ?? ''));
+            if ($clientId === '' && stripos((string)($authCfg['oidc_issuer_url'] ?? ''), 'accounts.google.com') !== false) {
+                $clientId = trim((string)($authCfg['oidc_client_id'] ?? ''));
+                if ($clientSecret === '') {
+                    $clientSecret = trim((string)($authCfg['oidc_client_secret'] ?? ''));
+                }
+            }
+            if ($clientId === '') {
+                return ['status' => 400, 'data' => [
+                    'success' => false,
+                    'error'   => 'Google Client ID is required to start Google Photos Picker sign-in.'
+                ]];
+            }
+
+            AuthManager::ensureSessionStarted();
+            $state = bin2hex(random_bytes(16));
+            $verifier = rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
+            $challenge = rtrim(strtr(base64_encode(hash('sha256', $verifier, true)), '+/', '-_'), '=');
+            $redirectUri = AuthSettings::resolvePublicBaseUrl($authCfg) . '/api.php?action=gpicker_oauth_callback';
+
+            $_SESSION['atelier_gpicker_oauth'] = [
+                'state'         => $state,
+                'code_verifier' => $verifier,
+                'redirect_uri'  => $redirectUri,
+                'client_id'     => $clientId,
+                'client_secret' => $clientSecret,
+                'expires_at'    => time() + 600
+            ];
+
+            $authUrl = 'https://accounts.google.com/o/oauth2/v2/auth?' . http_build_query([
+                'client_id'             => $clientId,
+                'redirect_uri'          => $redirectUri,
+                'response_type'         => 'code',
+                'scope'                 => \Atelier\Kernel\Storage\GooglePickerService::PICKER_SCOPE,
+                'access_type'           => 'online',
+                'prompt'                => 'select_account',
+                'state'                 => $state,
+                'code_challenge'        => $challenge,
+                'code_challenge_method' => 'S256'
+            ]);
+
+            return ['status' => 200, 'data' => [
+                'success'      => true,
+                'auth_url'     => $authUrl,
+                'redirect_uri' => $redirectUri
+            ]];
+        }
+
+        if ($action === 'gpicker_oauth_callback') {
+            AuthManager::ensureSessionStarted();
+            $saved = $_SESSION['atelier_gpicker_oauth'] ?? null;
+            unset($_SESSION['atelier_gpicker_oauth']);
+
+            $code = trim((string)($in['code'] ?? ''));
+            $state = trim((string)($in['state'] ?? ''));
+            $oauthErr = trim((string)($in['error'] ?? ''));
+
+            $payload = ['type' => 'atelier_gpicker_oauth_result', 'success' => false, 'error' => 'OAuth2 failed.'];
+
+            if (!AuthManager::isLoggedIn()) {
+                $payload['error'] = 'Authentication required.';
+                return self::renderOauthCallbackResponse($payload, 403, 'Google Photos Picker');
+            }
+            if ($oauthErr !== '') {
+                $payload['error'] = 'Google OAuth2 error: ' . preg_replace('/[^a-zA-Z0-9_.\- ]/', '', $oauthErr);
+                return self::renderOauthCallbackResponse($payload, 400, 'Google Photos Picker');
+            }
+            if (!is_array($saved) || (int)($saved['expires_at'] ?? 0) < time()) {
+                $payload['error'] = 'OAuth2 session expired. Please try again.';
+                return self::renderOauthCallbackResponse($payload, 400, 'Google Photos Picker');
+            }
+            if ($code === '' || $state === '' || !hash_equals((string)($saved['state'] ?? ''), $state)) {
+                $payload['error'] = 'Invalid OAuth2 state parameter.';
+                return self::renderOauthCallbackResponse($payload, 403, 'Google Photos Picker');
+            }
+
+            $postFields = [
+                'grant_type'    => 'authorization_code',
+                'code'          => $code,
+                'redirect_uri'  => (string)$saved['redirect_uri'],
+                'client_id'     => (string)$saved['client_id'],
+                'code_verifier' => (string)$saved['code_verifier']
+            ];
+            if (!empty($saved['client_secret'])) {
+                $postFields['client_secret'] = (string)$saved['client_secret'];
+            }
+
+            $tokenData = self::exchangeOauthToken('https://oauth2.googleapis.com/token', $postFields);
+            if (!is_array($tokenData) || empty($tokenData['access_token'])) {
+                $payload['error'] = 'Failed to exchange Google Photos Picker OAuth2 code.';
+                return self::renderOauthCallbackResponse($payload, 502, 'Google Photos Picker');
+            }
+
+            $expiresAt = time() + max(300, (int)($tokenData['expires_in'] ?? 3600));
+            $_SESSION['atelier_gpicker_token'] = [
+                'enc'        => \Atelier\Kernel\Storage\CredentialVault::encryptJson($project_root, [
+                    'access_token' => (string)$tokenData['access_token']
+                ]),
+                'expires_at' => $expiresAt
+            ];
+
+            $payload = [
+                'type'       => 'atelier_gpicker_oauth_result',
+                'success'    => true,
+                'expires_at' => $expiresAt
+            ];
+            return self::renderOauthCallbackResponse($payload, 200, 'Google Photos Picker');
+        }
+
+        if ($action === 'gpicker_create_session') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            AuthManager::ensureSessionStarted();
+            $tokInfo = $_SESSION['atelier_gpicker_token'] ?? null;
+            if (!is_array($tokInfo) || empty($tokInfo['enc']) || (int)($tokInfo['expires_at'] ?? 0) < time()) {
+                return ['status' => 401, 'data' => ['success' => false, 'error' => 'Google Photos Picker token missing or expired. Please sign in first.']];
+            }
+            $dec = \Atelier\Kernel\Storage\CredentialVault::decryptJson($project_root, (string)$tokInfo['enc']);
+            $accessToken = (string)($dec['access_token'] ?? '');
+            $res = \Atelier\Kernel\Storage\GooglePickerService::createSession($accessToken);
+            if (!empty($res['success']) && !empty($res['session_id'])) {
+                $_SESSION['atelier_gpicker_session_id'] = (string)$res['session_id'];
+            }
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
+        if ($action === 'gpicker_poll_session') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            AuthManager::ensureSessionStarted();
+            $tokInfo = $_SESSION['atelier_gpicker_token'] ?? null;
+            if (!is_array($tokInfo) || empty($tokInfo['enc']) || (int)($tokInfo['expires_at'] ?? 0) < time()) {
+                return ['status' => 401, 'data' => ['success' => false, 'error' => 'Google Photos Picker token missing or expired.']];
+            }
+            $sessionId = trim((string)($in['session_id'] ?? ($_SESSION['atelier_gpicker_session_id'] ?? '')));
+            if (!\Atelier\Kernel\Storage\GooglePickerService::isValidSessionId($sessionId)) {
+                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Invalid Google Picker session ID.']];
+            }
+            $dec = \Atelier\Kernel\Storage\CredentialVault::decryptJson($project_root, (string)$tokInfo['enc']);
+            $accessToken = (string)($dec['access_token'] ?? '');
+            $poll = \Atelier\Kernel\Storage\GooglePickerService::pollSession($accessToken, $sessionId);
+            if (!empty($poll['success']) && !empty($poll['media_items_set'])) {
+                $listed = \Atelier\Kernel\Storage\GooglePickerService::listMediaItems($accessToken, $sessionId);
+                $poll['items'] = $listed['items'] ?? [];
+                $poll['items_count'] = count($poll['items']);
+                $_SESSION['atelier_gpicker_last_items'] = $poll['items'];
+            }
+            return ['status' => (int)($poll['status'] ?? 200), 'data' => $poll];
+        }
+
+        if ($action === 'gpicker_import_selection') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $isAdmin = AuthManager::isAdminLoggedIn();
+            $curUser = AuthManager::getCurrentUser();
+            $uid = ($curUser && !empty($curUser['id'])) ? (int)$curUser['id'] : null;
+
+            AuthManager::ensureSessionStarted();
+            $tokInfo = $_SESSION['atelier_gpicker_token'] ?? null;
+            if (!is_array($tokInfo) || empty($tokInfo['enc']) || (int)($tokInfo['expires_at'] ?? 0) < time()) {
+                return ['status' => 401, 'data' => ['success' => false, 'error' => 'Google Photos Picker token missing or expired.']];
+            }
+            $dec = \Atelier\Kernel\Storage\CredentialVault::decryptJson($project_root, (string)$tokInfo['enc']);
+            $accessToken = (string)($dec['access_token'] ?? '');
+
+            $items = is_array($in['items'] ?? null) ? $in['items'] : ($_SESSION['atelier_gpicker_last_items'] ?? []);
+            if (empty($items) && !empty($in['session_id'])) {
+                $listed = \Atelier\Kernel\Storage\GooglePickerService::listMediaItems($accessToken, trim((string)$in['session_id']));
+                $items = $listed['items'] ?? [];
+            }
+            if (empty($items)) {
+                return ['status' => 400, 'data' => ['success' => false, 'error' => 'No Google Photos items selected for import.']];
+            }
+
+            $defaultTarget = ($curUser && !empty($curUser['home_dir']))
+                ? (trim((string)$curUser['home_dir'], '/') . '/Imports/GooglePhotos')
+                : 'Imports/GooglePhotos';
+            $targetDir = trim(str_replace('\\', '/', (string)($in['target_dir'] ?? '')), '/');
+            if ($targetDir === '') {
+                $targetDir = $defaultTarget;
+            }
+            if (strpos($targetDir, '..') !== false || strpos($targetDir, "\0") !== false) {
+                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Invalid target directory.']];
+            }
+            if (!$isAdmin
+                && !\Atelier\Kernel\Auth\ShareManager::canWritePath($targetDir, $base_dir)
+                && !PermissionsManager::hasPermission('can_upload', $base_dir, $targetDir)) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_save_denied')]];
+            }
+
+            if (strcasecmp($targetDir, 'users') === 0 || stripos($targetDir, 'users/') === 0) {
+                $cryptoPol = \Atelier\Kernel\Security\CryptoPolicyService::getPolicy($project_root);
+                if (($cryptoPol['user_storage_mode'] ?? '') === \Atelier\Kernel\Security\CryptoPolicyService::MODE_E2EE_ENCRYPTED) {
+                    return ['status' => 403, 'data' => [
+                        'success' => false,
+                        'code'    => 'e2ee_server_import_blocked',
+                        'error'   => 'Server-side Google Photos import into encrypted user spaces is blocked while E2EE mode is active.'
+                    ]];
+                }
+            }
+
+            $async = !empty($in['async']) || (count($items) > 20 && empty($in['run_now']));
+            if ($async) {
+                $jobRes = JobQueueManager::enqueue($project_root, 'import_gphotos_picker', [
+                    'access_token_enc' => (string)$tokInfo['enc'],
+                    'target_dir'       => $targetDir,
+                    'items'            => $items,
+                    '_owner_is_admin'  => $isAdmin
+                ], $uid, 30);
+                return ['status' => (int)($jobRes['status'] ?? 200), 'data' => array_merge($jobRes, ['queued' => true])];
+            }
+
+            $res = \Atelier\Kernel\Storage\GooglePickerService::importSelectedItems(
+                $project_root,
+                $base_dir,
+                $targetDir,
+                $accessToken,
+                $items,
+                $media_types
+            );
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
         }
 
         // ---------------------------------------------------------------------
@@ -858,17 +1458,49 @@ class StorageActions {
     }
 
     /**
+     * Performs a strict HTTPS-only OAuth2 token exchange request.
+     */
+    private static function exchangeOauthToken(string $tokenUrl, array $postFields): ?array {
+        if (!function_exists('curl_init')) {
+            return null;
+        }
+        $ch = curl_init($tokenUrl);
+        curl_setopt($ch, CURLOPT_POST, true);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 15);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
+        curl_setopt($ch, CURLOPT_NOSIGNAL, true);
+        if (defined('CURLPROTO_HTTPS')) {
+            curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+        }
+        curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($postFields));
+        $resp = curl_exec($ch);
+        $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+        if ($httpCode === 200 && is_string($resp)) {
+            $decoded = @json_decode($resp, true);
+            return is_array($decoded) ? $decoded : null;
+        }
+        return null;
+    }
+
+    /**
      * Emits an origin-locked postMessage HTML page for browser OAuth2 popups,
      * or returns a structured JSON response when invoked in CLI/unit tests.
      */
     private static function renderGdriveOauthCallbackResponse(array $payload, int $status): array {
+        return self::renderOauthCallbackResponse($payload, $status, 'Google Drive');
+    }
+
+    private static function renderOauthCallbackResponse(array $payload, int $status, string $providerLabel = 'OAuth2'): array {
         if (PHP_SAPI === 'cli') {
             return ['status' => $status, 'data' => $payload];
         }
         $json = json_encode($payload, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE);
-        $title = !empty($payload['success']) ? 'Google Drive connected' : 'Google Drive connection error';
+        $title = !empty($payload['success']) ? ($providerLabel . ' connected') : ($providerLabel . ' connection error');
         $msg = !empty($payload['success'])
-            ? 'Google Drive mounted successfully. You can close this window.'
+            ? ($providerLabel . ' connected successfully. You can close this window.')
             : (string)($payload['error'] ?? 'OAuth2 error');
         http_response_code($status);
         if (!headers_sent()) {

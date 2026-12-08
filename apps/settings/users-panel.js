@@ -1550,7 +1550,19 @@
     const gdriveRedirectUri = (mountsRes && mountsRes.gdrive_oauth_redirect_uri)
       ? String(mountsRes.gdrive_oauth_redirect_uri)
       : (typeof window !== 'undefined' ? (window.location.origin + window.location.pathname.replace(/\/[^/]*$/, '') + '/api.php?action=gdrive_oauth_callback') : '');
+    const dropboxRedirectUri = (mountsRes && mountsRes.dropbox_oauth_redirect_uri)
+      ? String(mountsRes.dropbox_oauth_redirect_uri)
+      : (typeof window !== 'undefined' ? (window.location.origin + window.location.pathname.replace(/\/[^/]*$/, '') + '/api.php?action=dropbox_oauth_callback') : '');
+    const onedriveRedirectUri = (mountsRes && mountsRes.onedrive_oauth_redirect_uri)
+      ? String(mountsRes.onedrive_oauth_redirect_uri)
+      : (typeof window !== 'undefined' ? (window.location.origin + window.location.pathname.replace(/\/[^/]*$/, '') + '/api.php?action=onedrive_oauth_callback') : '');
+    const gpickerRedirectUri = (mountsRes && mountsRes.gpicker_oauth_redirect_uri)
+      ? String(mountsRes.gpicker_oauth_redirect_uri)
+      : (typeof window !== 'undefined' ? (window.location.origin + window.location.pathname.replace(/\/[^/]*$/, '') + '/api.php?action=gpicker_oauth_callback') : '');
     const gdriveHasServerClient = Boolean(mountsRes && mountsRes.gdrive_has_server_client);
+    const capabilities = (mountsRes && mountsRes.capabilities && typeof mountsRes.capabilities === 'object')
+      ? mountsRes.capabilities
+      : { ftp: true, sftp: true, zip: true };
     const trashItems = (trashRes && trashRes.success && Array.isArray(trashRes.items)) ? trashRes.items : [];
     const idxStats = (idxRes && idxRes.success && idxRes.stats) ? idxRes.stats : null;
 
@@ -1586,7 +1598,7 @@
                       <span style="padding:1px 7px;border-radius:99px;font-size:0.68rem;background:rgba(34,197,94,0.16);color:#22c55e;font-weight:700;">${esc(m.permission === 'write' ? 'RW' : 'R')}</span>
                     </div>
                     <div style="font-size:0.74rem;color:var(--text-muted);font-family:monospace;">
-                      ${esc(m.path)} ${m.config && m.config.endpoint ? '· ' + esc(m.config.endpoint) : (m.config && m.config.bucket ? '· s3://' + esc(m.config.bucket) : '')}
+                      ${esc(m.path)} ${m.config && m.config.endpoint ? '· ' + esc(m.config.endpoint) : (m.config && m.config.bucket ? '· s3://' + esc(m.config.bucket) : (m.config && m.config.container ? '· azure://' + esc(m.config.account_name || '') + '/' + esc(m.config.container) : (m.config && m.config.repo ? '· ' + esc((m.config.owner || '') + '/' + m.config.repo) : (m.config && m.config.host ? '· ' + esc(m.config.host) : ''))))}
                     </div>
                   </div>
                   <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -1607,8 +1619,14 @@
 
     const driverCards = [
       { id: 'webdav', icon: '🌐', title: 'WebDAV', sub: t('storage.driver_webdav_sub') },
-      { id: 's3', icon: '🪣', title: 'S3 / R2 / MinIO', sub: t('storage.driver_s3_sub') },
-      { id: 'gdrive', icon: '🔺', title: 'Google Drive', sub: t('storage.driver_gdrive_sub') }
+      { id: 's3', icon: '🪣', title: 'S3 / R2 / GCS', sub: t('storage.driver_s3_sub') },
+      { id: 'azure', icon: '🔷', title: 'Azure Blob', sub: t('storage.driver_azure_sub') },
+      { id: 'gdrive', icon: '🔺', title: 'Google Drive', sub: t('storage.driver_gdrive_sub') },
+      { id: 'dropbox', icon: '📦', title: 'Dropbox', sub: t('storage.driver_dropbox_sub') },
+      { id: 'onedrive', icon: '☁️', title: 'OneDrive / SharePoint', sub: t('storage.driver_onedrive_sub') },
+      { id: 'git', icon: '🐙', title: 'Git (GH/GL/Gitea)', sub: t('storage.driver_git_sub') },
+      { id: 'ftp', icon: '📡', title: 'FTPS / FTP', sub: t('storage.driver_ftp_sub') },
+      { id: 'sftp', icon: '🔐', title: 'SFTP (SSH2)', sub: t('storage.driver_sftp_sub') }
     ];
     if (settingsApp.isAdmin) {
       driverCards.push({ id: 'local', icon: '💾', title: t('storage.driver_local_label'), sub: t('storage.driver_local_sub') });
@@ -1748,7 +1766,96 @@
       `
     }) : '';
 
-    container.innerHTML = `${mountsCardHtml}${trashCardHtml}${indexCardHtml}`;
+    const archiveImportCardHtml = window.sys.ui.card({
+      title: 'storage.section_cloud_import',
+      icon: '📦',
+      content: `
+        <p style="font-size:0.8rem;color:var(--text-muted);margin:0 0 12px;line-height:1.45;">
+          ${esc(t('storage.cloud_import_desc'))}
+        </p>
+        <form id="cloudArchiveImportForm" style="display:flex;flex-direction:column;gap:10px;">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;">
+            <div style="display:flex;flex-direction:column;">
+              <label for="cloudImpArchivePath" style="${fieldLabelStyle}">${esc(t('storage.cloud_import_archive_label'))} <span style="color:#ef4444;">*</span></label>
+              <input type="text" id="cloudImpArchivePath" required placeholder="takeout-2026.zip" style="${inputStyle}width:100%;box-sizing:border-box;" />
+              <div style="${fieldHintStyle}">${esc(t('storage.cloud_import_archive_hint'))}</div>
+            </div>
+            <div style="display:flex;flex-direction:column;">
+              <label for="cloudImpTargetDir" style="${fieldLabelStyle}">${esc(t('storage.cloud_import_target_label'))}</label>
+              <input type="text" id="cloudImpTargetDir" placeholder="Imports/Takeout" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            <div style="display:flex;flex-direction:column;">
+              <label for="cloudImpFormat" style="${fieldLabelStyle}">${esc(t('storage.cloud_import_format_label'))}</label>
+              <select id="cloudImpFormat" style="${inputStyle}width:100%;box-sizing:border-box;">
+                <option value="auto">${esc(t('storage.cloud_import_fmt_auto'))}</option>
+                <option value="google_takeout">${esc(t('storage.cloud_import_fmt_takeout'))}</option>
+                <option value="meta">${esc(t('storage.cloud_import_fmt_meta'))}</option>
+                <option value="apple">${esc(t('storage.cloud_import_fmt_apple'))}</option>
+                <option value="generic">${esc(t('storage.cloud_import_fmt_generic'))}</option>
+              </select>
+            </div>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+            <div style="display:flex;gap:14px;flex-wrap:wrap;">
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.79rem;color:var(--text-main);cursor:pointer;">
+                <input type="checkbox" id="cloudImpDedup" checked />
+                <span>${esc(t('storage.cloud_import_dedup_label'))}</span>
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.79rem;color:var(--text-main);cursor:pointer;">
+                <input type="checkbox" id="cloudImpAsync" />
+                <span>${esc(t('storage.cloud_import_async_label'))}</span>
+              </label>
+            </div>
+            <button type="submit" id="cloudImpSubmitBtn" class="sysmon-action-btn" style="padding:7px 14px;background:var(--accent-primary,#6366f1);color:#fff;font-weight:600;font-size:0.8rem;">
+              📥 ${esc(t('storage.cloud_import_btn'))}
+            </button>
+          </div>
+          <div id="cloudImpFeedback" style="display:none;padding:9px 12px;border-radius:8px;font-size:0.8rem;line-height:1.4;"></div>
+        </form>
+      `
+    });
+
+    const gpickerCardHtml = window.sys.ui.card({
+      title: 'storage.section_gpicker',
+      icon: '📸',
+      content: `
+        <p style="font-size:0.8rem;color:var(--text-muted);margin:0 0 10px;line-height:1.45;">
+          ${esc(t('storage.gpicker_desc'))}
+        </p>
+        <div style="${guideBoxStyle}">
+          <div style="font-size:0.72rem;font-weight:600;color:var(--text-muted);margin-bottom:3px;">${esc(t('storage.gdrive_redirect_uri_label'))}</div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <code style="flex:1;min-width:200px;padding:5px 8px;border-radius:6px;background:var(--bg-card);border:1px solid var(--border-color);font-size:0.72rem;word-break:break-all;">${esc(gpickerRedirectUri)}</code>
+            <button type="button" id="gpickerCopyUriBtn" style="${presetBtnStyle}padding:5px 10px;">📋 ${esc(t('storage.gdrive_copy_uri_btn'))}</button>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-bottom:10px;">
+          <div style="display:flex;flex-direction:column;">
+            <label for="gpickerClientId" style="${fieldLabelStyle}">${esc(t('storage.gdrive_client_id_label'))}</label>
+            <input type="text" id="gpickerClientId" placeholder="1234567890-xxxx.apps.googleusercontent.com" style="${inputStyle}width:100%;box-sizing:border-box;" />
+          </div>
+          ${pwField('gpickerClientSecret', t('storage.gdrive_client_secret_label'), 'GOCSPX-...', false)}
+          <div style="display:flex;flex-direction:column;">
+            <label for="gpickerTargetDir" style="${fieldLabelStyle}">${esc(t('storage.cloud_import_target_label'))}</label>
+            <input type="text" id="gpickerTargetDir" placeholder="Imports/GooglePhotos" style="${inputStyle}width:100%;box-sizing:border-box;" />
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          <button type="button" id="gpickerSignInBtn" class="sysmon-action-btn" style="padding:7px 14px;background:#1a73e8;color:#fff;font-weight:600;font-size:0.8rem;border:none;border-radius:8px;cursor:pointer;">
+            🔑 ${esc(t('storage.gpicker_signin_btn'))}
+          </button>
+          <button type="button" id="gpickerOpenBtn" class="sysmon-action-btn" style="padding:7px 14px;border:1px solid var(--border-color);background:var(--bg-card);color:var(--text-main);font-weight:600;font-size:0.8rem;border-radius:8px;cursor:pointer;">
+            🖼️ ${esc(t('storage.gpicker_open_btn'))}
+          </button>
+          <button type="button" id="gpickerImportBtn" disabled class="sysmon-action-btn" style="padding:7px 14px;background:var(--accent-primary,#6366f1);color:#fff;font-weight:600;font-size:0.8rem;border:none;border-radius:8px;cursor:pointer;opacity:0.65;">
+            ⬇️ ${esc(t('storage.gpicker_import_btn'))}
+          </button>
+        </div>
+        <div id="gpickerStatus" style="display:none;margin-top:10px;padding:9px 12px;border-radius:8px;font-size:0.8rem;line-height:1.4;border:1px solid var(--border-color);background:var(--bg-card);color:var(--text-main);"></div>
+      `
+    });
+
+    container.innerHTML = `${mountsCardHtml}${archiveImportCardHtml}${gpickerCardHtml}${trashCardHtml}${indexCardHtml}`;
 
     const rerender = () => renderStorageSection(container, settingsApp);
 
@@ -1781,6 +1888,59 @@
         config.client_id = container.querySelector('#extCfgClientId')?.value.trim() || '';
         config.client_secret = container.querySelector('#extCfgClientSecret')?.value || '';
         config.root_folder_id = container.querySelector('#extCfgRootFolder')?.value.trim() || 'root';
+        config.scope_mode = container.querySelector('#extCfgGdriveFileScope')?.checked ? 'drive_file' : 'full';
+      } else if (driver === 'azure') {
+        config.account_name = container.querySelector('#extCfgAzureAccount')?.value.trim() || '';
+        config.container = container.querySelector('#extCfgAzureContainer')?.value.trim() || '';
+        config.prefix = container.querySelector('#extCfgPrefix')?.value.trim() || '';
+        config.auth_mode = container.querySelector('#extCfgAzureAuthMode')?.value || 'shared_key';
+        config.shared_key = container.querySelector('#extCfgAzureSharedKey')?.value.trim() || '';
+        config.sas_token = container.querySelector('#extCfgAzureSasToken')?.value.trim() || '';
+        config.endpoint = container.querySelector('#extCfgEndpoint')?.value.trim() || '';
+        if (container.querySelector('#extCfgAllowLan')?.checked) config.allow_private_lan = true;
+      } else if (driver === 'dropbox') {
+        config.client_id = container.querySelector('#extCfgClientId')?.value.trim() || '';
+        config.client_secret = container.querySelector('#extCfgClientSecret')?.value || '';
+        config.root_path = container.querySelector('#extCfgRootPath')?.value.trim() || '';
+        config.access_token = container.querySelector('#extCfgAccessToken')?.value.trim() || '';
+        config.refresh_token = container.querySelector('#extCfgRefreshToken')?.value.trim() || '';
+      } else if (driver === 'onedrive') {
+        config.client_id = container.querySelector('#extCfgClientId')?.value.trim() || '';
+        config.client_secret = container.querySelector('#extCfgClientSecret')?.value || '';
+        config.tenant = container.querySelector('#extCfgTenant')?.value.trim() || 'common';
+        config.drive_id = container.querySelector('#extCfgDriveId')?.value.trim() || '';
+        config.site_id = container.querySelector('#extCfgSiteId')?.value.trim() || '';
+        config.root_path = container.querySelector('#extCfgRootPath')?.value.trim() || '';
+        config.access_token = container.querySelector('#extCfgAccessToken')?.value.trim() || '';
+        config.refresh_token = container.querySelector('#extCfgRefreshToken')?.value.trim() || '';
+      } else if (driver === 'git') {
+        config.provider = container.querySelector('#extCfgGitProvider')?.value || 'github';
+        config.api_base = container.querySelector('#extCfgGitApiBase')?.value.trim() || '';
+        config.owner = container.querySelector('#extCfgGitOwner')?.value.trim() || '';
+        config.repo = container.querySelector('#extCfgGitRepo')?.value.trim() || '';
+        config.branch = container.querySelector('#extCfgGitBranch')?.value.trim() || 'main';
+        config.base_path = container.querySelector('#extCfgBasePath')?.value.trim() || '';
+        config.pat_token = container.querySelector('#extCfgGitPat')?.value.trim() || '';
+        if (container.querySelector('#extCfgAllowLan')?.checked) config.allow_private_lan = true;
+      } else if (driver === 'ftp') {
+        config.host = container.querySelector('#extCfgHost')?.value.trim() || '';
+        config.port = parseInt(container.querySelector('#extCfgPort')?.value || '21', 10) || 21;
+        config.username = container.querySelector('#extCfgUsername')?.value.trim() || '';
+        config.password = container.querySelector('#extCfgPassword')?.value || '';
+        config.base_path = container.querySelector('#extCfgBasePath')?.value.trim() || '/';
+        config.tls_mode = container.querySelector('#extCfgTlsMode')?.value || 'explicit';
+        if (container.querySelector('#extCfgAllowInsecureFtp')?.checked) config.allow_insecure_ftp = true;
+        if (container.querySelector('#extCfgAllowLan')?.checked) config.allow_private_lan = true;
+      } else if (driver === 'sftp') {
+        config.host = container.querySelector('#extCfgHost')?.value.trim() || '';
+        config.port = parseInt(container.querySelector('#extCfgPort')?.value || '22', 10) || 22;
+        config.username = container.querySelector('#extCfgUsername')?.value.trim() || '';
+        config.password = container.querySelector('#extCfgPassword')?.value || '';
+        config.private_key = container.querySelector('#extCfgPrivateKey')?.value.trim() || '';
+        config.passphrase = container.querySelector('#extCfgPassphrase')?.value || '';
+        config.base_path = container.querySelector('#extCfgBasePath')?.value.trim() || '/';
+        config.host_fingerprint_sha256 = container.querySelector('#extCfgHostFp')?.value.trim() || '';
+        if (container.querySelector('#extCfgAllowLan')?.checked) config.allow_private_lan = true;
       } else {
         config.root_dir = container.querySelector('#extCfgRootDir')?.value.trim() || '';
       }
@@ -1852,6 +2012,7 @@
               <button type="button" class="ext-s3-preset" data-endpoint="https://minio.example.com" data-region="us-east-1" data-name="MinIO" style="${presetBtnStyle}">MinIO</button>
               <button type="button" class="ext-s3-preset" data-endpoint="https://s3.fr-par.scw.cloud" data-region="fr-par" data-name="Scaleway" style="${presetBtnStyle}">Scaleway</button>
               <button type="button" class="ext-s3-preset" data-endpoint="https://s3.eu-central-003.backblazeb2.com" data-region="eu-central-003" data-name="Backblaze B2" style="${presetBtnStyle}">Backblaze B2</button>
+              <button type="button" class="ext-s3-preset" data-endpoint="https://storage.googleapis.com" data-region="auto" data-name="Google Cloud Storage" style="${presetBtnStyle}">Google Cloud Storage (HMAC)</button>
             </div>
           </div>
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;">
@@ -1925,6 +2086,12 @@
             </div>
           </div>
 
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:2px;">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.78rem;color:var(--text-main);cursor:pointer;">
+              <input type="checkbox" id="extCfgGdriveFileScope" />
+              <span>${esc(t('storage.gdrive_minimal_scope_label'))}</span>
+            </label>
+          </div>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:2px;">
             <button type="button" id="extGdriveOauthBtn" class="sysmon-action-btn" style="padding:8px 16px;background:#1a73e8;color:#fff;font-weight:700;font-size:0.83rem;border:none;border-radius:8px;cursor:pointer;">
               🔗 ${esc(t('storage.gdrive_connect_btn'))}
@@ -1962,7 +2129,8 @@
             permission: payload.permission,
             target_type: payload.target_type,
             show_on_desktop: payload.show_on_desktop,
-            root_folder_id: payload.config.root_folder_id || 'root'
+            root_folder_id: payload.config.root_folder_id || 'root',
+            scope_mode: payload.config.scope_mode || 'full'
           });
           btn.disabled = false;
           if (!res || !res.success || !res.auth_url) {
@@ -1985,6 +2153,362 @@
           };
           window.addEventListener('message', onMsg);
         });
+      } else if (d === 'azure') {
+        fieldsBox.innerHTML = `
+          <div style="${guideBoxStyle}">
+            <div>🔷 ${esc(t('storage.azure_guide'))}</div>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;">
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgAzureAccount" style="${fieldLabelStyle}">${esc(t('storage.azure_account_label'))} <span style="color:#ef4444;">*</span></label>
+              <input type="text" id="extCfgAzureAccount" required placeholder="mystorageaccount" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgAzureContainer" style="${fieldLabelStyle}">${esc(t('storage.azure_container_label'))} <span style="color:#ef4444;">*</span></label>
+              <input type="text" id="extCfgAzureContainer" required placeholder="media-container" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgAzureAuthMode" style="${fieldLabelStyle}">${esc(t('storage.azure_auth_mode_label'))}</label>
+              <select id="extCfgAzureAuthMode" style="${inputStyle}width:100%;box-sizing:border-box;">
+                <option value="shared_key">SharedKey (HMAC-SHA256)</option>
+                <option value="sas">SAS Token</option>
+              </select>
+            </div>
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgPrefix" style="${fieldLabelStyle}">${esc(t('storage.s3_prefix_label'))}</label>
+              <input type="text" id="extCfgPrefix" placeholder="photos/2026" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            ${pwField('extCfgAzureSharedKey', t('storage.azure_shared_key_label'), 'Base64 Account Key', false)}
+            ${pwField('extCfgAzureSasToken', t('storage.azure_sas_label'), 'sv=2023-11-03&ss=b&...', false)}
+          </div>
+          <div style="display:flex;flex-direction:column;">
+            <label for="extCfgEndpoint" style="${fieldLabelStyle}">${esc(t('storage.azure_endpoint_label'))}</label>
+            <input type="url" id="extCfgEndpoint" placeholder="https://mystorageaccount.blob.core.windows.net" style="${inputStyle}width:100%;box-sizing:border-box;" />
+          </div>
+          ${settingsApp.isAdmin ? `
+            <label style="display:inline-flex;align-items:center;gap:8px;font-size:0.78rem;color:var(--text-main);cursor:pointer;">
+              <input type="checkbox" id="extCfgAllowLan" />
+              <span>${esc(t('storage.webdav_lan_label'))}</span>
+            </label>
+          ` : ''}
+        `;
+      } else if (d === 'dropbox') {
+        fieldsBox.innerHTML = `
+          <div style="${guideBoxStyle}">
+            <div style="font-weight:700;margin-bottom:5px;">📦 ${esc(t('storage.dropbox_guide_title'))}</div>
+            <div>${esc(t('storage.dropbox_guide_desc'))}</div>
+            <div style="margin-top:6px;">
+              <div style="font-size:0.72rem;font-weight:600;color:var(--text-muted);margin-bottom:3px;">${esc(t('storage.gdrive_redirect_uri_label'))}</div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <code style="flex:1;min-width:200px;padding:5px 8px;border-radius:6px;background:var(--bg-card);border:1px solid var(--border-color);font-size:0.72rem;word-break:break-all;">${esc(dropboxRedirectUri)}</code>
+                <button type="button" id="extDropboxCopyUriBtn" style="${presetBtnStyle}padding:5px 10px;">📋 ${esc(t('storage.gdrive_copy_uri_btn'))}</button>
+              </div>
+            </div>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;">
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgClientId" style="${fieldLabelStyle}">${esc(t('storage.dropbox_app_key_label'))} <span style="color:#ef4444;">*</span></label>
+              <input type="text" id="extCfgClientId" placeholder="abcdefgh123456" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            ${pwField('extCfgClientSecret', t('storage.dropbox_app_secret_label'), '••••••••••••', false)}
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgRootPath" style="${fieldLabelStyle}">${esc(t('storage.root_subfolder_label'))}</label>
+              <input type="text" id="extCfgRootPath" placeholder="/Photos" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:2px;">
+            <button type="button" id="extDropboxOauthBtn" class="sysmon-action-btn" style="padding:8px 16px;background:#0061ff;color:#fff;font-weight:700;font-size:0.83rem;border:none;border-radius:8px;cursor:pointer;">
+              🔗 ${esc(t('storage.dropbox_connect_btn'))}
+            </button>
+          </div>
+          <details style="margin-top:4px;border:1px solid var(--border-color);border-radius:8px;padding:8px 10px;background:var(--bg-main);">
+            <summary style="cursor:pointer;font-size:0.76rem;font-weight:600;color:var(--text-muted);">⚙️ ${esc(t('storage.gdrive_manual_toggle'))}</summary>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-top:8px;">
+              ${pwField('extCfgAccessToken', t('storage.gdrive_access_token_label'), 'sl.B...', false)}
+              ${pwField('extCfgRefreshToken', t('storage.gdrive_refresh_token_label'), 'refresh...', false)}
+            </div>
+          </details>
+        `;
+        fieldsBox.querySelector('#extDropboxCopyUriBtn')?.addEventListener('click', () => {
+          copyText(dropboxRedirectUri).then(() => settingsApp.toast.success(t('users.copied_toast')));
+        });
+        fieldsBox.querySelector('#extDropboxOauthBtn')?.addEventListener('click', async (e) => {
+          const btn = e.currentTarget;
+          const payload = collectMountPayload();
+          const popup = window.open('about:blank', 'atelier_dropbox_oauth', 'width=540,height=660,menubar=no,toolbar=no');
+          if (!popup) { settingsApp.toast.error(t('storage.gdrive_popup_blocked')); return; }
+          btn.disabled = true;
+          const res = await settingsApp.api.post('dropbox_oauth_start', {
+            client_id: payload.config.client_id || '',
+            client_secret: payload.config.client_secret || '',
+            mount_name: payload.mount_name || 'Dropbox',
+            permission: payload.permission,
+            target_type: payload.target_type,
+            show_on_desktop: payload.show_on_desktop,
+            root_path: payload.config.root_path || ''
+          });
+          btn.disabled = false;
+          if (!res || !res.success || !res.auth_url) {
+            try { popup.close(); } catch (_) { }
+            settingsApp.toast.error((res && res.error) || t('users.action_error'));
+            return;
+          }
+          popup.location.href = res.auth_url;
+          const onMsg = async (ev) => {
+            if (ev.origin !== window.location.origin) return;
+            if (!ev.data || ev.data.type !== 'atelier_dropbox_oauth_result') return;
+            window.removeEventListener('message', onMsg);
+            if (ev.data.success) {
+              settingsApp.toast.success(t('storage.mount_created_toast'));
+              if (window.sys && window.sys.shares) await window.sys.shares.refreshIdentity();
+              rerender();
+            } else {
+              settingsApp.toast.error(ev.data.error || t('users.action_error'));
+            }
+          };
+          window.addEventListener('message', onMsg);
+        });
+      } else if (d === 'onedrive') {
+        fieldsBox.innerHTML = `
+          <div style="${guideBoxStyle}">
+            <div style="font-weight:700;margin-bottom:5px;">☁️ ${esc(t('storage.onedrive_guide_title'))}</div>
+            <div>${esc(t('storage.onedrive_guide_desc'))}</div>
+            <div style="margin-top:6px;">
+              <div style="font-size:0.72rem;font-weight:600;color:var(--text-muted);margin-bottom:3px;">${esc(t('storage.gdrive_redirect_uri_label'))}</div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <code style="flex:1;min-width:200px;padding:5px 8px;border-radius:6px;background:var(--bg-card);border:1px solid var(--border-color);font-size:0.72rem;word-break:break-all;">${esc(onedriveRedirectUri)}</code>
+                <button type="button" id="extOnedriveCopyUriBtn" style="${presetBtnStyle}padding:5px 10px;">📋 ${esc(t('storage.gdrive_copy_uri_btn'))}</button>
+              </div>
+            </div>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;">
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgClientId" style="${fieldLabelStyle}">${esc(t('storage.onedrive_client_id_label'))} <span style="color:#ef4444;">*</span></label>
+              <input type="text" id="extCfgClientId" placeholder="00000000-0000-0000-0000-000000000000" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            ${pwField('extCfgClientSecret', t('storage.gdrive_client_secret_label'), '••••••••••••', false)}
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgTenant" style="${fieldLabelStyle}">${esc(t('storage.onedrive_tenant_label'))}</label>
+              <input type="text" id="extCfgTenant" value="common" placeholder="common / organizations / <tenant-id>" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgRootPath" style="${fieldLabelStyle}">${esc(t('storage.root_subfolder_label'))}</label>
+              <input type="text" id="extCfgRootPath" placeholder="Documents/Atelier" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgSiteId" style="${fieldLabelStyle}">${esc(t('storage.onedrive_site_id_label'))}</label>
+              <input type="text" id="extCfgSiteId" placeholder="contoso.sharepoint.com,..." style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgDriveId" style="${fieldLabelStyle}">${esc(t('storage.onedrive_drive_id_label'))}</label>
+              <input type="text" id="extCfgDriveId" placeholder="b!..." style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:2px;">
+            <button type="button" id="extOnedriveOauthBtn" class="sysmon-action-btn" style="padding:8px 16px;background:#0078d4;color:#fff;font-weight:700;font-size:0.83rem;border:none;border-radius:8px;cursor:pointer;">
+              🔗 ${esc(t('storage.onedrive_connect_btn'))}
+            </button>
+          </div>
+          <details style="margin-top:4px;border:1px solid var(--border-color);border-radius:8px;padding:8px 10px;background:var(--bg-main);">
+            <summary style="cursor:pointer;font-size:0.76rem;font-weight:600;color:var(--text-muted);">⚙️ ${esc(t('storage.gdrive_manual_toggle'))}</summary>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-top:8px;">
+              ${pwField('extCfgAccessToken', t('storage.gdrive_access_token_label'), 'eyJ0...', false)}
+              ${pwField('extCfgRefreshToken', t('storage.gdrive_refresh_token_label'), '0.A...', false)}
+            </div>
+          </details>
+        `;
+        fieldsBox.querySelector('#extOnedriveCopyUriBtn')?.addEventListener('click', () => {
+          copyText(onedriveRedirectUri).then(() => settingsApp.toast.success(t('users.copied_toast')));
+        });
+        fieldsBox.querySelector('#extOnedriveOauthBtn')?.addEventListener('click', async (e) => {
+          const btn = e.currentTarget;
+          const payload = collectMountPayload();
+          const popup = window.open('about:blank', 'atelier_onedrive_oauth', 'width=540,height=660,menubar=no,toolbar=no');
+          if (!popup) { settingsApp.toast.error(t('storage.gdrive_popup_blocked')); return; }
+          btn.disabled = true;
+          const res = await settingsApp.api.post('onedrive_oauth_start', {
+            client_id: payload.config.client_id || '',
+            client_secret: payload.config.client_secret || '',
+            tenant: payload.config.tenant || 'common',
+            drive_id: payload.config.drive_id || '',
+            site_id: payload.config.site_id || '',
+            root_path: payload.config.root_path || '',
+            mount_name: payload.mount_name || 'OneDrive',
+            permission: payload.permission,
+            target_type: payload.target_type,
+            show_on_desktop: payload.show_on_desktop
+          });
+          btn.disabled = false;
+          if (!res || !res.success || !res.auth_url) {
+            try { popup.close(); } catch (_) { }
+            settingsApp.toast.error((res && res.error) || t('users.action_error'));
+            return;
+          }
+          popup.location.href = res.auth_url;
+          const onMsg = async (ev) => {
+            if (ev.origin !== window.location.origin) return;
+            if (!ev.data || ev.data.type !== 'atelier_onedrive_oauth_result') return;
+            window.removeEventListener('message', onMsg);
+            if (ev.data.success) {
+              settingsApp.toast.success(t('storage.mount_created_toast'));
+              if (window.sys && window.sys.shares) await window.sys.shares.refreshIdentity();
+              rerender();
+            } else {
+              settingsApp.toast.error(ev.data.error || t('users.action_error'));
+            }
+          };
+          window.addEventListener('message', onMsg);
+        });
+      } else if (d === 'git') {
+        fieldsBox.innerHTML = `
+          <div style="${guideBoxStyle}">
+            <div>🐙 ${esc(t('storage.git_guide'))}</div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:8px;">
+              <span style="font-size:0.72rem;font-weight:600;color:var(--text-muted);">${esc(t('storage.presets_label'))}</span>
+              <button type="button" class="ext-git-preset" data-provider="github" data-base="https://api.github.com" data-name="GitHub Repo" style="${presetBtnStyle}">GitHub</button>
+              <button type="button" class="ext-git-preset" data-provider="gitlab" data-base="https://gitlab.com/api/v4" data-name="GitLab Repo" style="${presetBtnStyle}">GitLab</button>
+              <button type="button" class="ext-git-preset" data-provider="gitea" data-base="https://git.example.com/api/v1" data-name="Gitea / Forgejo" style="${presetBtnStyle}">Gitea / Forgejo</button>
+            </div>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;">
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgGitProvider" style="${fieldLabelStyle}">${esc(t('storage.git_provider_label'))}</label>
+              <select id="extCfgGitProvider" style="${inputStyle}width:100%;box-sizing:border-box;">
+                <option value="github">GitHub</option>
+                <option value="gitlab">GitLab</option>
+                <option value="gitea">Gitea / Forgejo</option>
+              </select>
+            </div>
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgGitApiBase" style="${fieldLabelStyle}">${esc(t('storage.git_api_base_label'))}</label>
+              <input type="url" id="extCfgGitApiBase" placeholder="https://api.github.com" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgGitOwner" style="${fieldLabelStyle}">${esc(t('storage.git_owner_label'))} <span style="color:#ef4444;">*</span></label>
+              <input type="text" id="extCfgGitOwner" required placeholder="organization-or-user" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgGitRepo" style="${fieldLabelStyle}">${esc(t('storage.git_repo_label'))} <span style="color:#ef4444;">*</span></label>
+              <input type="text" id="extCfgGitRepo" required placeholder="my-notes" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgGitBranch" style="${fieldLabelStyle}">${esc(t('storage.git_branch_label'))}</label>
+              <input type="text" id="extCfgGitBranch" value="main" placeholder="main" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgBasePath" style="${fieldLabelStyle}">${esc(t('storage.root_subfolder_label'))}</label>
+              <input type="text" id="extCfgBasePath" placeholder="docs" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            ${pwField('extCfgGitPat', t('storage.git_pat_label'), 'ghp_... / glpat-...', true)}
+          </div>
+          ${settingsApp.isAdmin ? `
+            <label style="display:inline-flex;align-items:center;gap:8px;font-size:0.78rem;color:var(--text-main);cursor:pointer;">
+              <input type="checkbox" id="extCfgAllowLan" />
+              <span>${esc(t('storage.webdav_lan_label'))}</span>
+            </label>
+          ` : ''}
+        `;
+        fieldsBox.querySelectorAll('.ext-git-preset').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const prov = fieldsBox.querySelector('#extCfgGitProvider');
+            const base = fieldsBox.querySelector('#extCfgGitApiBase');
+            const nameInp = container.querySelector('#extMountName');
+            if (prov) prov.value = btn.dataset.provider || 'github';
+            if (base) base.value = btn.dataset.base || '';
+            if (nameInp && !nameInp.value.trim()) nameInp.value = btn.dataset.name || '';
+          });
+        });
+      } else if (d === 'ftp') {
+        fieldsBox.innerHTML = `
+          ${!capabilities.ftp ? `
+            <div style="padding:8px 11px;border-radius:8px;border:1px solid rgba(245,158,11,0.45);background:rgba(245,158,11,0.12);color:var(--text-main);font-size:0.77rem;">
+              ⚠️ ${esc(t('storage.cap_ftp_missing'))}
+            </div>
+          ` : ''}
+          <div style="${guideBoxStyle}">📡 ${esc(t('storage.ftp_guide'))}</div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;">
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgHost" style="${fieldLabelStyle}">${esc(t('storage.host_label'))} <span style="color:#ef4444;">*</span></label>
+              <input type="text" id="extCfgHost" required placeholder="ftp.example.com" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgPort" style="${fieldLabelStyle}">${esc(t('storage.port_label'))}</label>
+              <input type="number" id="extCfgPort" value="21" min="1" max="65535" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgTlsMode" style="${fieldLabelStyle}">${esc(t('storage.ftp_tls_label'))}</label>
+              <select id="extCfgTlsMode" style="${inputStyle}width:100%;box-sizing:border-box;">
+                <option value="explicit">${esc(t('storage.ftp_tls_explicit'))}</option>
+                ${settingsApp.isAdmin ? `<option value="none">${esc(t('storage.ftp_tls_none'))}</option>` : ''}
+              </select>
+            </div>
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgUsername" style="${fieldLabelStyle}">${esc(t('storage.webdav_user_label'))}</label>
+              <input type="text" id="extCfgUsername" placeholder="ftpuser" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            ${pwField('extCfgPassword', t('storage.webdav_pass_label'), '••••••••••••', false)}
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgBasePath" style="${fieldLabelStyle}">${esc(t('storage.root_subfolder_label'))}</label>
+              <input type="text" id="extCfgBasePath" value="/" placeholder="/public" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+          </div>
+          ${settingsApp.isAdmin ? `
+            <div style="display:flex;flex-direction:column;gap:6px;">
+              <label style="display:inline-flex;align-items:center;gap:8px;font-size:0.78rem;color:var(--text-main);cursor:pointer;">
+                <input type="checkbox" id="extCfgAllowInsecureFtp" />
+                <span>${esc(t('storage.ftp_allow_plain_label'))}</span>
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:8px;font-size:0.78rem;color:var(--text-main);cursor:pointer;">
+                <input type="checkbox" id="extCfgAllowLan" />
+                <span>${esc(t('storage.webdav_lan_label'))}</span>
+              </label>
+            </div>
+          ` : ''}
+        `;
+      } else if (d === 'sftp') {
+        fieldsBox.innerHTML = `
+          ${!capabilities.sftp ? `
+            <div style="padding:8px 11px;border-radius:8px;border:1px solid rgba(245,158,11,0.45);background:rgba(245,158,11,0.12);color:var(--text-main);font-size:0.77rem;">
+              ⚠️ ${esc(t('storage.cap_sftp_missing'))}
+            </div>
+          ` : ''}
+          <div style="${guideBoxStyle}">🔐 ${esc(t('storage.sftp_guide'))}</div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;">
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgHost" style="${fieldLabelStyle}">${esc(t('storage.host_label'))} <span style="color:#ef4444;">*</span></label>
+              <input type="text" id="extCfgHost" required placeholder="sftp.example.com" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgPort" style="${fieldLabelStyle}">${esc(t('storage.port_label'))}</label>
+              <input type="number" id="extCfgPort" value="22" min="1" max="65535" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgUsername" style="${fieldLabelStyle}">${esc(t('storage.webdav_user_label'))} <span style="color:#ef4444;">*</span></label>
+              <input type="text" id="extCfgUsername" required placeholder="sftpuser" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            ${pwField('extCfgPassword', t('storage.webdav_pass_label'), '••••••••••••', false)}
+            <div style="display:flex;flex-direction:column;">
+              <label for="extCfgBasePath" style="${fieldLabelStyle}">${esc(t('storage.root_subfolder_label'))}</label>
+              <input type="text" id="extCfgBasePath" value="/" placeholder="/home/user/files" style="${inputStyle}width:100%;box-sizing:border-box;" />
+            </div>
+            ${pwField('extCfgPassphrase', t('storage.sftp_passphrase_label'), '••••••••••••', false)}
+          </div>
+          <div style="display:flex;flex-direction:column;">
+            <label for="extCfgHostFp" style="${fieldLabelStyle}">${esc(t('storage.sftp_fingerprint_label'))} <span style="color:#ef4444;">*</span></label>
+            <input type="text" id="extCfgHostFp" placeholder="SHA-256 hex (64 chars)" style="${inputStyle}width:100%;box-sizing:border-box;font-family:monospace;" />
+            <div style="${fieldHintStyle}">${esc(t('storage.sftp_fingerprint_hint'))}</div>
+          </div>
+          <div style="display:flex;flex-direction:column;">
+            <label for="extCfgPrivateKey" style="${fieldLabelStyle}">${esc(t('storage.sftp_private_key_label'))}</label>
+            <textarea id="extCfgPrivateKey" rows="3" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" style="${inputStyle}width:100%;box-sizing:border-box;font-family:monospace;font-size:0.74rem;"></textarea>
+          </div>
+          ${settingsApp.isAdmin ? `
+            <label style="display:inline-flex;align-items:center;gap:8px;font-size:0.78rem;color:var(--text-main);cursor:pointer;">
+              <input type="checkbox" id="extCfgAllowLan" />
+              <span>${esc(t('storage.webdav_lan_label'))}</span>
+            </label>
+          ` : ''}
+        `;
       } else {
         fieldsBox.innerHTML = `
           <div style="${guideBoxStyle}">
@@ -2042,6 +2566,20 @@
           feedbackEl.style.border = '1px solid rgba(239,68,68,0.4)';
           feedbackEl.style.color = '#ef4444';
           feedbackEl.textContent = '❌ ' + msg;
+          if (res && res.observed_fingerprint_sha256) {
+            const pinBtn = document.createElement('button');
+            pinBtn.type = 'button';
+            pinBtn.textContent = '📌 ' + t('storage.sftp_pin_observed_btn');
+            pinBtn.style.cssText = 'margin-left:10px;padding:3px 9px;border-radius:6px;border:1px solid var(--border-color);background:var(--bg-card);color:var(--text-main);cursor:pointer;font-size:0.74rem;font-weight:600;';
+            pinBtn.addEventListener('click', () => {
+              const fpInp = container.querySelector('#extCfgHostFp');
+              if (fpInp) {
+                fpInp.value = String(res.observed_fingerprint_sha256);
+                settingsApp.toast.success(t('storage.sftp_fingerprint_pinned_toast'));
+              }
+            });
+            feedbackEl.appendChild(pinBtn);
+          }
         }
         settingsApp.toast.error(msg);
       }
@@ -2128,6 +2666,157 @@
         rerender();
       } else {
         settingsApp.toast.error((res && res.error) || t('users.action_error'));
+      }
+    });
+
+    // Lot B.4: Cloud Archive Importer handler (Takeout / Meta / Apple)
+    container.querySelector('#cloudArchiveImportForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const btn = container.querySelector('#cloudImpSubmitBtn');
+      const fb = container.querySelector('#cloudImpFeedback');
+      const archive_path = container.querySelector('#cloudImpArchivePath')?.value.trim() || '';
+      const target_dir = container.querySelector('#cloudImpTargetDir')?.value.trim() || '';
+      const format = container.querySelector('#cloudImpFormat')?.value || 'auto';
+      const deduplicate = Boolean(container.querySelector('#cloudImpDedup')?.checked);
+      const asyncFlag = Boolean(container.querySelector('#cloudImpAsync')?.checked);
+      if (btn) btn.disabled = true;
+      if (fb) {
+        fb.style.display = 'block';
+        fb.style.background = 'var(--bg-card)';
+        fb.style.border = '1px solid var(--border-color)';
+        fb.style.color = 'var(--text-main)';
+        fb.textContent = '⏳ ' + t('storage.cloud_import_running');
+      }
+      const res = await settingsApp.api.post('start_cloud_archive_import', {
+        archive_path, target_dir, format, deduplicate, async: asyncFlag
+      });
+      if (btn) btn.disabled = false;
+      if (res && res.success) {
+        const msg = res.queued
+          ? t('storage.cloud_import_queued_toast')
+          : t('storage.cloud_import_done_toast', {
+            count: res.imported_count || 0,
+            meta: res.metadata_restored || 0,
+            dups: res.duplicates || 0
+          });
+        if (fb) {
+          fb.style.border = '1px solid rgba(34,197,94,0.4)';
+          fb.style.background = 'rgba(34,197,94,0.12)';
+          fb.style.color = '#16a34a';
+          fb.textContent = '✅ ' + msg;
+        }
+        settingsApp.toast.success(msg);
+        if (window.EventBus) window.EventBus.emit('fs:changed');
+      } else {
+        const err = (res && res.error) || t('users.action_error');
+        if (fb) {
+          fb.style.border = '1px solid rgba(239,68,68,0.4)';
+          fb.style.background = 'rgba(239,68,68,0.12)';
+          fb.style.color = '#ef4444';
+          fb.textContent = '❌ ' + err;
+        }
+        settingsApp.toast.error(err);
+      }
+    });
+
+    // Lot B.5: Google Photos Picker API handlers
+    let activePickerSessionId = '';
+    let pickerPollTimer = null;
+    const gpickerStatus = container.querySelector('#gpickerStatus');
+    const gpickerImportBtn = container.querySelector('#gpickerImportBtn');
+    const setPickerStatus = (text) => {
+      if (!gpickerStatus) return;
+      gpickerStatus.style.display = 'block';
+      gpickerStatus.textContent = text;
+    };
+
+    container.querySelector('#gpickerCopyUriBtn')?.addEventListener('click', () => {
+      copyText(gpickerRedirectUri).then(() => settingsApp.toast.success(t('users.copied_toast')));
+    });
+
+    container.querySelector('#gpickerSignInBtn')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      const client_id = container.querySelector('#gpickerClientId')?.value.trim() || '';
+      const client_secret = container.querySelector('#gpickerClientSecret')?.value.trim() || '';
+      const popup = window.open('about:blank', 'atelier_gpicker_oauth', 'width=540,height=660,menubar=no,toolbar=no');
+      if (!popup) { settingsApp.toast.error(t('storage.gdrive_popup_blocked')); return; }
+      btn.disabled = true;
+      const res = await settingsApp.api.post('gpicker_oauth_start', { client_id, client_secret });
+      btn.disabled = false;
+      if (!res || !res.success || !res.auth_url) {
+        try { popup.close(); } catch (_) { }
+        settingsApp.toast.error((res && res.error) || t('users.action_error'));
+        return;
+      }
+      popup.location.href = res.auth_url;
+      const onMsg = (ev) => {
+        if (ev.origin !== window.location.origin) return;
+        if (!ev.data || ev.data.type !== 'atelier_gpicker_oauth_result') return;
+        window.removeEventListener('message', onMsg);
+        if (ev.data.success) {
+          setPickerStatus('✅ ' + t('storage.gpicker_signed_in'));
+          settingsApp.toast.success(t('storage.gpicker_signed_in'));
+        } else {
+          settingsApp.toast.error(ev.data.error || t('users.action_error'));
+        }
+      };
+      window.addEventListener('message', onMsg);
+    });
+
+    container.querySelector('#gpickerOpenBtn')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      const res = await settingsApp.api.post('gpicker_create_session', {});
+      btn.disabled = false;
+      if (!res || !res.success || !res.picker_uri) {
+        settingsApp.toast.error((res && res.error) || t('users.action_error'));
+        return;
+      }
+      activePickerSessionId = String(res.session_id || '');
+      window.open(res.picker_uri, 'atelier_gphotos_picker', 'width=960,height=720,menubar=no,toolbar=no');
+      setPickerStatus('⏳ ' + t('storage.gpicker_waiting_selection'));
+      if (pickerPollTimer) clearInterval(pickerPollTimer);
+      let pollTries = 0;
+      pickerPollTimer = setInterval(async () => {
+        pollTries++;
+        if (pollTries > 60 || !activePickerSessionId) {
+          clearInterval(pickerPollTimer);
+          pickerPollTimer = null;
+          return;
+        }
+        const poll = await settingsApp.api.get('gpicker_poll_session', { session_id: activePickerSessionId });
+        if (poll && poll.success && poll.media_items_set) {
+          clearInterval(pickerPollTimer);
+          pickerPollTimer = null;
+          setPickerStatus('✅ ' + t('storage.gpicker_ready_to_import', { count: poll.items_count || 0 }));
+          if (gpickerImportBtn) {
+            gpickerImportBtn.disabled = false;
+            gpickerImportBtn.style.opacity = '1';
+          }
+        }
+      }, 3000);
+    });
+
+    gpickerImportBtn?.addEventListener('click', async () => {
+      const target_dir = container.querySelector('#gpickerTargetDir')?.value.trim() || '';
+      gpickerImportBtn.disabled = true;
+      setPickerStatus('⏳ ' + t('storage.cloud_import_running'));
+      const res = await settingsApp.api.post('gpicker_import_selection', {
+        session_id: activePickerSessionId,
+        target_dir
+      });
+      if (res && res.success) {
+        const msg = res.queued
+          ? t('storage.cloud_import_queued_toast')
+          : t('storage.gpicker_imported_toast', { count: res.imported_count || 0 });
+        setPickerStatus('✅ ' + msg);
+        settingsApp.toast.success(msg);
+        if (window.EventBus) window.EventBus.emit('fs:changed');
+      } else {
+        gpickerImportBtn.disabled = false;
+        const err = (res && res.error) || t('users.action_error');
+        setPickerStatus('❌ ' + err);
+        settingsApp.toast.error(err);
       }
     });
   }

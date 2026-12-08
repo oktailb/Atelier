@@ -6495,6 +6495,44 @@ try {
         `man=${manifestRoundtripOk},exp=${opaqueExplorerOk},teeUi=${teePanelOk},loc=${locParityB23}`
       );
     }
+
+    // Phase B Extensions (Lots B.1–B.5): Settings Storage Panel UI, Zero fetch/bg-panel, Locales FR/EN/JA parity
+    {
+      const usersPanelSrcB = fs.readFileSync(path.join(rootDir, 'apps/settings/users-panel.js'), 'utf8');
+      const hasAllDriversUi = ['azure', 'dropbox', 'onedrive', 'git', 'ftp', 'sftp'].every((d) => usersPanelSrcB.includes(`id: '${d}'`));
+      const hasGcsPreset = usersPanelSrcB.includes('https://storage.googleapis.com');
+      const hasGdriveFileScope = usersPanelSrcB.includes('extCfgGdriveFileScope') && usersPanelSrcB.includes("'drive_file'");
+      const hasOauthActions = usersPanelSrcB.includes('dropbox_oauth_start') && usersPanelSrcB.includes('onedrive_oauth_start');
+      const hasSftpPinUi = usersPanelSrcB.includes('observed_fingerprint_sha256') && usersPanelSrcB.includes('extCfgHostFp');
+      const hasImporterUi = usersPanelSrcB.includes('cloudArchiveImportForm') && usersPanelSrcB.includes('start_cloud_archive_import');
+      const hasGpickerUi = usersPanelSrcB.includes('gpicker_oauth_start') && usersPanelSrcB.includes('gpicker_create_session')
+        && usersPanelSrcB.includes('gpicker_poll_session') && usersPanelSrcB.includes('gpicker_import_selection');
+      const noRawFetchOrBgPanel = !usersPanelSrcB.includes('fetch(') && !usersPanelSrcB.includes('var(--bg-panel)');
+      const noHardcodedFallbackT = !/\bt\(\s*'storage\.[^']+'\s*\)\s*\|\|/.test(usersPanelSrcB);
+
+      const phaseBKeys = [
+        'storage.driver_azure_sub', 'storage.driver_dropbox_sub', 'storage.driver_onedrive_sub',
+        'storage.driver_git_sub', 'storage.driver_ftp_sub', 'storage.driver_sftp_sub',
+        'storage.gdrive_minimal_scope_label', 'storage.azure_guide', 'storage.dropbox_connect_btn',
+        'storage.onedrive_connect_btn', 'storage.git_guide', 'storage.ftp_guide', 'storage.sftp_guide',
+        'storage.sftp_pin_observed_btn', 'storage.section_cloud_import', 'storage.cloud_import_btn',
+        'storage.section_gpicker', 'storage.gpicker_signin_btn', 'storage.gpicker_open_btn', 'storage.gpicker_import_btn'
+      ];
+      const phaseBParity = ['fr', 'en', 'ja'].every((lang) => {
+        const sLoc = JSON.parse(fs.readFileSync(path.join(rootDir, `apps/settings/locales/${lang}.json`), 'utf8'));
+        return phaseBKeys.every((k) => typeof sLoc[k] === 'string' && sLoc[k].length > 0);
+      });
+      const frSetKeys = Object.keys(JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/locales/fr.json'), 'utf8'))).sort();
+      const enSetKeys = Object.keys(JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/locales/en.json'), 'utf8'))).sort();
+      const jaSetKeys = Object.keys(JSON.parse(fs.readFileSync(path.join(rootDir, 'apps/settings/locales/ja.json'), 'utf8'))).sort();
+      const exactSettingsLocaleParity = JSON.stringify(frSetKeys) === JSON.stringify(enSetKeys) && JSON.stringify(frSetKeys) === JSON.stringify(jaSetKeys);
+
+      assert("Phase B Extensions (Lots B.1–B.5): UI Réglages (Azure/GCS/Git/Dropbox/OneDrive/FTPS/SFTP/Takeout-Meta-Apple/Google Picker), zéro fetch/bg-panel/fallback & parité exacte FR/EN/JA",
+        hasAllDriversUi && hasGcsPreset && hasGdriveFileScope && hasOauthActions && hasSftpPinUi
+        && hasImporterUi && hasGpickerUi && noRawFetchOrBgPanel && noHardcodedFallbackT && phaseBParity && exactSettingsLocaleParity,
+        `drv=${hasAllDriversUi},gcs=${hasGcsPreset},df=${hasGdriveFileScope},oa=${hasOauthActions},sftp=${hasSftpPinUi},imp=${hasImporterUi},gp=${hasGpickerUi},clean=${noRawFetchOrBgPanel && noHardcodedFallbackT},loc=${phaseBParity && exactSettingsLocaleParity}`
+      );
+    }
   }
 } catch (e) {
   assert("Phase 1 exécution runtime UI", false, e.stack);

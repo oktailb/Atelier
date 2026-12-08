@@ -30,7 +30,9 @@ class JobQueueManager {
         'video_preview',
         'clamav_scan',
         'instance_backup',
-        'run_automation'
+        'run_automation',
+        'import_cloud_archive',
+        'import_gphotos_picker'
     ];
 
     public const ADMIN_ONLY_TYPES = [
@@ -404,6 +406,57 @@ class JobQueueManager {
                     throw new \RuntimeException((string)($autoRes['error'] ?? 'Automation execution failed.'));
                 }
                 return $autoRes;
+
+            case 'import_cloud_archive':
+                $archiveRel = trim((string)($payload['archive_path'] ?? ''), '/');
+                $targetRel = trim((string)($payload['target_dir'] ?? ''), '/');
+                $archiveAbs = PathValidator::sanitizeFile($archiveRel, $mediaDir);
+                if (!$archiveAbs || !is_file($archiveAbs)) {
+                    throw new \RuntimeException('Cloud archive file not found: ' . $archiveRel);
+                }
+                $impRes = \Atelier\Kernel\FS\ArchiveImportService::importArchive(
+                    $projectRoot,
+                    $mediaDir,
+                    $archiveAbs,
+                    $targetRel,
+                    [
+                        'format'      => (string)($payload['format'] ?? 'auto'),
+                        'deduplicate' => !array_key_exists('deduplicate', $payload) || !empty($payload['deduplicate']),
+                        'media_types' => $mediaTypes
+                    ],
+                    static function (int $pct) use ($store, $jobId): void {
+                        $store->update('background_jobs', ['progress' => max(5, min(99, $pct))], ['id' => $jobId]);
+                    }
+                );
+                if (empty($impRes['success'])) {
+                    throw new \RuntimeException((string)($impRes['error'] ?? 'Cloud archive import failed.'));
+                }
+                return $impRes;
+
+            case 'import_gphotos_picker':
+                $tokenEnc = (string)($payload['access_token_enc'] ?? '');
+                $accessToken = '';
+                if ($tokenEnc !== '') {
+                    $dec = \Atelier\Kernel\Storage\CredentialVault::decryptJson($projectRoot, $tokenEnc);
+                    $accessToken = (string)($dec['access_token'] ?? '');
+                }
+                $targetRel = trim((string)($payload['target_dir'] ?? ''), '/');
+                $items = is_array($payload['items'] ?? null) ? $payload['items'] : [];
+                $gpRes = \Atelier\Kernel\Storage\GooglePickerService::importSelectedItems(
+                    $projectRoot,
+                    $mediaDir,
+                    $targetRel,
+                    $accessToken,
+                    $items,
+                    $mediaTypes,
+                    static function (int $pct) use ($store, $jobId): void {
+                        $store->update('background_jobs', ['progress' => max(5, min(99, $pct))], ['id' => $jobId]);
+                    }
+                );
+                if (empty($gpRes['success'])) {
+                    throw new \RuntimeException((string)($gpRes['error'] ?? 'Google Photos Picker import failed.'));
+                }
+                return $gpRes;
 
             default:
                 throw new \RuntimeException('Unknown job type: ' . $type);

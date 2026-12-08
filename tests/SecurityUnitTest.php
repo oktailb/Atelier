@@ -125,6 +125,7 @@ class SecurityUnitTestSuite {
         $this->testPhaseJLot3HardeningAndWebAuthn();
         $this->testPhaseJLot4ComplianceAndSdlc();
         $this->testAuditPhaseJRemediations();
+        $this->testPhaseBExtensionsSuite();
 
         $_SESSION = $saved_session;
 
@@ -7577,6 +7578,275 @@ HTACCESS;
         $_SESSION = $saved_sess;
         \Atelier\Kernel\Security\RateLimiter::reset('login_' . \Atelier\Kernel\Security\RateLimiter::getClientIp());
         \Atelier\Kernel\Data\AtelierStore::resetCache();
+    }
+
+    /**
+     * 20. PHASE B EXTENSIONS (Lots B.1–B.5): Azure, GCS, Git, Dropbox, OneDrive, FTPS, SFTP, Takeout/Meta/Apple & Google Picker
+     */
+    private function testPhaseBExtensionsSuite(): void {
+        echo "☁️ [20/20] Phase B Extensions (Azure/Git/Dropbox/OneDrive/FTPS/SFTP/Takeout-Meta-Apple/Google Picker)...\n";
+
+        $savedSess = $_SESSION;
+        $tmpRoot = sys_get_temp_dir() . '/atelier_phaseb_ext_' . bin2hex(random_bytes(4));
+        $tmpMedia = $tmpRoot . '/storage/media';
+        @mkdir($tmpMedia . '/users/alice', 0755, true);
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpRoot . '/storage/cache', 0755, true);
+
+        try {
+            // 1. CSRF MUTATING_ACTIONS & ActionRouter completeness
+            $mut = \Atelier\Kernel\Actions\ActionRouter::MUTATING_ACTIONS;
+            $requiredMut = [
+                'dropbox_oauth_start',
+                'onedrive_oauth_start',
+                'start_cloud_archive_import',
+                'gpicker_oauth_start',
+                'gpicker_create_session',
+                'gpicker_import_selection'
+            ];
+            $allMutOk = true;
+            foreach ($requiredMut as $act) {
+                if (!in_array($act, $mut, true)) $allMutOk = false;
+            }
+
+            // ExternalMountManager driver registry & capabilities
+            $drivers = \Atelier\Kernel\Storage\ExternalMountManager::VALID_DRIVERS;
+            $driversOk = true;
+            foreach (['azure', 'git', 'dropbox', 'onedrive', 'ftp', 'sftp'] as $d) {
+                if (!in_array($d, $drivers, true)) $driversOk = false;
+            }
+            $caps = \Atelier\Kernel\Storage\ExternalMountManager::getCapabilities();
+            $capsOk = array_key_exists('ftp', $caps) && array_key_exists('sftp', $caps) && array_key_exists('zip', $caps);
+
+            $this->assert(
+                "Phase B Extensions: MUTATING_ACTIONS CSRF, ExternalMountManager VALID_DRIVERS (10 drivers) & getCapabilities()",
+                $allMutOk && $driversOk && $capsOk
+            );
+
+            // 2. Lot B.1: Azure Blob Storage & Remote Git
+            $azureKey = base64_encode(str_repeat('K', 32));
+            $azDriver = new \Atelier\Kernel\Storage\AzureBlobStorageDriver([
+                'account_name' => 'atelierdemo',
+                'container'    => 'photos',
+                'auth_mode'    => 'shared_key',
+                'shared_key'   => $azureKey
+            ]);
+            $azSig = \Atelier\Kernel\Storage\AzureBlobStorageDriver::buildSharedKeyHeader(
+                'atelierdemo',
+                $azureKey,
+                'GET',
+                '/photos',
+                ['comp' => 'list', 'restype' => 'container'],
+                [
+                    'x-ms-date'    => 'Mon, 08 Dec 2026 00:00:00 GMT',
+                    'x-ms-version' => '2023-11-03'
+                ]
+            );
+            $azSsrf = new \Atelier\Kernel\Storage\AzureBlobStorageDriver([
+                'account_name' => 'evil',
+                'container'    => 'c',
+                'endpoint'     => 'http://169.254.169.254',
+                'auth_mode'    => 'sas',
+                'sas_token'    => 'sv=2023-11-03'
+            ]);
+            $azSsrfRes = $azSsrf->testConnection();
+
+            $gh = new \Atelier\Kernel\Storage\GitRemoteStorageDriver([
+                'provider' => 'github', 'owner' => 'gallustech', 'repo' => 'docs', 'branch' => 'main', 'pat_token' => 'ghp_x'
+            ]);
+            $gl = new \Atelier\Kernel\Storage\GitRemoteStorageDriver([
+                'provider' => 'gitlab', 'owner' => 'gallustech', 'repo' => 'docs', 'branch' => 'main', 'pat_token' => 'glpat_x'
+            ]);
+            $gt = new \Atelier\Kernel\Storage\GitRemoteStorageDriver([
+                'provider' => 'gitea', 'api_base' => 'https://git.example.com/api/v1', 'owner' => 'gallustech', 'repo' => 'docs', 'branch' => 'dev', 'pat_token' => 'gt_x'
+            ]);
+            $gitSsrf = new \Atelier\Kernel\Storage\GitRemoteStorageDriver([
+                'provider' => 'gitea', 'api_base' => 'http://127.0.0.1:3000/api/v1', 'owner' => 'a', 'repo' => 'b', 'pat_token' => 'x'
+            ]);
+            $gitSsrfRes = $gitSsrf->testConnection();
+
+            $this->assert(
+                "Lot B.1: Azure SharedKey HMAC-SHA256 + SSRF block (169.254.169.254) & GitRemoteStorageDriver (GitHub/GitLab/Gitea URLs + SSRF block)",
+                strpos($azSig, 'SharedKey atelierdemo:') === 0
+                && empty($azSsrfRes['success'])
+                && $gh->buildContentsUrl('notes/hello world.md') === 'https://api.github.com/repos/gallustech/docs/contents/notes/hello%20world.md?ref=main'
+                && strpos($gl->buildContentsUrl('notes/readme.md'), 'gallustech%2Fdocs/repository/files/notes%2Freadme.md?ref=main') !== false
+                && $gt->buildContentsUrl('a.txt') === 'https://git.example.com/api/v1/repos/gallustech/docs/contents/a.txt?ref=dev'
+                && empty($gitSsrfRes['success'])
+            );
+
+            // 3. Lot B.2: Dropbox & OneDrive/SharePoint + OAuth2 PKCE start & RBAC
+            $dbx = new \Atelier\Kernel\Storage\DropboxStorageDriver(['root_path' => 'Photos/2026', 'access_token' => 'sl.test']);
+            $odPersonal = new \Atelier\Kernel\Storage\OneDriveStorageDriver(['root_path' => 'Atelier', 'access_token' => 'tok']);
+            $odSharePoint = new \Atelier\Kernel\Storage\OneDriveStorageDriver(['site_id' => 'contoso.sharepoint.com,abc,def', 'access_token' => 'tok']);
+            $odDrive = new \Atelier\Kernel\Storage\OneDriveStorageDriver(['drive_id' => 'b!drive123', 'access_token' => 'tok']);
+
+            // Guest must get 403 on OAuth2 start & archive import
+            $_SESSION = [];
+            $guestDbx = \Atelier\Kernel\Actions\StorageActions::handle('dropbox_oauth_start', [], ['base_dir' => $tmpMedia, 'project_root' => $tmpRoot, 'raw_body' => ['client_id' => 'abc']]);
+            $guestOd = \Atelier\Kernel\Actions\StorageActions::handle('onedrive_oauth_start', [], ['base_dir' => $tmpMedia, 'project_root' => $tmpRoot, 'raw_body' => ['client_id' => 'abc']]);
+            $guestGp = \Atelier\Kernel\Actions\StorageActions::handle('gpicker_oauth_start', [], ['base_dir' => $tmpMedia, 'project_root' => $tmpRoot, 'raw_body' => ['client_id' => 'abc']]);
+
+            // Authenticated admin gets valid PKCE S256 URLs + drive.file minimal scope
+            $_SESSION = ['is_admin' => true, 'user_id' => 0, 'username' => 'admin', 'role' => 'superadmin'];
+            $dbxStart = \Atelier\Kernel\Actions\StorageActions::handle('dropbox_oauth_start', [], ['base_dir' => $tmpMedia, 'project_root' => $tmpRoot, 'raw_body' => ['client_id' => 'dbx_app_key']]);
+            $odStart = \Atelier\Kernel\Actions\StorageActions::handle('onedrive_oauth_start', [], ['base_dir' => $tmpMedia, 'project_root' => $tmpRoot, 'raw_body' => ['client_id' => 'ms_app_id', 'tenant' => 'organizations', 'site_id' => 'contoso.sharepoint.com,1,2']]);
+            $gdMinStart = \Atelier\Kernel\Actions\StorageActions::handle('gdrive_oauth_start', [], ['base_dir' => $tmpMedia, 'project_root' => $tmpRoot, 'raw_body' => ['client_id' => 'g_id', 'scope_mode' => 'drive_file']]);
+
+            $this->assert(
+                "Lot B.2: Dropbox path mapping, OneDrive/SharePoint Graph URLs, PKCE S256 OAuth2 start, drive.file minimal scope & guest 403",
+                $dbx->buildDropboxPath('') === '/Photos/2026'
+                && $dbx->buildDropboxPath('vacances/a.jpg') === '/Photos/2026/vacances/a.jpg'
+                && $odPersonal->buildGraphItemUrl('doc.pdf', '/content') === 'https://graph.microsoft.com/v1.0/me/drive/root:/Atelier/doc.pdf:/content'
+                && strpos($odSharePoint->buildGraphItemUrl('sub/a.txt'), '/sites/contoso.sharepoint.com%2Cabc%2Cdef/drive/root:/sub/a.txt') !== false
+                && strpos($odDrive->buildGraphItemUrl(''), '/drives/b%21drive123/root') !== false
+                && ($guestDbx['status'] ?? 0) === 403 && ($guestOd['status'] ?? 0) === 403 && ($guestGp['status'] ?? 0) === 403
+                && ($dbxStart['status'] ?? 0) === 200 && strpos((string)($dbxStart['data']['auth_url'] ?? ''), 'code_challenge_method=S256') !== false && strpos((string)($dbxStart['data']['auth_url'] ?? ''), 'token_access_type=offline') !== false
+                && ($odStart['status'] ?? 0) === 200 && strpos((string)($odStart['data']['auth_url'] ?? ''), 'Sites.ReadWrite.All') !== false
+                && ($gdMinStart['status'] ?? 0) === 200 && strpos((string)($gdMinStart['data']['auth_url'] ?? ''), 'drive.file') !== false
+            );
+
+            // 4. Lot B.3: FTPS / FTP & SFTP + RBAC stripping for non-admin
+            $ftpPlainBlocked = (new \Atelier\Kernel\Storage\FtpStorageDriver([
+                'host' => 'ftp.example.com', 'tls_mode' => 'none', 'allow_insecure_ftp' => false
+            ]))->validatePolicy();
+            $ftpSsrfBlocked = (new \Atelier\Kernel\Storage\FtpStorageDriver([
+                'host' => '169.254.169.254', 'tls_mode' => 'explicit'
+            ]))->validatePolicy();
+            $ftpUnix = \Atelier\Kernel\Storage\FtpStorageDriver::parseRawListLine('drwxr-xr-x 2 alice users 4096 Jan 12 09:30 Vacances 2026');
+            $ftpDos = \Atelier\Kernel\Storage\FtpStorageDriver::parseRawListLine('01-15-25  03:45PM       123456 photo.jpg');
+
+            $sftpFpNorm = \Atelier\Kernel\Storage\SftpStorageDriver::normalizeFingerprint('SHA256:AA:BB:CC:11 22');
+            $sftpVerifyOk = \Atelier\Kernel\Storage\SftpStorageDriver::verifyFingerprint('sha256:aa:bb:cc:11:22', 'AABBCC1122');
+            $sftpVerifyFail = \Atelier\Kernel\Storage\SftpStorageDriver::verifyFingerprint('aabbcc1122', 'deadbeef00');
+            $sftpSsrfBlocked = (new \Atelier\Kernel\Storage\SftpStorageDriver([
+                'host' => '127.0.0.1', 'username' => 'root'
+            ]))->validatePolicy();
+
+            // Non-admin mount creation must strip allow_private_lan & allow_insecure_ftp
+            $_SESSION = [
+                'is_admin' => false,
+                'atelier_user' => ['id' => 42, 'username' => 'alice', 'role' => 'user', 'home_dir' => 'users/alice']
+            ];
+            $userMountRes = \Atelier\Kernel\Storage\ExternalMountManager::createMount($tmpRoot, [
+                'driver' => 'ftp', 'mount_name' => 'My FTP', 'permission' => 'write', 'target_type' => 'global',
+                'config' => ['host' => 'ftp.example.com', 'tls_mode' => 'none', 'allow_insecure_ftp' => true, 'allow_private_lan' => true]
+            ]);
+            $createdCfg = $userMountRes['mount']['config'] ?? [];
+            $createdTargetType = $userMountRes['mount']['target_type'] ?? '';
+
+            $this->assert(
+                "Lot B.3: FTPS bloque FTP clair par défaut & SSRF, parseRawListLine (Unix/DOS), SFTP SHA-256 pinning & SSRF, non-admin strip allow_private_lan/allow_insecure_ftp",
+                empty($ftpPlainBlocked['ok'])
+                && empty($ftpSsrfBlocked['ok'])
+                && is_array($ftpUnix) && $ftpUnix['type'] === 'dir' && $ftpUnix['name'] === 'Vacances 2026'
+                && is_array($ftpDos) && $ftpDos['type'] === 'file' && $ftpDos['size'] === 123456 && $ftpDos['name'] === 'photo.jpg'
+                && $sftpFpNorm === 'aabbcc1122' && $sftpVerifyOk && !$sftpVerifyFail
+                && empty($sftpSsrfBlocked['ok'])
+                && !empty($userMountRes['success'])
+                && $createdTargetType === 'user'
+                && !array_key_exists('allow_private_lan', $createdCfg)
+                && !array_key_exists('allow_insecure_ftp', $createdCfg)
+            );
+
+            // 5. Lot B.4: ArchiveImportService (Google Takeout, Meta, Apple + security + E2EE guard)
+            $fmtTakeout = \Atelier\Kernel\FS\ArchiveImportService::detectArchiveFormat(['Takeout/Google Photos/Trip/IMG_1.jpg', 'Takeout/Google Photos/Trip/IMG_1.jpg.supplemental-metadata.json']);
+            $fmtMeta = \Atelier\Kernel\FS\ArchiveImportService::detectArchiveFormat(['your_instagram_activity/content/posts_1.json', 'media/posts/202501/img.jpg']);
+            $fmtApple = \Atelier\Kernel\FS\ArchiveImportService::detectArchiveFormat(['iCloud Photos/Photos/IMG_001.JPG', 'iCloud Photos/Photo Details.csv']);
+            $metaParsed = \Atelier\Kernel\FS\ArchiveImportService::parseMetaPostsJson(json_encode([[
+                'media' => [['uri' => 'media/posts/img.jpg', 'creation_timestamp' => 1700000100, 'title' => 'Souvenir \u00c3\u00a9t\u00c3\u00a9']]
+            ]]));
+            $appleParsed = \Atelier\Kernel\FS\ArchiveImportService::parseApplePhotoDetailsCsv("imgName,originalCreationDate,caption\nIMG_001.JPG,2024-06-15T10:30:00Z,Plage");
+
+            // Build real Takeout ZIP with photo + JSON sidecar + duplicate + dangerous double-ext + SVG with <script>
+            $zipPath = $tmpMedia . '/takeout_test.zip';
+            $zipOk = false;
+            $impRes = [];
+            $e2eeBlocked = [];
+            if (class_exists('\ZipArchive')) {
+                $z = new \ZipArchive();
+                if ($z->open($zipPath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) === true) {
+                    $z->addFromString('Takeout/Google Photos/Summer/IMG_01.jpg', 'FAKE_JPEG_DATA_UNIQUE_01');
+                    $z->addFromString('Takeout/Google Photos/Summer/IMG_01.jpg.supplemental-metadata.json', json_encode([
+                        'title' => 'IMG_01.jpg',
+                        'description' => 'Coucher de soleil',
+                        'photoTakenTime' => ['timestamp' => '1704067200'],
+                        'geoData' => ['latitude' => 48.8566, 'longitude' => 2.3522]
+                    ]));
+                    // Exact duplicate content
+                    $z->addFromString('Takeout/Google Photos/Summer/IMG_01_copy.jpg', 'FAKE_JPEG_DATA_UNIQUE_01');
+                    // Forbidden double extension (inert body to avoid AV false positives)
+                    $z->addFromString('Takeout/Google Photos/Summer/bad.php.jpg', 'inert_double_ext_test');
+                    // SVG with script tag to verify sanitization
+                    $z->addFromString('Takeout/Google Photos/Summer/icon.svg', '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><circle r="5"/></svg>');
+                    $z->close();
+                    $zipOk = true;
+                }
+                $impRes = \Atelier\Kernel\FS\ArchiveImportService::importArchive($tmpRoot, $tmpMedia, $zipPath, 'Imports/Takeout', ['deduplicate' => true]);
+
+                // Verify E2EE guard refuses server-side write into users/ when E2EE mode is active
+                file_put_contents(\Atelier\Kernel\Security\CryptoPolicyService::getPolicyPath($tmpRoot), json_encode(['user_storage_mode' => 'e2ee_encrypted']));
+                $e2eeBlocked = \Atelier\Kernel\FS\ArchiveImportService::importArchive($tmpRoot, $tmpMedia, $zipPath, 'users/alice/Imports');
+            }
+
+            $importedPhoto = $tmpMedia . '/Imports/Takeout/Summer/IMG_01.jpg';
+            $importedSvg = $tmpMedia . '/Imports/Takeout/Summer/icon.svg';
+            $commentsFile = $tmpMedia . '/Imports/Takeout/Summer/.comments.json';
+            $commentsData = is_file($commentsFile) ? @json_decode((string)file_get_contents($commentsFile), true) : [];
+            $svgContent = is_file($importedSvg) ? (string)file_get_contents($importedSvg) : '';
+
+            $this->assert(
+                "Lot B.4: ArchiveImportService (détection Takeout/Meta/Apple, restauration date+description+GPS, dédup SHA-256, blocage double-ext, SVG sanitisé & garde E2EE 403)",
+                $fmtTakeout === 'google_takeout'
+                && $fmtMeta === 'meta'
+                && $fmtApple === 'apple'
+                && !empty($metaParsed['media/posts/img.jpg']['timestamp'])
+                && ($appleParsed['img_001.jpg']['description'] ?? '') === 'Plage'
+                && $zipOk
+                && !empty($impRes['success'])
+                && ($impRes['format'] ?? '') === 'google_takeout'
+                && ($impRes['imported_count'] ?? 0) === 2
+                && ($impRes['duplicates'] ?? 0) === 1
+                && ($impRes['metadata_restored'] ?? 0) === 1
+                && is_file($importedPhoto) && @filemtime($importedPhoto) === 1704067200
+                && !is_file($tmpMedia . '/Imports/Takeout/Summer/bad.php.jpg')
+                && strpos($svgContent, '<script') === false && strpos($svgContent, '<circle') !== false
+                && is_array($commentsData) && strpos((string)($commentsData['IMG_01.jpg'] ?? ''), 'Coucher de soleil') !== false
+                && strpos((string)($commentsData['IMG_01.jpg'] ?? ''), '48.856600') !== false
+                && empty($e2eeBlocked['success']) && ($e2eeBlocked['code'] ?? '') === 'e2ee_server_import_blocked'
+            );
+
+            // 6. Lot B.5: GooglePickerService host allowlist & E2EE guard
+            $gpAllow1 = \Atelier\Kernel\Storage\GooglePickerService::isAllowedGoogleMediaUrl('https://lh3.googleusercontent.com/lr/abc123');
+            $gpAllow2 = \Atelier\Kernel\Storage\GooglePickerService::isAllowedGoogleMediaUrl('https://photospicker.googleapis.com/v1/sessions/1');
+            $gpDenyHttp = \Atelier\Kernel\Storage\GooglePickerService::isAllowedGoogleMediaUrl('http://lh3.googleusercontent.com/lr/abc123');
+            $gpDenyMeta = \Atelier\Kernel\Storage\GooglePickerService::isAllowedGoogleMediaUrl('https://169.254.169.254/latest/meta-data');
+            $gpDenyEvil = \Atelier\Kernel\Storage\GooglePickerService::isAllowedGoogleMediaUrl('https://googleusercontent.com.evil.example/a');
+            $gpE2eeBlock = \Atelier\Kernel\Storage\GooglePickerService::importSelectedItems(
+                $tmpRoot, $tmpMedia, 'users/alice/GPhotos', 'fake_tok',
+                [['id' => '1', 'type' => 'PHOTO', 'baseUrl' => 'https://lh3.googleusercontent.com/x']]
+            );
+
+            $this->assert(
+                "Lot B.5: GooglePickerService allowlist stricte Google (bloque HTTP/IP/domaines tiers) & garde E2EE 403",
+                $gpAllow1 && $gpAllow2 && !$gpDenyHttp && !$gpDenyMeta && !$gpDenyEvil
+                && empty($gpE2eeBlock['success']) && ($gpE2eeBlock['code'] ?? '') === 'e2ee_server_import_blocked'
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) {
+                $rmIt = new \RecursiveIteratorIterator(
+                    new \RecursiveDirectoryIterator($tmpRoot, \FilesystemIterator::SKIP_DOTS),
+                    \RecursiveIteratorIterator::CHILD_FIRST
+                );
+                foreach ($rmIt as $rmF) {
+                    if ($rmF->isDir()) @rmdir($rmF->getPathname());
+                    else @unlink($rmF->getPathname());
+                }
+                @rmdir($tmpRoot);
+            }
+        }
     }
 }
 

@@ -17,9 +17,29 @@ use Atelier\Kernel\Data\AtelierStore;
 
 class ExternalMountManager {
 
-    public const VALID_DRIVERS = ['local', 'webdav', 's3', 'gdrive'];
+    public const VALID_DRIVERS = [
+        'local', 'webdav', 's3', 'gdrive',
+        'azure', 'git', 'dropbox', 'onedrive', 'ftp', 'sftp'
+    ];
 
-    private const SECRET_FIELDS = ['password', 'bearer_token', 'secret_key', 'access_token', 'refresh_token', 'client_secret'];
+    private const SECRET_FIELDS = [
+        'password', 'bearer_token', 'secret_key',
+        'access_token', 'refresh_token', 'client_secret',
+        'shared_key', 'sas_token', 'pat_token',
+        'private_key', 'passphrase'
+    ];
+
+    /**
+     * Reports server-side native PHP capabilities for optional storage protocols & importers.
+     */
+    public static function getCapabilities(): array {
+        return [
+            'ftp'  => extension_loaded('ftp'),
+            'sftp' => extension_loaded('ssh2'),
+            'zip'  => class_exists('\ZipArchive'),
+            'exif' => extension_loaded('exif')
+        ];
+    }
 
     /**
      * Parses a virtual external path (`ext://<id>` or `ext://<id>/sub/path`).
@@ -109,19 +129,43 @@ class ExternalMountManager {
                 return new S3StorageDriver($cfg);
             case 'gdrive':
                 $mountId = (int)($row['id'] ?? 0);
-                return new GoogleDriveStorageDriver($cfg, function (string $newAccessToken, int $newExpiresAt) use ($projectRoot, $mountId, $cfg) {
-                    if ($mountId <= 0) return;
-                    $cfg['access_token'] = $newAccessToken;
-                    $cfg['expires_at'] = $newExpiresAt;
-                    $store = AtelierStore::forRoot($projectRoot);
-                    $store->update('external_mounts', [
-                        'config_enc' => CredentialVault::encryptJson($projectRoot, $cfg),
-                        'updated_at' => time()
-                    ], ['id' => $mountId]);
-                });
+                return new GoogleDriveStorageDriver($cfg, self::makeTokenRefreshCallback($projectRoot, $mountId, $cfg));
+            case 'azure':
+                return new AzureBlobStorageDriver($cfg);
+            case 'git':
+                return new GitRemoteStorageDriver($cfg);
+            case 'dropbox':
+                $mountId = (int)($row['id'] ?? 0);
+                return new DropboxStorageDriver($cfg, self::makeTokenRefreshCallback($projectRoot, $mountId, $cfg));
+            case 'onedrive':
+                $mountId = (int)($row['id'] ?? 0);
+                return new OneDriveStorageDriver($cfg, self::makeTokenRefreshCallback($projectRoot, $mountId, $cfg));
+            case 'ftp':
+                return class_exists(FtpStorageDriver::class) ? new FtpStorageDriver($cfg) : null;
+            case 'sftp':
+                return class_exists(SftpStorageDriver::class) ? new SftpStorageDriver($cfg) : null;
             default:
                 return null;
         }
+    }
+
+    /**
+     * Builds a shared OAuth2 silent token-refresh persistence callback for cloud mounts.
+     */
+    private static function makeTokenRefreshCallback(string $projectRoot, int $mountId, array $cfg): callable {
+        return static function (string $newAccessToken, int $newExpiresAt, ?string $newRefreshToken = null) use ($projectRoot, $mountId, $cfg): void {
+            if ($mountId <= 0) return;
+            $cfg['access_token'] = $newAccessToken;
+            $cfg['expires_at'] = $newExpiresAt;
+            if ($newRefreshToken !== null && $newRefreshToken !== '') {
+                $cfg['refresh_token'] = $newRefreshToken;
+            }
+            $store = AtelierStore::forRoot($projectRoot);
+            $store->update('external_mounts', [
+                'config_enc' => CredentialVault::encryptJson($projectRoot, $cfg),
+                'updated_at' => time()
+            ], ['id' => $mountId]);
+        };
     }
 
     /**
@@ -295,13 +339,24 @@ class ExternalMountManager {
             $targetId = (int)$user['id'];
         }
 
-        $defaultIcons = ['webdav' => '🌐', 's3' => '🪣', 'gdrive' => '🔺', 'local' => '💾'];
+        $defaultIcons = [
+            'webdav'   => '🌐',
+            's3'       => '🪣',
+            'gdrive'   => '🔺',
+            'azure'    => '🔷',
+            'git'      => '🐙',
+            'dropbox'  => '📦',
+            'onedrive' => '☁️',
+            'ftp'      => '📡',
+            'sftp'     => '🔐',
+            'local'    => '💾'
+        ];
         $icon = trim((string)($input['mount_icon'] ?? ($defaultIcons[$driver] ?? '☁️')));
         $cfg = is_array($input['config'] ?? null) ? $input['config'] : [];
 
-        // Non-admins cannot bypass SSRF protection for private LAN targets
+        // Non-admins cannot bypass SSRF protection for private LAN targets or enable unencrypted plain FTP
         if (!$isAdmin) {
-            unset($cfg['allow_private_lan']);
+            unset($cfg['allow_private_lan'], $cfg['allow_insecure_ftp']);
         }
 
         $now = time();
@@ -355,11 +410,18 @@ class ExternalMountManager {
             return ['success' => false, 'status' => 404, 'error' => 'External mount not found or access denied.'];
         }
         $res = $resolved['driver']->testConnection();
-        return [
+        $out = [
             'success' => !empty($res['success']),
             'status'  => !empty($res['success']) ? 200 : 502,
             'message' => (string)($res['message'] ?? '')
         ];
+        if (!empty($res['code'])) {
+            $out['code'] = (string)$res['code'];
+        }
+        if (!empty($res['observed_fingerprint_sha256'])) {
+            $out['observed_fingerprint_sha256'] = (string)$res['observed_fingerprint_sha256'];
+        }
+        return $out;
     }
 
     /**
@@ -380,7 +442,7 @@ class ExternalMountManager {
         }
         $cfg = is_array($input['config'] ?? null) ? $input['config'] : [];
         if (!$isAdmin) {
-            unset($cfg['allow_private_lan']);
+            unset($cfg['allow_private_lan'], $cfg['allow_insecure_ftp']);
         }
         $fakeRow = [
             'id'         => 0,
@@ -392,10 +454,17 @@ class ExternalMountManager {
             return ['success' => false, 'status' => 400, 'error' => 'Incomplete driver configuration.'];
         }
         $res = $instance->testConnection();
-        return [
+        $out = [
             'success' => !empty($res['success']),
             'status'  => !empty($res['success']) ? 200 : 502,
             'message' => (string)($res['message'] ?? '')
         ];
+        if (!empty($res['code'])) {
+            $out['code'] = (string)$res['code'];
+        }
+        if (!empty($res['observed_fingerprint_sha256'])) {
+            $out['observed_fingerprint_sha256'] = (string)$res['observed_fingerprint_sha256'];
+        }
+        return $out;
     }
 }
