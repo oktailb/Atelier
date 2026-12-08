@@ -34,7 +34,16 @@
       return s;
     };
 
-    const api = window.sys && window.sys.api;
+    const basePath = (typeof cfg.base_path === 'string' && cfg.base_path) ? cfg.base_path : '';
+    const resolveUrl = (u) => {
+      if (!u || typeof u !== 'string') return '';
+      if (/^(?:https?:\/\/|data:|blob:|\/)/i.test(u)) return u;
+      return basePath + u.replace(/^\/+/, '');
+    };
+
+    const api = (basePath && typeof window.SyscallClient === 'function')
+      ? new window.SyscallClient(basePath + 'system/endpoints/api.php')
+      : (window.sys && window.sys.api);
     const state = {
       unlocked: Boolean(cfg.unlocked),
       gallery: {
@@ -101,7 +110,7 @@
           <div class="dl-gate-card">
             <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;">
               ${branding.logo_url
-                ? `<img src="${esc(branding.logo_url)}" alt="" class="dl-brand-logo dl-brand-logo-img" />`
+                ? `<img src="${esc(resolveUrl(branding.logo_url))}" alt="" class="dl-brand-logo dl-brand-logo-img" />`
                 : `<span class="dl-brand-logo">${esc(initial)}</span>`}
               <div>
                 <div style="font-weight:700;font-size:1rem;">${esc(brandName)}</div>
@@ -155,7 +164,7 @@
     function triggerZipDownload(favoritesOnly) {
       const form = document.createElement('form');
       form.method = 'POST';
-      form.action = `delivery.php?token=${encodeURIComponent(cfg.token)}&asset=zip`;
+      form.action = resolveUrl(`delivery.php?token=${encodeURIComponent(cfg.token)}&asset=zip`);
       form.style.display = 'none';
       const inpFav = document.createElement('input');
       inpFav.name = 'favorites_only';
@@ -180,7 +189,7 @@
           <div class="dl-header-inner">
             <div class="dl-brand">
               ${branding.logo_url
-                ? `<img src="${esc(branding.logo_url)}" alt="${esc(brandName)}" class="dl-brand-logo dl-brand-logo-img" />`
+                ? `<img src="${esc(resolveUrl(branding.logo_url))}" alt="${esc(brandName)}" class="dl-brand-logo dl-brand-logo-img" />`
                 : `<span class="dl-brand-logo">${esc(initial)}</span>`}
               <div>
                 <div class="dl-brand-name">${esc(brandName)}</div>
@@ -242,8 +251,8 @@
                   <article class="dl-card" data-dl-idx="${idx}" data-rel="${esc(it.rel_item)}">
                     <div class="dl-media-wrap">
                       ${it.category === 'video'
-                        ? `<video src="${esc(it.preview_url)}" muted playsinline preload="metadata"></video>`
-                        : `<img src="${esc(state.layout === 'cinema' ? it.preview_url : it.thumb_url)}" alt="${esc(it.name)}" loading="lazy" />`}
+                        ? `<video src="${esc(resolveUrl(it.preview_url))}" muted playsinline preload="metadata"></video>`
+                        : `<img src="${esc(resolveUrl(state.layout === 'cinema' ? it.preview_url : it.thumb_url))}" alt="${esc(it.name)}" loading="lazy" />`}
                     </div>
                     <div class="dl-card-overlay">
                       <span class="dl-card-name" title="${esc(it.name)}">${esc(it.name)}</span>
@@ -255,7 +264,7 @@
                           </button>
                         ` : ''}
                         ${canDownload && it.download_url ? `
-                          <a class="dl-icon-btn" href="${esc(it.download_url)}" download="${esc(it.name)}" title="${esc(t('delivery.download_hd'))}" style="text-decoration:none;">⬇️</a>
+                          <a class="dl-icon-btn" href="${esc(resolveUrl(it.download_url))}" download="${esc(it.name)}" title="${esc(t('delivery.download_hd'))}" style="text-decoration:none;">⬇️</a>
                         ` : ''}
                       </div>
                     </div>
@@ -370,8 +379,8 @@
         <div class="dl-lb-stage">
           <button type="button" class="dl-lb-nav dl-lb-prev" id="dlLbPrev" aria-label="Previous">‹</button>
           ${it.category === 'video'
-            ? `<video src="${esc(it.preview_url)}" controls autoplay></video>`
-            : `<img src="${esc(it.preview_url)}" alt="${esc(it.name)}" />`}
+            ? `<video src="${esc(resolveUrl(it.preview_url))}" controls autoplay></video>`
+            : `<img src="${esc(resolveUrl(it.preview_url))}" alt="${esc(it.name)}" />`}
           <button type="button" class="dl-lb-nav dl-lb-next" id="dlLbNext" aria-label="Next">›</button>
         </div>
 
@@ -398,7 +407,7 @@
           ` : ''}
 
           ${canDownload && it.download_url ? `
-            <a href="${esc(it.download_url)}" download="${esc(it.name)}" class="dl-btn dl-btn-primary" style="justify-content:center;text-decoration:none;">
+            <a href="${esc(resolveUrl(it.download_url))}" download="${esc(it.name)}" class="dl-btn dl-btn-primary" style="justify-content:center;text-decoration:none;">
               ⬇️ ${esc(t('delivery.download_hd'))}
             </a>
           ` : `<div class="dl-pill dl-pill-warn" style="text-align:center;">🛡️ ${esc(t('delivery.hd_protected_badge'))}</div>`}

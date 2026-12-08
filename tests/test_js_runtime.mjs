@@ -6588,9 +6588,29 @@ try {
       const setParity = JSON.stringify(setFrK) === JSON.stringify(setEnK) && JSON.stringify(setFrK) === JSON.stringify(setJaK)
         && setFrK.includes('settings.tab_branding') && setFrK.includes('branding.save_btn');
 
-      assert("Phase D (Fin): Panneau Marque Blanche, Galerie Livraison Client (Mosaïque/Polaroid/Cinéma + Proofing + ZIP HD), Modale Partager/Lightroom, zéro fetch/--bg-panel & parité exacte FR/EN/JA",
-        brandingPanelOk && deliveryUiOk && shareDialogOk && coreParity && setParity,
-        `wl=${brandingPanelOk},dl=${deliveryUiOk},sh=${shareDialogOk},coreLoc=${coreParity},setLoc=${setParity}`
+      const deliveryPhpSrc = fs.readFileSync(path.join(rootDir, 'system/endpoints/delivery.php'), 'utf8');
+      const syscallSrcD = fs.readFileSync(path.join(rootDir, 'system/userland/core/SyscallClient.js'), 'utf8');
+      const deliveryBasePathOk = deliveryPhpSrc.includes('<base href="<?= $h($baseHref) ?>">')
+        && deliveryPhpSrc.includes("'base_path'")
+        && deliveryJsSrc.includes('cfg.base_path')
+        && deliveryJsSrc.includes('resolveUrl(')
+        && syscallSrcD.includes('document.baseURI');
+
+      // Runtime check: SyscallClient.url() under /Atelier/s/<token> with <base href="/Atelier/">
+      let syscallBaseResolveOk = false;
+      try {
+        const subWin = { location: { href: 'https://oktail.org/Atelier/s/dd4616d78690fc326ce391a982aad3a3' } };
+        const subDoc = { baseURI: 'https://oktail.org/Atelier/' };
+        new Function('window', 'document', syscallSrcD)(subWin, subDoc);
+        const built = subWin.sys.api.url('delivery_get_gallery', { token: 'dd4616' });
+        syscallBaseResolveOk = built === 'https://oktail.org/Atelier/system/endpoints/api.php?action=delivery_get_gallery&token=dd4616';
+      } catch (_) {
+        syscallBaseResolveOk = false;
+      }
+
+      assert("Phase D (Fin): Panneau Marque Blanche, Galerie Livraison Client (Mosaïque/Polaroid/Cinéma + Proofing + ZIP HD + baseHref /s/<token>), Modale Partager/Lightroom, zéro fetch/--bg-panel & parité exacte FR/EN/JA",
+        brandingPanelOk && deliveryUiOk && deliveryBasePathOk && syscallBaseResolveOk && shareDialogOk && coreParity && setParity,
+        `wl=${brandingPanelOk},dl=${deliveryUiOk},base=${deliveryBasePathOk},sysBase=${syscallBaseResolveOk},sh=${shareDialogOk},coreLoc=${coreParity},setLoc=${setParity}`
       );
     }
   }

@@ -187,6 +187,20 @@ $available_locales = get_available_locales($real_base_dir);
 $default_locale = detect_browser_locale($available_locales, 'fr');
 $initial_translations = load_locale_translations($real_base_dir, $default_locale);
 
+$scriptName = str_replace('\\', '/', (string)($_SERVER['SCRIPT_NAME'] ?? '/index.php'));
+if (preg_match('#^(.*)/system/endpoints/[^/]+$#', $scriptName, $m)) {
+    $appBase = $m[1];
+} elseif (preg_match('#^(.*)/s/[A-Za-z0-9_-]{12,128}/?$#', $scriptName, $m)) {
+    $appBase = $m[1];
+} else {
+    $appBase = dirname($scriptName);
+}
+$appBase = rtrim(str_replace('\\', '/', $appBase), '/');
+if ($appBase === '.') {
+    $appBase = '';
+}
+$baseHref = ($appBase === '' ? '' : $appBase) . '/';
+
 $branding = BrandingService::getPublicBranding(
     $project_root,
     (string)($gallery_title ?? 'Atelier'),
@@ -195,8 +209,12 @@ $branding = BrandingService::getPublicBranding(
 $brandName = (string)$branding['brand_name'];
 $accent1 = (string)$branding['accent_color'];
 $accent2 = (string)$branding['accent_secondary'];
-$faviconHref = !empty($branding['favicon_url'])
-    ? (string)$branding['favicon_url']
+$rawFavicon = !empty($branding['favicon_url']) ? (string)$branding['favicon_url'] : '';
+if ($rawFavicon !== '' && !preg_match('#^(?:https?://|data:|/)#i', $rawFavicon)) {
+    $rawFavicon = $baseHref . ltrim($rawFavicon, '/');
+}
+$faviconHref = $rawFavicon !== ''
+    ? $rawFavicon
     : "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='16' fill='" . rawurlencode($accent1) . "'/><text x='32' y='44' font-size='34' font-family='sans-serif' font-weight='bold' fill='%23fff' text-anchor='middle'>" . rawurlencode(mb_strtoupper(mb_substr($brandName, 0, 1, 'UTF-8'), 'UTF-8')) . "</text></svg>";
 
 $csrfToken = CsrfManager::getToken();
@@ -204,6 +222,7 @@ $h = static fn($s) => htmlspecialchars((string)$s, ENT_QUOTES | ENT_SUBSTITUTE, 
 
 $bootConfig = [
     'token'             => (string)$link['token'],
+    'base_path'         => $baseHref,
     'label'             => (string)($link['label'] ?? ''),
     'unlocked'          => $unlocked,
     'requires_password' => !$unlocked && !empty($link['password_hash']),
@@ -225,6 +244,7 @@ $bootConfig = [
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <base href="<?= $h($baseHref) ?>">
   <meta name="csrf-token" content="<?= $h($csrfToken) ?>">
   <meta name="theme-color" content="<?= $h($accent1) ?>">
   <link rel="icon" href="<?= $h($faviconHref) ?>">
@@ -235,9 +255,9 @@ $bootConfig = [
       --dl-accent-2: <?= $h($accent2) ?>;
     }
   </style>
-  <link rel="stylesheet" href="system/userland/delivery/delivery-gallery.css?v=<?= @filemtime($project_root . '/system/userland/delivery/delivery-gallery.css') ?: '1' ?>">
-  <script src="system/userland/core/SyscallClient.js?v=<?= @filemtime($project_root . '/system/userland/core/SyscallClient.js') ?: '1' ?>" defer></script>
-  <script src="system/userland/delivery/delivery-gallery.js?v=<?= @filemtime($project_root . '/system/userland/delivery/delivery-gallery.js') ?: '1' ?>" defer></script>
+  <link rel="stylesheet" href="<?= $h($baseHref) ?>system/userland/delivery/delivery-gallery.css?v=<?= @filemtime($project_root . '/system/userland/delivery/delivery-gallery.css') ?: '1' ?>">
+  <script src="<?= $h($baseHref) ?>system/userland/core/SyscallClient.js?v=<?= @filemtime($project_root . '/system/userland/core/SyscallClient.js') ?: '1' ?>" defer></script>
+  <script src="<?= $h($baseHref) ?>system/userland/delivery/delivery-gallery.js?v=<?= @filemtime($project_root . '/system/userland/delivery/delivery-gallery.js') ?: '1' ?>" defer></script>
 </head>
 <body class="dl-body" data-layout="<?= $h($link['delivery_layout'] ?? 'mosaic') ?>">
   <div id="deliveryGalleryApp" class="dl-app">

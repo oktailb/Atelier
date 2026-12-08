@@ -39,7 +39,8 @@ class SyscallClient {
    * Build complete API URL for action and parameters
    */
   url(action, params = {}) {
-    const url = new URL(this.endpoint, window.location.href);
+    const baseUri = (typeof document !== 'undefined' && document.baseURI) ? document.baseURI : window.location.href;
+    const url = new URL(this.endpoint, baseUri);
     if (action) url.searchParams.set('action', action);
     Object.keys(params).forEach(k => {
       if (params[k] !== undefined && params[k] !== null) {
@@ -154,7 +155,7 @@ class SyscallClient {
         const fresh = await this.get('get_current_user');
         if (fresh && fresh.success && fresh.csrf_token) {
           this.syncCsrfToken(fresh.csrf_token);
-          const publicActions = ['login', 'verify_2fa_login', 'register_account', 'verify_email', 'resend_verification', 'request_password_reset', 'confirm_password_reset', 'access_share_link', 'unlock_folder'];
+          const publicActions = ['login', 'verify_2fa_login', 'register_account', 'verify_email', 'resend_verification', 'request_password_reset', 'confirm_password_reset', 'access_share_link', 'unlock_folder', 'delivery_toggle_favorite', 'delivery_set_rating', 'delivery_add_comment', 'delivery_submit_selection'];
           if (fresh.is_logged_in || publicActions.includes(action)) {
             return this.post(action, payload, { ...options, _csrfRetried: true });
           }
