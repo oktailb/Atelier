@@ -1544,7 +1544,7 @@
 
       const overlay = document.createElement('div');
       overlay.id = 'atelierE2eeVaultMgrModal';
-      overlay.style.cssText = 'position:fixed;inset:0;z-index:10025;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.65);backdrop-filter:blur(8px);padding:16px;';
+      overlay.style.cssText = 'position:fixed;inset:0;z-index:200110;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.65);backdrop-filter:blur(8px);padding:16px;';
       overlay.innerHTML = `
         <div style="width:100%;max-width:480px;background:var(--window-bg);color:var(--text-main);border:1px solid var(--border-color);border-radius:14px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,0.45);">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
@@ -2062,7 +2062,7 @@
 
         const overlay = document.createElement('div');
         overlay.id = 'atelierE2eeModal';
-        overlay.style.cssText = 'position:fixed;inset:0;z-index:10020;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.65);backdrop-filter:blur(8px);padding:16px;';
+        overlay.style.cssText = 'position:fixed;inset:0;z-index:200100;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.65);backdrop-filter:blur(8px);padding:16px;';
         overlay.innerHTML = `
           <div style="width:100%;max-width:480px;background:var(--window-bg);color:var(--text-main);border:1px solid var(--border-color);border-radius:14px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,0.45);">
             <h3 style="margin:0 0 8px 0;font-size:1.05rem;">🔐 ${esc(t('crypto.modal_setup_title'))}</h3>
@@ -2136,7 +2136,7 @@
 
         const overlay = document.createElement('div');
         overlay.id = 'atelierE2eeModal';
-        overlay.style.cssText = 'position:fixed;inset:0;z-index:10020;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.65);backdrop-filter:blur(8px);padding:16px;';
+        overlay.style.cssText = 'position:fixed;inset:0;z-index:200100;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.65);backdrop-filter:blur(8px);padding:16px;';
         overlay.innerHTML = `
           <div style="width:100%;max-width:420px;background:var(--window-bg);color:var(--text-main);border:1px solid var(--border-color);border-radius:14px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,0.45);">
             <h3 style="margin:0 0 8px 0;font-size:1.05rem;">🔓 ${esc(t('crypto.modal_unlock_title'))}</h3>
