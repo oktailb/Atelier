@@ -1303,6 +1303,24 @@
     "delivery.submissions_title": "受信した確定申請",
     "delivery.favorites_list_title": "選択されたお気に入り一覧",
     "delivery.lightroom_copied_toast": "ファイル名リストをコピーしました！",
-    "delivery.settings_updated_toast": "納品ギャラリー設定を更新しました。"
+    "delivery.settings_updated_toast": "納品ギャラリー設定を更新しました。",
+    "delivery.copy_btn": "コピー",
+    "delivery.e2ee_zk_badge": "ゼロ知識 E2EE (#k=)",
+    "delivery.e2ee_zk_share_banner": "このフォルダは E2EE 暗号化されています。この共有内のファイル専用の復号キーを URL フラグメント #k= に埋め込みます（サーバーへは一切送信されません）。サーバー側透かしは無効になります。",
+    "delivery.e2ee_zk_once_title": "ゼロ知識共有リンクを作成しました（#k= キー付き）",
+    "delivery.e2ee_zk_once_warning": "この完全なリンクを今すぐコピーしてください。#k= キーはサーバーに保存されないため、再読み込み後は再表示できません。",
+    "delivery.e2ee_zk_mode_option": "ゼロ知識 E2EE ポータル（メディア・ドキュメント）",
+    "delivery.e2ee_key_not_stored_hint": "#k= キーはサーバーに保存されません（ゼロ知識）。紛失した場合はリンクを取り消して再作成してください。",
+    "delivery.e2ee_keyring_create_error": "ゼロ知識キーリングの作成に失敗しました（E2EE ボールトがロック解除されているか確認してください）。",
+    "delivery.e2ee_key_gate_title": "復号キーが必要です",
+    "delivery.e2ee_key_gate_desc": "この共有はエンドツーエンド暗号化されています。完全なリンク末尾の #k=… キーを貼り付けてブラウザ内で復号してください。",
+    "delivery.e2ee_key_placeholder": "キー #k=…",
+    "delivery.e2ee_invalid_key": "復号キーが無効または不完全です。",
+    "delivery.e2ee_decrypt_error": "ファイルのローカル復号に失敗しました。",
+    "delivery.e2ee_decrypting_label": "ローカル復号中…",
+    "delivery.e2ee_decrypting_toast": "ローカル復号中…",
+    "delivery.e2ee_zip_building_toast": "復号してローカル ZIP を生成中 ({count} 件)…",
+    "delivery.e2ee_unkeyed_title": "#k= キーリング未設定の E2EE フォルダ",
+    "delivery.e2ee_unkeyed_notice": "この共有は E2EE 暗号化 (ATE2) ファイルを指していますが、ゼロ知識キーリングなしで作成されています。所有者に E2EE ロック解除済みセッションからリンクを再作成するよう依頼してください。"
   }
 }

@@ -68,21 +68,44 @@ class DeliveryGalleryService {
     }
 
     /**
-     * Safely resolves an item path inside a share link's target directory (strict anti-traversal).
+     * Checks whether a file on disk carries the 5-byte `ATE2\x01` Zero-Knowledge E2EE envelope magic.
+     */
+    public static function isFileAte2Encrypted(string $absPath): bool {
+        if (!is_file($absPath) || !is_readable($absPath)) {
+            return false;
+        }
+        $fh = @fopen($absPath, 'rb');
+        if (!$fh) {
+            return false;
+        }
+        $magic = @fread($fh, 5);
+        @fclose($fh);
+        return is_string($magic) && strlen($magic) === 5 && substr($magic, 0, 4) === 'ATE2' && ord($magic[4]) === 1;
+    }
+
+    /**
+     * Classifies a file extension into a delivery UI category.
+     */
+    public static function classifyCategory(string $ext): string {
+        $e = strtolower($ext);
+        if (in_array($e, self::IMAGE_EXTS, true)) return 'image';
+        if (in_array($e, self::VIDEO_EXTS, true)) return 'video';
+        if (in_array($e, ['mp3', 'wav', 'flac', 'ogg', 'm4a', 'aac', 'opus'], true)) return 'audio';
+        if ($e === 'pdf') return 'pdf';
+        if (in_array($e, ['txt', 'md', 'markdown', 'json', 'csv', 'xml', 'log', 'yaml', 'yml', 'ini', 'toml'], true)) return 'text';
+        return 'document';
+    }
+
+    /**
+     * Safely resolves an item path inside a share link's target directory (or single file),
+     * with strict anti-traversal confinement.
      *
      * @return array{abs: string, rel_item: string, ext: string}|null
      */
     public static function resolveItemInsideShare(string $mediaDir, array $link, string $itemRel): ?array {
         $targetRel = ShareManager::normalizeRelPath((string)($link['target_path'] ?? ''));
         if ($targetRel === '') return null;
-
-        $rootAbs = PathValidator::sanitizeDirectory($targetRel, $mediaDir);
-        if (!$rootAbs || !is_dir($rootAbs)) {
-            return null;
-        }
-        $realRoot = realpath($rootAbs);
-        if (!$realRoot) return null;
-        $realRootNorm = rtrim(str_replace('\\', '/', $realRoot), '/');
+        $isE2eeShare = !empty($link['e2ee_keyring']);
 
         $cleanItem = trim(str_replace('\\', '/', $itemRel), '/');
         if ($cleanItem === '' || strpos($cleanItem, '..') !== false || strpos($cleanItem, "\0") !== false) {
@@ -93,6 +116,36 @@ class DeliveryGalleryService {
                 return null;
             }
         }
+
+        $rootAbs = PathValidator::sanitizeDirectory($targetRel, $mediaDir);
+        if (!$rootAbs || !is_dir($rootAbs)) {
+            // Support single-file share links as well
+            $singleAbs = PathValidator::sanitizeFile($targetRel, $mediaDir);
+            if (!$singleAbs || !is_file($singleAbs) || is_link($singleAbs)) {
+                return null;
+            }
+            $realSingle = realpath($singleAbs);
+            if (!$realSingle) return null;
+            $realSingleNorm = str_replace('\\', '/', $realSingle);
+            $bn = basename($realSingleNorm);
+            if ($cleanItem !== $bn) {
+                return null;
+            }
+            $ext = strtolower(pathinfo($bn, PATHINFO_EXTENSION));
+            if ($ext === '' || ($ext === 'ate2' && !$isE2eeShare)
+                || FormatRegistry::isForbiddenExtension($ext)
+                || FormatRegistry::hasForbiddenDoubleExtension($bn)) {
+                return null;
+            }
+            return [
+                'abs'      => $realSingleNorm,
+                'rel_item' => $bn,
+                'ext'      => $ext
+            ];
+        }
+        $realRoot = realpath($rootAbs);
+        if (!$realRoot) return null;
+        $realRootNorm = rtrim(str_replace('\\', '/', $realRoot), '/');
 
         $candidate = $realRootNorm . '/' . $cleanItem;
         $realFile = realpath($candidate);
@@ -105,7 +158,9 @@ class DeliveryGalleryService {
         }
 
         $ext = strtolower(pathinfo($realFileNorm, PATHINFO_EXTENSION));
-        if ($ext === '' || $ext === 'ate2' || FormatRegistry::isForbiddenExtension($ext) || FormatRegistry::hasForbiddenDoubleExtension(basename($realFileNorm))) {
+        if ($ext === '' || ($ext === 'ate2' && !$isE2eeShare)
+            || FormatRegistry::isForbiddenExtension($ext)
+            || FormatRegistry::hasForbiddenDoubleExtension(basename($realFileNorm))) {
             return null;
         }
 
@@ -129,7 +184,8 @@ class DeliveryGalleryService {
     }
 
     /**
-     * Lists all deliverable media items inside the share link's folder, enriched with proofing state.
+     * Lists all deliverable items inside the share link's folder (or single file), enriched with proofing state.
+     * Supports both standard media/document galleries and Zero-Knowledge E2EE (`ATE2`) shares.
      */
     public static function listGalleryItems(
         string $projectRoot,
@@ -138,19 +194,89 @@ class DeliveryGalleryService {
         array $ignoreList = []
     ): array {
         $targetRel = ShareManager::normalizeRelPath((string)($link['target_path'] ?? ''));
-        $rootAbs = PathValidator::sanitizeDirectory($targetRel, $mediaDir);
-        if (!$rootAbs || !is_dir($rootAbs)) {
-            return [];
-        }
-        $realRoot = realpath($rootAbs);
-        if (!$realRoot) return [];
-        $realRootNorm = rtrim(str_replace('\\', '/', $realRoot), '/');
+        $isE2eeShare = !empty($link['e2ee_keyring']);
 
         // Load proofing state for this share link
         $proofingMap = self::loadProofingMap($projectRoot, (int)$link['id']);
         $token = (string)$link['token'];
         $allowHd = !isset($link['allow_hd_download']) || !empty($link['allow_hd_download']);
-        $hasWatermark = trim((string)($link['watermark_text'] ?? '')) !== '';
+        $hasWatermark = !$isE2eeShare && trim((string)($link['watermark_text'] ?? '')) !== '';
+        $encTok = rawurlencode($token);
+
+        $buildEntry = static function (string $abs, string $relItem) use (
+            $proofingMap, $allowHd, $hasWatermark, $encTok, $isE2eeShare
+        ): ?array {
+            $bn = basename($abs);
+            if ($bn === '' || $bn[0] === '.') return null;
+            $ext = strtolower(pathinfo($bn, PATHINFO_EXTENSION));
+            if ($ext === '' || FormatRegistry::isForbiddenExtension($ext) || FormatRegistry::hasForbiddenDoubleExtension($bn)) {
+                return null;
+            }
+            if ($ext === 'ate2' && !$isE2eeShare) {
+                return null;
+            }
+            $isEncrypted = self::isFileAte2Encrypted($abs);
+            $category = self::classifyCategory($ext);
+            if (!$isE2eeShare && !$isEncrypted && !in_array($category, ['image', 'video', 'audio', 'pdf', 'text', 'document'], true)) {
+                return null;
+            }
+
+            $pf = $proofingMap[$relItem] ?? ['is_favorite' => false, 'rating' => 0, 'comments' => []];
+            $w = 0;
+            $h = 0;
+            if (!$isEncrypted && $category === 'image' && function_exists('getimagesize')) {
+                $sz = @getimagesize($abs);
+                if (is_array($sz)) {
+                    $w = (int)($sz[0] ?? 0);
+                    $h = (int)($sz[1] ?? 0);
+                }
+            }
+
+            $encItem = rawurlencode($relItem);
+            return [
+                'rel_item'     => $relItem,
+                'name'         => $bn,
+                'ext'          => $ext,
+                'category'     => $isEncrypted ? ($ext === 'ate2' ? 'encrypted' : $category) : $category,
+                'is_encrypted' => $isEncrypted,
+                'size'         => (int)@filesize($abs),
+                'mtime'        => (int)@filemtime($abs),
+                'width'        => $w,
+                'height'       => $h,
+                'raw_url'      => ($isEncrypted || ($allowHd && !in_array($category, ['image', 'video'], true)))
+                    ? "delivery.php?token={$encTok}&asset=raw&item={$encItem}"
+                    : null,
+                'thumb_url'    => (!$isEncrypted && $category === 'image')
+                    ? "delivery.php?token={$encTok}&asset=thumb&item={$encItem}"
+                    : null,
+                'preview_url'  => (!$isEncrypted && in_array($category, ['image', 'video'], true))
+                    ? "delivery.php?token={$encTok}&asset=preview&item={$encItem}"
+                    : null,
+                'download_url' => (!$isEncrypted && $allowHd)
+                    ? "delivery.php?token={$encTok}&asset=hd&item={$encItem}"
+                    : null,
+                'watermarked'  => (!$isEncrypted && $category === 'image') && ($hasWatermark || !$allowHd),
+                'is_favorite'  => !empty($pf['is_favorite']),
+                'rating'       => (int)($pf['rating'] ?? 0),
+                'comments'     => $pf['comments'] ?? []
+            ];
+        };
+
+        $rootAbs = PathValidator::sanitizeDirectory($targetRel, $mediaDir);
+        if (!$rootAbs || !is_dir($rootAbs)) {
+            $singleAbs = PathValidator::sanitizeFile($targetRel, $mediaDir);
+            if (!$singleAbs || !is_file($singleAbs) || is_link($singleAbs)) {
+                return [];
+            }
+            $realSingle = realpath($singleAbs);
+            if (!$realSingle) return [];
+            $realSingleNorm = str_replace('\\', '/', $realSingle);
+            $entry = $buildEntry($realSingleNorm, basename($realSingleNorm));
+            return $entry !== null ? [$entry] : [];
+        }
+        $realRoot = realpath($rootAbs);
+        if (!$realRoot) return [];
+        $realRootNorm = rtrim(str_replace('\\', '/', $realRoot), '/');
 
         $items = [];
         $dirIter = new \RecursiveDirectoryIterator($realRootNorm, \FilesystemIterator::SKIP_DOTS);
@@ -174,49 +300,11 @@ class DeliveryGalleryService {
             if (!$fi->isFile() || $fi->isLink()) continue;
             $abs = str_replace('\\', '/', $fi->getRealPath() ?: '');
             if ($abs === '' || strpos($abs, $realRootNorm . '/') !== 0) continue;
-            $bn = basename($abs);
-            if ($bn === '' || $bn[0] === '.') continue;
-            $ext = strtolower(pathinfo($bn, PATHINFO_EXTENSION));
-            if ($ext === 'ate2' || FormatRegistry::isForbiddenExtension($ext) || FormatRegistry::hasForbiddenDoubleExtension($bn)) {
-                continue;
-            }
-            $isImg = in_array($ext, self::IMAGE_EXTS, true);
-            $isVid = in_array($ext, self::VIDEO_EXTS, true);
-            if (!$isImg && !$isVid) {
-                continue;
-            }
-
             $relItem = ltrim(substr($abs, strlen($realRootNorm)), '/');
-            $pf = $proofingMap[$relItem] ?? ['is_favorite' => false, 'rating' => 0, 'comments' => []];
-            $w = 0;
-            $h = 0;
-            if ($isImg && function_exists('getimagesize')) {
-                $sz = @getimagesize($abs);
-                if (is_array($sz)) {
-                    $w = (int)($sz[0] ?? 0);
-                    $h = (int)($sz[1] ?? 0);
-                }
+            $entry = $buildEntry($abs, $relItem);
+            if ($entry !== null) {
+                $items[] = $entry;
             }
-
-            $encTok = rawurlencode($token);
-            $encItem = rawurlencode($relItem);
-            $items[] = [
-                'rel_item'     => $relItem,
-                'name'         => $bn,
-                'ext'          => $ext,
-                'category'     => $isImg ? 'image' : 'video',
-                'size'         => (int)$fi->getSize(),
-                'mtime'        => (int)$fi->getMTime(),
-                'width'        => $w,
-                'height'       => $h,
-                'thumb_url'    => "delivery.php?token={$encTok}&asset=thumb&item={$encItem}",
-                'preview_url'  => "delivery.php?token={$encTok}&asset=preview&item={$encItem}",
-                'download_url' => $allowHd ? "delivery.php?token={$encTok}&asset=hd&item={$encItem}" : null,
-                'watermarked'  => $hasWatermark || !$allowHd,
-                'is_favorite'  => !empty($pf['is_favorite']),
-                'rating'       => (int)($pf['rating'] ?? 0),
-                'comments'     => $pf['comments'] ?? []
-            ];
         }
 
         usort($items, static fn(array $a, array $b): int => strnatcasecmp($a['rel_item'], $b['rel_item']));

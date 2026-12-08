@@ -98,6 +98,16 @@
     return out;
   }
 
+  function toBase64Url(bytes) {
+    return toBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  }
+
+  function fromBase64Url(str) {
+    let s = String(str || '').trim().replace(/-/g, '+').replace(/_/g, '/');
+    while (s.length % 4 !== 0) s += '=';
+    return fromBase64(s);
+  }
+
   function utf8Encode(str) {
     return new TextEncoder().encode(String(str));
   }
@@ -504,6 +514,167 @@
     }
   }
 
+  /**
+   * Unwraps a single file's 32-byte DEK and encrypted metadata from its ~400-byte ATE2 JSON header.
+   */
+  async function unwrapFileDekFromHeader(header, folderKeyBytes) {
+    if (!header || typeof header !== 'object') {
+      throw new Error('Missing ATE2 header.');
+    }
+    const suite = assertAllowedSuite(header.suite_id);
+    const fileId = String(header.file_id || '');
+    const dekWrapKey = await hkdfDeriveBytes(folderKeyBytes, fromBase64(header.dek_salt_b64), `atelier-dek-v1:${suite.id}`, suite.hash, 32);
+    let dek;
+    try {
+      dek = await aesGcmDecrypt(dekWrapKey, fromBase64(header.dek_iv_b64), fromBase64(header.dek_ct_b64), utf8Encode(`dek|${fileId}|${suite.id}`));
+    } finally {
+      zeroize(dekWrapKey);
+    }
+    const metaRaw = await aesGcmDecrypt(dek, fromBase64(header.meta_iv_b64), fromBase64(header.meta_ct_b64), utf8Encode(`meta|${fileId}|${suite.id}`));
+    const meta = JSON.parse(utf8Decode(metaRaw));
+    return {
+      dek,
+      origName: String(meta.orig_name || ''),
+      origMime: String(meta.orig_mime || 'application/octet-stream'),
+      origSize: Number(meta.orig_size) || 0,
+      suiteId: suite.id
+    };
+  }
+
+  /**
+   * Decrypts an `ATE2` v1 envelope directly using its per-file 32-byte DEK
+   * (used by Zero-Knowledge `#k=...` public shares without ever exposing `homeFolderKey`).
+   */
+  async function decryptFileBytesWithDek(envelopeBytes, dekBytes) {
+    const u8 = envelopeBytes instanceof Uint8Array ? envelopeBytes : new Uint8Array(envelopeBytes);
+    if (!isEncryptedEnvelope(u8)) {
+      throw new Error('Data is not an ATELIER_E2EE_v1 envelope.');
+    }
+    const dek = dekBytes instanceof Uint8Array ? dekBytes : new Uint8Array(dekBytes);
+    if (dek.length !== 32) {
+      throw new Error('Invalid 256-bit DEK length.');
+    }
+    const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const headerLen = view.getUint32(5, false);
+    if (headerLen <= 0 || 9 + headerLen > u8.length) {
+      throw new Error('Corrupted E2EE envelope header.');
+    }
+    const header = JSON.parse(utf8Decode(u8.subarray(9, 9 + headerLen)));
+    const suite = assertAllowedSuite(header.suite_id);
+    const fileId = String(header.file_id || '');
+    const chunkCount = Number(header.chunk_count) || 0;
+
+    const metaRaw = await aesGcmDecrypt(dek, fromBase64(header.meta_iv_b64), fromBase64(header.meta_ct_b64), utf8Encode(`meta|${fileId}|${suite.id}`));
+    const meta = JSON.parse(utf8Decode(metaRaw));
+
+    const plainChunks = [];
+    let pos = 9 + headerLen;
+    for (let idx = 0; idx < chunkCount; idx++) {
+      if (pos + 16 > u8.length) throw new Error(`Truncated E2EE envelope at chunk ${idx}.`);
+      const ctLen = view.getUint32(pos, false);
+      pos += 4;
+      if (pos + 12 + ctLen > u8.length) throw new Error(`Corrupted E2EE chunk length at chunk ${idx}.`);
+      const iv = u8.subarray(pos, pos + 12);
+      const ct = u8.subarray(pos + 12, pos + 12 + ctLen);
+      pos += 12 + ctLen;
+      const isFinal = idx === (chunkCount - 1) ? 1 : 0;
+      const aad = utf8Encode(`chunk|${fileId}|${suite.id}|${idx}|${isFinal}`);
+      const pt = await aesGcmDecrypt(dek, iv, ct, aad);
+      plainChunks.push(pt);
+    }
+    if (pos !== u8.length) {
+      throw new Error('Unexpected trailing bytes after final E2EE chunk.');
+    }
+
+    const fullPlain = concatBytes(...plainChunks);
+    const origSize = (typeof meta.orig_size === 'number' && meta.orig_size >= 0 && meta.orig_size <= fullPlain.length)
+      ? meta.orig_size
+      : fullPlain.length;
+    return {
+      bytes: origSize < fullPlain.length ? fullPlain.slice(0, origSize) : fullPlain,
+      origName: String(meta.orig_name || ''),
+      origMime: String(meta.orig_mime || 'application/octet-stream'),
+      suiteId: suite.id,
+      padLen: Math.max(0, fullPlain.length - origSize)
+    };
+  }
+
+  /**
+   * Builds a Zero-Knowledge Share Keyring encrypted with a fresh random 256-bit `shareKey`
+   * destined for the URL fragment `#k=...` (never transmitted to the server).
+   * Only per-file DEKs inside `targetPath` are sealed — `homeFolderKey` is NEVER exposed.
+   */
+  async function createZeroKnowledgeShareKeyring(targetPath, headerEntries, resolveKeyFn) {
+    const scope = String(targetPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const items = {};
+    let encryptedCount = 0;
+
+    for (const entry of (Array.isArray(headerEntries) ? headerEntries : [])) {
+      if (!entry || !entry.is_encrypted || !entry.header) continue;
+      const fk = typeof resolveKeyFn === 'function' ? resolveKeyFn(entry.full_path || scope) : resolveKeyFn;
+      if (!(fk instanceof Uint8Array) || fk.length !== 32) {
+        throw new Error('Missing unlocked E2EE folder key for shared path.');
+      }
+      const unwrapped = await unwrapFileDekFromHeader(entry.header, fk);
+      try {
+        items[String(entry.rel_item)] = {
+          dek_b64: toBase64(unwrapped.dek),
+          name: unwrapped.origName || String(entry.rel_item),
+          mime: unwrapped.origMime || 'application/octet-stream',
+          size: unwrapped.origSize || Number(entry.size) || 0
+        };
+        encryptedCount++;
+      } finally {
+        zeroize(unwrapped.dek);
+      }
+    }
+
+    const shareKey = randBytes(32);
+    try {
+      const aad = utf8Encode(`atelier-e2ee-share-v1|${scope}`);
+      const enc = await aesGcmEncrypt(shareKey, utf8Encode(JSON.stringify({ v: 1, scope, items })), aad);
+      return {
+        shareKeyB64Url: toBase64Url(shareKey),
+        keyringBlob: {
+          v: 1,
+          scope,
+          iv_b64: toBase64(enc.iv),
+          ct_b64: toBase64(enc.ct)
+        },
+        encryptedCount,
+        totalCount: Array.isArray(headerEntries) ? headerEntries.length : 0
+      };
+    } finally {
+      zeroize(shareKey);
+    }
+  }
+
+  /**
+   * Opens a Zero-Knowledge Share Keyring using the `#k=...` fragment key in the recipient's browser.
+   */
+  async function openZeroKnowledgeShareKeyring(keyringBlob, shareKeyB64Url) {
+    if (!keyringBlob || typeof keyringBlob !== 'object' || !keyringBlob.iv_b64 || !keyringBlob.ct_b64) {
+      throw new Error('Missing or invalid E2EE share keyring.');
+    }
+    const shareKey = fromBase64Url(shareKeyB64Url);
+    if (shareKey.length !== 32) {
+      zeroize(shareKey);
+      throw new Error('Invalid Zero-Knowledge share key length.');
+    }
+    try {
+      const scope = String(keyringBlob.scope || '');
+      const aad = utf8Encode(`atelier-e2ee-share-v1|${scope}`);
+      const raw = await aesGcmDecrypt(shareKey, fromBase64(keyringBlob.iv_b64), fromBase64(keyringBlob.ct_b64), aad);
+      const parsed = JSON.parse(utf8Decode(raw));
+      if (!parsed || typeof parsed !== 'object' || typeof parsed.items !== 'object') {
+        throw new Error('Corrupted E2EE share keyring payload.');
+      }
+      return parsed;
+    } finally {
+      zeroize(shareKey);
+    }
+  }
+
   // =========================================================================
   // RUNTIME SERVICE & ZERO-KNOWLEDGE VAULT SESSION MANAGER
   // =========================================================================
@@ -599,6 +770,26 @@
       if (window.EventBus && typeof window.EventBus.emit === 'function') {
         window.EventBus.emit('e2ee:locked');
       }
+    }
+
+    async createShareKeyringForPath(targetPath) {
+      if (!this.isUnlocked()) {
+        const ok = await this.ensureUnlocked();
+        if (!ok || !this.isUnlocked()) {
+          throw new Error('E2EE vault must be unlocked to create a Zero-Knowledge share link.');
+        }
+      }
+      const api = window.sys && window.sys.api;
+      if (!api) throw new Error('SyscallClient unavailable.');
+      const res = await api.get('crypto_read_ate2_headers', { path: targetPath });
+      if (!res || !res.success) {
+        throw new Error((res && res.error) || 'Failed to read ATE2 headers for share.');
+      }
+      return createZeroKnowledgeShareKeyring(
+        res.path || targetPath,
+        res.files || [],
+        (fullPath) => this.getFolderKeyForPath(fullPath)
+      );
     }
 
     getFolderKeyForPath(relPath) {
@@ -2007,6 +2198,12 @@
     decapsulateKeyWithIdentity,
     encryptFileBytes,
     decryptFileBytes,
+    decryptFileBytesWithDek,
+    unwrapFileDekFromHeader,
+    createZeroKnowledgeShareKeyring,
+    openZeroKnowledgeShareKeyring,
+    toBase64Url,
+    fromBase64Url,
     isEncryptedEnvelope,
     service
   };

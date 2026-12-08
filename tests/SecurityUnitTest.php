@@ -8071,6 +8071,93 @@ HTACCESS;
                 && !empty($unlockHd['data']['success'])
                 && !empty($zipOkRes['success']) && $zipContainsOnlyFav
             );
+
+            // 3. Zero-Knowledge E2EE Share (`#k=` fragment keyring + ATE2 headers + raw streaming + unkeyed detection)
+            $zkCtx = ['base_dir' => $tmpMedia, 'project_root' => $tmpRoot];
+            $e2eeDir = $tmpMedia . '/users/admin/e2ee_client_pack';
+            @mkdir($e2eeDir, 0755, true);
+            $fakeHeaderJson = json_encode([
+                'v'            => 1,
+                'suite_id'     => 'p384-mlkem1024-aes256gcm-sha384',
+                'file_id'      => 'ZmFrZV9maWxlX2lk',
+                'chunk_size'   => 2097152,
+                'chunk_count'  => 1,
+                'dek_salt_b64' => base64_encode(str_repeat('s', 16)),
+                'dek_iv_b64'   => base64_encode(str_repeat('i', 12)),
+                'dek_ct_b64'   => base64_encode(str_repeat('c', 48)),
+                'meta_iv_b64'  => base64_encode(str_repeat('m', 12)),
+                'meta_ct_b64'  => base64_encode(str_repeat('x', 32))
+            ]);
+            $ate2Bytes = 'ATE2' . chr(1) . pack('N', strlen((string)$fakeHeaderJson)) . $fakeHeaderJson . 'ENCRYPTED_CHUNKS';
+            file_put_contents($e2eeDir . '/100_1556.jpg', $ate2Bytes);
+            file_put_contents($e2eeDir . '/e2ee_0123456789abcdef0123456789abcdef.ate2', $ate2Bytes);
+            file_put_contents($e2eeDir . '/contrat.pdf', $ate2Bytes);
+
+            // Guest denied on crypto_read_ate2_headers
+            $_SESSION = [];
+            $guestHdr = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_read_ate2_headers', ['path' => 'users/admin/e2ee_client_pack'], $zkCtx);
+
+            // Admin reads ATE2 headers (~400 bytes per file, zero payload transfer)
+            $_SESSION = ['is_admin' => true, 'user_role' => 'superadmin'];
+            $adminHdr = \Atelier\Kernel\Actions\CryptoActions::handle('crypto_read_ate2_headers', ['path' => 'users/admin/e2ee_client_pack'], $zkCtx);
+            $hdrFiles = $adminHdr['data']['files'] ?? [];
+
+            // Malformed keyring rejected (400)
+            $badKrLink = \Atelier\Kernel\Auth\ShareManager::createShareLink($tmpRoot, $tmpMedia, [
+                'target_path'  => 'users/admin/e2ee_client_pack',
+                'mode'         => 'gallery',
+                'e2ee_keyring' => ['v' => 1]
+            ]);
+
+            // Valid Zero-Knowledge E2EE share link (watermark cleared, is_e2ee_share=true)
+            $zkLinkRes = \Atelier\Kernel\Auth\ShareManager::createShareLink($tmpRoot, $tmpMedia, [
+                'target_path'    => 'users/admin/e2ee_client_pack',
+                'mode'           => 'gallery',
+                'watermark_text' => 'SHOULD BE CLEARED',
+                'e2ee_keyring'   => [
+                    'v'      => 1,
+                    'scope'  => 'users/admin/e2ee_client_pack',
+                    'iv_b64' => base64_encode(str_repeat('v', 12)),
+                    'ct_b64' => base64_encode(str_repeat('z', 64))
+                ]
+            ]);
+            $zkToken = (string)($zkLinkRes['link']['token'] ?? '');
+            $zkResolved = \Atelier\Kernel\Media\DeliveryGalleryService::resolveLink($tmpRoot, $zkToken);
+
+            // Unkeyed E2EE link (legacy link created without keyring) flags has_unkeyed_e2ee instead of 503
+            $unkeyedRes = \Atelier\Kernel\Auth\ShareManager::createShareLink($tmpRoot, $tmpMedia, [
+                'target_path' => 'users/admin/e2ee_client_pack',
+                'mode'        => 'gallery'
+            ]);
+            $unkeyedToken = (string)($unkeyedRes['link']['token'] ?? '');
+
+            $_SESSION = [];
+            $zkGalleryRes = \Atelier\Kernel\Actions\UserActions::handle('delivery_get_gallery', ['token' => $zkToken], $zkCtx);
+            $unkeyedGalleryRes = \Atelier\Kernel\Actions\UserActions::handle('delivery_get_gallery', ['token' => $unkeyedToken], $zkCtx);
+            $zkItems = $zkGalleryRes['data']['items'] ?? [];
+            $zkItemNames = array_column($zkItems, 'rel_item');
+            $zkAllHaveRawUrl = count($zkItems) === 3 && count(array_filter($zkItems, static fn($i) => !empty($i['is_encrypted']) && !empty($i['raw_url']) && $i['thumb_url'] === null)) === 3;
+            $zkOpaqueAllowed = \Atelier\Kernel\Media\DeliveryGalleryService::resolveItemInsideShare($tmpMedia, $zkResolved['link'], 'e2ee_0123456789abcdef0123456789abcdef.ate2');
+            $unkeyedResolved = \Atelier\Kernel\Media\DeliveryGalleryService::resolveLink($tmpRoot, $unkeyedToken);
+            $unkeyedOpaqueBlocked = \Atelier\Kernel\Media\DeliveryGalleryService::resolveItemInsideShare($tmpMedia, $unkeyedResolved['link'], 'e2ee_0123456789abcdef0123456789abcdef.ate2');
+
+            $this->assert(
+                "Phase D (Partage E2EE Zero-Knowledge #k=): headers ATE2 (401 invité / 200 owner), validation keyring (400), filigrane désactivé, items chiffrés (.jpg/.pdf/.ate2 opaque) via raw_url & détection lien sans clé",
+                ($guestHdr['status'] ?? 0) === 401
+                && ($adminHdr['status'] ?? 0) === 200 && count($hdrFiles) === 3
+                && !empty($hdrFiles[0]['is_encrypted']) && ($hdrFiles[0]['header']['file_id'] ?? '') === 'ZmFrZV9maWxlX2lk'
+                && empty($badKrLink['success']) && ($badKrLink['status'] ?? 0) === 400
+                && !empty($zkLinkRes['success']) && !empty($zkLinkRes['link']['is_e2ee_share'])
+                && ($zkLinkRes['link']['watermark_text'] ?? null) === null
+                && !empty($zkGalleryRes['data']['gallery']['is_e2ee_share'])
+                && !empty($zkGalleryRes['data']['gallery']['e2ee_keyring']['ct_b64'])
+                && $zkAllHaveRawUrl
+                && in_array('e2ee_0123456789abcdef0123456789abcdef.ate2', $zkItemNames, true)
+                && in_array('contrat.pdf', $zkItemNames, true)
+                && $zkOpaqueAllowed !== null
+                && $unkeyedOpaqueBlocked === null
+                && !empty($unkeyedGalleryRes['data']['gallery']['has_unkeyed_e2ee'])
+            );
         } finally {
             $_SESSION = $savedSess;
             \Atelier\Kernel\Data\AtelierStore::resetCache();

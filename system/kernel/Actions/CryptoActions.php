@@ -116,6 +116,15 @@ class CryptoActions {
             return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
         }
 
+        if ($action === 'crypto_read_ate2_headers') {
+            if ($userId === 0 && !AuthManager::isAdminLoggedIn()) {
+                return ['status' => 401, 'data' => ['success' => false, 'code' => 'vault_auth_required', 'error' => 'Authenticated account required.']];
+            }
+            $targetPath = (string)($params['path'] ?? ($raw_body['path'] ?? ''));
+            $res = CryptoPolicyService::readAte2HeadersForShare($project_root, $base_dir, $userId, $targetPath);
+            return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
+        }
+
         // Phase J, Lot 2: Confidential Computing / GPU TEE Remote Attestation (SuperAdmin only)
         if ($action === 'crypto_list_tee_attestations') {
             if (!AuthManager::isSuperAdminLoggedIn()) {

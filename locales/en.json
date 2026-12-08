@@ -1303,6 +1303,24 @@
     "delivery.submissions_title": "Client Submissions",
     "delivery.favorites_list_title": "Selected Favorites",
     "delivery.lightroom_copied_toast": "Filename list copied (ready for Lightroom / Capture One)!",
-    "delivery.settings_updated_toast": "Delivery gallery settings updated."
+    "delivery.settings_updated_toast": "Delivery gallery settings updated.",
+    "delivery.copy_btn": "Copy",
+    "delivery.e2ee_zk_badge": "Zero-Knowledge E2EE (#k=)",
+    "delivery.e2ee_zk_share_banner": "This folder is E2EE-encrypted. A dedicated decryption key is placed in the #k= URL fragment (never sent to the server) covering only the files in this share. Server-side watermarking is disabled.",
+    "delivery.e2ee_zk_once_title": "Zero-Knowledge link created (#k= key included)",
+    "delivery.e2ee_zk_once_warning": "Copy this complete link now: the #k= key is never stored on the server and cannot be recovered after reloading.",
+    "delivery.e2ee_zk_mode_option": "Zero-Knowledge E2EE Portal (Media & Documents)",
+    "delivery.e2ee_key_not_stored_hint": "The #k= key is never stored on the server (Zero-Knowledge). Revoke and create a new link if lost.",
+    "delivery.e2ee_keyring_create_error": "Failed to seal Zero-Knowledge keyring (ensure your E2EE vault is unlocked).",
+    "delivery.e2ee_key_gate_title": "Decryption Key Required",
+    "delivery.e2ee_key_gate_desc": "This share is end-to-end encrypted. Paste the #k=… key from the full link to decrypt files locally in your browser.",
+    "delivery.e2ee_key_placeholder": "Key #k=…",
+    "delivery.e2ee_invalid_key": "Invalid or incomplete decryption key.",
+    "delivery.e2ee_decrypt_error": "Failed to decrypt file locally.",
+    "delivery.e2ee_decrypting_label": "Decrypting locally…",
+    "delivery.e2ee_decrypting_toast": "Decrypting locally…",
+    "delivery.e2ee_zip_building_toast": "Decrypting & building local ZIP ({count} file(s))…",
+    "delivery.e2ee_unkeyed_title": "E2EE Folder Missing #k= Keyring",
+    "delivery.e2ee_unkeyed_notice": "This share points to E2EE-encrypted (ATE2) files, but the link was created without a Zero-Knowledge keyring. Ask the owner to recreate the link from an unlocked E2EE session."
   }
 }

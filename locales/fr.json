@@ -1303,6 +1303,24 @@
     "delivery.submissions_title": "Validations client reçues",
     "delivery.favorites_list_title": "Médias sélectionnés en favoris",
     "delivery.lightroom_copied_toast": "Liste des fichiers copiée (prête pour Lightroom / Capture One) !",
-    "delivery.settings_updated_toast": "Paramètres de la galerie de livraison mis à jour."
+    "delivery.settings_updated_toast": "Paramètres de la galerie de livraison mis à jour.",
+    "delivery.copy_btn": "Copier",
+    "delivery.e2ee_zk_badge": "Chiffrement Zero-Knowledge (#k=)",
+    "delivery.e2ee_zk_share_banner": "Ce dossier est chiffré E2EE. La clé de déchiffrement est générée dans le fragment #k= du lien (jamais envoyée au serveur) et ne couvre que les fichiers de ce partage. Le filigrane serveur est désactivé.",
+    "delivery.e2ee_zk_once_title": "Lien Zero-Knowledge généré (clé #k= incluse)",
+    "delivery.e2ee_zk_once_warning": "Copiez ce lien complet maintenant : la clé #k= n'est jamais stockée sur le serveur et ne pourra plus être affichée après rechargement.",
+    "delivery.e2ee_zk_mode_option": "Portail Zero-Knowledge E2EE (Médias & Documents)",
+    "delivery.e2ee_key_not_stored_hint": "Clé #k= non stockée côté serveur (Zero-Knowledge). Révoquez et recréez un lien si vous l'avez perdue.",
+    "delivery.e2ee_keyring_create_error": "Impossible de sceller le trousseau Zero-Knowledge (vérifiez que votre coffre E2EE est déverrouillé).",
+    "delivery.e2ee_key_gate_title": "Clé de déchiffrement requise",
+    "delivery.e2ee_key_gate_desc": "Ce lien est chiffré de bout en bout. Collez la clé (#k=…) figurant à la fin du lien complet pour déchiffrer le contenu dans votre navigateur.",
+    "delivery.e2ee_key_placeholder": "Clé #k=…",
+    "delivery.e2ee_invalid_key": "Clé de déchiffrement invalide ou incomplète.",
+    "delivery.e2ee_decrypt_error": "Échec du déchiffrement local du fichier.",
+    "delivery.e2ee_decrypting_label": "Déchiffrement local…",
+    "delivery.e2ee_decrypting_toast": "Déchiffrement local en cours…",
+    "delivery.e2ee_zip_building_toast": "Déchiffrement & création du ZIP local ({count} fichier(s))…",
+    "delivery.e2ee_unkeyed_title": "Dossier chiffré E2EE sans clé #k=",
+    "delivery.e2ee_unkeyed_notice": "Ce partage pointe vers des fichiers chiffrés E2EE (ATE2), mais ce lien a été créé sans trousseau Zero-Knowledge. Demandez au propriétaire de recréer le lien depuis une session E2EE déverrouillée."
   }
 }

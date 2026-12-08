@@ -751,6 +751,32 @@ class SqliteStoreDriver implements AtelierStoreInterface {
                 throw $e;
             }
         }
+
+        if (empty($applied[14])) {
+            $this->pdo->beginTransaction();
+            try {
+                $shareCols = [];
+                $colStmt = $this->pdo->query("PRAGMA table_info(share_links)");
+                if ($colStmt) {
+                    foreach ($colStmt->fetchAll(PDO::FETCH_ASSOC) as $c) {
+                        $shareCols[(string)($c['name'] ?? '')] = true;
+                    }
+                }
+                if (empty($shareCols['e2ee_keyring'])) {
+                    $this->pdo->exec("ALTER TABLE share_links ADD COLUMN e2ee_keyring TEXT DEFAULT NULL");
+                }
+
+                $metaIns = $this->pdo->prepare("INSERT OR REPLACE INTO storage_meta (meta_key, meta_value, updated_at) VALUES (?, ?, ?)");
+                $metaIns->execute(['storage_schema_version', '14', time()]);
+
+                $ins = $this->pdo->prepare("INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)");
+                $ins->execute([14, 'atelier_e2ee_zk_share_links', time()]);
+                $this->pdo->commit();
+            } catch (\Throwable $e) {
+                $this->pdo->rollBack();
+                throw $e;
+            }
+        }
     }
 
     private function buildWhere(array $where): array {

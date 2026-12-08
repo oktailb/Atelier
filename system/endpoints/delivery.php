@@ -96,6 +96,45 @@ if ($assetMode !== '') {
         exit;
     }
 
+    $isItemEncrypted = DeliveryGalleryService::isFileAte2Encrypted($itemInfo['abs']);
+    $isE2eeShare = !empty($link['e2ee_keyring']);
+
+    if ($assetMode === 'raw') {
+        if ($isItemEncrypted) {
+            if (!$isE2eeShare) {
+                http_response_code(422);
+                header('Content-Type: application/json; charset=utf-8');
+                echo json_encode([
+                    'success' => false,
+                    'code'    => 'e2ee_missing_keyring',
+                    'error'   => 'This share targets an E2EE folder but was created without a Zero-Knowledge keyring.'
+                ], JSON_HEX_TAG);
+                exit;
+            }
+            header('Content-Type: application/octet-stream');
+            header('X-Atelier-E2EE: ate2');
+            header('X-Content-Type-Options: nosniff');
+            header('Content-Length: ' . (int)@filesize($itemInfo['abs']));
+            header('Cache-Control: private, max-age=600');
+            readfile($itemInfo['abs']);
+            exit;
+        }
+        if (!$allowHd) {
+            http_response_code(403);
+            header('Content-Type: application/json; charset=utf-8');
+            echo json_encode(['success' => false, 'code' => 'hd_download_locked', 'error' => 'Original access is disabled on this gallery.'], JSON_HEX_TAG);
+            exit;
+        }
+        $mime = FormatRegistry::getHttpContentType($itemInfo['ext'], $project_root, is_array($media_types ?? null) ? $media_types : []);
+        header('Content-Type: ' . $mime);
+        header('X-Content-Type-Options: nosniff');
+        header('Content-Disposition: inline; filename="' . rawurlencode(basename($itemInfo['abs'])) . '"');
+        header('Content-Length: ' . (int)@filesize($itemInfo['abs']));
+        header('Cache-Control: private, max-age=600');
+        readfile($itemInfo['abs']);
+        exit;
+    }
+
     if ($assetMode === 'hd') {
         if (!$allowHd) {
             http_response_code(403);
@@ -126,6 +165,18 @@ if ($assetMode !== '') {
         header('Content-Length: ' . (int)@filesize($itemInfo['abs']));
         header('Cache-Control: private, no-store, max-age=0');
         readfile($itemInfo['abs']);
+        exit;
+    }
+
+    // Never attempt GD image decoding on E2EE `ATE2` encrypted files (client must decrypt via `asset=raw` + `#k=`)
+    if ($isItemEncrypted) {
+        http_response_code(422);
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode([
+            'success' => false,
+            'code'    => 'e2ee_encrypted_asset',
+            'error'   => 'E2EE encrypted asset cannot be rendered server-side; decrypt client-side with #k= fragment.'
+        ], JSON_HEX_TAG);
         exit;
     }
 
@@ -180,8 +231,10 @@ $nonce = base64_encode(random_bytes(16));
 header('X-Content-Type-Options: nosniff');
 header('X-Frame-Options: SAMEORIGIN');
 header('Referrer-Policy: strict-origin-when-cross-origin');
-header("Content-Security-Policy: default-src 'self'; script-src 'self' 'nonce-{$nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self';");
+header("Content-Security-Policy: default-src 'self'; script-src 'self' 'nonce-{$nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; frame-src 'self' blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self';");
 header('Content-Type: text/html; charset=utf-8');
+
+$isE2eeShare = !empty($link['e2ee_keyring']);
 
 $available_locales = get_available_locales($real_base_dir);
 $default_locale = detect_browser_locale($available_locales, 'fr');
@@ -231,8 +284,9 @@ $bootConfig = [
     'allow_hd_download' => !isset($link['allow_hd_download']) || !empty($link['allow_hd_download']),
     'allow_zip'         => !isset($link['allow_zip']) || !empty($link['allow_zip']),
     'proofing_locked'   => !empty($link['proofing_locked']),
-    'watermark_text'    => (string)($link['watermark_text'] ?? ''),
+    'watermark_text'    => $isE2eeShare ? '' : (string)($link['watermark_text'] ?? ''),
     'client_message'    => (string)($link['client_message'] ?? ''),
+    'is_e2ee_share'     => $isE2eeShare,
     'branding'          => $branding,
     'csrf_token'        => $csrfToken,
     'locale'            => $default_locale,
@@ -257,6 +311,9 @@ $bootConfig = [
   </style>
   <link rel="stylesheet" href="<?= $h($baseHref) ?>system/userland/delivery/delivery-gallery.css?v=<?= @filemtime($project_root . '/system/userland/delivery/delivery-gallery.css') ?: '1' ?>">
   <script src="<?= $h($baseHref) ?>system/userland/core/SyscallClient.js?v=<?= @filemtime($project_root . '/system/userland/core/SyscallClient.js') ?: '1' ?>" defer></script>
+<?php if ($isE2eeShare): ?>
+  <script src="<?= $h($baseHref) ?>system/userland/services/E2eeCryptoService.js?v=<?= @filemtime($project_root . '/system/userland/services/E2eeCryptoService.js') ?: '1' ?>" defer></script>
+<?php endif; ?>
   <script src="<?= $h($baseHref) ?>system/userland/delivery/delivery-gallery.js?v=<?= @filemtime($project_root . '/system/userland/delivery/delivery-gallery.js') ?: '1' ?>" defer></script>
 </head>
 <body class="dl-body" data-layout="<?= $h($link['delivery_layout'] ?? 'mosaic') ?>">

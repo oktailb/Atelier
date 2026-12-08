@@ -6612,6 +6612,67 @@ try {
         brandingPanelOk && deliveryUiOk && deliveryBasePathOk && syscallBaseResolveOk && shareDialogOk && coreParity && setParity,
         `wl=${brandingPanelOk},dl=${deliveryUiOk},base=${deliveryBasePathOk},sysBase=${syscallBaseResolveOk},sh=${shareDialogOk},coreLoc=${coreParity},setLoc=${setParity}`
       );
+
+      // Phase D (E2EE Zero-Knowledge `#k=` Share Round-Trip): encrypt ATE2 -> seal per-file DEK keyring -> open with #k= -> decrypt without homeFolderKey
+      {
+        const e2eeSrcZk = fs.readFileSync(path.join(rootDir, 'system/userland/services/E2eeCryptoService.js'), 'utf8');
+        const zkWin = { crypto: globalThis.crypto, location: { origin: 'https://atelier.local' }, addEventListener: () => {} };
+        const zkDoc = { querySelector: () => null, addEventListener: () => {} };
+        new Function('window', 'document', e2eeSrcZk)(zkWin, zkDoc);
+        const E = zkWin.AtelierE2ee;
+
+        const homeFolderKey = new Uint8Array(32);
+        globalThis.crypto.getRandomValues(homeFolderKey);
+        const photoPlain = new TextEncoder().encode('JPEG_BINARY_TEST_PAYLOAD_PHASE_D_ZK');
+        const pdfPlain = new TextEncoder().encode('%PDF-1.7 Zero-Knowledge Client Document');
+
+        const encPhoto = await E.encryptFileBytes(photoPlain, homeFolderKey, { orig_name: '100_1556.jpg', orig_mime: 'image/jpeg' }, { active_suite_id: 'p384-mlkem1024-aes256gcm-sha384' });
+        const encPdf = await E.encryptFileBytes(pdfPlain, homeFolderKey, { orig_name: 'contrat_client.pdf', orig_mime: 'application/pdf' }, { active_suite_id: 'p384-mlkem1024-aes256gcm-sha384' });
+
+        const parseHdr = (buf) => {
+          const len = new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getUint32(5, false);
+          return JSON.parse(new TextDecoder().decode(buf.subarray(9, 9 + len)));
+        };
+
+        const sealed = await E.createZeroKnowledgeShareKeyring('users/alice/client_pack', [
+          { rel_item: '100_1556.jpg', full_path: 'users/alice/client_pack/100_1556.jpg', is_encrypted: true, header: parseHdr(encPhoto), size: photoPlain.length },
+          { rel_item: 'e2ee_0123456789abcdef0123456789abcdef.ate2', full_path: 'users/alice/client_pack/e2ee_0123456789abcdef0123456789abcdef.ate2', is_encrypted: true, header: parseHdr(encPdf), size: pdfPlain.length }
+        ], homeFolderKey);
+
+        const keyringOpaque = !sealed.keyringBlob.ct_b64.includes('contrat_client') && sealed.encryptedCount === 2 && sealed.shareKeyB64Url.length >= 42;
+        const opened = await E.openZeroKnowledgeShareKeyring(sealed.keyringBlob, sealed.shareKeyB64Url);
+
+        let wrongKeyRejected = false;
+        try {
+          const fakeKey = E.toBase64Url(new Uint8Array(32).fill(7));
+          await E.openZeroKnowledgeShareKeyring(sealed.keyringBlob, fakeKey);
+        } catch (_) {
+          wrongKeyRejected = true;
+        }
+
+        const fromB64 = (s) => Uint8Array.from(Buffer.from(s, 'base64'));
+        const decPhoto = await E.decryptFileBytesWithDek(encPhoto, fromB64(opened.items['100_1556.jpg'].dek_b64));
+        const decPdf = await E.decryptFileBytesWithDek(encPdf, fromB64(opened.items['e2ee_0123456789abcdef0123456789abcdef.ate2'].dek_b64));
+
+        const roundTripOk = Buffer.from(decPhoto.bytes).equals(Buffer.from(photoPlain))
+          && Buffer.from(decPdf.bytes).equals(Buffer.from(pdfPlain))
+          && decPdf.origName === 'contrat_client.pdf'
+          && decPdf.origMime === 'application/pdf';
+
+        const uiWiringOk = deliveryJsSrc.includes('openZeroKnowledgeShareKeyring')
+          && deliveryJsSrc.includes('decryptFileBytesWithDek')
+          && deliveryJsSrc.includes('buildStoreZip')
+          && deliveryJsSrc.includes('has_unkeyed_e2ee')
+          && shareSvcSrcD.includes('createShareKeyringForPath')
+          && shareSvcSrcD.includes('#k=')
+          && coreFrK.includes('delivery.e2ee_zk_badge')
+          && coreFrK.includes('delivery.e2ee_unkeyed_notice');
+
+        assert("Phase D (E2EE Zero-Knowledge #k=): chiffrement ATE2 -> trousseau DEK isolé (sans homeFolderKey) -> ouverture #k= -> rejet mauvaise clé -> déchiffrement photo & PDF opaque + ZIP client",
+          keyringOpaque && wrongKeyRejected && roundTripOk && uiWiringOk,
+          `opaque=${keyringOpaque},wrongRej=${wrongKeyRejected},rt=${roundTripOk},ui=${uiWiringOk}`
+        );
+      }
     }
   }
 } catch (e) {

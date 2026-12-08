@@ -1241,4 +1241,155 @@ class CryptoPolicyService {
             'updated_at' => $record['updated_at']
         ];
     }
+
+    /**
+     * Reads ONLY the small unencrypted JSON framing header (~400 bytes, capped at 64 KiB)
+     * from an `ATE2` v1 file. Never reads encrypted payload chunks.
+     *
+     * @return array<string, mixed>|null
+     */
+    public static function parseAte2HeaderFromFile(string $absPath): ?array {
+        if (!is_file($absPath) || !is_readable($absPath)) {
+            return null;
+        }
+        $fh = @fopen($absPath, 'rb');
+        if (!$fh) {
+            return null;
+        }
+        try {
+            $prefix = @fread($fh, 9);
+            if (!is_string($prefix) || strlen($prefix) < 9) {
+                return null;
+            }
+            if (substr($prefix, 0, 4) !== 'ATE2' || ord($prefix[4]) !== 1) {
+                return null;
+            }
+            $unpacked = unpack('Nlen', substr($prefix, 5, 4));
+            $headerLen = is_array($unpacked) ? (int)($unpacked['len'] ?? 0) : 0;
+            if ($headerLen <= 0 || $headerLen > 65536) {
+                return null;
+            }
+            $raw = @fread($fh, $headerLen);
+            if (!is_string($raw) || strlen($raw) !== $headerLen) {
+                return null;
+            }
+            $hdr = @json_decode($raw, true);
+            return is_array($hdr) ? $hdr : null;
+        } finally {
+            @fclose($fh);
+        }
+    }
+
+    /**
+     * Collects `ATE2` headers for every file inside a shareable folder (or single file)
+     * so the authenticated owner's browser can unwrap per-file DEKs in RAM and seal a
+     * Zero-Knowledge Share Keyring (`#k=...` URL fragment) without exposing `homeFolderKey`
+     * or transferring gigabytes of encrypted payloads.
+     *
+     * @return array<string, mixed>
+     */
+    public static function readAte2HeadersForShare(string $projectRoot, string $mediaDir, int $userId, string $targetPath): array {
+        $isAdmin = \Atelier\Kernel\Auth\AuthManager::isAdminLoggedIn();
+        if (!$isAdmin && !self::isValidVaultActorId($userId)) {
+            return ['success' => false, 'status' => 401, 'error' => 'Authenticated account required.'];
+        }
+        $targetRel = \Atelier\Kernel\Auth\ShareManager::normalizeRelPath($targetPath);
+        if ($targetRel === '') {
+            return ['success' => false, 'status' => 400, 'error' => 'Target path required.'];
+        }
+        if (!$isAdmin && !\Atelier\Kernel\Auth\ShareManager::canManagePath($targetRel, $mediaDir)) {
+            return ['success' => false, 'status' => 403, 'error' => 'Permission denied for target path.'];
+        }
+
+        $isSingleFile = false;
+        $abs = PathValidator::sanitizeDirectory($targetRel, $mediaDir);
+        if ($abs === null || !is_dir($abs)) {
+            $abs = PathValidator::sanitizeFile($targetRel, $mediaDir);
+            $isSingleFile = ($abs !== null && is_file($abs));
+        }
+        if ($abs === null || !file_exists($abs)) {
+            return ['success' => false, 'status' => 404, 'error' => 'Target path not found.'];
+        }
+
+        $realTarget = realpath($abs);
+        if (!$realTarget) {
+            return ['success' => false, 'status' => 404, 'error' => 'Target path not found.'];
+        }
+        $realNorm = rtrim(str_replace('\\', '/', $realTarget), '/');
+        $files = [];
+
+        if ($isSingleFile) {
+            $bn = basename($realNorm);
+            $ext = strtolower(pathinfo($bn, PATHINFO_EXTENSION));
+            if ($bn !== '' && $bn[0] !== '.'
+                && !\Atelier\Kernel\Media\FormatRegistry::isForbiddenExtension($ext)
+                && !\Atelier\Kernel\Media\FormatRegistry::hasForbiddenDoubleExtension($bn)) {
+                $hdr = self::parseAte2HeaderFromFile($realNorm);
+                $files[] = [
+                    'rel_item'     => $bn,
+                    'full_path'    => $targetRel,
+                    'is_encrypted' => ($hdr !== null),
+                    'header'       => $hdr,
+                    'size'         => (int)@filesize($realNorm),
+                    'mtime'        => (int)@filemtime($realNorm)
+                ];
+            }
+            return [
+                'success' => true,
+                'status'  => 200,
+                'path'    => $targetRel,
+                'is_file' => true,
+                'files'   => $files
+            ];
+        }
+
+        $dirIter = new \RecursiveDirectoryIterator($realNorm, \FilesystemIterator::SKIP_DOTS);
+        $filterIter = new \RecursiveCallbackFilterIterator($dirIter, static function (\SplFileInfo $cur): bool {
+            if ($cur->isLink()) return false;
+            $bn = $cur->getFilename();
+            if ($bn === '' || $bn[0] === '.') return false;
+            if ($cur->isDir()) {
+                $p = $cur->getPathname();
+                if (file_exists($p . '/.private') || file_exists($p . '/.password')) {
+                    return false;
+                }
+            }
+            return true;
+        });
+        $iter = new \RecursiveIteratorIterator($filterIter, \RecursiveIteratorIterator::LEAVES_ONLY);
+
+        foreach ($iter as $fi) {
+            if (!$fi->isFile() || $fi->isLink()) continue;
+            $fAbs = str_replace('\\', '/', $fi->getRealPath() ?: '');
+            if ($fAbs === '' || strpos($fAbs, $realNorm . '/') !== 0) continue;
+            $bn = basename($fAbs);
+            if ($bn === '' || $bn[0] === '.') continue;
+            $ext = strtolower(pathinfo($bn, PATHINFO_EXTENSION));
+            if (\Atelier\Kernel\Media\FormatRegistry::isForbiddenExtension($ext)
+                || \Atelier\Kernel\Media\FormatRegistry::hasForbiddenDoubleExtension($bn)) {
+                continue;
+            }
+            $relItem = ltrim(substr($fAbs, strlen($realNorm)), '/');
+            $hdr = self::parseAte2HeaderFromFile($fAbs);
+            $files[] = [
+                'rel_item'     => $relItem,
+                'full_path'    => $targetRel . '/' . $relItem,
+                'is_encrypted' => ($hdr !== null),
+                'header'       => $hdr,
+                'size'         => (int)$fi->getSize(),
+                'mtime'        => (int)$fi->getMTime()
+            ];
+            if (count($files) >= 5000) {
+                break;
+            }
+        }
+
+        return [
+            'success' => true,
+            'status'  => 200,
+            'path'    => $targetRel,
+            'is_file' => false,
+            'files'   => $files
+        ];
+    }
 }

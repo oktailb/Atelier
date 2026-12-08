@@ -497,6 +497,36 @@ class ShareManager {
         $allowHdDownload = array_key_exists('allow_hd_download', $input) ? (!empty($input['allow_hd_download']) ? 1 : 0) : 1;
         $clientMessage = mb_substr(trim((string)($input['client_message'] ?? '')), 0, 1000, 'UTF-8');
 
+        // Zero-Knowledge E2EE Share Keyring (encrypted client-side with #k= fragment key; server only stores opaque ciphertext)
+        $e2eeKeyringJson = null;
+        if (!empty($input['e2ee_keyring'])) {
+            $krRaw = $input['e2ee_keyring'];
+            if (is_string($krRaw)) {
+                $krDec = json_decode($krRaw, true);
+            } elseif (is_array($krRaw)) {
+                $krDec = $krRaw;
+            } else {
+                $krDec = null;
+            }
+            if (!is_array($krDec) || empty($krDec['iv_b64']) || empty($krDec['ct_b64']) || (int)($krDec['v'] ?? 0) !== 1) {
+                return ['success' => false, 'status' => 400, 'error' => 'Invalid Zero-Knowledge E2EE share keyring envelope.'];
+            }
+            $encodedKr = json_encode([
+                'v'      => 1,
+                'scope'  => (string)($krDec['scope'] ?? $targetRel),
+                'iv_b64' => (string)$krDec['iv_b64'],
+                'ct_b64' => (string)$krDec['ct_b64']
+            ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            if (!is_string($encodedKr) || strlen($encodedKr) > 2 * 1024 * 1024) {
+                return ['success' => false, 'status' => 413, 'error' => 'E2EE share keyring exceeds maximum allowed size (2 MiB).'];
+            }
+            $e2eeKeyringJson = $encodedKr;
+            // Watermarking is incompatible with Zero-Knowledge client-side E2EE decryption (and multi-document shares)
+            $wmText = null;
+            $allowHdDownload = 1;
+            $mode = 'gallery';
+        }
+
         $store = AtelierStore::forRoot($projectRoot);
         $id = $store->insert('share_links', [
             'token'              => $token,
@@ -517,14 +547,21 @@ class ShareManager {
             'watermark_position' => $wmPos,
             'client_message'     => $clientMessage,
             'proofing_locked'    => 0,
+            'e2ee_keyring'       => $e2eeKeyringJson,
             'created_at'         => time(),
             'revoked_at'         => null
         ]);
 
-        AuditLogger::log($projectRoot, 'share_link_create', $targetRel, 'ok', ['link_id' => $id, 'mode' => $mode]);
+        AuditLogger::log($projectRoot, 'share_link_create', $targetRel, 'ok', [
+            'link_id' => $id,
+            'mode'    => $mode,
+            'e2ee_zk' => ($e2eeKeyringJson !== null)
+        ]);
         $row = $store->selectOne('share_links', ['id' => (int)$id]);
         unset($row['password_hash']);
         $row['has_password'] = ($passwordHash !== null);
+        $row['is_e2ee_share'] = ($e2eeKeyringJson !== null);
+        unset($row['e2ee_keyring']);
         return ['success' => true, 'status' => 200, 'link' => $row];
     }
 
@@ -540,7 +577,8 @@ class ShareManager {
 
         foreach ($rows as &$r) {
             $r['has_password'] = !empty($r['password_hash']);
-            unset($r['password_hash']);
+            $r['is_e2ee_share'] = !empty($r['e2ee_keyring']);
+            unset($r['password_hash'], $r['e2ee_keyring']);
         }
         return $rows;
     }

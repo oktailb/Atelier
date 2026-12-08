@@ -389,6 +389,7 @@ class ActionRouter {
         'crypto_list_user_public_keys'   => CryptoActions::class,
         'crypto_get_manifest'            => CryptoActions::class,
         'crypto_save_manifest'           => CryptoActions::class,
+        'crypto_read_ate2_headers'       => CryptoActions::class,
         'crypto_list_tee_attestations'   => CryptoActions::class,
         'crypto_verify_tee_attestation'  => CryptoActions::class,
         'crypto_revoke_tee_attestation'  => CryptoActions::class,

@@ -63,6 +63,12 @@
       this.volumes = Array.isArray(window.ATELIER_MOUNTED_VOLUMES) ? window.ATELIER_MOUNTED_VOLUMES : [];
       this.quota = window.ATELIER_USER_QUOTA || null;
       this.storeDriver = '';
+      // Volatile RAM-only cache of `#k=` fragment keys created during this unlocked session (never persisted)
+      this._ephemeralE2eeShareKeys = new Map();
+      if (window.EventBus && typeof window.EventBus.on === 'function') {
+        window.EventBus.on('e2ee:locked', () => this._ephemeralE2eeShareKeys.clear());
+        window.EventBus.on('auth:changed', () => this._ephemeralE2eeShareKeys.clear());
+      }
     }
 
     getCurrentUser() {
@@ -253,6 +259,15 @@
       const cleanPath = String(folderPath || '').replace(/^\/+|\/+$/g, '');
       if (!cleanPath || !window.sys || !window.sys.api) return;
       const isFile = Boolean(options && options.isFile);
+      const justCreatedE2eeUrl = (options && typeof options.justCreatedE2eeUrl === 'string') ? options.justCreatedE2eeUrl : '';
+      const e2eeSvc = window.sys && window.sys.e2ee;
+      const isE2eePath = Boolean(
+        e2eeSvc &&
+        typeof e2eeSvc.isE2eeActive === 'function' &&
+        e2eeSvc.isE2eeActive() &&
+        typeof e2eeSvc.isUserSpacePath === 'function' &&
+        e2eeSvc.isUserSpacePath(cleanPath)
+      );
 
       const [usersRes, groupsRes, sharesRes, linksRes] = await Promise.all([
         window.sys.api.get('list_users'),
@@ -335,6 +350,21 @@
 
         <div style="display:flex;flex-direction:column;gap:10px;padding:12px;border:1px solid ${border};border-radius:10px;">
           <div style="font-weight:600;font-size:0.9rem;">🌐 ${escapeHtml(t('shares.link_section_title'))}</div>
+          ${isE2eePath ? `
+            <div style="padding:9px 11px;border-radius:8px;border:1px solid rgba(16,185,129,0.35);background:rgba(16,185,129,0.1);font-size:0.78rem;line-height:1.45;">
+              <strong>🔐 ${escapeHtml(t('delivery.e2ee_zk_badge'))}</strong> — ${escapeHtml(t('delivery.e2ee_zk_share_banner'))}
+            </div>
+          ` : ''}
+          ${justCreatedE2eeUrl ? `
+            <div style="padding:10px 12px;border-radius:8px;border:1px solid rgba(14,165,233,0.45);background:rgba(14,165,233,0.1);display:flex;flex-direction:column;gap:6px;">
+              <div style="font-size:0.78rem;font-weight:700;">🔑 ${escapeHtml(t('delivery.e2ee_zk_once_title'))}</div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <input type="text" readonly id="shareJustCreatedE2eeUrl" value="${escapeHtml(justCreatedE2eeUrl)}" style="flex:1;padding:6px 8px;border-radius:6px;border:1px solid ${border};background:${bg};color:${fg};font-family:monospace;font-size:0.74rem;" />
+                <button type="button" id="shareCopyJustCreatedE2eeBtn" style="padding:6px 10px;border-radius:6px;border:none;background:#0ea5e9;color:#fff;font-weight:600;cursor:pointer;font-size:0.78rem;">📋 ${escapeHtml(t('delivery.copy_btn'))}</button>
+              </div>
+              <div style="font-size:0.73rem;color:${muted};">${escapeHtml(t('delivery.e2ee_zk_once_warning'))}</div>
+            </div>
+          ` : ''}
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
             <input type="password" id="shareLinkPassInput" placeholder="${escapeHtml(t('shares.link_password_placeholder'))}" style="padding:7px 9px;border-radius:7px;border:1px solid ${border};background:${inputBg};color:${fg};" />
             <select id="shareLinkExpireSelect" style="padding:7px 9px;border-radius:7px;border:1px solid ${border};background:${inputBg};color:${fg};">
@@ -346,65 +376,78 @@
           </div>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
             <select id="shareLinkModeSelect" style="padding:7px 9px;border-radius:7px;border:1px solid ${border};background:${inputBg};color:${fg};">
-              <option value="read">👁️ ${escapeHtml(t('shares.link_mode_read'))}</option>
-              ${!isFile ? `<option value="gallery">🖼️ ${escapeHtml(t('shares.link_mode_gallery'))}</option>` : ''}
-              ${!isFile ? `<option value="drop">📥 ${escapeHtml(t('shares.link_mode_drop'))}</option>` : ''}
+              ${!isE2eePath ? `<option value="read">👁️ ${escapeHtml(t('shares.link_mode_read'))}</option>` : ''}
+              ${(!isFile || isE2eePath) ? `<option value="gallery" ${isE2eePath ? 'selected' : ''}>${isE2eePath ? '🔐' : '🖼️'} ${escapeHtml(isE2eePath ? t('delivery.e2ee_zk_mode_option') : t('shares.link_mode_gallery'))}</option>` : ''}
+              ${!isFile && !isE2eePath ? `<option value="drop">📥 ${escapeHtml(t('shares.link_mode_drop'))}</option>` : ''}
             </select>
             <input type="number" id="shareLinkMaxDownloadsInput" min="1" step="1" placeholder="${escapeHtml(t('shares.link_max_downloads_placeholder'))}" style="padding:7px 9px;border-radius:7px;border:1px solid ${border};background:${inputBg};color:${fg};" />
           </div>
 
           <div id="shareDeliveryOptionsBox" style="display:none;flex-direction:column;gap:8px;padding:10px;border-radius:8px;border:1px solid ${border};background:${inputBg};">
             <div style="font-size:0.78rem;font-weight:700;color:${fg};">📸 ${escapeHtml(t('delivery.options_title'))}</div>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+            <div style="display:grid;grid-template-columns:${isE2eePath ? '1fr' : '1fr 1fr'};gap:8px;">
               <select id="shareDeliveryLayoutSelect" style="padding:6px 8px;border-radius:7px;border:1px solid ${border};background:${bg};color:${fg};font-size:0.8rem;">
                 <option value="mosaic">▦ ${escapeHtml(t('delivery.layout_mosaic'))}</option>
                 <option value="polaroid">🖼️ ${escapeHtml(t('delivery.layout_polaroid'))}</option>
                 <option value="cinema">🎬 ${escapeHtml(t('delivery.layout_cinema'))}</option>
               </select>
+              ${!isE2eePath ? `
               <select id="shareDeliveryWmPosSelect" style="padding:6px 8px;border-radius:7px;border:1px solid ${border};background:${bg};color:${fg};font-size:0.8rem;">
                 <option value="diagonal">${escapeHtml(t('delivery.wm_pos_diagonal'))}</option>
                 <option value="tiled">${escapeHtml(t('delivery.wm_pos_tiled'))}</option>
                 <option value="center">${escapeHtml(t('delivery.wm_pos_center'))}</option>
                 <option value="bottom_right">${escapeHtml(t('delivery.wm_pos_bottom_right'))}</option>
               </select>
+              ` : ''}
             </div>
+            ${!isE2eePath ? `
             <div style="display:grid;grid-template-columns:2fr 1fr;gap:8px;">
               <input type="text" id="shareDeliveryWmText" maxlength="120" placeholder="${escapeHtml(t('delivery.wm_text_placeholder'))}" style="padding:6px 8px;border-radius:7px;border:1px solid ${border};background:${bg};color:${fg};font-size:0.8rem;" />
               <input type="number" id="shareDeliveryWmOpacity" min="10" max="90" value="35" title="${escapeHtml(t('delivery.wm_opacity_label'))}" style="padding:6px 8px;border-radius:7px;border:1px solid ${border};background:${bg};color:${fg};font-size:0.8rem;" />
             </div>
+            ` : ''}
             <input type="text" id="shareDeliveryClientMsg" maxlength="500" placeholder="${escapeHtml(t('delivery.client_msg_placeholder'))}" style="padding:6px 8px;border-radius:7px;border:1px solid ${border};background:${bg};color:${fg};font-size:0.8rem;" />
             <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:0.78rem;color:${fg};">
               <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
                 <input type="checkbox" id="shareDeliveryAllowProofing" checked />
                 <span>${escapeHtml(t('delivery.allow_proofing_label'))}</span>
               </label>
+              ${!isE2eePath ? `
               <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
                 <input type="checkbox" id="shareDeliveryAllowHd" checked />
                 <span>${escapeHtml(t('delivery.allow_hd_label'))}</span>
               </label>
+              ` : ''}
             </div>
           </div>
 
           <button type="button" id="shareCreateLinkBtn" style="align-self:flex-start;padding:7px 14px;border-radius:7px;border:none;background:#0ea5e9;color:#fff;font-weight:600;cursor:pointer;">
-            🔗 ${escapeHtml(t('shares.create_link_btn'))}
+            ${isE2eePath ? '🔐' : '🔗'} ${escapeHtml(t('shares.create_link_btn'))}
           </button>
 
           ${existingLinks.length > 0 ? `
             <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
               ${existingLinks.map(l => {
-                const url = l.mode === 'gallery'
+                const cachedK = l.is_e2ee_share ? (this._ephemeralE2eeShareKeys.get(Number(l.id)) || '') : '';
+                const baseLinkUrl = l.mode === 'gallery'
                   ? `${window.location.origin}${window.location.pathname.replace(/\/[^/]*$/, '')}/s/${encodeURIComponent(l.token)}`
                   : `${window.location.origin}${window.location.pathname}?share=${encodeURIComponent(l.token)}`;
-                const modeTag = l.mode === 'drop' ? '📥 drop' : (l.mode === 'gallery' ? `🖼️ ${l.delivery_layout || 'gallery'}` : '👁️ read');
+                const url = cachedK ? `${baseLinkUrl}#k=${cachedK}` : baseLinkUrl;
+                const modeTag = l.is_e2ee_share
+                  ? `🔐 ZK · ${l.delivery_layout || 'mosaic'}`
+                  : (l.mode === 'drop' ? '📥 drop' : (l.mode === 'gallery' ? `🖼️ ${l.delivery_layout || 'gallery'}` : '👁️ read'));
                 const dlBadge = l.max_downloads ? ` · ${escapeHtml(t('shares.link_downloads_badge', { used: l.download_count || 0, max: l.max_downloads }))}` : '';
-                const hdBadge = (l.mode === 'gallery' && !Number(l.allow_hd_download ?? 1)) ? ' · 🛡️' : '';
+                const hdBadge = (!l.is_e2ee_share && l.mode === 'gallery' && !Number(l.allow_hd_download ?? 1)) ? ' · 🛡️' : '';
                 const expBadge = l.expires_at ? ` · ⏱️ ${new Date(l.expires_at * 1000).toLocaleDateString()}` : '';
+                const missingKey = Boolean(l.is_e2ee_share && !cachedK);
                 return `
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border-radius:7px;background:${inputBg};font-size:0.78rem;">
-                    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${l.has_password ? '🔒 ' : '🔗 '}<code>${l.mode === 'gallery' ? '/s/' : '?share='}${escapeHtml(l.token.slice(0, 12))}…</code> <span style="opacity:0.75;">[${modeTag}${hdBadge}${dlBadge}${expBadge}]</span></span>
+                    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${l.has_password ? '🔒 ' : (l.is_e2ee_share ? '🔐 ' : '🔗 ')}<code>${l.mode === 'gallery' ? '/s/' : '?share='}${escapeHtml(l.token.slice(0, 12))}…${l.is_e2ee_share ? '#k=…' : ''}</code> <span style="opacity:0.75;">[${modeTag}${hdBadge}${dlBadge}${expBadge}]</span></span>
                     <div style="display:flex;gap:6px;flex-shrink:0;">
                       ${l.mode === 'gallery' ? `<button type="button" class="share-proofing-review-btn" data-id="${l.id}" title="${escapeHtml(t('delivery.review_proofing_btn'))}" style="padding:3px 8px;border-radius:5px;border:1px solid ${border};background:transparent;color:${fg};cursor:pointer;font-size:0.75rem;">❤️ ${escapeHtml(t('delivery.review_short_btn'))}</button>` : ''}
-                      <button type="button" class="share-copy-link-btn" data-url="${escapeHtml(url)}" style="padding:3px 8px;border-radius:5px;border:1px solid ${border};background:transparent;color:${fg};cursor:pointer;font-size:0.75rem;">📋</button>
+                      ${missingKey
+                        ? `<span title="${escapeHtml(t('delivery.e2ee_key_not_stored_hint'))}" style="padding:3px 7px;border-radius:5px;border:1px solid ${border};opacity:0.6;font-size:0.72rem;cursor:help;">🔑 #k?</span>`
+                        : `<button type="button" class="share-copy-link-btn" data-url="${escapeHtml(url)}" style="padding:3px 8px;border-radius:5px;border:1px solid ${border};background:transparent;color:${fg};cursor:pointer;font-size:0.75rem;">📋</button>`}
                       <button type="button" class="share-revoke-link-btn" data-id="${l.id}" style="padding:3px 8px;border-radius:5px;border:1px solid rgba(239,68,68,0.4);background:rgba(239,68,68,0.12);color:#ef4444;cursor:pointer;font-size:0.75rem;">${escapeHtml(t('shares.revoke_btn'))}</button>
                     </div>
                   </div>
@@ -469,10 +512,19 @@
       modeSelect?.addEventListener('change', syncDeliveryBox);
       syncDeliveryBox();
 
+      modal.querySelector('#shareCopyJustCreatedE2eeBtn')?.addEventListener('click', () => {
+        const inp = modal.querySelector('#shareJustCreatedE2eeUrl');
+        const val = inp ? inp.value : justCreatedE2eeUrl;
+        if (val && navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(val).then(() => showToast('success', t('shares.link_copied')));
+        }
+      });
+
       modal.querySelector('#shareCreateLinkBtn')?.addEventListener('click', async () => {
+        const btn = modal.querySelector('#shareCreateLinkBtn');
         const password = modal.querySelector('#shareLinkPassInput')?.value || '';
         const ttl = parseInt(modal.querySelector('#shareLinkExpireSelect')?.value || '0', 10);
-        const mode = modal.querySelector('#shareLinkModeSelect')?.value || 'read';
+        const mode = isE2eePath ? 'gallery' : (modal.querySelector('#shareLinkModeSelect')?.value || 'read');
         const maxDlRaw = modal.querySelector('#shareLinkMaxDownloadsInput')?.value || '';
         const maxDownloads = parseInt(maxDlRaw, 10) > 0 ? parseInt(maxDlRaw, 10) : null;
         const expiresAt = ttl > 0 ? Math.floor(Date.now() / 1000) + ttl : null;
@@ -485,24 +537,48 @@
         };
         if (mode === 'gallery') {
           linkPayload.delivery_layout = modal.querySelector('#shareDeliveryLayoutSelect')?.value || 'mosaic';
-          linkPayload.watermark_text = modal.querySelector('#shareDeliveryWmText')?.value.trim() || '';
-          linkPayload.watermark_position = modal.querySelector('#shareDeliveryWmPosSelect')?.value || 'diagonal';
-          linkPayload.watermark_opacity = parseInt(modal.querySelector('#shareDeliveryWmOpacity')?.value || '35', 10) || 35;
           linkPayload.client_message = modal.querySelector('#shareDeliveryClientMsg')?.value.trim() || '';
           linkPayload.allow_proofing = modal.querySelector('#shareDeliveryAllowProofing')?.checked ? 1 : 0;
-          linkPayload.allow_hd_download = modal.querySelector('#shareDeliveryAllowHd')?.checked ? 1 : 0;
+          if (!isE2eePath) {
+            linkPayload.watermark_text = modal.querySelector('#shareDeliveryWmText')?.value.trim() || '';
+            linkPayload.watermark_position = modal.querySelector('#shareDeliveryWmPosSelect')?.value || 'diagonal';
+            linkPayload.watermark_opacity = parseInt(modal.querySelector('#shareDeliveryWmOpacity')?.value || '35', 10) || 35;
+            linkPayload.allow_hd_download = modal.querySelector('#shareDeliveryAllowHd')?.checked ? 1 : 0;
+          } else {
+            linkPayload.allow_hd_download = 1;
+          }
         }
+
+        let shareKeyB64Url = '';
+        if (isE2eePath && e2eeSvc && typeof e2eeSvc.createShareKeyringForPath === 'function') {
+          if (btn) btn.disabled = true;
+          try {
+            const kr = await e2eeSvc.createShareKeyringForPath(cleanPath);
+            linkPayload.e2ee_keyring = kr.keyringBlob;
+            shareKeyB64Url = kr.shareKeyB64Url;
+          } catch (e) {
+            if (btn) btn.disabled = false;
+            showToast('error', (e && e.message) || t('delivery.e2ee_keyring_create_error'));
+            return;
+          }
+          if (btn) btn.disabled = false;
+        }
+
         const res = await window.sys.api.post('create_share_link', linkPayload);
         if (res && res.success && res.link) {
-          const shareUrl = mode === 'gallery'
+          const baseShareUrl = mode === 'gallery'
             ? `${window.location.origin}${window.location.pathname.replace(/\/[^/]*$/, '')}/s/${encodeURIComponent(res.link.token)}`
             : `${window.location.origin}${window.location.pathname}?share=${encodeURIComponent(res.link.token)}`;
+          const shareUrl = shareKeyB64Url ? `${baseShareUrl}#k=${shareKeyB64Url}` : baseShareUrl;
+          if (shareKeyB64Url && res.link.id) {
+            this._ephemeralE2eeShareKeys.set(Number(res.link.id), shareKeyB64Url);
+          }
           if (navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(shareUrl).catch(() => {});
           }
           showToast('success', t('shares.link_created_copied'));
           close();
-          this.openShareDialog(cleanPath, options);
+          this.openShareDialog(cleanPath, shareKeyB64Url ? { ...options, justCreatedE2eeUrl: shareUrl } : options);
         } else {
           showToast('error', (res && res.error) || t('shares.action_error'));
         }

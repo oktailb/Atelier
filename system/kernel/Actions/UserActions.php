@@ -400,6 +400,20 @@ class UserActions {
             }
             $ignore = is_array($context) && is_array($context['ignore_list'] ?? null) ? $context['ignore_list'] : [];
             $items = \Atelier\Kernel\Media\DeliveryGalleryService::listGalleryItems($project_root, $base_dir, $link, $ignore);
+            $keyringDec = null;
+            if (!empty($link['e2ee_keyring'])) {
+                $tmpKr = is_string($link['e2ee_keyring']) ? @json_decode($link['e2ee_keyring'], true) : $link['e2ee_keyring'];
+                if (is_array($tmpKr) && !empty($tmpKr['iv_b64']) && !empty($tmpKr['ct_b64'])) {
+                    $keyringDec = $tmpKr;
+                }
+            }
+            $hasEncryptedItems = false;
+            foreach ($items as $_it) {
+                if (!empty($_it['is_encrypted'])) {
+                    $hasEncryptedItems = true;
+                    break;
+                }
+            }
             return ['status' => 200, 'data' => [
                 'success' => true,
                 'gallery' => [
@@ -411,12 +425,15 @@ class UserActions {
                     'allow_hd_download'  => !isset($link['allow_hd_download']) || !empty($link['allow_hd_download']),
                     'allow_zip'          => !isset($link['allow_zip']) || !empty($link['allow_zip']),
                     'proofing_locked'    => !empty($link['proofing_locked']),
-                    'watermark_text'     => (string)($link['watermark_text'] ?? ''),
+                    'watermark_text'     => $keyringDec !== null ? '' : (string)($link['watermark_text'] ?? ''),
                     'watermark_opacity'  => (int)($link['watermark_opacity'] ?? 35),
                     'watermark_position' => (string)($link['watermark_position'] ?? 'diagonal'),
                     'client_message'     => (string)($link['client_message'] ?? ''),
                     'max_downloads'      => !empty($link['max_downloads']) ? (int)$link['max_downloads'] : null,
-                    'download_count'     => (int)($link['download_count'] ?? 0)
+                    'download_count'     => (int)($link['download_count'] ?? 0),
+                    'is_e2ee_share'      => ($keyringDec !== null),
+                    'e2ee_keyring'       => $keyringDec,
+                    'has_unkeyed_e2ee'   => ($keyringDec === null && $hasEncryptedItems)
                 ],
                 'items'   => $items
             ]];
