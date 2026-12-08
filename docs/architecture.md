@@ -18,11 +18,16 @@ Atelier by GallusTech adopte une architecture **Micro-Kernel + Userland** :
 
 | Point d'Entrée | Rôle | Sécurité / Comportement |
 |---|---|---|
-| `index.php` | Shell HTML du bureau WebOS | Injecte le DOM racine, les variables de thème, le token CSRF et charge les scripts découverts. |
+| `index.php` | Shell HTML du bureau WebOS | Injecte le DOM racine, les variables de thème/Marque Blanche, le nonce CSP, le token CSRF et délègue `/s/<token>` en mode `gallery` vers `delivery.php`. |
 | `system/endpoints/api.php` | Passerelle API REST / Syscall | Vérifie le jeton CSRF sur toutes les actions mutantes (`POST`), dispatche les actions noyau et les contrôleurs d'applications (`manifest.backend`) via `ActionRouter`. |
-| `system/endpoints/thumb.php` | Moteur de distribution média et miniatures | Sert les flux bruts (`raw=1`), les téléchargements (`download=1`) et calcule les vignettes GD/FFmpeg en cache. |
+| `system/endpoints/thumb.php` | Moteur de distribution média et miniatures | Sert les flux bruts (`raw=1`), les téléchargements (`download=1`), les vignettes GD/FFmpeg et renvoie `403 X-Atelier-E2EE: locked` sur les comptes E2EE. |
+| `system/endpoints/delivery.php` | Portail Galerie de Livraison Client & E2EE `#k=` | Sert le portail autonome Marque Blanche (`/s/<token>`), les aperçus filigranés GD, les ZIP HD sélectifs et les flux `asset=raw` pour le déchiffrement client `#k=`. |
+| `system/endpoints/branding_asset.php` | Assets Marque Blanche | Sert logo et favicon (ETag, `nosniff`, CSP SVG sandboxée). |
 | `system/endpoints/archive.php` | Générateur d'archives à la volée | Crée des ZIP/TAR en streaming à la demande pour un sous-dossier sélectionné. |
-| `system/endpoints/dav.php` | Passerelle WebDAV (`/dav/`) | Montage natif OS RFC 4918 authentifié par *App Passwords*. |
+| `system/endpoints/dav.php` | Passerelle WebDAV (`/dav/`) | Montage natif OS RFC 4918 authentifié par *App Passwords* (`/dav/home` bloqué en E2EE). |
+| `system/endpoints/export.php` | Export RGPD (`/e/<token>`) | Téléchargement streamé ZIP + empreinte `SHA-256` et purge confirmée. |
+| `system/endpoints/calendar_public.php` | Calendrier public (`/book/`, `/cal/`) | Prise de rendez-vous publique et flux iCalendar `.ics` en lecture seule. |
+| `system/endpoints/avatar.php` / `webapp.php` / `setup.php` | Avatars, Apps externes & Assistant `/setup` | Distribution sécurisée d'avatars, apps WASM isolables (`external_apps_origin`) et assistant premier démarrage auto-verrouillé. |
 | `apps/<id>/backend/*.php` | Contrôleur backend optionnel d'application | Chargé côté serveur par `ActionRouter` via la déclaration `manifest.json` → `backend` (l'accès HTTP direct aux `.php` dans `apps/` est bloqué en 403 par `.htaccess` et `nginx.conf`). |
 
 ![Pipeline Média et Virtual File System](assets/vfs-media-pipeline.svg)

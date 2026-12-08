@@ -21,7 +21,7 @@ Atelier enforces a strict high-assurance cryptographic floor (Phase J):
   - `p384-mlkem1024-aes256gcm-sha384` (Hybrid `ECDH P-384 + FIPS 203 ML-KEM-1024`, `AES-256-GCM`, `HKDF-SHA-384`, `Argon2id`)
   - `p521-mlkem1024-aes256gcm-sha512` (Hybrid `ECDH P-521 + FIPS 203 ML-KEM-1024`, `AES-256-GCM`, `HKDF-SHA-512`)
   - `mlkem1024-pure-aes256gcm-sha512` (Pure Post-Quantum `FIPS 203 ML-KEM-1024`, `AES-256-GCM`, `HKDF-SHA-512`)
-- **Zero-Knowledge Metadata & Traffic Privacy**: Optional opaque UUID blob storage (`e2ee_<uuid>.ate2`) with `AES-256-GCM` encrypted folder manifests, size padding (`block_64k` / `pow2`), encrypted IndexedDB thumbnail & search caches, 3-level E2EE AI policy (`sovereign_only` / `cloud_no_e2ee_context` / `allow_cloud_with_warning`), and cryptographic GPU TEE remote attestation (`TeeAttestationService`, ≥ 384-bit JWS).
+- **Zero-Knowledge Metadata, `#k=` Sharing & Traffic Privacy**: Optional opaque UUID blob storage (`e2ee_<uuid>.ate2`) with `AES-256-GCM` encrypted folder manifests, size padding (`block_64k` / `pow2`), encrypted IndexedDB thumbnail & search caches, Zero-Knowledge `#k=` URL-fragment public shares sealing only per-file DEKs (zero `homeFolderKey` exposure), 3-level E2EE AI policy (`sovereign_only` / `cloud_no_e2ee_context` / `allow_cloud_with_warning`), and cryptographic GPU TEE remote attestation (`TeeAttestationService`, ≥ 384-bit JWS).
 - **Fail-Closed Server Crypto & Versioned Keyring**: `CredentialVault` supports `libsodium XChaCha20-Poly1305` (`v3:sodium:<kid>:`) and `OpenSSL AES-256-GCM` (`v1:gcm:<kid>:`) over a versioned keyring (`storage/.vault_keyring.json`) ensuring lossless master key rotations, with strict `fail_closed_crypto` forbidding pure-PHP fallback.
 - **Tamper-Evident Audit Logging**: `AuditLogger` v2 seals every audit entry in a `SHA-384` + `HMAC-SHA-384` hash-chain (continuous across key rotations via `kid`) with non-blocking asynchronous WORM forwarding to external SIEM collectors (`CEF`, `JSON`, `OpenTelemetry`).
 - **Strict Nonce CSP, Passkeys & Origin Isolation**: Per-request cryptographic `nonce` (`legacy` / `report_only` / `enforce` without third-party script CDNs or inline `on*=` handlers), enforced `webauthn_policy` (blocking password downgrade & requiring UV), and end-to-end dedicated origin isolation (`external_apps_origin`) for `apps/external/`.
@@ -58,8 +58,8 @@ We welcome responsible security research and coordinated vulnerability disclosur
 ## 4. Scope & Out-of-Scope
 
 ### In Scope
-- Atelier PHP Kernel (`system/kernel/`, `system/endpoints/` including `api.php`, `dav.php`, `thumb.php`, `export.php`, `archive.php`, `webapp.php`, `calendar_public.php`, `setup.php`, `avatar.php`, plus `index.php`)
-- Userland Core & E2EE Engine (`system/userland/core/`, `system/userland/services/`, `system/userland/crypto/`)
+- Atelier PHP Kernel (`system/kernel/`, `system/endpoints/` including `api.php`, `dav.php`, `thumb.php`, `delivery.php`, `branding_asset.php`, `export.php`, `archive.php`, `webapp.php`, `calendar_public.php`, `setup.php`, `avatar.php`, plus `index.php`)
+- Userland Core, Delivery Portal & E2EE Engine (`system/userland/core/`, `system/userland/services/`, `system/userland/crypto/`, `system/userland/delivery/`)
 - Built-in Applications (`apps/`)
 - Authentication, RBAC, ACLs, WebAuthn FIDO2, WebDAV `/dav/`, Share links `/s/`, External App archive auditing, AI Gateway anti-SSRF & Sovereign AI guardrails.
 
