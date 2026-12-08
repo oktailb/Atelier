@@ -18,10 +18,21 @@ Thumbs.db
 .DS_Store
 desktop.ini
 
-# Runtime storage, secrets & local user data (created fresh via volumes)
+# Runtime storage, secrets, local config & user data (created fresh via volumes — AUD-2026-17)
 .admin_password_hash
 .permissions.json
 .thumbnails
+.user.ini
+Dockerfile
+docker-compose.yml
+phpstan.neon
+config/config.php
+config/desktop.json
+config/external_apps.json
+config/formats.json
+config/storage.php
+users/
+public_photo.jpg/
 storage/*
 !storage/.htaccess
 

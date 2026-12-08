@@ -134,11 +134,17 @@ class TeeAttestationService {
                 $picked = null;
                 foreach ($rawKey['keys'] as $k) {
                     if (!is_array($k)) continue;
-                    if ($kid !== '' && (string)($k['kid'] ?? '') === $kid) { $picked = $k; break; }
-                    if ($picked === null) $picked = $k;
+                    if ($kid !== '') {
+                        if ((string)($k['kid'] ?? '') === $kid) {
+                            $picked = $k;
+                            break;
+                        }
+                    } elseif ($picked === null) {
+                        $picked = $k;
+                    }
                 }
                 if ($picked === null) {
-                    return ['ok' => false, 'code' => 'tee_invalid_key', 'error' => 'No usable key found in JWKS.'];
+                    return ['ok' => false, 'code' => 'tee_invalid_key', 'error' => $kid !== '' ? "No matching kid '{$kid}' found in JWKS." : 'No usable key found in JWKS.'];
                 }
                 $rawKey = $picked;
             }
@@ -322,35 +328,97 @@ class TeeAttestationService {
             return ['success' => false, 'status' => 400, 'code' => 'tee_invalid_signature', 'error' => 'Cryptographic signature verification failed on TEE attestation token.'];
         }
 
-        // Temporal freshness checks (with 60s skew)
+        // Temporal freshness checks (fail-closed on missing exp — AUD-2026-13)
         $now = time();
-        if (isset($claims['exp']) && is_numeric($claims['exp']) && ((int)$claims['exp'] + 60) < $now) {
+        if (!isset($claims['exp']) || !is_numeric($claims['exp'])) {
+            return ['success' => false, 'status' => 400, 'code' => 'tee_missing_exp', 'error' => 'TEE attestation token must include a numeric exp claim.'];
+        }
+        if (((int)$claims['exp'] + 60) < $now) {
             return ['success' => false, 'status' => 400, 'code' => 'tee_token_expired', 'error' => 'TEE attestation token has expired.'];
         }
         if (isset($claims['nbf']) && is_numeric($claims['nbf']) && ((int)$claims['nbf'] - 60) > $now) {
             return ['success' => false, 'status' => 400, 'code' => 'tee_token_not_yet_valid', 'error' => 'TEE attestation token is not valid yet (nbf).'];
         }
 
+        // Domain binding check when token declares `aud` (prevents cross-domain relay of attested tokens)
+        if (!empty($claims['aud'])) {
+            $audList = is_array($claims['aud']) ? $claims['aud'] : [$claims['aud']];
+            $audMatched = false;
+            foreach ($audList as $a) {
+                $aHost = self::normalizeDomainHost((string)$a);
+                if ($aHost !== '' && $aHost === $domain) {
+                    $audMatched = true;
+                    break;
+                }
+            }
+            if (!$audMatched) {
+                AuditLogger::log($root, 'tee_attestation_failed', $domain, 'blocked', ['reason' => 'aud_domain_mismatch']);
+                return ['success' => false, 'status' => 400, 'code' => 'tee_domain_mismatch', 'error' => 'TEE attestation aud claim does not match target enclave domain.'];
+            }
+        }
+
         // Nonce anti-replay check
         $tokenNonce = (string)($claims['eat_nonce'] ?? ($claims['nonce'] ?? ''));
-        if ($expectedNonce !== '' && !hash_equals($expectedNonce, $tokenNonce)) {
+        if ($expectedNonce !== '' && ($tokenNonce === '' || !hash_equals($expectedNonce, $tokenNonce))) {
             AuditLogger::log($root, 'tee_attestation_failed', $domain, 'blocked', ['reason' => 'nonce_mismatch']);
             return ['success' => false, 'status' => 400, 'code' => 'tee_nonce_mismatch', 'error' => 'TEE attestation nonce mismatch (possible replay attack).'];
         }
 
-        // Security posture claims: debug must be disabled; secure boot & measurement must pass
-        if (isset($claims['dbgstat']) && strtolower((string)$claims['dbgstat']) !== 'disabled') {
-            AuditLogger::log($root, 'tee_attestation_failed', $domain, 'blocked', ['reason' => 'debug_enabled']);
-            return ['success' => false, 'status' => 400, 'code' => 'tee_debug_enabled', 'error' => 'TEE enclave rejected: hardware debug mode is enabled (dbgstat != disabled).'];
+        // Security posture claims (AUD-2026-13): fail closed on empty/missing posture AND inspect NVIDIA `submods` recursively
+        $validatePosture = static function (array $node, bool &$hasDbgOk, bool &$hasSecBootOk, bool &$hasMeasOk) use (&$validatePosture): ?array {
+            if (array_key_exists('dbgstat', $node)) {
+                if (strtolower((string)$node['dbgstat']) !== 'disabled') {
+                    return ['code' => 'tee_debug_enabled', 'error' => 'TEE enclave rejected: hardware debug mode is enabled (dbgstat != disabled).'];
+                }
+                $hasDbgOk = true;
+            }
+            if (array_key_exists('debug_disabled', $node)) {
+                if (!$node['debug_disabled']) {
+                    return ['code' => 'tee_debug_enabled', 'error' => 'TEE enclave rejected: debug_disabled must be true.'];
+                }
+                $hasDbgOk = true;
+            }
+            if (array_key_exists('secboot', $node)) {
+                if (!$node['secboot']) {
+                    return ['code' => 'tee_secboot_failed', 'error' => 'TEE enclave rejected: hardware secure boot is not active.'];
+                }
+                $hasSecBootOk = true;
+            }
+            if (array_key_exists('measres', $node)) {
+                if (strtolower((string)$node['measres']) !== 'success') {
+                    return ['code' => 'tee_measurement_failed', 'error' => 'TEE enclave rejected: remote attestation measurement status is not success.'];
+                }
+                $hasMeasOk = true;
+            }
+            if (isset($node['submods']) && is_array($node['submods'])) {
+                foreach ($node['submods'] as $sub) {
+                    if (is_array($sub)) {
+                        $subErr = $validatePosture($sub, $hasDbgOk, $hasSecBootOk, $hasMeasOk);
+                        if ($subErr !== null) {
+                            return $subErr;
+                        }
+                    }
+                }
+            }
+            return null;
+        };
+
+        $hasDbgOk = false;
+        $hasSecBootOk = false;
+        $hasMeasOk = false;
+        $postureErr = $validatePosture($claims, $hasDbgOk, $hasSecBootOk, $hasMeasOk);
+        if ($postureErr !== null) {
+            AuditLogger::log($root, 'tee_attestation_failed', $domain, 'blocked', ['reason' => $postureErr['code']]);
+            return ['success' => false, 'status' => 400, 'code' => $postureErr['code'], 'error' => $postureErr['error']];
         }
-        if (array_key_exists('debug_disabled', $claims) && !$claims['debug_disabled']) {
-            return ['success' => false, 'status' => 400, 'code' => 'tee_debug_enabled', 'error' => 'TEE enclave rejected: debug_disabled must be true.'];
-        }
-        if (array_key_exists('secboot', $claims) && !$claims['secboot']) {
-            return ['success' => false, 'status' => 400, 'code' => 'tee_secboot_failed', 'error' => 'TEE enclave rejected: hardware secure boot is not active.'];
-        }
-        if (isset($claims['measres']) && strtolower((string)$claims['measres']) !== 'success') {
-            return ['success' => false, 'status' => 400, 'code' => 'tee_measurement_failed', 'error' => 'TEE enclave rejected: remote attestation measurement status is not success.'];
+        if (!$hasDbgOk || !$hasSecBootOk) {
+            AuditLogger::log($root, 'tee_attestation_failed', $domain, 'blocked', ['reason' => 'incomplete_posture_claims']);
+            return [
+                'success' => false,
+                'status'  => 400,
+                'code'    => 'tee_incomplete_posture',
+                'error'   => 'TEE attestation token must explicitly attest debug-disabled and secboot=true.'
+            ];
         }
 
         $measurement = self::extractMeasurement($claims);
@@ -417,6 +485,11 @@ class TeeAttestationService {
             AuditLogger::log($root, 'tee_attestation_failed', $endpoint, 'blocked', ['reason' => 'ssrf_blocked']);
             return ['success' => false, 'status' => 400, 'code' => 'tee_ssrf_blocked', 'error' => 'Endpoint blocked by anti-SSRF policy.'];
         }
+        // Security (AUD-2026-13): Require HTTPS for remote TEE attestation probes to prevent MITM spoofing
+        if (!preg_match('#^https://#i', $endpoint)) {
+            AuditLogger::log($root, 'tee_attestation_failed', $endpoint, 'blocked', ['reason' => 'https_required']);
+            return ['success' => false, 'status' => 400, 'code' => 'tee_https_required', 'error' => 'Remote TEE attestation probe requires an HTTPS endpoint.'];
+        }
 
         // AUD-J-19: Require an administrator-pinned vendor public key (e.g. NVIDIA NRAS / AMD / Intel JWKS)
         // unless `allow_tofu_key` is explicitly opted-in, preventing untrusted endpoints from self-attesting.
@@ -465,8 +538,8 @@ class TeeAttestationService {
                 return $len;
             }
         ]);
-        if (defined('CURLPROTO_HTTP') && defined('CURLPROTO_HTTPS')) {
-            curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+        if (defined('CURLPROTO_HTTPS')) {
+            curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
         }
         if (!empty($ssrf['pinned_ip']) && !filter_var($ssrf['host'], FILTER_VALIDATE_IP) && defined('CURLOPT_RESOLVE')) {
             $pinIp = (strpos($ssrf['pinned_ip'], ':') !== false) ? ('[' . $ssrf['pinned_ip'] . ']') : $ssrf['pinned_ip'];

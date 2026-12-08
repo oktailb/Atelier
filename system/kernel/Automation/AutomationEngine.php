@@ -684,20 +684,21 @@ class AutomationEngine {
             return ['success' => false, 'status' => 'failed', 'error' => 'Destination filename blocked by security policy.'];
         }
 
-        $destAbsDir = $destDirRel === ''
-            ? realpath($mediaDir)
-            : rtrim((string)realpath($mediaDir), '/\\') . '/' . $destDirRel;
-        if (!$destAbsDir) {
-            return ['success' => false, 'status' => 'failed', 'error' => 'Media root unavailable.'];
+        $resolvedDest = PathValidator::resolveVirtualTarget($destDirRel, $mediaDir);
+        if ($resolvedDest === null) {
+            return ['success' => false, 'status' => 'failed', 'error' => 'Destination directory outside media sandbox.'];
         }
+        $realSandbox = $resolvedDest['sandbox'];
+        $destAbsDir = $resolvedDest['abs'];
         if (!is_dir($destAbsDir)) {
             if (!@mkdir($destAbsDir, 0755, true)) {
                 return ['success' => false, 'status' => 'failed', 'error' => 'Unable to create destination directory.'];
             }
         }
         $realDestDir = realpath($destAbsDir);
-        $realMedia = realpath($mediaDir);
-        if (!$realDestDir || !$realMedia || strpos(str_replace('\\', '/', $realDestDir) . '/', str_replace('\\', '/', $realMedia) . '/') !== 0) {
+        $normSandbox = rtrim(str_replace('\\', '/', $realSandbox), '/');
+        $normDest = $realDestDir ? rtrim(str_replace('\\', '/', $realDestDir), '/') : '';
+        if (!$realDestDir || ($normDest !== $normSandbox && strpos($normDest . '/', $normSandbox . '/') !== 0)) {
             return ['success' => false, 'status' => 'failed', 'error' => 'Destination directory outside media sandbox.'];
         }
 
@@ -873,15 +874,19 @@ class AutomationEngine {
             }
         }
 
-        $outAbsDir = $outDirRel === ''
-            ? realpath($mediaDir)
-            : rtrim((string)realpath($mediaDir), '/\\') . '/' . $outDirRel;
+        $resolvedOut = PathValidator::resolveVirtualTarget($outDirRel, $mediaDir);
+        if ($resolvedOut === null) {
+            return ['success' => false, 'status' => 'failed', 'error' => 'Output directory outside media sandbox.'];
+        }
+        $realOutSandbox = $resolvedOut['sandbox'];
+        $outAbsDir = $resolvedOut['abs'];
         if (!is_dir($outAbsDir)) {
             @mkdir($outAbsDir, 0755, true);
         }
         $realOutDir = realpath($outAbsDir);
-        $realMedia = realpath($mediaDir);
-        if (!$realOutDir || !$realMedia || strpos(str_replace('\\', '/', $realOutDir) . '/', str_replace('\\', '/', $realMedia) . '/') !== 0) {
+        $normOutSandbox = rtrim(str_replace('\\', '/', $realOutSandbox), '/');
+        $normOutDir = $realOutDir ? rtrim(str_replace('\\', '/', $realOutDir), '/') : '';
+        if (!$realOutDir || ($normOutDir !== $normOutSandbox && strpos($normOutDir . '/', $normOutSandbox . '/') !== 0)) {
             return ['success' => false, 'status' => 'failed', 'error' => 'Output directory outside media sandbox.'];
         }
 

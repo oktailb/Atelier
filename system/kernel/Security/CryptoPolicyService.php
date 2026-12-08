@@ -266,8 +266,14 @@ class CryptoPolicyService {
         }
 
         $parts = @parse_url($baseUrl);
-        $host = strtolower(trim((string)($parts['host'] ?? ''), '[]'));
+        $host = rtrim(strtolower(trim((string)($parts['host'] ?? ''), '[]')), '.');
         if ($host === '') return false;
+
+        // Security (AUD-2026-11): ALWAYS block cloud metadata hostnames & IPs BEFORE `.internal` check
+        if (in_array($host, ['metadata.google.internal', 'metadata', '169.254.169.254', 'fd00:ec2::254', '100.100.100.200'], true)
+            || (filter_var($host, FILTER_VALIDATE_IP) && UrlValidator::isCloudMetadataIp($host))) {
+            return false;
+        }
 
         // Explicit SuperAdmin sovereign / TEE allowlist
         foreach ((array)$policy['sovereign_ai_domains'] as $dom) {
@@ -287,11 +293,6 @@ class CryptoPolicyService {
         if ($host === 'localhost' || $host === '127.0.0.1' || $host === '::1'
             || substr($host, -6) === '.local' || substr($host, -4) === '.lan' || substr($host, -9) === '.internal') {
             return true;
-        }
-
-        // AUD-J-05: Never treat cloud metadata IPs (169.254.169.254, fd00:ec2::254, etc.) as sovereign LAN AI hosts
-        if (UrlValidator::isCloudMetadataIp($host)) {
-            return false;
         }
 
         // Private RFC1918 IPv4 / ULA IPv6 (self-hosted Ollama / vLLM / LM Studio on LAN)
@@ -674,18 +675,17 @@ class CryptoPolicyService {
         }
 
         if ($identityRow) {
-            // AUD-J-13: Optimistic concurrency guard when rotating an existing vault identity
+            // AUD-J-13 / AUD-2026-29: Mandatory optimistic concurrency guard when overwriting an existing vault identity
             $expectedPrevFp = trim((string)($input['expected_previous_fingerprint'] ?? ''));
-            if ($expectedPrevFp !== '') {
-                $currentFp = (string)($identityRow['key_fingerprint'] ?? '');
-                $currentSuffix = (string)preg_replace('/^uid:-?\d+:/', '', $currentFp);
-                if (!hash_equals($currentFp, $expectedPrevFp) && !hash_equals($currentSuffix, $expectedPrevFp)) {
-                    return [
-                        'success' => false,
-                        'status'  => 409,
-                        'error'   => 'Vault identity fingerprint mismatch (concurrent rotation or stale session detected).'
-                    ];
-                }
+            $currentFp = (string)($identityRow['key_fingerprint'] ?? '');
+            $currentSuffix = (string)preg_replace('/^uid:-?\d+:/', '', $currentFp);
+            if ($expectedPrevFp === ''
+                || (!hash_equals($currentFp, $expectedPrevFp) && !hash_equals($currentSuffix, $expectedPrevFp))) {
+                return [
+                    'success' => false,
+                    'status'  => 409,
+                    'error'   => 'Vault identity fingerprint mismatch or missing expected_previous_fingerprint (concurrent rotation or stale session detected).'
+                ];
             }
             $store->update('vault_keys', [
                 'key_fingerprint' => 'uid:' . $userId . ':' . substr($fingerprint, 0, 32),

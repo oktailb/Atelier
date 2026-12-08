@@ -126,9 +126,14 @@ class AuditLogger {
         if (empty($pol['siem_enabled']) || empty($pol['siem_endpoint'])) {
             return ['sent' => 0, 'failed' => 0, 'remaining' => 0];
         }
-        $lines = @file($queueFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+        // Security (AUD-2026-12): Atomically rename spool to a unique `.draining` file so concurrent appends are never lost
+        $drainingFile = $queueFile . '.draining.' . bin2hex(random_bytes(4));
+        if (!@rename($queueFile, $drainingFile)) {
+            return ['sent' => 0, 'failed' => 0, 'remaining' => 0];
+        }
+        $lines = @file($drainingFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
         if (!is_array($lines) || empty($lines)) {
-            @unlink($queueFile);
+            @unlink($drainingFile);
             return ['sent' => 0, 'failed' => 0, 'remaining' => 0];
         }
         $sent = 0;
@@ -149,10 +154,9 @@ class AuditLogger {
                 $keep[] = $ln;
             }
         }
-        if (empty($keep)) {
-            @unlink($queueFile);
-        } else {
-            @file_put_contents($queueFile, implode("\n", $keep) . "\n", LOCK_EX);
+        @unlink($drainingFile);
+        if (!empty($keep)) {
+            @file_put_contents($queueFile, implode("\n", $keep) . "\n", FILE_APPEND | LOCK_EX);
             @chmod($queueFile, 0600);
         }
         return ['sent' => $sent, 'failed' => $failed, 'remaining' => count($keep)];
@@ -187,43 +191,59 @@ class AuditLogger {
                 }
             }
 
-            // Retrieve previous chain head hash
-            $prevHash = self::GENESIS_HASH;
-            $lastRows = $store->select('audit_logs', [], ['id' => 'DESC'], 1);
-            if (!empty($lastRows) && is_array($lastRows[0])) {
-                $prevDecoded = @json_decode((string)($lastRows[0]['details_json'] ?? '{}'), true);
-                if (is_array($prevDecoded) && !empty($prevDecoded['_chain']['entry_hash'])) {
-                    $prevHash = (string)$prevDecoded['_chain']['entry_hash'];
+            // Security (AUD-2026-12): Serialize chain-head read + insert under an exclusive flock to prevent concurrent forks
+            $lockDir = ConfigStore::getStorageDir($root);
+            if (!is_dir($lockDir)) {
+                @mkdir($lockDir, 0755, true);
+            }
+            $chainLockFp = @fopen($lockDir . '/.audit_chain.lock', 'c+');
+            if ($chainLockFp) {
+                @flock($chainLockFp, LOCK_EX);
+            }
+            try {
+                // Retrieve previous chain head hash
+                $prevHash = self::GENESIS_HASH;
+                $lastRows = $store->select('audit_logs', [], ['id' => 'DESC'], 1);
+                if (!empty($lastRows) && is_array($lastRows[0])) {
+                    $prevDecoded = @json_decode((string)($lastRows[0]['details_json'] ?? '{}'), true);
+                    if (is_array($prevDecoded) && !empty($prevDecoded['_chain']['entry_hash'])) {
+                        $prevHash = (string)$prevDecoded['_chain']['entry_hash'];
+                    }
+                }
+
+                $now = time();
+                $rowData = [
+                    'user_id'     => $user ? (int)$user['id'] : null,
+                    'username'    => $rawUsername,
+                    'action'      => $action,
+                    'target_path' => $loggedTarget,
+                    'ip_address'  => $loggedIp,
+                    'status'      => $status,
+                    'created_at'  => $now
+                ];
+
+                $activeKid = CredentialVault::getActiveKeyId($root);
+                $entryHash = self::computeEntryHash($prevHash, $rowData, $cleanDetails);
+                $sig = self::signEntryHash($root, $entryHash, $activeKid);
+                $storedDetails = $cleanDetails;
+                $storedDetails['_chain'] = [
+                    'v'          => 2,
+                    'alg'        => 'SHA-384+HMAC-SHA-384',
+                    'kid'        => $activeKid,
+                    'prev_hash'  => $prevHash,
+                    'entry_hash' => $entryHash,
+                    'sig'        => $sig
+                ];
+
+                $rowData['details_json'] = json_encode($storedDetails, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '{}';
+                $insertedId = $store->insert('audit_logs', $rowData);
+                $rowData['id'] = $insertedId;
+            } finally {
+                if ($chainLockFp) {
+                    @flock($chainLockFp, LOCK_UN);
+                    @fclose($chainLockFp);
                 }
             }
-
-            $now = time();
-            $rowData = [
-                'user_id'     => $user ? (int)$user['id'] : null,
-                'username'    => $rawUsername,
-                'action'      => $action,
-                'target_path' => $loggedTarget,
-                'ip_address'  => $loggedIp,
-                'status'      => $status,
-                'created_at'  => $now
-            ];
-
-            $activeKid = CredentialVault::getActiveKeyId($root);
-            $entryHash = self::computeEntryHash($prevHash, $rowData, $cleanDetails);
-            $sig = self::signEntryHash($root, $entryHash, $activeKid);
-            $storedDetails = $cleanDetails;
-            $storedDetails['_chain'] = [
-                'v'          => 2,
-                'alg'        => 'SHA-384+HMAC-SHA-384',
-                'kid'        => $activeKid,
-                'prev_hash'  => $prevHash,
-                'entry_hash' => $entryHash,
-                'sig'        => $sig
-            ];
-
-            $rowData['details_json'] = json_encode($storedDetails, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '{}';
-            $insertedId = $store->insert('audit_logs', $rowData);
-            $rowData['id'] = $insertedId;
 
             // AUD-J-11: Enqueue SIEM WORM events non-blockingly so slow/offline SIEM never stalls user API requests
             if (class_exists('\Atelier\Kernel\Security\HardeningService')) {
@@ -248,12 +268,15 @@ class AuditLogger {
     public static function verifyChain(string $baseOrRoot, int $limit = 500): array {
         $root = ConfigStore::resolveRoot($baseOrRoot);
         $store = AtelierStore::forRoot($baseOrRoot);
-        $rows = array_reverse($store->select('audit_logs', [], ['id' => 'DESC'], max(1, min($limit, 5000))));
+        $maxRows = max(1, min($limit, 5000));
+        $rows = array_reverse($store->select('audit_logs', [], ['id' => 'DESC'], $maxRows));
+        $isFullScan = (count($rows) < $maxRows);
 
         $checked = 0;
         $legacyUnhashed = 0;
         $broken = [];
         $expectedPrev = null;
+        $seenChained = false;
         $headHash = self::GENESIS_HASH;
         $firstId = null;
         $lastId = null;
@@ -266,6 +289,10 @@ class AuditLogger {
             $decoded = @json_decode((string)($row['details_json'] ?? '{}'), true);
             if (!is_array($decoded) || empty($decoded['_chain']) || !is_array($decoded['_chain'])) {
                 $legacyUnhashed++;
+                // Security (AUD-2026-12): An unhashed entry AFTER chained v2 entries indicates tampering/injection
+                if ($seenChained) {
+                    $broken[] = ['id' => $id, 'action' => (string)($row['action'] ?? ''), 'reasons' => ['unhashed_after_chain']];
+                }
                 continue;
             }
             $chain = $decoded['_chain'];
@@ -278,9 +305,15 @@ class AuditLogger {
             $recordedSig = (string)($chain['sig'] ?? '');
 
             $reasons = [];
-            if ($expectedPrev !== null && !hash_equals($expectedPrev, $prevHash)) {
+            if (!$seenChained) {
+                // On a full scan with no prior truncation, the very first chained entry must anchor to GENESIS_HASH
+                if ($isFullScan && !hash_equals(self::GENESIS_HASH, $prevHash)) {
+                    $reasons[] = 'broken_genesis_link';
+                }
+            } elseif ($expectedPrev !== null && !hash_equals($expectedPrev, $prevHash)) {
                 $reasons[] = 'broken_prev_link';
             }
+            $seenChained = true;
             $recomputed = self::computeEntryHash($prevHash, $row, $cleanDetails);
             if (!hash_equals($recomputed, $recordedHash)) {
                 $reasons[] = 'entry_hash_mismatch';

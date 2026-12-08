@@ -85,8 +85,15 @@
     }
 
     getIframeSandbox(effectiveUrl) {
-      if (effectiveUrl && effectiveUrl.includes('action=browser_proxy')) {
+      if (!effectiveUrl) {
+        return 'allow-scripts allow-forms allow-popups';
+      }
+      if (effectiveUrl.includes('action=browser_proxy')) {
         // Proxied same-origin responses MUST NOT receive allow-same-origin
+        return 'allow-scripts allow-forms allow-popups';
+      }
+      // Security (AUD-2026-15): Never grant allow-same-origin to non-HTTP(S) / local HTML frames
+      if (!/^https?:\/\//i.test(effectiveUrl)) {
         return 'allow-scripts allow-forms allow-popups';
       }
       return 'allow-scripts allow-same-origin allow-forms allow-popups';
@@ -236,12 +243,25 @@
       const trimmed = (input || '').trim();
       if (!trimmed) return '';
 
-      // Direct protocols
-      if (trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.startsWith('file://')) {
+      // Security (AUD-2026-15): Strictly reject dangerous URI schemes (javascript:, data:, vbscript:, file:, blob:)
+      const compact = trimmed.replace(/[\x00-\x20]+/g, '').toLowerCase();
+      if (/^(?:javascript|data|vbscript|file|blob):/.test(compact)) {
+        return '';
+      }
+
+      // Direct HTTP(S) protocols
+      if (/^https?:\/\//i.test(trimmed)) {
         return trimmed;
       }
 
-      // Local absolute or relative paths
+      // Reject any other explicit URI scheme before the first slash
+      const firstColon = trimmed.indexOf(':');
+      const firstSlash = trimmed.indexOf('/');
+      if (firstColon !== -1 && (firstSlash === -1 || firstColon < firstSlash)) {
+        return `https://duckduckgo.com/?q=${encodeURIComponent(trimmed)}`;
+      }
+
+      // Local safe relative paths (without protocol prefix)
       if (trimmed.startsWith('/') || trimmed.startsWith('./') || trimmed.endsWith('.html') || trimmed.endsWith('.htm')) {
         return trimmed;
       }

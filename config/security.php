@@ -40,10 +40,13 @@ $rate_limits = [
 ];
 
 // Dangerous file extensions strictly forbidden for upload / execution
+// Synchronized with FormatRegistry::FORBIDDEN_UPLOAD_EXTENSIONS (AUD-2026-33)
 $forbidden_upload_extensions = [
-    'php', 'phtml', 'php3', 'php4', 'php5', 'phps', 'phar', 'inc',
-    'js', 'css', 'html', 'htm', 'htaccess', 'htpasswd', 'sh', 'bat',
-    'cmd', 'exe', 'dll', 'py', 'pl', 'cgi', 'hash', 'ini', 'sql', 'bak'
+    'php', 'phtml', 'php3', 'php4', 'php5', 'php7', 'php8', 'phps', 'phar', 'pht', 'shtml', 'inc',
+    'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'css', 'html', 'htm', 'xhtml', 'mhtml', 'xml', 'xsl', 'xslt',
+    'htaccess', 'htpasswd', 'sh', 'bash', 'zsh', 'bat', 'cmd', 'ps1', 'vbs', 'vbe', 'wsf', 'hta',
+    'exe', 'dll', 'com', 'scr', 'msi', 'jar', 'war', 'py', 'pl', 'rb', 'cgi', 'asp', 'aspx', 'jsp', 'jspx',
+    'hash', 'ini', 'sql', 'bak', 'env'
 ];
 
 // Default permissions granted to guests (when not admin)

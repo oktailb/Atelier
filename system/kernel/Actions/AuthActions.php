@@ -349,6 +349,11 @@ class AuthActions {
             }
             $cur = AuthManager::getCurrentUser();
             $sid = (int)($in['session_id'] ?? $in['id'] ?? 0);
+            $store = \Atelier\Kernel\Data\AtelierStore::forRoot($project_root);
+            $sessRow = $store->selectOne('user_sessions', ['id' => $sid]);
+            if ($sessRow && !empty($sessRow['user_id']) && !AuthManager::canManageTargetUser($project_root, (int)$sessRow['user_id'])) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
             $res = SessionRegistry::revokeSession($project_root, $sid, $cur ? (int)$cur['id'] : null, AuthManager::isAdminLoggedIn());
             return ['status' => $res['status'], 'data' => $res];
         }
@@ -434,9 +439,18 @@ class AuthActions {
             if (!$cur) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => 'A multi-user account session is required to configure 2FA.']];
             }
+            $rlKey = 'auth_2fa_mgmt_' . (int)$cur['id'] . '_' . RateLimiter::getClientIp();
+            if (!RateLimiter::check($rlKey, 10, 900)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => __t('api.err_rate_limit')]];
+            }
             $curPwd = isset($in['current_password']) ? (string)$in['current_password'] : (isset($in['password']) ? (string)$in['password'] : null);
             $curCode = isset($in['current_totp_code']) ? (string)$in['current_totp_code'] : (isset($in['totp_code']) ? (string)$in['totp_code'] : null);
             $res = TotpManager::beginSetup($project_root, (int)$cur['id'], $curPwd, $curCode);
+            if (empty($res['success']) && in_array((int)($res['status'] ?? 0), [401, 403], true)) {
+                RateLimiter::increment($rlKey);
+            } elseif (!empty($res['success'])) {
+                RateLimiter::reset($rlKey);
+            }
             return ['status' => $res['status'], 'data' => $res];
         }
 
@@ -445,10 +459,17 @@ class AuthActions {
             if (!$cur) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => 'A multi-user account session is required to confirm 2FA.']];
             }
+            $rlKey = 'auth_2fa_mgmt_' . (int)$cur['id'] . '_' . RateLimiter::getClientIp();
+            if (!RateLimiter::check($rlKey, 10, 900)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => __t('api.err_rate_limit')]];
+            }
             $code = trim((string)($in['totp_code'] ?? $in['code'] ?? ''));
             $res = TotpManager::confirmSetup($project_root, (int)$cur['id'], $code);
             if (!empty($res['success']) && !empty($res['user'])) {
                 $_SESSION['atelier_user'] = $res['user'];
+                RateLimiter::reset($rlKey);
+            } elseif (empty($res['success'])) {
+                RateLimiter::increment($rlKey);
             }
             return ['status' => $res['status'], 'data' => $res];
         }
@@ -464,10 +485,21 @@ class AuthActions {
             if (!$adminBypass && (!$cur || (int)$cur['id'] !== $targetId)) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
             }
+            // Security (AUD-2026-18): Regular admins may never disable 2FA on superadmin accounts
+            if ($adminBypass && !AuthManager::canManageTargetUser($project_root, $targetId)) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => 'Only a superadmin may modify 2FA on a superadmin account.']];
+            }
+            $rlKey = 'auth_2fa_mgmt_' . ($cur ? (int)$cur['id'] : 0) . '_' . RateLimiter::getClientIp();
+            if (!$adminBypass && !RateLimiter::check($rlKey, 10, 900)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => __t('api.err_rate_limit')]];
+            }
             $pwd = isset($in['password']) ? (string)$in['password'] : null;
             $res = TotpManager::disable($project_root, $targetId, $pwd, $adminBypass);
             if (!empty($res['success']) && $cur && (int)$cur['id'] === $targetId && !empty($res['user'])) {
                 $_SESSION['atelier_user'] = $res['user'];
+                RateLimiter::reset($rlKey);
+            } elseif (!$adminBypass && empty($res['success'])) {
+                RateLimiter::increment($rlKey);
             }
             return ['status' => $res['status'], 'data' => $res];
         }
@@ -477,8 +509,17 @@ class AuthActions {
             if (!$cur) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
             }
+            $rlKey = 'auth_2fa_mgmt_' . (int)$cur['id'] . '_' . RateLimiter::getClientIp();
+            if (!RateLimiter::check($rlKey, 10, 900)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => __t('api.err_rate_limit')]];
+            }
             $pwd = (string)($in['password'] ?? '');
             $res = TotpManager::regenerateRecoveryCodes($project_root, (int)$cur['id'], $pwd);
+            if (!empty($res['success'])) {
+                RateLimiter::reset($rlKey);
+            } else {
+                RateLimiter::increment($rlKey);
+            }
             return ['status' => $res['status'], 'data' => $res];
         }
 
@@ -581,27 +622,53 @@ class AuthActions {
         // ---------------------------------------------------------------------
 
         if ($action === 'change_password') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            // Security (AUD-2026-05): Legacy root password rotation is strictly superadmin-only
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
 
-            $current_pass = $_POST['current_password'] ?? $raw_body['current_password'] ?? '';
-            $new_pass     = $_POST['new_password'] ?? $raw_body['new_password'] ?? '';
+            $curUser = AuthManager::getCurrentUser();
+            $rlKey = 'auth_chgpwd_' . ($curUser ? (int)$curUser['id'] : 0) . '_' . RateLimiter::getClientIp();
+            if (!RateLimiter::check($rlKey, 5, 900)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => __t('api.err_rate_limit')]];
+            }
+
+            $current_pass = (string)($_POST['current_password'] ?? $raw_body['current_password'] ?? '');
+            $new_pass     = (string)($_POST['new_password'] ?? $raw_body['new_password'] ?? '');
 
             $authCfg = AuthSettings::load($project_root);
             $minLen = max(6, (int)($authCfg['min_password_length'] ?? 8));
-            if (empty($new_pass) || strlen($new_pass) < $minLen) {
+            if ($new_pass === '' || strlen($new_pass) < $minLen) {
                 return ['status' => 400, 'data' => ['success' => false, 'error' => __t('api.err_pwd_short')]];
             }
 
+            // Multi-user superadmin rotates their own DB password (never silently creates legacy .admin_password_hash)
+            if ($curUser && !empty($curUser['id'])) {
+                $dbUser = UserManager::findById($project_root, (int)$curUser['id']);
+                $dbHash = (string)($dbUser['password_hash'] ?? '');
+                if ($dbHash === '' || !password_verify($current_pass, $dbHash)) {
+                    RateLimiter::increment($rlKey);
+                    return ['status' => 401, 'data' => ['success' => false, 'error' => __t('api.err_current_pwd_invalid')]];
+                }
+                $upd = UserManager::updateUser($project_root, (int)$curUser['id'], ['password' => $new_pass], $base_dir);
+                if (!empty($upd['success'])) {
+                    RateLimiter::reset($rlKey);
+                    SessionRegistry::revokeOtherSessions($project_root, (int)$curUser['id']);
+                    return ['status' => 200, 'data' => ['success' => true, 'message' => __t('api.msg_pwd_updated')]];
+                }
+                return ['status' => (int)($upd['status'] ?? 500), 'data' => ['success' => false, 'error' => (string)($upd['error'] ?? __t('api.err_pwd_save'))]];
+            }
+
+            // Legacy root-only installation (.admin_password_hash)
             $admin_hash = AuthManager::getPasswordHash('', $base_dir);
-            if (!empty($admin_hash) && !password_verify($current_pass, $admin_hash)) {
+            if ($admin_hash === '' || !password_verify($current_pass, $admin_hash)) {
+                RateLimiter::increment($rlKey);
                 return ['status' => 401, 'data' => ['success' => false, 'error' => __t('api.err_current_pwd_invalid')]];
             }
 
             if (AuthManager::updatePasswordHash($new_pass, $base_dir)) {
-                $curUser = AuthManager::getCurrentUser();
-                SessionRegistry::revokeOtherSessions($project_root, $curUser ? (int)$curUser['id'] : null);
+                RateLimiter::reset($rlKey);
+                SessionRegistry::revokeOtherSessions($project_root, null);
                 return ['status' => 200, 'data' => ['success' => true, 'message' => __t('api.msg_pwd_updated')]];
             }
 

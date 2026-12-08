@@ -2140,7 +2140,7 @@
           }
           popup.location.href = res.auth_url;
           const onMsg = async (ev) => {
-            if (ev.origin !== window.location.origin) return;
+            if (ev.origin !== window.location.origin || ev.source !== popup) return;
             if (!ev.data || ev.data.type !== 'atelier_gdrive_oauth_result') return;
             window.removeEventListener('message', onMsg);
             if (ev.data.success) {
@@ -2255,7 +2255,7 @@
           }
           popup.location.href = res.auth_url;
           const onMsg = async (ev) => {
-            if (ev.origin !== window.location.origin) return;
+            if (ev.origin !== window.location.origin || ev.source !== popup) return;
             if (!ev.data || ev.data.type !== 'atelier_dropbox_oauth_result') return;
             window.removeEventListener('message', onMsg);
             if (ev.data.success) {
@@ -2346,7 +2346,7 @@
           }
           popup.location.href = res.auth_url;
           const onMsg = async (ev) => {
-            if (ev.origin !== window.location.origin) return;
+            if (ev.origin !== window.location.origin || ev.source !== popup) return;
             if (!ev.data || ev.data.type !== 'atelier_onedrive_oauth_result') return;
             window.removeEventListener('message', onMsg);
             if (ev.data.success) {
@@ -2750,7 +2750,7 @@
       }
       popup.location.href = res.auth_url;
       const onMsg = (ev) => {
-        if (ev.origin !== window.location.origin) return;
+        if (ev.origin !== window.location.origin || ev.source !== popup) return;
         if (!ev.data || ev.data.type !== 'atelier_gpicker_oauth_result') return;
         window.removeEventListener('message', onMsg);
         if (ev.data.success) {
@@ -2784,7 +2784,7 @@
           pickerPollTimer = null;
           return;
         }
-        const poll = await settingsApp.api.get('gpicker_poll_session', { session_id: activePickerSessionId });
+        const poll = await settingsApp.api.post('gpicker_poll_session', { session_id: activePickerSessionId });
         if (poll && poll.success && poll.media_items_set) {
           clearInterval(pickerPollTimer);
           pickerPollTimer = null;

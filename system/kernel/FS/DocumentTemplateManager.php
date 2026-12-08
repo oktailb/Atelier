@@ -267,10 +267,17 @@ class DocumentTemplateManager {
             if ($guardRoot === '' || strpos($realCandNorm, $guardRoot . '/') !== 0) {
                 return ['success' => false, 'status' => 403, 'error' => 'Template outside allowed root.'];
             }
-            // Enforce user namespace isolation on personal templates
-            if ($isUsersTpl && !AuthManager::isAdminLoggedIn()) {
-                if (!\Atelier\Kernel\Auth\ShareManager::canReadPath($tplRel, $mediaDir)) {
-                    return ['success' => false, 'status' => 403, 'error' => 'Template access denied.'];
+            // Enforce user namespace & dotfile ACL isolation on custom templates (AUD-2026-09)
+            if (!AuthManager::isAdminLoggedIn()) {
+                if ($isUsersTpl) {
+                    if (!\Atelier\Kernel\Auth\ShareManager::canReadPath($tplRel, $mediaDir)) {
+                        return ['success' => false, 'status' => 403, 'error' => 'Template access denied.'];
+                    }
+                } else {
+                    $tplParentDir = dirname(dirname($realCandNorm));
+                    if (!DotfileManager::isDirAccessible($tplParentDir, $mediaDir)) {
+                        return ['success' => false, 'status' => 403, 'error' => 'Template access denied.'];
+                    }
                 }
             }
             if ((int)@filesize($realCand) > self::MAX_TEMPLATE_BYTES) {
@@ -300,7 +307,7 @@ class DocumentTemplateManager {
         }
 
         $destAbs = rtrim(str_replace('\\', '/', $absTargetDir), '/') . '/' . $cleanName;
-        if (file_exists($destAbs)) {
+        if (file_exists($destAbs) || is_link($destAbs)) {
             return ['success' => false, 'status' => 409, 'error' => 'A file with this name already exists.'];
         }
 
@@ -318,6 +325,13 @@ class DocumentTemplateManager {
 
         if (@file_put_contents($destAbs, $content, LOCK_EX) === false) {
             return ['success' => false, 'status' => 500, 'error' => 'Failed to create file from template.'];
+        }
+        $destExt = strtolower((string)pathinfo($cleanName, PATHINFO_EXTENSION));
+        if ($destExt === 'svg') {
+            if (!\Atelier\Kernel\Security\SecurityManager::sanitizeSvgContent($destAbs)) {
+                @unlink($destAbs);
+                return ['success' => false, 'status' => 400, 'error' => 'Unsafe SVG content rejected.'];
+            }
         }
         @chmod($destAbs, 0644);
 

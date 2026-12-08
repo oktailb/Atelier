@@ -15,7 +15,11 @@ class StorageRepository {
     protected $storageDir;
 
     public function __construct(string $app_id = '', string $base_dir = '') {
-        $this->appId = preg_replace('/[^a-zA-Z0-9_\.-]/', '', $app_id);
+        $cleanApp = preg_replace('/[^a-zA-Z0-9_\.-]/', '', $app_id);
+        if ($cleanApp !== '' && (strpos($cleanApp, '..') !== false || $cleanApp[0] === '.')) {
+            throw new \InvalidArgumentException('Invalid application storage identifier.');
+        }
+        $this->appId = $cleanApp;
         $project_root = dirname(dirname(dirname(__DIR__)));
         $root = ($base_dir !== '') ? $base_dir : $project_root;
 
@@ -42,6 +46,9 @@ class StorageRepository {
      */
     public function getPath(string $filename): string {
         $clean_name = preg_replace('/[^a-zA-Z0-9_\.-]/', '', $filename);
+        if ($clean_name === '' || strpos($clean_name, '..') !== false || $clean_name[0] === '.') {
+            throw new \InvalidArgumentException('Invalid storage filename.');
+        }
         return $this->storageDir . '/' . $clean_name;
     }
 

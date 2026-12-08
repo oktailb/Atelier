@@ -35,18 +35,26 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Strictly bypass all dynamic, authenticated, or media endpoints
+  // Security (AUD-2026-33): Explicit API/DAV/private denylist + strict static-asset prefix allowlist
   const p = url.pathname.toLowerCase();
   if (
     p.includes('api.php') ||
     p.includes('thumb.php') ||
     p.includes('archive.php') ||
     p.includes('export.php') ||
-    p.includes('webapp.php') ||
+    p.includes('delivery.php') ||
     p.includes('setup.php') ||
     p.includes('/dav') ||
-    p.includes('/storage/')
+    p.includes('/storage/') ||
+    p.includes('/users/')
   ) {
+    return;
+  }
+  const isAllowedStatic =
+    p.endsWith('/manifest.webmanifest') ||
+    p === '/manifest.webmanifest' ||
+    /(?:^|\/)(?:themes|css|assets|docs\/assets|wm-styles)\//.test(p);
+  if (!isAllowedStatic) {
     return;
   }
 

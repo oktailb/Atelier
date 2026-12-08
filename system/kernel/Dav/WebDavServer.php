@@ -370,17 +370,39 @@ class WebDavServer {
             }
         }
 
-        // Strict containment check
+        // Strict containment check (including nearest existing ancestor for non-existent PUT/MKCOL/COPY targets — AUD-2026-19)
         $realRoot = realpath($absRoot);
         if (!$realRoot) {
             return null;
         }
         $normRealRoot = rtrim(str_replace('\\', '/', $realRoot), '/');
+        if (is_link($absTarget)) {
+            return null;
+        }
         if (file_exists($absTarget)) {
             $realTarget = realpath($absTarget);
             if (!$realTarget) return null;
             $normRealTarget = str_replace('\\', '/', $realTarget);
             if ($normRealTarget !== $normRealRoot && strpos($normRealTarget, $normRealRoot . '/') !== 0) {
+                return null;
+            }
+        } else {
+            $probe = dirname($absTarget);
+            while ($probe !== '' && $probe !== '/' && $probe !== '.' && !file_exists($probe)) {
+                if (is_link($probe)) {
+                    return null;
+                }
+                $parent = dirname($probe);
+                if ($parent === $probe) break;
+                $probe = $parent;
+            }
+            if (is_link($probe)) {
+                return null;
+            }
+            $realAncestor = realpath($probe);
+            if (!$realAncestor) return null;
+            $normAncestor = rtrim(str_replace('\\', '/', $realAncestor), '/');
+            if ($normAncestor !== $normRealRoot && strpos($normAncestor, $normRealRoot . '/') !== 0) {
                 return null;
             }
         }
@@ -602,15 +624,24 @@ class WebDavServer {
         $existingSize = is_file($abs) ? (int)@filesize($abs) : 0;
         $delta = max(0, $incomingBytes - $existingSize);
 
-        // Enforce user disk quota when writing inside personal home
-        if (!empty($resolved['mount']['is_home']) && $delta > 0) {
-            $freshUser = UserManager::findById($projectRoot, (int)$user['id']);
-            if ($freshUser) {
-                $qinfo = UserManager::getUserQuotaInfo($projectRoot, $mediaDir, $freshUser);
+        // Enforce user disk quota when writing inside any user home (including /dav/shared/ — AUD-2026-19)
+        if ($delta > 0) {
+            $quotaUser = null;
+            if (!empty($resolved['mount']['is_home'])) {
+                $quotaUser = UserManager::findById($projectRoot, (int)$user['id']);
+            } elseif (preg_match('#^users/([^/]+)(?:/|$)#i', (string)$resolved['rel_target'], $qm)) {
+                $quotaUser = UserManager::findByUsername($projectRoot, $qm[1]);
+            }
+            if ($quotaUser) {
+                $qinfo = UserManager::getUserQuotaInfo($projectRoot, $mediaDir, $quotaUser);
                 if (!empty($qinfo['is_limited']) && ((int)$qinfo['used_bytes'] + $delta) > (int)$qinfo['quota_bytes']) {
                     return self::textResponse(507, 'Insufficient Storage: user disk quota exceeded.');
                 }
             }
+        }
+
+        if (is_link($abs)) {
+            return self::textResponse(403, 'Cannot overwrite symbolic link.');
         }
 
         $existed = is_file($abs);
@@ -627,7 +658,10 @@ class WebDavServer {
             return self::textResponse(500, 'Failed to write file.');
         }
         if ($ext === 'svg') {
-            SecurityManager::sanitizeSvgContent($abs);
+            if (!SecurityManager::sanitizeSvgContent($abs)) {
+                @unlink($abs);
+                return self::textResponse(400, 'Invalid or unsafe SVG payload rejected.');
+            }
         }
 
         CacheManager::invalidateDirCache(dirname($abs), $mediaDir, '.thumbnails');
@@ -728,12 +762,16 @@ class WebDavServer {
             return self::textResponse(409, 'Cannot move or copy a collection into itself.');
         }
 
-        // Enforce user disk quota when COPYing into `/dav/home/` or cross-mount MOVEing into `/dav/home/`
-        $needsQuotaCheck = !empty($dst['mount']['is_home']) && (!$isMove || empty($src['mount']['is_home']));
-        if ($needsQuotaCheck) {
-            $freshUser = UserManager::findById($projectRoot, (int)$user['id']);
-            if ($freshUser) {
-                $qinfo = UserManager::getUserQuotaInfo($projectRoot, $mediaDir, $freshUser);
+        // Security (AUD-2026-19): Enforce disk quota for ANY write targeting `users/<owner>/` (both `/dav/home/` and `/dav/shared/`)
+        $dstUserMatch = [];
+        $srcUserMatch = [];
+        $dstIsUserSpace = (bool)preg_match('#^users/([^/]+)(?:/|$)#i', (string)$dst['rel_target'], $dstUserMatch);
+        $srcIsSameUserSpace = $isMove && preg_match('#^users/([^/]+)(?:/|$)#i', (string)$src['rel_target'], $srcUserMatch)
+            && $dstIsUserSpace && strcasecmp($dstUserMatch[1], $srcUserMatch[1]) === 0;
+        if ($dstIsUserSpace && !$srcIsSameUserSpace) {
+            $quotaOwner = UserManager::findByUsername($projectRoot, $dstUserMatch[1]);
+            if ($quotaOwner) {
+                $qinfo = UserManager::getUserQuotaInfo($projectRoot, $mediaDir, $quotaOwner);
                 if (!empty($qinfo['is_limited'])) {
                     $srcBytes = self::computeTreeBytes($src['abs_target']);
                     $existingDstBytes = file_exists($dst['abs_target']) ? self::computeTreeBytes($dst['abs_target']) : 0;
@@ -749,6 +787,15 @@ class WebDavServer {
         if ($existed && !$overwrite) {
             return self::textResponse(412, 'Destination exists and Overwrite is F.');
         }
+        // Security (AUD-2026-19): Overwriting an existing resource via MOVE/COPY requires `can_delete` and no restricted descendants
+        if ($existed) {
+            if (!self::canWriteTarget($dst, 'can_delete', $projectRoot, $isAdmin)) {
+                return self::textResponse(403, 'Overwrite denied: delete permission required.');
+            }
+            if (is_dir($dst['abs_target']) && !$isAdmin && !empty($dst['mount']['is_public']) && self::hasInaccessibleDescendant($dst['abs_target'], $mediaDir)) {
+                return self::textResponse(403, 'Cannot overwrite directory containing restricted subdirectories.');
+            }
+        }
 
         if ($existed && is_file($dst['abs_target'])) {
             TrashAndVersioningManager::snapshotBeforeOverwrite($projectRoot, $dst['abs_target'], $dst['rel_target']);
@@ -761,6 +808,13 @@ class WebDavServer {
             if (!@rename($src['abs_target'], $dst['abs_target'])) {
                 return self::textResponse(500, 'Move operation failed.');
             }
+            // Security (AUD-2026-19): Sanitize SVG after MOVE/rename as well as PUT/COPY
+            if (is_file($dst['abs_target']) && $destExt === 'svg') {
+                if (!SecurityManager::sanitizeSvgContent($dst['abs_target'])) {
+                    @unlink($dst['abs_target']);
+                    return self::textResponse(400, 'Unsafe SVG content rejected.');
+                }
+            }
             FileIndexManager::removePath($projectRoot, $src['rel_target']);
         } else {
             if (is_dir($src['abs_target'])) {
@@ -770,7 +824,10 @@ class WebDavServer {
                     return self::textResponse(500, 'Copy operation failed.');
                 }
                 if ($destExt === 'svg') {
-                    SecurityManager::sanitizeSvgContent($dst['abs_target']);
+                    if (!SecurityManager::sanitizeSvgContent($dst['abs_target'])) {
+                        @unlink($dst['abs_target']);
+                        return self::textResponse(400, 'Unsafe SVG content rejected.');
+                    }
                 }
             }
         }

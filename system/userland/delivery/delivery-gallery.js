@@ -361,9 +361,14 @@
         } finally {
           dek.fill(0);
         }
-        const mime = dec.origMime || metaEntry.mime || 'application/octet-stream';
+        const rawMime = String(dec.origMime || metaEntry.mime || 'application/octet-stream').toLowerCase();
+        // Security (AUD-2026-04): Never create active HTML/XHTML/XML/SVG/JS blob URLs on main origin
+        const safeBlobMime = /^(?:text\/html|application\/xhtml|application\/xml|text\/xml|image\/svg|application\/javascript|text\/javascript)/i.test(rawMime)
+          ? 'application/octet-stream'
+          : rawMime;
+        const mime = safeBlobMime;
         const name = dec.origName || metaEntry.name || it.name;
-        const blob = new Blob([dec.bytes], { type: mime });
+        const blob = new Blob([dec.bytes], { type: safeBlobMime });
         const blobUrl = URL.createObjectURL(blob);
         const entry = {
           blobUrl,
@@ -560,6 +565,11 @@
       form.method = 'POST';
       form.action = resolveUrl(`delivery.php?token=${encodeURIComponent(cfg.token)}&asset=zip`);
       form.style.display = 'none';
+      const inpCsrf = document.createElement('input');
+      inpCsrf.type = 'hidden';
+      inpCsrf.name = 'csrf_token';
+      inpCsrf.value = String(cfg.csrf_token || window.CSRF_TOKEN || '');
+      form.appendChild(inpCsrf);
       const inpFav = document.createElement('input');
       inpFav.name = 'favorites_only';
       inpFav.value = favoritesOnly ? '1' : '0';
@@ -859,7 +869,7 @@
             <audio src="${esc(mediaUrl)}" controls autoplay style="width:100%;max-width:460px;"></audio>
           </div>
         `;
-      } else if (it.category === 'pdf' && mediaUrl) {
+      } else if (it.category === 'pdf' && mediaUrl && (!it.is_encrypted || (state.decryptedCache.get(it.rel_item)?.mime === 'application/pdf'))) {
         holder.innerHTML = `<div class="dl-lb-doc"><iframe class="dl-lb-pdf" src="${esc(mediaUrl)}" title="${esc(it.name)}"></iframe></div>`;
       } else if (it.category === 'text' && textPreview !== null) {
         holder.innerHTML = `<div class="dl-lb-doc"><pre class="dl-lb-text">${esc(textPreview)}</pre></div>`;

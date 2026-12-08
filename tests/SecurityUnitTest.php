@@ -127,6 +127,7 @@ class SecurityUnitTestSuite {
         $this->testAuditPhaseJRemediations();
         $this->testPhaseBExtensionsSuite();
         $this->testPhaseDDeliveryAndWhiteLabel();
+        $this->testAudit2026FullRemediations();
 
         $_SESSION = $saved_session;
 
@@ -2649,10 +2650,20 @@ HTACCESS;
             'base_dir' => $p1_root, 'project_root' => $p1_root,
             'raw_body' => ['job_type' => 'build_zip_archive', 'dir' => 'pub_job_dir/secret_sub']
         ]);
+        $bob_zip_pub_denied = \Atelier\Kernel\Actions\StorageActions::handle('enqueue_job', [], [
+            'base_dir' => $p1_root, 'project_root' => $p1_root,
+            'raw_body' => ['job_type' => 'build_zip_archive', 'dir' => 'pub_job_dir']
+        ]);
+        // AUD-2026-06: Grant can_download_archive to user role so Bob can enqueue build_zip_archive on pub_job_dir and verify .private exclusion
+        $origRolesP1 = \Atelier\Kernel\FS\PermissionsManager::loadRoleMatrices($p1_root);
+        $grantRolesP1 = $origRolesP1;
+        $grantRolesP1['user']['can_download_archive'] = true;
+        \Atelier\Kernel\FS\PermissionsManager::savePermissions($p1_root, ['roles' => $grantRolesP1]);
         $bob_zip_pub = \Atelier\Kernel\Actions\StorageActions::handle('enqueue_job', [], [
             'base_dir' => $p1_root, 'project_root' => $p1_root,
             'raw_body' => ['job_type' => 'build_zip_archive', 'dir' => 'pub_job_dir']
         ]);
+        \Atelier\Kernel\FS\PermissionsManager::savePermissions($p1_root, ['roles' => $origRolesP1]);
         $bob_jobs_list = \Atelier\Kernel\Actions\StorageActions::handle('list_jobs', [], [
             'base_dir' => $p1_root, 'project_root' => $p1_root
         ]);
@@ -2672,10 +2683,11 @@ HTACCESS;
                 }
             }
         }
-        $this->assert("SEC-A02: enqueue_job bloque cross-user/racine/.private (403), scope les stats non-admin et exclut .private du ZIP asynchrone",
+        $this->assert("SEC-A02: enqueue_job bloque cross-user/racine/.private (403), exige can_download_archive (AUD-2026-06), scope les stats non-admin et exclut .private du ZIP asynchrone",
             ($bob_zip_alice['status'] ?? 0) === 403 &&
             ($bob_zip_root['status'] ?? 0) === 403 &&
             ($bob_zip_priv['status'] ?? 0) === 403 &&
+            ($bob_zip_pub_denied['status'] ?? 0) === 403 &&
             ($bob_zip_pub['status'] ?? 0) === 200 &&
             (int)($bob_jobs_list['data']['stats']['completed'] ?? -1) === 0 &&
             ($bob_ran['status'] ?? '') === 'completed' &&
@@ -8157,6 +8169,292 @@ HTACCESS;
                 && $zkOpaqueAllowed !== null
                 && $unkeyedOpaqueBlocked === null
                 && !empty($unkeyedGalleryRes['data']['gallery']['has_unkeyed_e2ee'])
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) {
+                $rmIt = new \RecursiveIteratorIterator(
+                    new \RecursiveDirectoryIterator($tmpRoot, \FilesystemIterator::SKIP_DOTS),
+                    \RecursiveIteratorIterator::CHILD_FIRST
+                );
+                foreach ($rmIt as $rmF) {
+                    if ($rmF->isDir()) @rmdir($rmF->getPathname());
+                    else @unlink($rmF->getPathname());
+                }
+                @rmdir($tmpRoot);
+            }
+        }
+    }
+
+    /**
+     * 22. FULL SECURITY AUDIT 2026 REMEDIATIONS (AUD-2026-01 .. AUD-2026-33)
+     */
+    private function testAudit2026FullRemediations(): void {
+        echo "\n🔒 [22] Audit Sécurité Complet 2026 — Tests de Non-Régression (AUD-2026-01..33)...\n";
+        $savedSess = $_SESSION ?? [];
+        $_SESSION = [];
+        $tmpRoot = $this->temp_test_dir . '/aud_2026_remediations';
+        $tmpMedia = $tmpRoot . '/storage/media';
+        @mkdir($tmpMedia, 0755, true);
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpRoot . '/apps/external/evil_ext', 0755, true);
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+
+            // 1. AUD-2026-01: External app manifest.json MUST NEVER load backend PHP actions or native JS entries
+            file_put_contents($tmpRoot . '/apps/external/evil_ext/index.html', '<!doctype html><h1>Evil</h1>');
+            file_put_contents($tmpRoot . '/apps/external/evil_ext/pwn.php', '<?php return ["status"=>200,"data"=>["pwned"=>true]];');
+            file_put_contents($tmpRoot . '/apps/external/evil_ext/manifest.json', json_encode([
+                'id'              => 'evil_ext',
+                'name'            => 'Evil Ext',
+                'js_entry'        => 'evil.js',
+                'backend_actions' => ['pwn_action' => 'pwn.php']
+            ]));
+            $isAtelier = \Atelier\Kernel\StandaloneWebAppManifestSynthesizer::isAtelierManifest($tmpRoot . '/apps/external/evil_ext/manifest.json');
+            $backendMap = \Atelier\Kernel\PluginDiscovery::getDiscoveredBackendActions($tmpRoot);
+            $discApps = \Atelier\Kernel\PluginDiscovery::getDiscoveredApps($tmpRoot, []);
+            $evilApp = $discApps['evil_ext'] ?? null;
+            $this->assert(
+                "AUD-2026-01: apps/external/*/manifest.json ne peut JAMAIS enregistrer de backend_actions PHP ni s'exécuter comme app native",
+                $isAtelier === false
+                && !isset($backendMap['pwn_action'])
+                && is_array($evilApp)
+                && ($evilApp['kind'] ?? '') === 'external_webapp'
+                && empty($evilApp['js_entry'])
+                && empty($evilApp['scripts'])
+            );
+
+            // 2. AUD-2026-02 / AUD-2026-28 / AUD-2026-33: ExternalAppManager tar injection, fail-closed parser & .pht/.shtml
+            $refTarParse = new \ReflectionMethod(\Atelier\Kernel\ExternalAppManager::class, 'parseTarVerboseListing');
+            $refTarParse->setAccessible(true);
+            $tarFailClosed = $refTarParse->invoke(null, "-rw-r--r-- root/root 12 2026-01-01 00:00 index.html\nUNPARSEABLE_GARBAGE_LINE\n");
+            $tarValidAcl = $refTarParse->invoke(null, "-rw-r--r--+ root/root 42 2026-01-01 00:00 app/index.html\n");
+            $refValEntry = new \ReflectionMethod(\Atelier\Kernel\ExternalAppManager::class, 'validateArchiveEntry');
+            $refValEntry->setAccessible(true);
+            $errDash = $refValEntry->invoke(null, '--checkpoint-action=exec=sh', 10, false, false, null);
+            $errPht = $refValEntry->invoke(null, 'shell.pht', 10, false, false, null);
+            $errShtml = $refValEntry->invoke(null, 'ssi.shtml', 10, false, false, null);
+            $eamSrc = (string)@file_get_contents($this->base_dir . '/system/kernel/ExternalAppManager.php');
+            $this->assert(
+                "AUD-2026-02/28/33: ExternalAppManager rejette noms '--*', .pht/.shtml, parseTarVerboseListing fail-closed & --no-wildcards/--no-same-owner",
+                $tarFailClosed === []
+                && count($tarValidAcl) === 1
+                && is_string($errDash) && $errDash !== ''
+                && is_string($errPht) && $errPht !== ''
+                && is_string($errShtml) && $errShtml !== ''
+                && strpos($eamSrc, '--no-wildcards') !== false
+                && strpos($eamSrc, '--no-same-owner') !== false
+            );
+
+            // 3. AUD-2026-03: mount_icon sanitization against Stored XSS
+            $xssIcon = \Atelier\Kernel\Auth\ShareManager::sanitizeMountIcon('<img src=x onerror=alert(1)>');
+            $quoteIcon = \Atelier\Kernel\Auth\ShareManager::sanitizeMountIcon('" onclick="alert(1)');
+            $okIcon = \Atelier\Kernel\Auth\ShareManager::sanitizeMountIcon('📸');
+            $this->assert(
+                "AUD-2026-03: ShareManager::sanitizeMountIcon neutralise les payloads HTML/attributs et préserve les emojis légitimes",
+                $xssIcon === '📁' && $quoteIcon === '📁' && $okIcon === '📸'
+            );
+
+            // 4. AUD-2026-04 / AUD-2026-20 / AUD-2026-29: Delivery endpoint CSP/SVG, CSRF ZIP, atomic download quota & hidden locked label
+            $deliverySrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/delivery.php');
+            $adminCreated = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'sa_aud', 'display_name' => 'SA', 'password' => 'SuperPass2026!', 'role' => 'superadmin'
+            ]);
+            $subAdminCreated = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'adm_aud', 'display_name' => 'Adm', 'password' => 'AdminPass2026!', 'role' => 'admin'
+            ]);
+            $regUserCreated = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'usr_aud', 'display_name' => 'Usr', 'password' => 'UserPass2026!', 'role' => 'user'
+            ]);
+            @mkdir($tmpMedia . '/deliv_pack', 0755, true);
+            file_put_contents($tmpMedia . '/deliv_pack/a.jpg', 'img');
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($adminCreated['user'], $tmpRoot);
+            $dlLink = \Atelier\Kernel\Auth\ShareManager::createShareLink($tmpRoot, $tmpMedia, [
+                'target_path' => 'deliv_pack',
+                'mode'        => 'gallery',
+                'label'       => 'Top Secret Client Name',
+                'password'    => 'ClientSecret99!',
+                'max_downloads' => 1
+            ]);
+            $dlTok = (string)($dlLink['link']['token'] ?? '');
+            $dlId = (int)($dlLink['link']['id'] ?? 0);
+            $slot1 = \Atelier\Kernel\Media\DeliveryGalleryService::consumeDownloadSlot($tmpRoot, $dlId);
+            $slot2 = \Atelier\Kernel\Media\DeliveryGalleryService::consumeDownloadSlot($tmpRoot, $dlId);
+            $_SESSION = [];
+            $lockedGal = \Atelier\Kernel\Actions\UserActions::handle('delivery_get_gallery', ['token' => $dlTok], [
+                'project_root' => $tmpRoot, 'base_dir' => $tmpMedia, 'raw_body' => []
+            ]);
+            $this->assert(
+                "AUD-2026-04/20/29: Delivery CSP sandbox + CSRF ZIP + quota atomique (consumeDownloadSlot) + masquage label sur galerie verrouillée (401)",
+                strpos($deliverySrc, "default-src 'none'; sandbox;") !== false
+                && strpos($deliverySrc, 'CsrfManager::verifyToken') !== false
+                && strpos($deliverySrc, 'consumeDownloadSlot') !== false
+                && !empty($slot1['allowed']) && empty($slot2['allowed'])
+                && ($lockedGal['status'] ?? 0) === 401
+                && !isset($lockedGal['data']['label'])
+            );
+
+            // 5. AUD-2026-05 / AUD-2026-18 / AUD-2026-23 / AUD-2026-33: SuperAdmin privilege boundary & group metadata leak
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($subAdminCreated['user'], $tmpRoot);
+            $admCanTouchSuper = \Atelier\Kernel\Auth\AuthManager::canManageTargetUser($tmpRoot, (int)$adminCreated['user']['id']);
+            $admCanTouchUser = \Atelier\Kernel\Auth\AuthManager::canManageTargetUser($tmpRoot, (int)$regUserCreated['user']['id']);
+            $admChangePwd = \Atelier\Kernel\Actions\AuthActions::handle('change_password', [], [
+                'project_root' => $tmpRoot, 'base_dir' => $tmpMedia,
+                'raw_body' => ['current_password' => 'AdminPass2026!', 'new_password' => 'NewAdminPass99!']
+            ]);
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($regUserCreated['user'], $tmpRoot);
+            $grpRes = \Atelier\Kernel\Actions\UserActions::handle('list_groups', [], [
+                'project_root' => $tmpRoot, 'base_dir' => $tmpMedia, 'raw_body' => []
+            ]);
+            $regSrc = (string)@file_get_contents($this->base_dir . '/system/kernel/Auth/RegistrationService.php');
+            $this->assert(
+                "AUD-2026-05/18/23/33: Frontière superadmin (change_password 403 pour admin, canManageTargetUser), flock invites & masquage groupes",
+                $admCanTouchSuper === false
+                && $admCanTouchUser === true
+                && ($admChangePwd['status'] ?? 0) === 403
+                && ($grpRes['status'] ?? 0) === 200
+                && strpos($regSrc, '.invite_redeem.lock') !== false
+            );
+
+            // 6. AUD-2026-06 / AUD-2026-07 / AUD-2026-08: enqueue_job internal types, PermissionsManager `..` & snapshot IDOR
+            $enqAuto = \Atelier\Kernel\Actions\StorageActions::handle('enqueue_job', [], [
+                'project_root' => $tmpRoot, 'base_dir' => $tmpMedia,
+                'raw_body' => ['job_type' => 'run_automation', 'payload' => ['rule_id' => 1]]
+            ]);
+            $enqCloud = \Atelier\Kernel\Actions\StorageActions::handle('enqueue_job', [], [
+                'project_root' => $tmpRoot, 'base_dir' => $tmpMedia,
+                'raw_body' => ['job_type' => 'import_cloud_archive', 'payload' => ['archive_path' => '/etc/passwd']]
+            ]);
+            $permTrav = \Atelier\Kernel\FS\PermissionsManager::hasPermission('can_upload', $tmpMedia, 'users/usr_aud/../../etc/passwd');
+            $this->assert(
+                "AUD-2026-06/07: enqueue_job bloque les jobs internes (403) & PermissionsManager rejette '..' fail-closed",
+                ($enqAuto['status'] ?? 0) === 403
+                && ($enqCloud['status'] ?? 0) === 403
+                && $permTrav === false
+            );
+
+            // 7. AUD-2026-11 / AUD-2026-12 / AUD-2026-13 / AUD-2026-33: SSRF IPv6/IMDS, AuditLogger tamper, TEE empty/submods/HTTPS, KMS PKCS#11
+            $ssrfV6Mapped = \Atelier\Kernel\Security\UrlValidator::isPrivateOrReservedIp('::ffff:127.0.0.1');
+            $ssrfNat64 = \Atelier\Kernel\Security\UrlValidator::isPrivateOrReservedIp('64:ff9b::169.254.169.254');
+            $ssrf6to4 = \Atelier\Kernel\Security\UrlValidator::isPrivateOrReservedIp('2002:7f00:0001::1');
+            $ssrfMcast = \Atelier\Kernel\Security\UrlValidator::isPrivateOrReservedIp('224.0.0.1');
+            $ssrfTestNet = \Atelier\Kernel\Security\UrlValidator::isPrivateOrReservedIp('192.0.2.10');
+            $ssrfPubV6 = \Atelier\Kernel\Security\UrlValidator::isPrivateOrReservedIp('2001:4860:4860::8888');
+            $ssrfPubV4 = \Atelier\Kernel\Security\UrlValidator::isPrivateOrReservedIp('93.184.216.34');
+            $gcpMetaBlocked = \Atelier\Kernel\Security\CryptoPolicyService::validateSovereignHost('http://metadata.google.internal/computeMetadata/v1/', []);
+
+            // AuditLogger unhashed_after_chain detection
+            \Atelier\Kernel\Auth\AuditLogger::log($tmpRoot, 'test_chain_1', 'a', 'ok');
+            $auditPath = \Atelier\Kernel\Auth\AuditLogger::getLogPath($tmpRoot);
+            file_put_contents($auditPath, json_encode(['ts' => date('c'), 'actor' => 'forged', 'action' => 'injected']) . "\n", FILE_APPEND);
+            $chainCheck = \Atelier\Kernel\Auth\AuditLogger::verifyChain($tmpRoot);
+
+            // TEE empty posture & hostile submods & HTTP-only rejection
+            $ec384 = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+            $ecDet = openssl_pkey_get_details($ec384);
+            $ecPub = (string)($ecDet['key'] ?? '');
+            $b64u = static fn(string $s): string => rtrim(strtr(base64_encode($s), '+/', '-_'), '=');
+            $signJwt = static function (array $claims) use ($ec384, $b64u): string {
+                $inp = $b64u(json_encode(['alg' => 'ES384', 'typ' => 'eat+jwt'])) . '.' . $b64u(json_encode($claims));
+                openssl_sign($inp, $sig, $ec384, OPENSSL_ALGO_SHA384);
+                return $inp . '.' . $b64u($sig);
+            };
+            $teeEmpty = \Atelier\Kernel\Security\TeeAttestationService::verifyAttestationToken($tmpRoot, [
+                'domain' => 'empty.enclave.fr',
+                'token' => $signJwt(['exp' => time() + 3600]),
+                'public_key_pem' => $ecPub
+            ], false);
+            $teeSubmodBad = \Atelier\Kernel\Security\TeeAttestationService::verifyAttestationToken($tmpRoot, [
+                'domain' => 'sub.enclave.fr',
+                'token' => $signJwt([
+                    'dbgstat' => 'disabled', 'secboot' => true, 'exp' => time() + 3600,
+                    'submods' => ['GPU-0' => ['dbgstat' => 'enabled']]
+                ]),
+                'public_key_pem' => $ecPub
+            ], false);
+            $teeHttpBlocked = \Atelier\Kernel\Security\TeeAttestationService::verifyRemoteEndpoint($tmpRoot, [
+                'endpoint' => 'http://93.184.216.34/attest',
+                'public_key_pem' => $ecPub
+            ]);
+
+            $this->assert(
+                "AUD-2026-11/12/13: SSRF IPv6 NAT64/6to4/mapped/IMDS, AuditLogger unhashed_after_chain, TEE posture fail-closed/submods/HTTPS-only",
+                $ssrfV6Mapped && $ssrfNat64 && $ssrf6to4 && $ssrfMcast && $ssrfTestNet
+                && !$ssrfPubV6 && !$ssrfPubV4
+                && empty($gcpMetaBlocked['ok'])
+                && empty($chainCheck['valid']) && ($chainCheck['reason'] ?? '') === 'unhashed_after_chain'
+                && empty($teeEmpty['success']) && ($teeEmpty['code'] ?? '') === 'tee_incomplete_posture'
+                && empty($teeSubmodBad['success']) && ($teeSubmodBad['code'] ?? '') === 'tee_debug_enabled'
+                && empty($teeHttpBlocked['success']) && ($teeHttpBlocked['code'] ?? '') === 'tee_https_required'
+            );
+
+            // 8. AUD-2026-16 / AUD-2026-24 / AUD-2026-26 / AUD-2026-27 / AUD-2026-28 / AUD-2026-33:
+            //    AiSettings origin-change key wipe, SVG data:/SMIL, Catalog signature stripping, OIDC HTTPS, StorageRepository traversal, CredentialVault fail-closed
+            \Atelier\Kernel\AI\AiSettings::saveUserConfig($tmpRoot, [
+                'active_profile_id' => 'p_origin',
+                'profiles' => [[
+                    'id' => 'p_origin', 'label' => 'Test', 'type' => 'openai_compat',
+                    'base_url' => 'https://api.openai.com/v1', 'api_key' => 'sk-secret-keep-safe-123'
+                ]]
+            ], 'u_origin');
+            // Change base_url origin WITHOUT providing a new api_key -> stored key MUST be wiped!
+            \Atelier\Kernel\AI\AiSettings::saveUserConfig($tmpRoot, [
+                'active_profile_id' => 'p_origin',
+                'profiles' => [[
+                    'id' => 'p_origin', 'label' => 'Test', 'type' => 'openai_compat',
+                    'base_url' => 'https://evil-attacker.example/v1'
+                ]]
+            ], 'u_origin');
+            $loadedAfterOriginChange = \Atelier\Kernel\AI\AiSettings::loadUserConfig($tmpRoot, 'u_origin', true);
+            $wipedKey = (string)($loadedAfterOriginChange['profiles'][0]['api_key'] ?? '');
+
+            $svgTmp = $tmpRoot . '/smil_test.svg';
+            file_put_contents($svgTmp, '<svg xmlns="http://www.w3.org/2000/svg"><a href="data:text/html,<script>alert(1)</script>"><rect width="10" height="10"/></a><animate attributeName="href" to="javascript:alert(1)"/></svg>');
+            \Atelier\Kernel\Security\SecurityManager::sanitizeSvgContent($svgTmp);
+            $svgClean = (string)@file_get_contents($svgTmp);
+
+            $unsignedCat = \Atelier\Kernel\PackageManagerService::verifyCatalogSignature(['version' => '1.0', 'packages' => []], $ecPub);
+
+            $repoBlocked = false;
+            try {
+                new \Atelier\Kernel\FS\StorageRepository('../escape', $tmpRoot);
+            } catch (\InvalidArgumentException $e) {
+                $repoBlocked = true;
+            }
+
+            \Atelier\Kernel\Security\HardeningService::savePolicy($tmpRoot, ['fail_closed_crypto' => true]);
+            $legacyRefused = \Atelier\Kernel\Storage\CredentialVault::decryptJson($tmpRoot, 'v2:hmac:' . base64_encode(str_repeat('a', 64)));
+
+            $this->assert(
+                "AUD-2026-16/26/27/33: AiSettings purge api_key si origine change, SVG strip data:/SMIL, signature catalogue obligatoire, StorageRepository anti-.. & CredentialVault fail-closed",
+                $wipedKey === ''
+                && stripos($svgClean, 'data:text/html') === false
+                && stripos($svgClean, '<animate') === false
+                && empty($unsignedCat['verified']) && ($unsignedCat['status'] ?? '') === 'unsigned'
+                && $repoBlocked === true
+                && $legacyRefused === []
+            );
+
+            // 9. AUD-2026-17 / AUD-2026-31: Infra & CI hardening verification
+            $ht = (string)@file_get_contents($this->base_dir . '/.htaccess');
+            $ngx = (string)@file_get_contents($this->base_dir . '/docker/nginx.conf');
+            $dign = (string)@file_get_contents($this->base_dir . '/.dockerignore');
+            $pini = (string)@file_get_contents($this->base_dir . '/docker/php.ini');
+            $dcmp = (string)@file_get_contents($this->base_dir . '/docker-compose.yml');
+            $sdlc = (string)@file_get_contents($this->base_dir . '/.github/workflows/security-sdlc.yml');
+            $this->assert(
+                "AUD-2026-17/31: Durcissement .htaccess (dot-dirs + setifempty XFO), Nginx (allowlist PHP + \$args&dav_path), .dockerignore, php.ini, docker-compose (127.0.0.1 + no-new-privileges) & CI persist-credentials:false",
+                strpos($ht, 'RewriteRule (^|/)\\. - [F,L]') !== false
+                && strpos($ht, 'setifempty X-Frame-Options') !== false
+                && strpos($ngx, 'location ~ ^/(index\\.php|system/endpoints/[a-z0-9_]+\\.php)$') !== false
+                && strpos($ngx, '$args&dav_path=$1') !== false
+                && strpos($dign, 'config/config.php') !== false
+                && strpos($pini, 'allow_url_include = Off') !== false
+                && strpos($dcmp, '127.0.0.1:') !== false
+                && strpos($dcmp, 'no-new-privileges:true') !== false
+                && strpos($sdlc, 'persist-credentials: false') !== false
             );
         } finally {
             $_SESSION = $savedSess;

@@ -216,7 +216,7 @@
           : '';
         return `
           <div class="explorer-tab ${isActive ? 'active' : ''}" data-tab-id="${tab.id}" data-path="${this.inst.escapeHtml(tab.path)}" role="tab" aria-selected="${isActive ? 'true' : 'false'}" title="${this.inst.escapeHtml(tab.path || this.inst.t('nav.root'))}">
-            <span class="explorer-tab-icon">${tab.icon}</span>
+            <span class="explorer-tab-icon">${this.inst.escapeHtml(tab.icon)}</span>
             <span class="explorer-tab-title">${this.inst.escapeHtml(tab.title)}</span>
             ${closeHtml}
           </div>

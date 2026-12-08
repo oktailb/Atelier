@@ -18,6 +18,71 @@ class PathValidator {
     }
 
     /**
+     * Resolves a virtual relative path (`users/...` or media path) to its physical target and enclosing sandbox root,
+     * honoring decoupled `storage/users` while keeping backwards compatibility with legacy `$mediaDir/users/` layouts.
+     *
+     * @return array{sandbox:string, abs:string}|null
+     */
+    public static function resolveVirtualTarget(string $rel_path, string $media_dir): ?array {
+        if (preg_match('/[\x00-\x1f\x7f]/', $rel_path)) {
+            return null;
+        }
+        $clean = trim(str_replace('\\', '/', $rel_path), '/');
+        foreach (explode('/', $clean) as $seg) {
+            if ($seg === '..') {
+                return null;
+            }
+        }
+        $realMedia = realpath($media_dir);
+        if (!$realMedia) {
+            return null;
+        }
+        $realMedia = rtrim(str_replace('\\', '/', $realMedia), '/');
+
+        if (strcasecmp($clean, 'users') === 0 || stripos($clean, 'users/') === 0) {
+            $usersRoot = self::getUsersRoot($realMedia);
+            $sub = (strcasecmp($clean, 'users') === 0) ? '' : substr($clean, 6);
+            $firstSeg = $sub !== '' ? explode('/', $sub, 2)[0] : '';
+            $parentSub = ($sub !== '' && strpos($sub, '/') !== false) ? dirname($sub) : '';
+            // Legacy/test layout fallback matching canonicalize(): prefer `$realMedia/users/` when the target
+            // (or its immediate parent directory) exists there and does not exist under `storage/users/`.
+            $useLegacyMediaUsers = false;
+            if ($sub !== '' && !file_exists($usersRoot . '/' . $sub)) {
+                if (file_exists($realMedia . '/users/' . $sub)) {
+                    $useLegacyMediaUsers = true;
+                } elseif ($parentSub !== '' && !is_dir($usersRoot . '/' . $parentSub) && is_dir($realMedia . '/users/' . $parentSub)) {
+                    $useLegacyMediaUsers = true;
+                } elseif ($firstSeg !== '' && !is_dir($usersRoot . '/' . $firstSeg) && is_dir($realMedia . '/users/' . $firstSeg)) {
+                    $useLegacyMediaUsers = true;
+                }
+            }
+            if ($useLegacyMediaUsers) {
+                return [
+                    'sandbox' => $realMedia,
+                    'abs'     => $realMedia . '/' . $clean
+                ];
+            }
+            if (!is_dir($usersRoot)) {
+                @mkdir($usersRoot, 0755, true);
+            }
+            $realUsers = realpath($usersRoot);
+            if (!$realUsers) {
+                return null;
+            }
+            $realUsers = rtrim(str_replace('\\', '/', $realUsers), '/');
+            return [
+                'sandbox' => $realUsers,
+                'abs'     => $sub === '' ? $realUsers : ($realUsers . '/' . $sub)
+            ];
+        }
+
+        return [
+            'sandbox' => $realMedia,
+            'abs'     => $clean === '' ? $realMedia : ($realMedia . '/' . $clean)
+        ];
+    }
+
+    /**
      * Helper: sandbox-canonicalizes a relative sub-path strictly inside a given root directory.
      */
     private static function canonicalizeWithinRoot(string $sub_path, string $root_dir, bool $must_exist, bool $allow_root): ?string {
@@ -90,14 +155,14 @@ class PathValidator {
             $trimmed_left = ($rest === '') ? $effHome : ($effHome . '/' . $rest);
         }
 
-        // Reject any path containing `..` traversal segments early for virtual namespace safety
-        if (strcasecmp($trimmed_left, 'users') === 0 || stripos($trimmed_left, 'users/') === 0) {
-            $segments = explode('/', $trimmed_left);
-            foreach ($segments as $seg) {
-                if ($seg === '..') {
-                    return null;
-                }
+        // Security (AUD-2026-07): Reject any `..` traversal segment globally across all paths
+        foreach (explode('/', $trimmed_left) as $seg) {
+            if ($seg === '..') {
+                return null;
             }
+        }
+
+        if (strcasecmp($trimmed_left, 'users') === 0 || stripos($trimmed_left, 'users/') === 0) {
             $users_root = self::getUsersRoot($base_dir);
             $sub = (strcasecmp($trimmed_left, 'users') === 0) ? '' : substr($trimmed_left, 6);
             $resolved_user_path = self::canonicalizeWithinRoot($sub, $users_root, $must_exist, $allow_root);

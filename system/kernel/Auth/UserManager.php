@@ -493,16 +493,26 @@ class UserManager {
         }
         if (array_key_exists('email', $input)) {
             $newEmail = strtolower(trim((string)$input['email']));
-            if ($newEmail !== '') {
-                if (!filter_var($newEmail, FILTER_VALIDATE_EMAIL)) {
-                    return ['success' => false, 'status' => 400, 'error' => 'Invalid email address.'];
+            $prevEmail = strtolower(trim((string)($existing['email'] ?? '')));
+            if ($newEmail !== $prevEmail) {
+                if ($newEmail !== '') {
+                    if (!filter_var($newEmail, FILTER_VALIDATE_EMAIL)) {
+                        return ['success' => false, 'status' => 400, 'error' => 'Invalid email address.'];
+                    }
+                    // Security (AUD-2026-24): Enforce instance email domain allowlist/blocklist on self-service changes
+                    $authCfg = AuthSettings::load($projectRoot);
+                    if (!AuthSettings::isEmailDomainAllowed($newEmail, $authCfg)) {
+                        return ['success' => false, 'status' => 403, 'error' => 'This email domain is not allowed on this server.'];
+                    }
+                    $owner = self::findByEmail($projectRoot, $newEmail);
+                    if ($owner && (int)($owner['id'] ?? 0) !== $userId) {
+                        return ['success' => false, 'status' => 409, 'error' => 'Email address is already in use.'];
+                    }
                 }
-                $owner = self::findByEmail($projectRoot, $newEmail);
-                if ($owner && (int)($owner['id'] ?? 0) !== $userId) {
-                    return ['success' => false, 'status' => 409, 'error' => 'Email address is already in use.'];
-                }
+                $patch['email'] = $newEmail;
+                // Security (AUD-2026-24): Reset email_verified_at whenever the user changes their email address
+                $patch['email_verified_at'] = null;
             }
-            $patch['email'] = $newEmail;
         }
 
         $store->update('users', $patch, ['id' => $userId]);
@@ -526,7 +536,7 @@ class UserManager {
             @mkdir($dir, 0755, true);
         }
         if (is_dir($dir) && !file_exists($dir . '/.htaccess')) {
-            @file_put_contents($dir . '/.htaccess', "Deny from all\n", LOCK_EX);
+            @file_put_contents($dir . '/.htaccess', "<IfModule mod_authz_core.c>\n    Require all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\n    Order allow,deny\n    Deny from all\n</IfModule>\n", LOCK_EX);
         }
         return $dir;
     }

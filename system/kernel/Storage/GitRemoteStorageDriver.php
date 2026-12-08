@@ -143,9 +143,12 @@ class GitRemoteStorageDriver implements StorageDriverInterface {
             $headers[] = 'Content-Type: application/json';
         }
 
+        $body = '';
+        $maxRespBytes = 64 * 1024 * 1024;
+        $respTooLarge = false;
         $ch = curl_init($url);
         curl_setopt($ch, CURLOPT_CUSTOMREQUEST, strtoupper($method));
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
         curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 8);
         curl_setopt($ch, CURLOPT_TIMEOUT, $timeout);
@@ -156,23 +159,35 @@ class GitRemoteStorageDriver implements StorageDriverInterface {
         if (defined('CURLPROTO_HTTP') && defined('CURLPROTO_HTTPS')) {
             curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
         }
-        if (!empty($check['pinned_ip']) && !filter_var($check['host'], FILTER_VALIDATE_IP) && defined('CURLOPT_RESOLVE')) {
-            $pinIp = (strpos($check['pinned_ip'], ':') !== false) ? ('[' . $check['pinned_ip'] . ']') : $check['pinned_ip'];
-            curl_setopt($ch, CURLOPT_RESOLVE, [$check['host'] . ':' . $check['port'] . ':' . $pinIp]);
+        if (!empty($check['curl_resolve']) && defined('CURLOPT_RESOLVE')) {
+            curl_setopt($ch, CURLOPT_RESOLVE, [$check['curl_resolve']]);
         }
         if ($payloadStr !== '') {
             curl_setopt($ch, CURLOPT_POSTFIELDS, $payloadStr);
         }
+        curl_setopt($ch, CURLOPT_WRITEFUNCTION, static function ($chRef, $chunk) use (&$body, &$respTooLarge, $maxRespBytes) {
+            $len = strlen($chunk);
+            if ((strlen($body) + $len) > $maxRespBytes) {
+                $respTooLarge = true;
+                return 0;
+            }
+            $body .= $chunk;
+            return $len;
+        });
 
-        $body = curl_exec($ch);
+        curl_exec($ch);
         $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $err = curl_error($ch);
+        $err = $respTooLarge ? 'Remote response exceeded 64 MB limit.' : curl_error($ch);
         curl_close($ch);
+
+        if ($respTooLarge) {
+            return ['status' => 413, 'body' => '', 'json' => null, 'error' => $err];
+        }
 
         return [
             'status' => $status,
-            'body'   => is_string($body) ? $body : '',
-            'json'   => is_string($body) ? @json_decode($body, true) : null,
+            'body'   => $body,
+            'json'   => $body !== '' ? @json_decode($body, true) : null,
             'error'  => $err
         ];
     }

@@ -382,18 +382,50 @@
     }
 
     _sanitizePreviewHtml(html) {
+      // Security (AUD-2026-15): Strict DOM allowlist (blocks <svg>, <base>, <meta>, control-char schemes, xlink:href)
+      if (window.DocViewerApp && typeof window.DocViewerApp.sanitizeMarkdownHtml === 'function') {
+        return window.DocViewerApp.sanitizeMarkdownHtml(String(html || ''));
+      }
+      const ALLOWED_TAGS = new Set([
+        'P', 'BR', 'STRONG', 'B', 'EM', 'I', 'U', 'S', 'DEL', 'CODE', 'PRE', 'BLOCKQUOTE',
+        'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'LI', 'HR', 'DIV', 'SPAN',
+        'A', 'IMG', 'TABLE', 'THEAD', 'TBODY', 'TR', 'TH', 'TD', 'INPUT'
+      ]);
+      const ALLOWED_ATTRS = new Set(['href', 'src', 'alt', 'title', 'class', 'type', 'checked', 'disabled']);
       const tpl = document.createElement('template');
       tpl.innerHTML = String(html || '');
-      tpl.content.querySelectorAll('script, iframe, object, embed, form, link, style').forEach(el => el.remove());
-      tpl.content.querySelectorAll('*').forEach(el => {
-        Array.from(el.attributes).forEach(attr => {
-          const n = attr.name.toLowerCase();
-          const v = String(attr.value || '').trim().toLowerCase();
-          if (n.startsWith('on') || ((n === 'href' || n === 'src') && v.startsWith('javascript:'))) {
-            el.removeAttribute(attr.name);
+      const clean = (root) => {
+        Array.from(root.childNodes).forEach((node) => {
+          if (node.nodeType !== 1) return;
+          const tag = node.tagName.toUpperCase();
+          if (!ALLOWED_TAGS.has(tag)) {
+            node.remove();
+            return;
           }
+          Array.from(node.attributes).forEach((attr) => {
+            const n = attr.name.toLowerCase();
+            if (!ALLOWED_ATTRS.has(n)) {
+              node.removeAttribute(attr.name);
+              return;
+            }
+            if (n === 'href' || n === 'src') {
+              const v = String(attr.value || '').replace(/[\x00-\x20]+/g, '').toLowerCase();
+              if (!/^(?:https?:\/\/|\/|\.\/|#)/.test(v)) {
+                node.removeAttribute(attr.name);
+              }
+            }
+            if (tag === 'INPUT' && n === 'type' && String(attr.value).toLowerCase() !== 'checkbox') {
+              node.remove();
+            }
+          });
+          if (tag === 'A' && node.hasAttribute('href')) {
+            node.setAttribute('rel', 'noopener noreferrer');
+            node.setAttribute('target', '_blank');
+          }
+          clean(node);
         });
-      });
+      };
+      clean(tpl.content);
       return tpl.innerHTML;
     }
 

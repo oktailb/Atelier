@@ -40,7 +40,7 @@ class BrandingService {
         }
         $ht = $dir . '/.htaccess';
         if (!file_exists($ht)) {
-            @file_put_contents($ht, "Deny from all\n", LOCK_EX);
+            @file_put_contents($ht, "<IfModule mod_authz_core.c>\n    Require all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\n    Order allow,deny\n    Deny from all\n</IfModule>\n", LOCK_EX);
         }
         return $dir;
     }

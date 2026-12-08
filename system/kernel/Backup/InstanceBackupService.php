@@ -262,6 +262,8 @@ class InstanceBackupService {
 
         // Pre-validate every candidate entry and verify SHA-256 before writing anything to disk
         $toRestore = [];
+        $totalRestoreBytes = 0;
+        $maxRestoreBytes = 256 * 1024 * 1024;
         for ($i = 0; $i < $zip->numFiles; $i++) {
             $stat = $zip->statIndex($i);
             if (!is_array($stat) || empty($stat['name'])) continue;
@@ -283,17 +285,38 @@ class InstanceBackupService {
             if (!$isAllowedTarget($rawName)) {
                 continue;
             }
-            $content = $zip->getFromIndex($i);
-            if ($content === false) {
+            // AUD-2026-28: Fail closed if entry is missing from manifest hashes or exceeds 256 MiB total
+            if (!isset($expectedHashes[$rawName]) || !is_string($expectedHashes[$rawName]) || !preg_match('/^[a-f0-9]{64}$/i', $expectedHashes[$rawName])) {
+                $zip->close();
+                return ['success' => false, 'status' => 400, 'error' => "Backup manifest missing valid SHA-256 hash for {$rawName}."];
+            }
+            $declaredSize = (int)($stat['size'] ?? 0);
+            if ($declaredSize < 0 || ($totalRestoreBytes + $declaredSize) > $maxRestoreBytes) {
+                $zip->close();
+                return ['success' => false, 'status' => 413, 'error' => 'Backup archive exceeds maximum uncompressed restore size (256 MiB).'];
+            }
+            $stream = $zip->getStream($stat['name']);
+            if (!$stream) {
                 $zip->close();
                 return ['success' => false, 'status' => 500, 'error' => "Failed reading archive entry: {$rawName}"];
             }
-            if (isset($expectedHashes[$rawName]) && $expectedHashes[$rawName] !== '') {
-                $actual = hash('sha256', $content);
-                if (!hash_equals($expectedHashes[$rawName], $actual)) {
+            $content = '';
+            while (!feof($stream)) {
+                $chunk = fread($stream, 65536);
+                if ($chunk === false) break;
+                $totalRestoreBytes += strlen($chunk);
+                if ($totalRestoreBytes > $maxRestoreBytes) {
+                    @fclose($stream);
                     $zip->close();
-                    return ['success' => false, 'status' => 400, 'error' => "SHA-256 integrity mismatch for {$rawName}."];
+                    return ['success' => false, 'status' => 413, 'error' => 'Backup archive exceeds maximum uncompressed restore size (256 MiB).'];
                 }
+                $content .= $chunk;
+            }
+            @fclose($stream);
+            $actual = hash('sha256', $content);
+            if (!hash_equals(strtolower($expectedHashes[$rawName]), $actual)) {
+                $zip->close();
+                return ['success' => false, 'status' => 400, 'error' => "SHA-256 integrity mismatch for {$rawName}."];
             }
             $toRestore[$rawName] = $content;
         }

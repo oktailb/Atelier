@@ -85,6 +85,9 @@ class SearchEngine {
                 }
 
                 $full_path = $dir . '/' . $item;
+                if (is_link($full_path)) {
+                    continue;
+                }
                 $rel_path = PathValidator::getRelativePath($full_path, $base_dir);
 
                 if (is_dir($full_path)) {

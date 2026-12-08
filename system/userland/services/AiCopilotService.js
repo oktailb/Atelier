@@ -989,6 +989,7 @@
 
       this.isCompacting = true;
       this.renderUsageBar();
+      const hasE2eeCtx = Boolean(this.e2eeContextGuardActive || /\[E2EE_VAULT_CONTEXT\]|users\/[a-zA-Z0-9._-]+\//.test(transcript));
       try {
         const res = await window.sys.api.post('ai_chat', {
           profile_id: route.profileId,
@@ -996,6 +997,7 @@
           tools: [],
           thinking_budget: 'off',
           max_tokens: 700,
+          has_e2ee_context: hasE2eeCtx,
           messages: [
             {
               role: 'system',
@@ -1075,12 +1077,14 @@
           `${m.role === 'user' ? 'USER' : 'ASSISTANT'}: ${String(m.content).replace(/\s+/g, ' ').trim().slice(0, 420)}`
         ).join('\n');
         const existingList = this.memoryNotes.map(n => `- ${n.text}`).join('\n') || '(none)';
+        const hasE2eeCtx = Boolean(this.e2eeContextGuardActive || /\[E2EE_VAULT_CONTEXT\]|users\/[a-zA-Z0-9._-]+\//.test(transcript));
 
         const res = await window.sys.api.post('ai_chat', {
           profile_id: profileId,
           model: model || '',
           tools: [],
           thinking_budget: 'off',
+          has_e2ee_context: hasE2eeCtx,
           messages: [
             {
               role: 'system',

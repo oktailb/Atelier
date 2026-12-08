@@ -60,7 +60,7 @@
           if (!event.origin || !window.location || !window.location.origin || event.origin !== window.location.origin) {
             return;
           }
-          if (this._oauthSources && this._oauthSources.size > 0 && event.source && !this._oauthSources.has(event.source)) {
+          if (!this._oauthSources || !event.source || !this._oauthSources.has(event.source)) {
             return;
           }
           let data = event.data;

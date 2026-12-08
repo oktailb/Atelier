@@ -588,15 +588,17 @@
 
         let bodyHtml = '';
 
+        const safeFileUrl = effectiveCtx.escapeHtml(file.file_url || '');
+        const safeExtUpper = effectiveCtx.escapeHtml(ext.toUpperCase());
         if (ext === 'pdf') {
-          const pdfUrl = file.file_url + (file.file_url.includes('?') ? '&' : '?') + 'v=' + (file.mtime || Date.now());
+          const pdfUrl = effectiveCtx.escapeHtml(file.file_url + (file.file_url.includes('?') ? '&' : '?') + 'v=' + (file.mtime || Date.now()));
           bodyHtml = `
             <div class="webos-doc-container" style="width:100%;height:100%;display:flex;flex-direction:column;background:var(--window-bg, var(--bg-main, #1e293b));">
               <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 14px;background:var(--header-bg, var(--bg-card, rgba(0,0,0,0.3)));border-bottom:1px solid var(--border-color, rgba(255,255,255,0.1));">
-                <span style="font-size:0.85rem;font-weight:600;color:var(--text-main, #f8fafc);">📄 ${effectiveCtx.escapeHtml(file.name)} (${file.size_formatted})</span>
+                <span style="font-size:0.85rem;font-weight:600;color:var(--text-main, #f8fafc);">📄 ${effectiveCtx.escapeHtml(file.name)} (${effectiveCtx.escapeHtml(file.size_formatted)})</span>
                 <div style="display:flex;gap:8px;">
                   <button type="button" id="docPdfInfoBtn-${cleanPathId}" class="app-menu-pill" style="font-size:0.75rem;padding:4px 10px;cursor:pointer;border:none;background:var(--bg-card, rgba(255,255,255,0.1));color:var(--text-main, #fff);border-radius:8px;" data-i18n-title="lightbox.metadata_btn" title="${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.metadata_btn'))}">ℹ️</button>
-                  <a href="${pdfUrl}" target="_blank" class="app-menu-pill" style="font-size:0.75rem;padding:4px 10px;text-decoration:none;color:var(--text-main, #fff);background:var(--bg-card, rgba(255,255,255,0.1));border-radius:8px;">↗ Nouvel onglet</a>
+                  <a href="${pdfUrl}" target="_blank" rel="noopener noreferrer" class="app-menu-pill" style="font-size:0.75rem;padding:4px 10px;text-decoration:none;color:var(--text-main, #fff);background:var(--bg-card, rgba(255,255,255,0.1));border-radius:8px;">↗ Nouvel onglet</a>
                   ${canDownloadItem ? `<a href="${pdfUrl}" download="${effectiveCtx.escapeHtml(file.name)}" class="app-menu-pill" style="font-size:0.75rem;padding:4px 10px;text-decoration:none;color:#fff;background:var(--accent-primary, #6366f1);border-radius:8px;"><span data-i18n="lightbox.download">📥 Télécharger</span></a>` : ''}
                 </div>
               </div>
@@ -604,7 +606,7 @@
                 <iframe class="doc-pdf-iframe" src="${pdfUrl}" title="${effectiveCtx.escapeHtml(file.name)}" style="width:100%;height:100%;border:none;flex:1;">
                   <div style="padding:2rem;text-align:center;color:var(--text-main, #fff);">
                     <p>Votre navigateur ne prend pas en charge l'affichage PDF direct.</p>
-                    <a href="${pdfUrl}" target="_blank" style="color:var(--accent-primary, #60a5fa);">Ouvrir le PDF</a>
+                    <a href="${pdfUrl}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-primary, #60a5fa);">Ouvrir le PDF</a>
                   </div>
                 </iframe>
               </object>
@@ -615,7 +617,7 @@
             <div class="webos-doc-container" style="width:100%;height:100%;display:flex;flex-direction:column;background:var(--window-bg, var(--bg-main, #0d1117));color:var(--text-main, #c9d1d9);position:relative;">
               <!-- Reader View Toolbar -->
               <div id="docReaderToolbar-${cleanPathId}" style="display:flex;align-items:center;justify-content:space-between;padding:8px 14px;background:var(--header-bg, var(--bg-card, rgba(255,255,255,0.03)));border-bottom:1px solid var(--border-color, rgba(255,255,255,0.08));">
-                <span style="font-size:0.85rem;font-weight:600;color:var(--text-main, #f8fafc);">${isMd ? '📖' : (isHtml ? '🌐' : (isTex ? '📜' : '📝'))} ${effectiveCtx.escapeHtml(file.name)} (${file.size_formatted})</span>
+                <span style="font-size:0.85rem;font-weight:600;color:var(--text-main, #f8fafc);">${isMd ? '📖' : (isHtml ? '🌐' : (isTex ? '📜' : '📝'))} ${effectiveCtx.escapeHtml(file.name)} (${effectiveCtx.escapeHtml(file.size_formatted)})</span>
                 <div style="display:flex;gap:8px;align-items:center;">
                   <button type="button" id="docTextInfoBtn-${cleanPathId}" class="app-menu-pill" style="font-size:0.75rem;padding:4px 10px;cursor:pointer;border:none;background:var(--bg-card, rgba(255,255,255,0.1));color:var(--text-main, #fff);border-radius:8px;" data-i18n-title="lightbox.metadata_btn" title="${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.metadata_btn'))}">ℹ️</button>
                   <button type="button" id="docWinCopyBtn-${cleanPathId}" class="app-menu-pill" style="font-size:0.75rem;padding:4px 10px;cursor:pointer;border:none;background:var(--bg-card, rgba(255,255,255,0.1));color:var(--text-main, #fff);border-radius:8px;">📋 Copier</button>
@@ -623,7 +625,7 @@
                   ${isHtml ? `<button type="button" id="docHtmlViewToggleBtn-${cleanPathId}" class="app-menu-pill" style="font-size:0.75rem;padding:4px 10px;cursor:pointer;border:none;background:var(--bg-card, rgba(255,255,255,0.12));color:var(--text-main, #fff);border-radius:8px;">📄 Code Source</button>` : ''}
                   ${isTex ? `<button type="button" id="docTexViewToggleBtn-${cleanPathId}" class="app-menu-pill" style="font-size:0.75rem;padding:4px 10px;cursor:pointer;border:none;background:var(--bg-card, rgba(255,255,255,0.12));color:var(--text-main, #fff);border-radius:8px;">📄 Code Source TeX</button>` : ''}
                   ${canEdit ? `<button type="button" id="docEditToggleBtn-${cleanPathId}" class="app-menu-pill" style="font-size:0.75rem;padding:4px 10px;cursor:pointer;border:none;background:var(--accent-primary,#6366f1);color:#fff;border-radius:8px;font-weight:600;"><span data-i18n="doc_editor.edit_btn">✏️ ${effectiveCtx.escapeHtml(effectiveCtx.t('doc_editor.edit_btn'))}</span></button>` : ''}
-                  ${canDownloadItem ? `<a href="${file.file_url}" download="${effectiveCtx.escapeHtml(file.name)}" class="app-menu-pill" style="font-size:0.75rem;padding:4px 10px;text-decoration:none;color:var(--text-main, #fff);background:var(--bg-card, rgba(255,255,255,0.1));border-radius:8px;"><span data-i18n="lightbox.download">📥 Télécharger</span></a>` : ''}
+                  ${canDownloadItem ? `<a href="${safeFileUrl}" download="${effectiveCtx.escapeHtml(file.name)}" class="app-menu-pill" style="font-size:0.75rem;padding:4px 10px;text-decoration:none;color:var(--text-main, #fff);background:var(--bg-card, rgba(255,255,255,0.1));border-radius:8px;"><span data-i18n="lightbox.download">📥 Télécharger</span></a>` : ''}
                 </div>
               </div>
 
@@ -637,7 +639,7 @@
                 <div class="doc-editor-toolbar">
                   <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
                     <span id="docEditorStatusBadge-${cleanPathId}" class="doc-status-badge saved">● Enregistré</span>
-                    <span class="doc-editor-badge-lang">${isTex ? '📐 LaTeX' : (isMd ? '📝 Markdown' : (isHtml ? '🌐 HTML' : `📄 ${ext.toUpperCase()}`))}</span>
+                    <span class="doc-editor-badge-lang">${isTex ? '📐 LaTeX' : (isMd ? '📝 Markdown' : (isHtml ? '🌐 HTML' : `📄 ${safeExtUpper}`))}</span>
                     <span style="font-size:0.75rem;color:var(--text-muted,#94a3b8);">(Ctrl+S pour enregistrer)</span>
                   </div>
                   <div style="display:flex;align-items:center;gap:8px;">
@@ -687,11 +689,11 @@
               <div class="doc-viewer-card" style="background:var(--bg-card, rgba(30,41,59,0.7));backdrop-filter:blur(16px);border:1px solid var(--border-color, rgba(255,255,255,0.1));border-radius:16px;padding:2.5rem;text-align:center;max-width:440px;box-shadow:0 20px 40px rgba(0,0,0,0.5);">
                 <div style="font-size:3.5rem;margin-bottom:1rem;">📄</div>
                 <div style="font-size:1.15rem;font-weight:700;color:var(--text-main, #fff);margin-bottom:0.4rem;word-break:break-all;">${effectiveCtx.escapeHtml(file.name)}</div>
-                <div style="font-size:0.85rem;color:var(--text-muted,#94a3b8);margin-bottom:1.5rem;">${file.size_formatted} • Format ${ext.toUpperCase()}</div>
+                <div style="font-size:0.85rem;color:var(--text-muted,#94a3b8);margin-bottom:1.5rem;">${effectiveCtx.escapeHtml(file.size_formatted)} • Format ${safeExtUpper}</div>
                 <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
                   <button type="button" id="docCardInfoBtn-${cleanPathId}" class="app-menu-pill" style="padding:8px 16px;cursor:pointer;border:none;background:var(--bg-card, rgba(255,255,255,0.1));color:var(--text-main, #fff);border-radius:10px;"><span data-i18n="lightbox.metadata_btn">ℹ️ ${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.metadata_btn'))}</span></button>
-                  <a href="${file.file_url}" target="_blank" class="app-menu-pill" style="text-decoration:none;padding:8px 16px;background:var(--bg-card, rgba(255,255,255,0.12));color:var(--text-main, #fff);border-radius:10px;">↗ Ouvrir le fichier</a>
-                  ${canDownloadItem ? `<a href="${file.file_url}" download="${effectiveCtx.escapeHtml(file.name)}" class="app-menu-pill" style="text-decoration:none;padding:8px 16px;background:var(--accent-primary, #6366f1);color:#fff;border-radius:10px;font-weight:600;"><span data-i18n="lightbox.download">📥 Télécharger</span></a>` : ''}
+                  <a href="${safeFileUrl}" target="_blank" rel="noopener noreferrer" class="app-menu-pill" style="text-decoration:none;padding:8px 16px;background:var(--bg-card, rgba(255,255,255,0.12));color:var(--text-main, #fff);border-radius:10px;">↗ Ouvrir le fichier</a>
+                  ${canDownloadItem ? `<a href="${safeFileUrl}" download="${effectiveCtx.escapeHtml(file.name)}" class="app-menu-pill" style="text-decoration:none;padding:8px 16px;background:var(--accent-primary, #6366f1);color:#fff;border-radius:10px;font-weight:600;"><span data-i18n="lightbox.download">📥 Télécharger</span></a>` : ''}
                 </div>
               </div>
             </div>

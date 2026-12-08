@@ -297,7 +297,10 @@ class ChunkedUploadManager {
         $filename = (string)$meta['filename'];
         $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
         if ($ext === 'svg') {
-            SecurityManager::sanitizeSvgContent($assembledTmp);
+            if (!SecurityManager::sanitizeSvgContent($assembledTmp)) {
+                self::rrmdir($sess['dir']);
+                return ['success' => false, 'status' => 400, 'error' => 'Invalid or unsafe SVG payload rejected.'];
+            }
             $totalBytes = (int)@filesize($assembledTmp);
         }
 
@@ -349,6 +352,10 @@ class ChunkedUploadManager {
         }
 
         $destAbs = $targetDir . '/' . $filename;
+        if (is_link($destAbs)) {
+            self::rrmdir($sess['dir']);
+            return ['success' => false, 'status' => 403, 'error' => 'Cannot overwrite symbolic link destination.'];
+        }
         if (file_exists($destAbs)) {
             if (!empty($meta['overwrite'])) {
                 $relExisting = PathValidator::getRelativePath($destAbs, $mediaDir);

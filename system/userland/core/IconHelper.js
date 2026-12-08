@@ -111,7 +111,7 @@
         return `<img src="${safeUrl}" class="webos-app-icon-img atelier-fallback-img" data-fallback-display="inline" alt="" draggable="false"${refAttr}><span class="webos-app-icon-fallback" style="display:none;">${safeFallback}</span>`;
       }
 
-      return emoji;
+      return this.escapeAttr(emoji);
     }
   }
 

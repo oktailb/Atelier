@@ -162,6 +162,15 @@ class StandaloneWebAppManifestSynthesizer {
         if (empty($manifest)) {
             return false;
         }
+        // Security invariant (AUD-2026-01): Third-party directories inside `apps/external/`
+        // (or neutral third-party containers) MUST NEVER be treated as native Atelier manifests
+        // (prevents PHP template_entry / backend.file inclusion or parent-DOM script injection).
+        if ($app_path !== '') {
+            $normPath = str_replace('\\', '/', $app_path);
+            if (preg_match('#/apps/(?:external|externals|third-party|3rdparty)/#i', $normPath)) {
+                return false;
+            }
+        }
         // Chrome / WebExtension manifests are never native Atelier manifests
         if (isset($manifest['manifest_version'])) {
             return false;
@@ -186,13 +195,6 @@ class StandaloneWebAppManifestSynthesizer {
         ];
         foreach ($w3cKeys as $k) {
             if (array_key_exists($k, $manifest)) {
-                return false;
-            }
-        }
-        // Inside apps/external/, require explicit Atelier structural keys if an HTML entrypoint exists
-        if ($app_path !== '') {
-            $normPath = str_replace('\\', '/', $app_path);
-            if (stripos($normPath, '/apps/external/') !== false && self::detectHtmlEntryFile($app_path) !== null) {
                 return false;
             }
         }

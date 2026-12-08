@@ -628,13 +628,14 @@ class TrashAndVersioningManager {
         } else {
             $baseReal = rtrim(str_replace('\\', '/', (string)realpath($absTarget)), '/');
             $dirIter = new \RecursiveDirectoryIterator($baseReal, \FilesystemIterator::SKIP_DOTS);
-            $filter = new \RecursiveCallbackFilterIterator($dirIter, function (\SplFileInfo $cur) use ($isAdmin, $norm): bool {
+            $filter = new \RecursiveCallbackFilterIterator($dirIter, function (\SplFileInfo $cur) use ($isAdmin, $norm, $mediaDir): bool {
                 if ($cur->isLink()) return false;
                 $bn = $cur->getFilename();
                 if ($bn === '' || $bn[0] === '.') return false;
                 if ($cur->isDir() && !$isAdmin) {
                     $p = $cur->getPathname();
-                    if (file_exists($p . '/.private') || file_exists($p . '/.password')) return false;
+                    // Security (AUD-2026-08): Respect implicit `private/` dirs + `.private`/`.password` via DotfileManager
+                    if (strcasecmp($bn, 'private') === 0 || !DotfileManager::isDirAccessible($p, $mediaDir)) return false;
                     if ($norm === '' && strcasecmp($bn, 'users') === 0) return false;
                 }
                 return true;
@@ -791,10 +792,14 @@ class TrashAndVersioningManager {
             }
         }
 
+        $isUsersTarget = (strcasecmp($targetPath, 'users') === 0 || stripos($targetPath, 'users/') === 0);
         $realMedia = rtrim(str_replace('\\', '/', (string)realpath($mediaDir)), '/');
-        if ($realMedia === '') {
+        $realUsersRoot = rtrim(str_replace('\\', '/', (string)(realpath(PathValidator::getUsersRoot($mediaDir)) ?: PathValidator::getUsersRoot($mediaDir))), '/');
+        $guardRoot = $isUsersTarget ? $realUsersRoot : $realMedia;
+        if ($guardRoot === '') {
             return ['success' => false, 'status' => 500, 'error' => 'Media directory unavailable.'];
         }
+        $isAdmin = AuthManager::isAdminLoggedIn();
 
         $restoredCount = 0;
         $missingBlobs = 0;
@@ -802,6 +807,17 @@ class TrashAndVersioningManager {
         foreach ($files as $subRel => $meta) {
             $cleanSub = trim(str_replace('\\', '/', (string)$subRel), '/');
             if ($cleanSub === '' || strpos($cleanSub, '..') !== false || strpos($cleanSub, "\0") !== false) {
+                continue;
+            }
+            // Reject any intermediate dot-directory segment
+            $hasDotSeg = false;
+            foreach (explode('/', $cleanSub) as $_seg) {
+                if ($_seg === '' || $_seg[0] === '.') {
+                    $hasDotSeg = true;
+                    break;
+                }
+            }
+            if ($hasDotSeg) {
                 continue;
             }
             $bn = basename($cleanSub);
@@ -822,13 +838,26 @@ class TrashAndVersioningManager {
                 : ($targetPath !== '' ? ($targetPath . '/' . $cleanSub) : $cleanSub);
             if ($destRel === '' || strpos($destRel, '..') !== false) continue;
 
-            $destAbs = $realMedia . '/' . $destRel;
+            // Security (AUD-2026-32): Route `users/...` into isolated storage/users/ root (with legacy fallback via PathValidator)
+            $vt = PathValidator::resolveVirtualTarget($destRel, $mediaDir);
+            if ($vt === null) {
+                continue;
+            }
+            $destAbs = $vt['abs'];
+            $entryRoot = $vt['sandbox'];
             $parentDir = dirname($destAbs);
             if (!is_dir($parentDir)) {
                 @mkdir($parentDir, 0755, true);
             }
             $realParent = rtrim(str_replace('\\', '/', (string)realpath($parentDir)), '/');
-            if ($realParent === '' || ($realParent !== $realMedia && strpos($realParent, $realMedia . '/') !== 0)) {
+            if ($realParent === '' || ($realParent !== $entryRoot && strpos($realParent, $entryRoot . '/') !== 0)) {
+                continue;
+            }
+            // Security (AUD-2026-08 & AUD-2026-33): Never overwrite restricted subdirs or follow symlinks
+            if (!$isAdmin && !DotfileManager::isDirAccessible($realParent, $mediaDir)) {
+                continue;
+            }
+            if (is_link($destAbs)) {
                 continue;
             }
 
@@ -918,10 +947,21 @@ class TrashAndVersioningManager {
             $snap = self::getSnapshot($projectRoot, $snapshotId);
             if ($snap && is_array($snap['files'] ?? null)) {
                 $tp = trim(str_replace('\\', '/', (string)($snap['target_path'] ?? '')), '/');
-                $lookupKey = (($snap['target_type'] ?? 'file') === 'file')
-                    ? basename($norm)
-                    : ($tp !== '' && stripos($norm, $tp . '/') === 0 ? substr($norm, strlen($tp) + 1) : $norm);
-                $fMeta = $snap['files'][$lookupKey] ?? null;
+                $snapType = (string)($snap['target_type'] ?? 'file');
+                // Security (AUD-2026-08): Strictly bind requested file `$norm` to snapshot's `target_path` (anti-IDOR)
+                $lookupKey = null;
+                if ($snapType === 'file') {
+                    if ($tp !== '' && strcasecmp($tp, $norm) === 0) {
+                        $lookupKey = basename($norm);
+                    }
+                } else {
+                    if ($tp === '') {
+                        $lookupKey = $norm;
+                    } elseif (stripos($norm, $tp . '/') === 0) {
+                        $lookupKey = substr($norm, strlen($tp) + 1);
+                    }
+                }
+                $fMeta = ($lookupKey !== null) ? ($snap['files'][$lookupKey] ?? null) : null;
                 if (is_array($fMeta) && !empty($fMeta['sha256'])) {
                     $oldPath = self::getCasBlobPath($projectRoot, (string)$fMeta['sha256']);
                     $oldMeta = [

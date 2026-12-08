@@ -216,7 +216,7 @@
         contentHtml = `
           <div class="autorun-primary-media-container" style="width:100%;height:100%;background:#000;display:flex;flex-direction:column;position:relative;">
             <div class="autorun-media-wrapper" style="flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;">
-              <video id="autorun-media-${cleanPathId}" src="${primaryFile.file_url}" controls autoplay playsinline style="width:100%;height:100%;object-fit:contain;"></video>
+              <video id="autorun-media-${cleanPathId}" src="${this.escapeHtml(primaryFile.file_url)}" controls autoplay playsinline style="width:100%;height:100%;object-fit:contain;"></video>
             </div>
           </div>
         `;
@@ -226,7 +226,7 @@
             <div style="font-size:3.5rem;margin-bottom:1rem;filter:drop-shadow(0 8px 16px rgba(99,102,241,0.4));">🎵</div>
             <h3 style="margin-bottom:0.5rem;font-size:1.25rem;text-align:center;">${this.escapeHtml(primaryFile.name)}</h3>
             <p style="color:#94a3b8;font-size:0.9rem;margin-bottom:1.5rem;text-align:center;">${this.escapeHtml(config.description || 'Piste audio synchronisée')}</p>
-            <audio id="autorun-media-${cleanPathId}" src="${primaryFile.file_url}" controls autoplay style="width:100%;max-width:440px;"></audio>
+            <audio id="autorun-media-${cleanPathId}" src="${this.escapeHtml(primaryFile.file_url)}" controls autoplay style="width:100%;max-width:440px;"></audio>
           </div>
         `;
       } else {
@@ -639,6 +639,12 @@
      */
     async openAppAction(session, appId, params = {}, step = {}) {
       if (!appId) return;
+      // Security (AUD-2026-15): Restrict untrusted .autorun presentations to safe media/presentation apps only
+      const ALLOWED_AUTORUN_APPS = new Set(['maps', 'doc-viewer', 'image-viewer', 'video-player', 'audio-player']);
+      if (!ALLOWED_AUTORUN_APPS.has(String(appId))) {
+        console.warn('[Autorun] Blocked disallowed app in presentation:', appId);
+        return;
+      }
 
       const wm = window.WindowManager;
       const appMgr = window.sys && window.sys.appManager;
@@ -798,6 +804,11 @@
      */
     controlAppAction(session, appId, command, params = {}) {
       if (!session || !appId) return;
+      const ALLOWED_AUTORUN_APPS = new Set(['maps', 'doc-viewer', 'image-viewer', 'video-player', 'audio-player']);
+      if (!ALLOWED_AUTORUN_APPS.has(String(appId))) {
+        console.warn('[Autorun] Blocked disallowed app control in presentation:', appId);
+        return;
+      }
 
       const tracked = session.trackedWindows ? session.trackedWindows.get(appId) : null;
       const winId = tracked ? tracked.winId : null;
@@ -922,7 +933,7 @@
       bodyEl.innerHTML = `
         <div class="autorun-image-showcase" style="height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;animation:fadeIn 0.3s cubic-bezier(0.16, 1, 0.3, 1);">
           <div style="flex:1;width:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;padding:1rem;">
-            <img src="${file.file_url}" alt="${this.escapeHtml(title || file.name)}" style="max-width:100%;max-height:100%;object-fit:contain;border-radius:8px;box-shadow:0 12px 32px rgba(0,0,0,0.5);" />
+            <img src="${this.escapeHtml(file.file_url)}" alt="${this.escapeHtml(title || file.name)}" style="max-width:100%;max-height:100%;object-fit:contain;border-radius:8px;box-shadow:0 12px 32px rgba(0,0,0,0.5);" />
           </div>
           <div style="padding:0.75rem;text-align:center;font-weight:500;font-size:0.9rem;color:var(--text-main);">
             🖼️ ${this.escapeHtml(title || file.comment || file.name)}
@@ -933,11 +944,47 @@
 
     sanitizeHtml(raw) {
       if (!raw) return '';
-      return String(raw)
-        .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-        .replace(/<iframe\b[^<]*(?:(?!<\/iframe>)<[^<]*)*<\/iframe>/gi, '')
-        .replace(/\bon[a-zA-Z0-9_-]+\s*=\s*(["'][^"']*["']|[^\s>]+)/gi, '')
-        .replace(/href\s*=\s*["']javascript:[^"']*["']/gi, 'href="#"');
+      // Security (AUD-2026-30): Delegate to strict DOM allowlist sanitizer (zero bypassable regexes)
+      if (window.DocViewerApp && typeof window.DocViewerApp.sanitizeMarkdownHtml === 'function') {
+        return window.DocViewerApp.sanitizeMarkdownHtml(String(raw));
+      }
+      if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+        const ALLOWED_TAGS = new Set([
+          'P', 'BR', 'STRONG', 'B', 'EM', 'I', 'U', 'S', 'CODE', 'PRE', 'BLOCKQUOTE',
+          'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'LI', 'HR', 'DIV', 'SPAN',
+          'A', 'IMG', 'TABLE', 'THEAD', 'TBODY', 'TR', 'TH', 'TD'
+        ]);
+        const tpl = document.createElement('template');
+        tpl.innerHTML = String(raw);
+        const walk = (node) => {
+          Array.from(node.childNodes).forEach((child) => {
+            if (child.nodeType === 1) {
+              const tag = child.tagName.toUpperCase();
+              if (!ALLOWED_TAGS.has(tag)) {
+                child.remove();
+                return;
+              }
+              Array.from(child.attributes).forEach((attr) => {
+                const n = attr.name.toLowerCase();
+                if (!['href', 'src', 'alt', 'title', 'class'].includes(n)) {
+                  child.removeAttribute(attr.name);
+                  return;
+                }
+                if (n === 'href' || n === 'src') {
+                  const v = String(attr.value || '').replace(/[\x00-\x20]+/g, '').toLowerCase();
+                  if (!/^(?:https?:\/\/|\/|\.\/|#)/.test(v)) {
+                    child.removeAttribute(attr.name);
+                  }
+                }
+              });
+              walk(child);
+            }
+          });
+        };
+        walk(tpl.content);
+        return tpl.innerHTML;
+      }
+      return this.escapeHtml(raw);
     }
 
     renderCustomContentInCompanion(session, html, title) {

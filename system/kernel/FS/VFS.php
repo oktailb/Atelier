@@ -4,6 +4,7 @@ namespace Atelier\Kernel\FS;
 use Atelier\Kernel\Security\PathValidator;
 use Atelier\Kernel\Security\SecurityManager;
 use Atelier\Kernel\Media\ExifParser;
+use Atelier\Kernel\Media\FormatRegistry;
 
 /**
  * Kernel Virtual File System (VFS)
@@ -48,14 +49,15 @@ class VFS {
         $folders = [];
         $files = [];
 
-        $forbidden_exts = ['php', 'htaccess', 'ini', 'hash', 'sh', 'bat'];
-
         foreach ($items as $item) {
             if ($item === '.' || $item === '..' || $item[0] === '.') {
                 continue;
             }
 
             $full_path = $sanitized_dir . '/' . $item;
+            if (is_link($full_path)) {
+                continue;
+            }
             $rel_path = PathValidator::getRelativePath($full_path, $base_dir);
 
             if (is_dir($full_path)) {
@@ -71,11 +73,13 @@ class VFS {
                 $cover_thumb = null;
                 foreach ($sub_items as $sub) {
                     if ($sub[0] === '.') continue;
+                    $sub_full = $full_path . '/' . $sub;
+                    if (is_link($sub_full)) continue;
                     $sub_ext = strtolower(pathinfo($sub, PATHINFO_EXTENSION));
-                    if (in_array($sub_ext, $forbidden_exts, true)) continue;
+                    if (($sub_ext !== '' && FormatRegistry::isForbiddenExtension($sub_ext)) || FormatRegistry::hasForbiddenDoubleExtension($sub)) continue;
                     $item_count++;
                     if (!$cover_thumb && in_array($sub_ext, $media_types['image'] ?? [], true)) {
-                        $cover_thumb = 'system/endpoints/thumb.php?file=' . rawurlencode(PathValidator::getRelativePath($full_path . '/' . $sub, $base_dir));
+                        $cover_thumb = 'system/endpoints/thumb.php?file=' . rawurlencode(PathValidator::getRelativePath($sub_full, $base_dir));
                     }
                 }
 
@@ -92,7 +96,7 @@ class VFS {
                 ];
             } elseif (is_file($full_path)) {
                 $ext = strtolower(pathinfo($item, PATHINFO_EXTENSION));
-                if ($ext === '' || in_array($ext, $forbidden_exts, true)) {
+                if ($ext === '' || FormatRegistry::isForbiddenExtension($ext) || FormatRegistry::hasForbiddenDoubleExtension($item)) {
                     continue;
                 }
 

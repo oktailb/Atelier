@@ -52,11 +52,11 @@ COPY docker/nginx.conf /etc/nginx/http.d/default.conf
 COPY docker/php.ini /usr/local/etc/php/conf.d/99-atelier.ini
 COPY docker/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 
-RUN printf '{"sha":"%s","ref":"%s","built_at":"%s","image":"%s"}\n' \
+RUN php -r 'file_put_contents("/var/www/html/BUILD_INFO.json", json_encode(["sha"=>$argv[1],"ref"=>$argv[2],"built_at"=>$argv[3],"image"=>$argv[4]], JSON_UNESCAPED_SLASHES) . "\n");' \
       "$ATELIER_BUILD_SHA" "$ATELIER_BUILD_REF" "$ATELIER_BUILD_DATE" "$ATELIER_BUILD_IMAGE" \
-      > /var/www/html/BUILD_INFO.json \
     && mkdir -p /var/www/html/storage/media /var/www/html/storage/users /var/www/html/storage/backups /var/www/html/storage/session /var/www/html/storage/.thumbnails /run/nginx \
-    && chown -R www-data:www-data /var/www/html/storage /var/www/html/config
+    && chown -R www-data:www-data /var/www/html/storage /var/www/html/config \
+    && chmod 0640 /var/www/html/BUILD_INFO.json
 
 EXPOSE 80
 

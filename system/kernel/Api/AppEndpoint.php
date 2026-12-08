@@ -20,12 +20,15 @@ class AppEndpoint {
     public static function handle(string $app_id, callable $handler, array $options = []): void {
         global $real_base_dir, $ignore_list, $media_types, $gallery_title, $thumbnail_dir;
 
-        // Ensure session is active
+        $project_root = str_replace('\\', '/', dirname(dirname(dirname(__DIR__))));
+
+        // Ensure session is active & revalidate active user status (AUD-2026-33)
         if (function_exists('ensure_session_started')) {
             ensure_session_started();
         } else {
             SecurityManager::ensureSessionStarted();
         }
+        \Atelier\Kernel\Auth\AuthManager::revalidateActiveUser($project_root);
 
         // Set JSON Header
         if (!headers_sent()) {
@@ -41,9 +44,24 @@ class AppEndpoint {
         if ($request_method === 'POST') {
             $content_type = $_SERVER['CONTENT_TYPE'] ?? '';
             if (stripos($content_type, 'application/json') !== false) {
-                $raw_input = file_get_contents('php://input');
+                $max_json_bytes = 16 * 1024 * 1024;
+                $content_len = isset($_SERVER['CONTENT_LENGTH']) ? (int)$_SERVER['CONTENT_LENGTH'] : 0;
+                if ($content_len > $max_json_bytes) {
+                    http_response_code(413);
+                    echo json_encode(['success' => false, 'error' => 'JSON payload too large.']);
+                    exit;
+                }
+                $raw_input = file_get_contents('php://input', false, null, 0, $max_json_bytes + 1);
+                if (is_string($raw_input) && strlen($raw_input) > $max_json_bytes) {
+                    http_response_code(413);
+                    echo json_encode(['success' => false, 'error' => 'JSON payload too large.']);
+                    exit;
+                }
                 if ($raw_input) {
-                    $raw_body = (array)@json_decode($raw_input, true);
+                    $decoded_body = @json_decode($raw_input, true);
+                    if (is_array($decoded_body)) {
+                        $raw_body = $decoded_body;
+                    }
                     if (empty($action) && isset($raw_body['action'])) {
                         $action = (string)$raw_body['action'];
                     }
@@ -79,7 +97,6 @@ class AppEndpoint {
             }
         }
 
-        $project_root = str_replace('\\', '/', dirname(dirname(dirname(__DIR__))));
         $base_dir = $real_base_dir ?? $project_root;
         $params = array_merge($_GET, $_POST, $raw_body);
 

@@ -309,8 +309,9 @@ class WebAuthnService {
             $hardPol = HardeningService::getPolicy($root);
             $fmt = (string)($attestObj['fmt'] ?? 'none');
             if (!empty($hardPol['webauthn_require_attestation'])) {
-                if ($fmt === 'none') {
-                    return ['success' => false, 'status' => 400, 'error' => 'Hardware attestation is required by instance hardening policy.'];
+                // Security (AUD-2026-22): Only accept attestation formats whose cryptographic signatures are verified
+                if ($fmt !== 'packed') {
+                    return ['success' => false, 'status' => 400, 'error' => "Hardware attestation format '{$fmt}' is not accepted (verified 'packed' attestation required by hardening policy)."];
                 }
                 // AUD-J-10: Require non-empty attestation statement with signature & valid DER X.509 certificate
                 $attStmt = $attestObj['attStmt'] ?? null;
@@ -322,16 +323,17 @@ class WebAuthnService {
                 if (!function_exists('openssl_x509_read') || @openssl_x509_read($certPem) === false) {
                     return ['success' => false, 'status' => 400, 'error' => 'Hardware attestation x5c certificate failed X.509 validation.'];
                 }
-                if ($fmt === 'packed' && function_exists('openssl_verify')) {
-                    $attAlg = (int)($attStmt['alg'] ?? self::COSE_ALG_ES256);
-                    $attSslAlg = ($attAlg === self::COSE_ALG_ES384)
-                        ? OPENSSL_ALGO_SHA384
-                        : (($attAlg === self::COSE_ALG_ES512) ? OPENSSL_ALGO_SHA512 : OPENSSL_ALGO_SHA256);
-                    $attSigned = $attestObj['authData'] . hash('sha256', $clientDataBin, true);
-                    $attPub = @openssl_pkey_get_public($certPem);
-                    if ($attPub === false || @openssl_verify($attSigned, (string)$attStmt['sig'], $attPub, $attSslAlg) !== 1) {
-                        return ['success' => false, 'status' => 400, 'error' => 'Hardware attestation cryptographic signature verification failed.'];
-                    }
+                if (!function_exists('openssl_verify')) {
+                    return ['success' => false, 'status' => 500, 'error' => 'OpenSSL is required to verify hardware attestation signatures.'];
+                }
+                $attAlg = (int)($attStmt['alg'] ?? self::COSE_ALG_ES256);
+                $attSslAlg = ($attAlg === self::COSE_ALG_ES384)
+                    ? OPENSSL_ALGO_SHA384
+                    : (($attAlg === self::COSE_ALG_ES512) ? OPENSSL_ALGO_SHA512 : OPENSSL_ALGO_SHA256);
+                $attSigned = $attestObj['authData'] . hash('sha256', $clientDataBin, true);
+                $attPub = @openssl_pkey_get_public($certPem);
+                if ($attPub === false || @openssl_verify($attSigned, (string)$attStmt['sig'], $attPub, $attSslAlg) !== 1) {
+                    return ['success' => false, 'status' => 400, 'error' => 'Hardware attestation cryptographic signature verification failed.'];
                 }
             }
 
@@ -529,9 +531,9 @@ class WebAuthnService {
             return ['success' => false, 'status' => 400, 'error' => 'Corrupted Passkey record.'];
         }
 
-        // Anti-cloning monotonic signCount check (when authenticator reports non-zero counters)
+        // Anti-cloning monotonic signCount check (W3C WebAuthn §7.2 step 21 — AUD-2026-22: catch reset to 0 as well)
         $prevCount = (int)($meta['sign_count'] ?? 0);
-        if ($prevCount > 0 && $newSignCount > 0 && $newSignCount <= $prevCount) {
+        if ($prevCount > 0 && $newSignCount <= $prevCount) {
             AuditLogger::log($root, 'webauthn_clone_suspected', (string)($meta['username'] ?? ''), 'blocked', [
                 'prev_count' => $prevCount,
                 'new_count'  => $newSignCount
@@ -583,6 +585,10 @@ class WebAuthnService {
             $uRow = UserManager::findById($root, $ownerId);
             if (!$uRow || empty($uRow['is_active'])) {
                 return ['success' => false, 'status' => 403, 'error' => 'Account disabled or not found.'];
+            }
+            // Security (AUD-2026-22): A non-UV presence-only key MUST NOT bypass TOTP on 2FA-enabled accounts
+            if (!empty($uRow['totp_enabled']) && ($authFlags & 0x04) === 0) {
+                return ['success' => false, 'status' => 403, 'error' => 'User verification (UV) is required for passwordless Passkey login on 2FA-enabled accounts.'];
             }
             $authedUser = UserManager::sanitizeUserForOutput($uRow);
             AuthManager::loginUserSession($authedUser, $root);

@@ -243,7 +243,13 @@ class GooglePickerService {
         }
         $realMedia = rtrim(str_replace('\\', '/', $realMedia), '/');
 
-        $destAbs = $targetRel === '' ? $realMedia : ($realMedia . '/' . $targetRel);
+        // AUD-2026-32: Route users/... targets via PathValidator::resolveVirtualTarget()
+        $vt = PathValidator::resolveVirtualTarget($targetRel, $mediaDir);
+        if ($vt === null) {
+            return ['success' => false, 'status' => 403, 'error' => 'Target directory escapes media root.'];
+        }
+        $realSandbox = $vt['sandbox'];
+        $destAbs = $vt['abs'];
         if (!is_dir($destAbs) && !@mkdir($destAbs, 0755, true)) {
             return ['success' => false, 'status' => 500, 'error' => 'Unable to create target import directory.'];
         }
@@ -252,7 +258,7 @@ class GooglePickerService {
             return ['success' => false, 'status' => 500, 'error' => 'Failed to resolve target import directory.'];
         }
         $realDest = rtrim(str_replace('\\', '/', $realDest), '/');
-        if ($realDest !== $realMedia && strpos($realDest, $realMedia . '/') !== 0) {
+        if ($realDest !== $realSandbox && strpos($realDest, $realSandbox . '/') !== 0) {
             return ['success' => false, 'status' => 403, 'error' => 'Target directory escapes media root.'];
         }
 
@@ -302,14 +308,20 @@ class GooglePickerService {
                 $outAbs = $realDest . '/' . $stem . '_' . $c . '.' . $ext;
             }
 
+            if (is_link($outAbs)) {
+                $skipped[] = ['id' => (string)($item['id'] ?? ''), 'reason' => 'symlink_target_blocked'];
+                continue;
+            }
+
             $fp = @fopen($outAbs, 'wb');
             if (!$fp) {
                 $skipped[] = ['id' => (string)($item['id'] ?? ''), 'reason' => 'write_open_failed'];
                 continue;
             }
 
+            $writtenBytes = 0;
+            $sizeOverflow = false;
             $ch = curl_init($dlUrl);
-            curl_setopt($ch, CURLOPT_FILE, $fp);
             curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
             curl_setopt($ch, CURLOPT_TIMEOUT, 60);
             curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
@@ -322,16 +334,37 @@ class GooglePickerService {
             if (!empty($val['curl_resolve'])) {
                 curl_setopt($ch, CURLOPT_RESOLVE, [$val['curl_resolve']]);
             }
+            curl_setopt($ch, CURLOPT_WRITEFUNCTION, static function ($chRef, $chunk) use ($fp, &$writtenBytes, &$sizeOverflow) {
+                $len = strlen($chunk);
+                if (($writtenBytes + $len) > self::MAX_SINGLE_FILE_BYTES) {
+                    $sizeOverflow = true;
+                    return 0;
+                }
+                $w = fwrite($fp, $chunk);
+                if ($w === false || $w !== $len) {
+                    return 0;
+                }
+                $writtenBytes += $w;
+                return $w;
+            });
             curl_exec($ch);
             $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
             curl_close($ch);
             fclose($fp);
 
             $sz = is_file($outAbs) ? (int)@filesize($outAbs) : 0;
-            if ($code < 200 || $code >= 300 || $sz <= 0 || $sz > self::MAX_SINGLE_FILE_BYTES) {
+            if ($sizeOverflow || $code < 200 || $code >= 300 || $sz <= 0 || $sz > self::MAX_SINGLE_FILE_BYTES) {
                 @unlink($outAbs);
-                $skipped[] = ['id' => (string)($item['id'] ?? ''), 'reason' => 'download_failed_http_' . $code];
+                $skipped[] = ['id' => (string)($item['id'] ?? ''), 'reason' => $sizeOverflow ? 'file_too_large' : ('download_failed_http_' . $code)];
                 continue;
+            }
+            if ($ext === 'svg') {
+                if (!\Atelier\Kernel\Security\SecurityManager::sanitizeSvgContent($outAbs)) {
+                    @unlink($outAbs);
+                    $skipped[] = ['id' => (string)($item['id'] ?? ''), 'reason' => 'svg_sanitization_failed'];
+                    continue;
+                }
+                $sz = (int)@filesize($outAbs);
             }
 
             if (!empty($item['createTime'])) {

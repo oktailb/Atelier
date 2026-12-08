@@ -86,6 +86,7 @@ class ActionRouter {
         'start_cloud_archive_import',
         'gpicker_oauth_start',
         'gpicker_create_session',
+        'gpicker_poll_session',
         'gpicker_import_selection',
         'upload_chunk_init',
         'upload_chunk',

@@ -151,7 +151,7 @@
         let extraBadge = '';
         let tooltip = label;
         if (type === 'volume') {
-          iconContent = shortcut.icon || '💽';
+          iconContent = this.escapeHtml(shortcut.icon || '💽');
           const permTag = shortcut.kind === 'shared'
             ? (shortcut.permission === 'read' ? 'R' : 'RW')
             : '';
@@ -168,19 +168,19 @@
           if (shortcut.cover_url) {
             iconContent = `<img src="${this.escapeHtml(shortcut.cover_url)}" class="desktop-shortcut-thumb" alt="${this.escapeHtml(label)}" /><span class="desktop-shortcut-badge">📁</span>`;
           } else {
-            iconContent = shortcut.icon || '📁';
+            iconContent = this.escapeHtml(shortcut.icon || '📁');
           }
         } else if (type === 'file') {
           if (shortcut.thumb_url) {
             iconContent = `<img src="${this.escapeHtml(shortcut.thumb_url)}" class="desktop-shortcut-thumb" alt="${this.escapeHtml(label)}" />`;
           } else {
             const fallbackIcon = window.IconHelper ? window.IconHelper.getFileIcon(shortcut) : '📄';
-            iconContent = shortcut.icon || fallbackIcon;
+            iconContent = this.escapeHtml(shortcut.icon || fallbackIcon);
           }
         } else {
           iconContent = (appMgr && typeof appMgr.getAppIcon === 'function' && shortcut.appId)
             ? appMgr.getAppIcon(shortcut.appId)
-            : (shortcut.icon || '🗔');
+            : this.escapeHtml(shortcut.icon || '🗔');
         }
 
         const customPos = this.positions && this.positions[shortcut.id];

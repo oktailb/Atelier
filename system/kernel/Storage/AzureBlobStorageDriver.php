@@ -197,9 +197,12 @@ class AzureBlobStorageDriver implements StorageDriverInterface {
         }
 
         $respHeaders = [];
+        $respBody = '';
+        $maxRespBytes = 64 * 1024 * 1024;
+        $respTooLarge = false;
         $ch = curl_init($url);
         curl_setopt($ch, CURLOPT_CUSTOMREQUEST, strtoupper($method));
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
         curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 8);
         curl_setopt($ch, CURLOPT_TIMEOUT, $timeout);
@@ -210,9 +213,8 @@ class AzureBlobStorageDriver implements StorageDriverInterface {
         if (defined('CURLPROTO_HTTP') && defined('CURLPROTO_HTTPS')) {
             curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
         }
-        if (!empty($check['pinned_ip']) && !filter_var($check['host'], FILTER_VALIDATE_IP) && defined('CURLOPT_RESOLVE')) {
-            $pinIp = (strpos($check['pinned_ip'], ':') !== false) ? ('[' . $check['pinned_ip'] . ']') : $check['pinned_ip'];
-            curl_setopt($ch, CURLOPT_RESOLVE, [$check['host'] . ':' . $check['port'] . ':' . $pinIp]);
+        if (!empty($check['curl_resolve']) && defined('CURLOPT_RESOLVE')) {
+            curl_setopt($ch, CURLOPT_RESOLVE, [$check['curl_resolve']]);
         }
         if ($method === 'HEAD') {
             curl_setopt($ch, CURLOPT_NOBODY, true);
@@ -227,10 +229,22 @@ class AzureBlobStorageDriver implements StorageDriverInterface {
             }
             return $len;
         });
+        curl_setopt($ch, CURLOPT_WRITEFUNCTION, static function ($chRef, $chunk) use (&$respBody, &$respTooLarge, $maxRespBytes) {
+            $len = strlen($chunk);
+            if ((strlen($respBody) + $len) > $maxRespBytes) {
+                $respTooLarge = true;
+                return 0;
+            }
+            $respBody .= $chunk;
+            return $len;
+        });
 
-        $respBody = curl_exec($ch);
-        $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $err = curl_error($ch);
+        curl_exec($ch);
+        $status = $respTooLarge ? 413 : (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $err = $respTooLarge ? 'Azure Blob response exceeded 64 MB limit.' : curl_error($ch);
+        if ($respTooLarge) {
+            $respBody = '';
+        }
         curl_close($ch);
 
         return [

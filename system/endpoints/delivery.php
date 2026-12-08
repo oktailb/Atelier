@@ -22,6 +22,7 @@ use Atelier\Kernel\Media\DeliveryGalleryService;
 use Atelier\Kernel\Media\FormatRegistry;
 use Atelier\Kernel\Security\CsrfManager;
 use Atelier\Kernel\Security\HardeningService;
+use Atelier\Kernel\Security\RateLimiter;
 
 ensure_session_started();
 
@@ -31,6 +32,9 @@ $assetMode = strtolower(trim((string)($_GET['asset'] ?? $_POST['asset'] ?? '')))
 $resolved = DeliveryGalleryService::resolveLink($project_root, $token);
 if (empty($resolved['ok'])) {
     http_response_code((int)($resolved['status'] ?? 404));
+    header('X-Content-Type-Options: nosniff');
+    header('X-Frame-Options: DENY');
+    header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none';");
     header('Content-Type: text/html; charset=utf-8');
     $errEsc = htmlspecialchars((string)($resolved['error'] ?? 'Gallery unavailable.'), ENT_QUOTES, 'UTF-8');
     echo '<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Gallery Unavailable</title></head><body style="font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;text-align:center;"><div style="max-width:440px;padding:28px;border-radius:16px;background:#1e293b;border:1px solid rgba(255,255,255,0.12);"><h2>🔗 ' . $errEsc . '</h2></div></body></html>';
@@ -39,6 +43,29 @@ if (empty($resolved['ok'])) {
 
 $link = $resolved['link'];
 $unlocked = DeliveryGalleryService::isUnlockedForSession($link);
+
+// Security (AUD-2026-04): Emit sandboxed CSP & force attachment on active web/XML types
+$emitSafeAssetHeaders = static function (string $ext, string $mime, string $disposition, string $filename): void {
+    $e = strtolower($ext);
+    $activeForceDownload = ['xml', 'xhtml', 'html', 'htm', 'xsl', 'xslt', 'mhtml', 'mht', 'swf', 'js', 'mjs', 'cjs', 'css'];
+    header('X-Content-Type-Options: nosniff');
+    header('Referrer-Policy: no-referrer');
+    if (in_array($e, ['svg', 'svgz'], true) || stripos($mime, 'svg') !== false) {
+        header('Content-Type: image/svg+xml');
+        header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; sandbox;");
+        header('Content-Disposition: ' . $disposition . '; filename="' . rawurlencode($filename) . '"');
+        return;
+    }
+    if (in_array($e, $activeForceDownload, true) || preg_match('#(?:text/html|application/xhtml|application/xml|text/xml|javascript)#i', $mime)) {
+        header('Content-Type: application/octet-stream');
+        header("Content-Security-Policy: default-src 'none'; sandbox;");
+        header('Content-Disposition: attachment; filename="' . rawurlencode($filename) . '"');
+        return;
+    }
+    header('Content-Type: ' . $mime);
+    header("Content-Security-Policy: default-src 'none'; sandbox;");
+    header('Content-Disposition: ' . $disposition . '; filename="' . rawurlencode($filename) . '"');
+};
 
 // -----------------------------------------------------------------------------
 // 1. BINARY ASSET SERVING (thumb / preview / hd / zip)
@@ -57,14 +84,38 @@ if ($assetMode !== '') {
     $wmPosition = (string)($link['watermark_position'] ?? 'diagonal');
 
     if ($assetMode === 'zip') {
-        $reqItemsRaw = $_POST['items'] ?? $_GET['items'] ?? [];
+        // Security (AUD-2026-20): Require POST + CSRF + rate limit for server-side ZIP generation
+        if (strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET')) !== 'POST') {
+            http_response_code(405);
+            header('Allow: POST');
+            header('Content-Type: application/json; charset=utf-8');
+            echo json_encode(['success' => false, 'error' => 'POST required for archive downloads.'], JSON_HEX_TAG);
+            exit;
+        }
+        $csrfSubmitted = (string)($_POST['csrf_token'] ?? $_SERVER['HTTP_X_CSRF_TOKEN'] ?? '');
+        if (!CsrfManager::validateToken($csrfSubmitted)) {
+            http_response_code(403);
+            header('Content-Type: application/json; charset=utf-8');
+            echo json_encode(['success' => false, 'error' => 'Invalid CSRF token.'], JSON_HEX_TAG);
+            exit;
+        }
+        $zipRlKey = 'delivery_zip_' . md5((string)$link['token'] . '|' . RateLimiter::getClientIp());
+        if (!RateLimiter::check($zipRlKey, 10, 300)) {
+            http_response_code(429);
+            header('Content-Type: application/json; charset=utf-8');
+            echo json_encode(['success' => false, 'error' => 'Too many archive download requests.'], JSON_HEX_TAG);
+            exit;
+        }
+        RateLimiter::increment($zipRlKey);
+
+        $reqItemsRaw = $_POST['items'] ?? [];
         if (is_string($reqItemsRaw)) {
             $dec = @json_decode($reqItemsRaw, true);
             $reqItems = is_array($dec) ? $dec : array_filter(explode(',', $reqItemsRaw));
         } else {
             $reqItems = is_array($reqItemsRaw) ? $reqItemsRaw : [];
         }
-        $favOnly = !empty($_POST['favorites_only']) || !empty($_GET['favorites_only']);
+        $favOnly = !empty($_POST['favorites_only']);
         $zipRes = DeliveryGalleryService::buildSelectedZip($project_root, $real_base_dir, $link, $reqItems, $favOnly);
         if (empty($zipRes['success'])) {
             http_response_code((int)($zipRes['status'] ?? 403));
@@ -74,11 +125,18 @@ if ($assetMode !== '') {
         }
         $zipPath = (string)$zipRes['zip_path'];
         $zipName = (string)$zipRes['zip_name'];
+        // Always clean up temp ZIP even on mid-transfer client abort (AUD-2026-20)
+        register_shutdown_function(static function () use ($zipPath): void {
+            if ($zipPath !== '' && is_file($zipPath)) {
+                @unlink($zipPath);
+            }
+        });
         if (ob_get_level()) {
             ob_end_clean();
         }
         header('Content-Type: application/zip');
         header('X-Content-Type-Options: nosniff');
+        header("Content-Security-Policy: default-src 'none'; sandbox;");
         header('Content-Disposition: attachment; filename="' . rawurlencode($zipName) . '"');
         header('Content-Length: ' . (int)@filesize($zipPath));
         header('Cache-Control: private, no-store, max-age=0');
@@ -114,6 +172,7 @@ if ($assetMode !== '') {
             header('Content-Type: application/octet-stream');
             header('X-Atelier-E2EE: ate2');
             header('X-Content-Type-Options: nosniff');
+            header("Content-Security-Policy: default-src 'none'; sandbox;");
             header('Content-Length: ' . (int)@filesize($itemInfo['abs']));
             header('Cache-Control: private, max-age=600');
             readfile($itemInfo['abs']);
@@ -125,12 +184,17 @@ if ($assetMode !== '') {
             echo json_encode(['success' => false, 'code' => 'hd_download_locked', 'error' => 'Original access is disabled on this gallery.'], JSON_HEX_TAG);
             exit;
         }
+        // Security (AUD-2026-20): Enforce atomic max_downloads quota on plaintext `asset=raw`
+        if (!DeliveryGalleryService::consumeDownloadSlot($project_root, $link)) {
+            http_response_code(410);
+            header('Content-Type: text/plain; charset=utf-8');
+            echo 'Download quota reached.';
+            exit;
+        }
         $mime = FormatRegistry::getHttpContentType($itemInfo['ext'], $project_root, is_array($media_types ?? null) ? $media_types : []);
-        header('Content-Type: ' . $mime);
-        header('X-Content-Type-Options: nosniff');
-        header('Content-Disposition: inline; filename="' . rawurlencode(basename($itemInfo['abs'])) . '"');
+        $emitSafeAssetHeaders($itemInfo['ext'], $mime, 'inline', basename($itemInfo['abs']));
         header('Content-Length: ' . (int)@filesize($itemInfo['abs']));
-        header('Cache-Control: private, max-age=600');
+        header('Cache-Control: private, no-store, max-age=0');
         readfile($itemInfo['abs']);
         exit;
     }
@@ -146,22 +210,14 @@ if ($assetMode !== '') {
             ], JSON_HEX_TAG);
             exit;
         }
-        if (!empty($link['max_downloads']) && (int)($link['download_count'] ?? 0) >= (int)$link['max_downloads']) {
+        if (!DeliveryGalleryService::consumeDownloadSlot($project_root, $link)) {
             http_response_code(410);
             header('Content-Type: text/plain; charset=utf-8');
             echo 'Download quota reached.';
             exit;
         }
-        if (!empty($link['max_downloads'])) {
-            $store = AtelierStore::forRoot($project_root);
-            $store->update('share_links', [
-                'download_count' => (int)($link['download_count'] ?? 0) + 1
-            ], ['id' => (int)$link['id']]);
-        }
         $mime = FormatRegistry::getHttpContentType($itemInfo['ext'], $project_root, is_array($media_types ?? null) ? $media_types : []);
-        header('Content-Type: ' . $mime);
-        header('X-Content-Type-Options: nosniff');
-        header('Content-Disposition: attachment; filename="' . rawurlencode(basename($itemInfo['abs'])) . '"');
+        $emitSafeAssetHeaders($itemInfo['ext'], $mime, 'attachment', basename($itemInfo['abs']));
         header('Content-Length: ' . (int)@filesize($itemInfo['abs']));
         header('Cache-Control: private, no-store, max-age=0');
         readfile($itemInfo['abs']);
@@ -200,6 +256,7 @@ if ($assetMode !== '') {
         if ($rendered !== null && is_file($rendered)) {
             header('Content-Type: image/jpeg');
             header('X-Content-Type-Options: nosniff');
+            header("Content-Security-Policy: default-src 'none'; sandbox;");
             header('Cache-Control: private, max-age=3600');
             header('Content-Length: ' . (int)@filesize($rendered));
             readfile($rendered);
@@ -214,10 +271,26 @@ if ($assetMode !== '') {
         }
     }
 
+    // Security (AUD-2026-20): Non-raster fallback MUST NOT leak original files when `allow_hd_download = 0` or quota exhausted
+    if (!$allowHd) {
+        http_response_code(403);
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode([
+            'success' => false,
+            'code'    => 'hd_download_locked',
+            'error'   => 'Original file preview is disabled on this proof-only gallery.'
+        ], JSON_HEX_TAG);
+        exit;
+    }
+    if (!empty($link['max_downloads']) && (int)($link['download_count'] ?? 0) >= (int)$link['max_downloads']) {
+        http_response_code(410);
+        header('Content-Type: text/plain; charset=utf-8');
+        echo 'Download quota reached.';
+        exit;
+    }
+
     $mime = FormatRegistry::getHttpContentType($itemInfo['ext'], $project_root, is_array($media_types ?? null) ? $media_types : []);
-    header('Content-Type: ' . $mime);
-    header('X-Content-Type-Options: nosniff');
-    header('Content-Disposition: inline; filename="' . rawurlencode(basename($itemInfo['abs'])) . '"');
+    $emitSafeAssetHeaders($itemInfo['ext'], $mime, 'inline', basename($itemInfo['abs']));
     header('Content-Length: ' . (int)@filesize($itemInfo['abs']));
     header('Cache-Control: private, max-age=600');
     readfile($itemInfo['abs']);
@@ -273,10 +346,14 @@ $faviconHref = $rawFavicon !== ''
 $csrfToken = CsrfManager::getToken();
 $h = static fn($s) => htmlspecialchars((string)$s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 
+// Security (AUD-2026-29): Hide private share label/message before password unlock
+$visibleLabel = $unlocked ? (string)($link['label'] ?? '') : '';
+$visibleClientMessage = $unlocked ? (string)($link['client_message'] ?? '') : '';
+
 $bootConfig = [
     'token'             => (string)$link['token'],
     'base_path'         => $baseHref,
-    'label'             => (string)($link['label'] ?? ''),
+    'label'             => $visibleLabel,
     'unlocked'          => $unlocked,
     'requires_password' => !$unlocked && !empty($link['password_hash']),
     'default_layout'    => (string)($link['delivery_layout'] ?? 'mosaic'),
@@ -285,7 +362,7 @@ $bootConfig = [
     'allow_zip'         => !isset($link['allow_zip']) || !empty($link['allow_zip']),
     'proofing_locked'   => !empty($link['proofing_locked']),
     'watermark_text'    => $isE2eeShare ? '' : (string)($link['watermark_text'] ?? ''),
-    'client_message'    => (string)($link['client_message'] ?? ''),
+    'client_message'    => $visibleClientMessage,
     'is_e2ee_share'     => $isE2eeShare,
     'branding'          => $branding,
     'csrf_token'        => $csrfToken,
@@ -302,7 +379,7 @@ $bootConfig = [
   <meta name="csrf-token" content="<?= $h($csrfToken) ?>">
   <meta name="theme-color" content="<?= $h($accent1) ?>">
   <link rel="icon" href="<?= $h($faviconHref) ?>">
-  <title><?= $h(($link['label'] ?: 'Gallery') . ' — ' . $brandName) ?></title>
+  <title><?= $h(($visibleLabel !== '' ? $visibleLabel : 'Gallery') . ' — ' . $brandName) ?></title>
   <style>
     :root {
       --dl-accent: <?= $h($accent1) ?>;

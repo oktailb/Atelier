@@ -315,7 +315,13 @@ class ArchiveImportService {
         }
         $realMedia = rtrim(str_replace('\\', '/', $realMedia), '/');
 
-        $destAbs = $targetRel === '' ? $realMedia : ($realMedia . '/' . $targetRel);
+        // AUD-2026-32: Route users/... targets via PathValidator::resolveVirtualTarget()
+        $vt = PathValidator::resolveVirtualTarget($targetRel, $mediaDir);
+        if ($vt === null) {
+            return ['success' => false, 'status' => 403, 'error' => 'Target directory escapes media root.'];
+        }
+        $realSandbox = $vt['sandbox'];
+        $destAbs = $vt['abs'];
         if (!is_dir($destAbs) && !@mkdir($destAbs, 0755, true)) {
             return ['success' => false, 'status' => 500, 'error' => 'Unable to create target import directory.'];
         }
@@ -324,7 +330,7 @@ class ArchiveImportService {
             return ['success' => false, 'status' => 500, 'error' => 'Failed to resolve target import directory.'];
         }
         $realDest = rtrim(str_replace('\\', '/', $realDest), '/');
-        if ($realDest !== $realMedia && strpos($realDest, $realMedia . '/') !== 0) {
+        if ($realDest !== $realSandbox && strpos($realDest, $realSandbox . '/') !== 0) {
             return ['success' => false, 'status' => 403, 'error' => 'Target directory escapes media root.'];
         }
 
@@ -350,21 +356,28 @@ class ArchiveImportService {
             ? $reqFormat
             : self::detectArchiveFormat($entryNames);
 
-        // Pass 1: Collect sidecar metadata from JSON / CSV entries
+        // Pass 1: Collect sidecar metadata from JSON / CSV entries (aggregate cap 50 MiB — AUD-2026-28)
         $takeoutSidecars = []; // keyed by lowercase dir + '/' + title
         $metaMap = [];         // keyed by lowercase relative uri
         $appleMap = [];        // keyed by lowercase filename
+        $sidecarTotalBytes = 0;
+        $maxSidecarTotalBytes = 50 * 1024 * 1024;
 
         for ($i = 0; $i < $num; $i++) {
+            if ($sidecarTotalBytes >= $maxSidecarTotalBytes) break;
             $stat = $zip->statIndex($i);
             if (!is_array($stat) || empty($stat['name'])) continue;
             $rawName = ltrim(str_replace('\\', '/', (string)$stat['name']), '/');
-            if (substr($rawName, -1) === '/' || (int)($stat['size'] ?? 0) > self::MAX_SIDECAR_BYTES) continue;
+            $declaredSize = (int)($stat['size'] ?? 0);
+            if (substr($rawName, -1) === '/' || $declaredSize <= 0 || $declaredSize > self::MAX_SIDECAR_BYTES) continue;
+            if (($sidecarTotalBytes + $declaredSize) > $maxSidecarTotalBytes) continue;
             $ext = strtolower(pathinfo($rawName, PATHINFO_EXTENSION));
 
             if ($detectedFormat === self::FORMAT_GOOGLE_TAKEOUT && $ext === 'json') {
                 $rawJson = $zip->getFromIndex($i);
                 if (!is_string($rawJson)) continue;
+                $sidecarTotalBytes += strlen($rawJson);
+                if ($sidecarTotalBytes > $maxSidecarTotalBytes) break;
                 $parsed = self::parseGoogleTakeoutSidecar($rawJson);
                 if (!$parsed) continue;
                 $dirKey = strtolower(trim(dirname($rawName), './'));
@@ -380,11 +393,15 @@ class ArchiveImportService {
             } elseif ($detectedFormat === self::FORMAT_META && $ext === 'json') {
                 $rawJson = $zip->getFromIndex($i);
                 if (is_string($rawJson)) {
+                    $sidecarTotalBytes += strlen($rawJson);
+                    if ($sidecarTotalBytes > $maxSidecarTotalBytes) break;
                     $metaMap = array_merge($metaMap, self::parseMetaPostsJson($rawJson));
                 }
             } elseif ($detectedFormat === self::FORMAT_APPLE && $ext === 'csv') {
                 $rawCsv = $zip->getFromIndex($i);
                 if (is_string($rawCsv)) {
+                    $sidecarTotalBytes += strlen($rawCsv);
+                    if ($sidecarTotalBytes > $maxSidecarTotalBytes) break;
                     $appleMap = array_merge($appleMap, self::parseApplePhotoDetailsCsv($rawCsv));
                 }
             }
@@ -560,14 +577,19 @@ class ArchiveImportService {
                     continue;
                 }
 
-                // Avoid silently overwriting an existing non-duplicate file with the same name
-                if (file_exists($outAbs)) {
+                // Avoid silently overwriting an existing non-duplicate file or symlink
+                if (file_exists($outAbs) || is_link($outAbs)) {
                     $stem = pathinfo($baseName, PATHINFO_FILENAME);
                     $counter = 1;
-                    while (file_exists($realParentNorm . '/' . $stem . '_' . $counter . '.' . $ext)) {
+                    while (file_exists($realParentNorm . '/' . $stem . '_' . $counter . '.' . $ext) || is_link($realParentNorm . '/' . $stem . '_' . $counter . '.' . $ext)) {
                         $counter++;
                     }
                     $outAbs = $realParentNorm . '/' . $stem . '_' . $counter . '.' . $ext;
+                }
+                if (is_link($outAbs)) {
+                    @unlink($tmpFile);
+                    $skipped[] = ['entry' => $normName, 'reason' => 'symlink_target_blocked'];
+                    continue;
                 }
 
                 if (!@rename($tmpFile, $outAbs)) {

@@ -102,8 +102,9 @@ class OidcProvider {
         }
 
         $tokenResp = self::httpJsonPost($tokenEp, $postFields);
-        if (!is_array($tokenResp) || (empty($tokenResp['id_token']) && empty($tokenResp['access_token']))) {
-            return ['success' => false, 'status' => 401, 'error' => 'OIDC token exchange failed.'];
+        // Security (AUD-2026-24): Always require an OIDC id_token (prevents bypassing iss/aud/exp/nonce validation)
+        if (!is_array($tokenResp) || empty($tokenResp['id_token'])) {
+            return ['success' => false, 'status' => 401, 'error' => 'OIDC token exchange failed or omitted required id_token.'];
         }
 
         $claims = [];
@@ -155,9 +156,10 @@ class OidcProvider {
 
         $user = ($email !== '' && $emailVerified) ? UserManager::findByEmail($projectRoot, $email) : null;
         if (!$user && $email === '' && $preferred !== '') {
-            // Only fall back to username matching when IdP provided no email claim, and never auto-hijack an admin with a different email
+            // Security (AUD-2026-24): Never auto-link OIDC by preferred_username alone onto admin/superadmin accounts
             $candidate = UserManager::findByUsername($projectRoot, $preferred);
-            if ($candidate && empty($candidate['email'])) {
+            $candRole = strtolower((string)($candidate['role'] ?? 'user'));
+            if ($candidate && empty($candidate['email']) && !in_array($candRole, ['admin', 'superadmin'], true)) {
                 $user = $candidate;
             }
         }
@@ -238,7 +240,8 @@ class OidcProvider {
         if ($url === '' || preg_match('/[\x00-\x1f\x7f]/', $url)) {
             return false;
         }
-        if (!preg_match('#^https?://#i', $url)) {
+        // Security (AUD-2026-24): Require HTTPS for OIDC issuer/token/userinfo endpoints
+        if (!preg_match('#^https://#i', $url)) {
             return false;
         }
         return filter_var($url, FILTER_VALIDATE_URL) !== false;

@@ -91,7 +91,7 @@ class KmsConnector {
 
         if ($provider === 'pkcs11_hsm') {
             $modulePath = trim((string)(($override['kms_endpoint'] ?? null) ?: ($pol['kms_endpoint'] ?? '')));
-            if ($modulePath === '' || strpos($modulePath, '..') !== false || preg_match('/[\x00-\x1f\x7f]/', $modulePath)) {
+            if ($modulePath === '' || strpos($modulePath, '..') !== false || strpos($modulePath, '://') !== false || preg_match('/[\x00-\x1f\x7f]/', $modulePath) || !preg_match('/\.(so|dll|dylib)$/i', $modulePath)) {
                 return ['success' => false, 'status' => 400, 'error' => 'Valid PKCS#11 shared library path (e.g. /usr/lib/softhsm/libsofthsm2.so) is required.'];
             }
             $exists = is_file($modulePath) && is_readable($modulePath);
@@ -112,12 +112,12 @@ class KmsConnector {
             return ['success' => false, 'status' => 400, 'error' => 'Valid HTTP(S) KMS endpoint URL is required.'];
         }
 
-        // AUD-J-03: Never transmit a stored KMS token to a different origin than the persisted kms_endpoint
+        // AUD-J-03 / AUD-2026-33: Never transmit a stored KMS token to a different or unpersisted origin
         $providedToken = trim((string)($override['kms_token'] ?? ''));
         $token = $providedToken;
         if ($token === '' && !empty($pol['kms_token_enc'])) {
-            if ($requestedEndpoint !== '' && $savedEndpoint !== ''
-                && self::extractUrlOrigin($requestedEndpoint) !== self::extractUrlOrigin($savedEndpoint)) {
+            if ($requestedEndpoint !== '' && ($savedEndpoint === ''
+                || self::extractUrlOrigin($requestedEndpoint) !== self::extractUrlOrigin($savedEndpoint))) {
                 return [
                     'success' => false,
                     'status'  => 400,
@@ -127,6 +127,7 @@ class KmsConnector {
             $dec = CredentialVault::decryptJson($projectRoot, (string)$pol['kms_token_enc']);
             $token = trim((string)($dec['token'] ?? ''));
         }
+        $token = preg_replace('/[\r\n\0]/', '', $token) ?? '';
 
         $allowLan = !empty($override['kms_allow_lan'] ?? $pol['kms_allow_lan'] ?? false);
         $validated = $allowLan

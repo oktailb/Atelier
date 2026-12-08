@@ -6672,6 +6672,51 @@ try {
           keyringOpaque && wrongKeyRejected && roundTripOk && uiWiringOk,
           `opaque=${keyringOpaque},wrongRej=${wrongKeyRejected},rt=${roundTripOk},ui=${uiWiringOk}`
         );
+
+        // AUD-2026-10 / AUD-2026-14 / AUD-2026-15 / AUD-2026-16 / AUD-2026-30 / AUD-2026-33 JS Regression Checks
+        let zeroChunkRejected = false;
+        try {
+          const fakeHdr = Buffer.from(JSON.stringify({
+            v: 2, suite_id: 'mlkem1024-pure-aes256gcm-sha512', file_id: 'abc',
+            orig_size: 16, chunk_size: 65536, chunk_count: 0, padding_mode: 'none', pad_len: 0
+          }), 'utf8');
+          const fakeAte2 = new Uint8Array(8 + fakeHdr.length);
+          fakeAte2.set([0x41, 0x54, 0x45, 0x32], 0);
+          new DataView(fakeAte2.buffer).setUint32(4, fakeHdr.length, false);
+          fakeAte2.set(fakeHdr, 8);
+          await E.decryptFileBytesWithDek(fakeAte2, new Uint8Array(32).fill(1));
+        } catch (_) {
+          zeroChunkRejected = true;
+        }
+
+        const atrSrcAud = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'services', 'AgentToolRegistry.js'), 'utf8');
+        const copilotSrcAud = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'services', 'AiCopilotService.js'), 'utf8');
+        const iconHelperSrcAud = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'core', 'IconHelper.js'), 'utf8');
+        const webHostSrcAud = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'core', 'WebAppHost.js'), 'utf8');
+        const browserAppSrcAud = fs.readFileSync(path.join(rootDir, 'apps', 'browser', 'app.js'), 'utf8');
+        const tribuneAppSrcAud = fs.readFileSync(path.join(rootDir, 'apps', 'tribune', 'app.js'), 'utf8');
+        const usersPanelSrcAud = fs.readFileSync(path.join(rootDir, 'apps', 'settings', 'users-panel.js'), 'utf8');
+        const indexPhpSrcAud = fs.readFileSync(path.join(rootDir, 'index.php'), 'utf8');
+
+        const jsSandboxOpaque = !atrSrcAud.includes('new Worker(blobUrl)')
+          && atrSrcAud.includes("iframe.setAttribute('sandbox', 'allow-scripts')")
+          && atrSrcAud.includes("ev.origin !== 'null'");
+        const batchHitlHardened = atrSrcAud.includes('craft_execute_batch')
+          && atrSrcAud.includes("targetAppId && activeAppId && targetAppId === activeAppId");
+        const copilotE2eeCompaction = copilotSrcAud.includes('has_e2ee_context');
+        const frontendHardeningOk = iconHelperSrcAud.includes('this.escapeAttr(emoji)')
+          && webHostSrcAud.includes('allow-same-origin')
+          && browserAppSrcAud.includes('javascript|data|vbscript|file|blob')
+          && tribuneAppSrcAud.includes('this._oauthSources.has(event.source)')
+          && usersPanelSrcAud.includes('ev.source !== popup')
+          && deliveryJsSrc.includes('csrf_token')
+          && deliveryJsSrc.includes("mime === 'application/pdf'")
+          && indexPhpSrcAud.includes('nonce="<?= htmlspecialchars($csp_nonce');
+
+        assert("Audit 2026 JS (AUD-2026-03/10/14/15/16/20/30/33): ATE2 chunk_count=0 rejeté, js_sandbox_eval iframe opaque, craft_execute_batch HITL/E2EE, IconHelper/Browser/Tribune/Users/Delivery/SW durcis",
+          zeroChunkRejected && jsSandboxOpaque && batchHitlHardened && copilotE2eeCompaction && frontendHardeningOk,
+          `zeroChunk=${zeroChunkRejected},sandbox=${jsSandboxOpaque},batch=${batchHitlHardened},copilot=${copilotE2eeCompaction},fe=${frontendHardeningOk}`
+        );
       }
     }
   }

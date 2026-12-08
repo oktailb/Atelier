@@ -880,8 +880,23 @@
       }
       allowList.push('clipboard-write');
       const allowAttr = allowList.join('; ');
+      // Security (AUD-2026-14): Never allow an external manifest.sandbox to weaken sandboxing on same-origin iframes
       let sandboxAttr = '';
-      if (typeof this.manifest.sandbox === 'string' && this.manifest.sandbox.trim() !== '') {
+      const isDedicatedCrossOrigin = Boolean(
+        window.ATELIER_EXTERNAL_APPS_ORIGIN
+        && String(effectiveSrc || '').startsWith(String(window.ATELIER_EXTERNAL_APPS_ORIGIN))
+      );
+      if (isExternalApp) {
+        if (isDedicatedCrossOrigin) {
+          sandboxAttr = ' sandbox="allow-scripts allow-same-origin allow-forms allow-downloads allow-modals allow-popups"';
+        } else {
+          // On same-origin without dedicated external_apps_origin, drop allow-same-origin unless explicitly opted in by admin override
+          const requestedTokens = (typeof this.manifest.sandbox === 'string' && this.manifest.sandbox.trim() !== '')
+            ? this.manifest.sandbox.trim().split(/\s+/).filter(tok => tok && tok !== 'allow-same-origin' && tok !== 'allow-top-navigation')
+            : ['allow-scripts', 'allow-forms', 'allow-downloads', 'allow-modals'];
+          sandboxAttr = ` sandbox="${this.escapeHtml(requestedTokens.join(' '))}"`;
+        }
+      } else if (typeof this.manifest.sandbox === 'string' && this.manifest.sandbox.trim() !== '') {
         sandboxAttr = ` sandbox="${this.escapeHtml(this.manifest.sandbox.trim())}"`;
       } else if (this.manifest.sandbox === true) {
         sandboxAttr = ' sandbox="allow-scripts allow-forms allow-downloads allow-modals"';

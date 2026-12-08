@@ -1013,6 +1013,28 @@ class StorageActions {
                     }));
                 }
             }
+            if (!AuthManager::isAdminLoggedIn()) {
+                // Security (AUD-2026-08): Filter out restricted sample_files from snapshots visible to non-admins
+                $snaps = array_map(static function (array $s) use ($base_dir): array {
+                    if (!empty($s['sample_files']) && is_array($s['sample_files'])) {
+                        $tp = trim((string)($s['target_path'] ?? ''), '/');
+                        $safeSamples = [];
+                        foreach ($s['sample_files'] as $sf) {
+                            $sfRel = ($tp !== '' && ($s['target_type'] ?? 'dir') === 'dir') ? ($tp . '/' . ltrim((string)$sf, '/')) : ltrim((string)$sf, '/');
+                            if (preg_match('#(?:^|/)private(?:/|$)#i', $sfRel) || preg_match('#(?:^|/)\.#', $sfRel)) {
+                                continue;
+                            }
+                            $absCand = PathValidator::sanitizeFile($sfRel, $base_dir);
+                            if ($absCand && !DotfileManager::isDirAccessible(dirname($absCand), $base_dir)) {
+                                continue;
+                            }
+                            $safeSamples[] = $sf;
+                        }
+                        $s['sample_files'] = $safeSamples;
+                    }
+                    return $s;
+                }, $snaps);
+            }
             return ['status' => 200, 'data' => [
                 'success'   => true,
                 'path'      => $targetParam,
@@ -1055,7 +1077,12 @@ class StorageActions {
             }
             $rel = trim((string)($snap['target_path'] ?? ''), '/');
             if (!AuthManager::isAdminLoggedIn()) {
-                if (!\Atelier\Kernel\Auth\ShareManager::canWritePath($rel, $base_dir) && !PermissionsManager::hasPermission('can_upload', $base_dir, $rel)) {
+                $targetCheckAbs = $rel === ''
+                    ? realpath($base_dir)
+                    : (PathValidator::sanitizePath($rel, $base_dir, false) ?: PathValidator::sanitizeFile($rel, $base_dir));
+                $checkDir = $targetCheckAbs ? (is_dir($targetCheckAbs) ? $targetCheckAbs : dirname($targetCheckAbs)) : null;
+                if (!$checkDir || !DotfileManager::isDirAccessible($checkDir, $base_dir)
+                    || (!\Atelier\Kernel\Auth\ShareManager::canWritePath($rel, $base_dir) && !PermissionsManager::hasPermission('can_upload', $base_dir, $rel))) {
                     return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_save_denied')]];
                 }
             }
@@ -1082,8 +1109,15 @@ class StorageActions {
                 return ['status' => 404, 'data' => ['success' => false, 'error' => 'Snapshot not found.']];
             }
             $rel = trim((string)($snap['target_path'] ?? ''), '/');
-            if (!AuthManager::isAdminLoggedIn() && !\Atelier\Kernel\Auth\ShareManager::canWritePath($rel, $base_dir) && !PermissionsManager::hasPermission('can_delete', $base_dir, $rel)) {
-                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            if (!AuthManager::isAdminLoggedIn()) {
+                $targetCheckAbs = $rel === ''
+                    ? realpath($base_dir)
+                    : (PathValidator::sanitizePath($rel, $base_dir, false) ?: PathValidator::sanitizeFile($rel, $base_dir));
+                $checkDir = $targetCheckAbs ? (is_dir($targetCheckAbs) ? $targetCheckAbs : dirname($targetCheckAbs)) : null;
+                if (!$checkDir || !DotfileManager::isDirAccessible($checkDir, $base_dir)
+                    || (!\Atelier\Kernel\Auth\ShareManager::canWritePath($rel, $base_dir) && !PermissionsManager::hasPermission('can_delete', $base_dir, $rel))) {
+                    return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+                }
             }
             $res = TrashAndVersioningManager::deleteSnapshot($project_root, $snapId);
             return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
@@ -1297,6 +1331,11 @@ class StorageActions {
             }
             $curUser = AuthManager::getCurrentUser();
             $id = (int)($in['id'] ?? $in['app_password_id'] ?? 0);
+            $store = \Atelier\Kernel\Data\AtelierStore::forRoot($project_root);
+            $apRow = $store->selectOne('app_passwords', ['id' => $id]);
+            if ($apRow && !empty($apRow['user_id']) && !AuthManager::canManageTargetUser($project_root, (int)$apRow['user_id'])) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
             $res = AppPasswordManager::revoke(
                 $project_root,
                 $id,
@@ -1331,6 +1370,10 @@ class StorageActions {
             $curUser = AuthManager::getCurrentUser();
             $uid = $curUser ? (int)$curUser['id'] : null;
             $jobType = strtolower(trim((string)($in['job_type'] ?? '')));
+            // Security (AUD-2026-06): Block internal-only job types from direct client enqueue_job API
+            if (in_array($jobType, JobQueueManager::INTERNAL_ONLY_TYPES, true)) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
             if (in_array($jobType, JobQueueManager::ADMIN_ONLY_TYPES, true) && !$isAdmin) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
@@ -1358,10 +1401,14 @@ class StorageActions {
                     if (!$targetAbs || !is_dir($targetAbs)) {
                         return ['status' => 404, 'data' => ['success' => false, 'error' => __t('api.err_folder_not_found')]];
                     }
+                    $canonDir = PathValidator::getRelativePath($targetAbs, $base_dir);
                     if (!$isAdmin && !DotfileManager::isDirAccessible($targetAbs, $base_dir)) {
                         return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
                     }
-                    $payload['dir'] = PathValidator::getRelativePath($targetAbs, $base_dir);
+                    if (!$isAdmin && $jobType === 'build_zip_archive' && !PermissionsManager::hasPermission('can_download_archive', $base_dir, $canonDir)) {
+                        return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+                    }
+                    $payload['dir'] = $canonDir;
                 }
             } elseif ($jobType === 'video_preview') {
                 $reqFile = trim(str_replace('\\', '/', (string)($payload['file'] ?? '')), '/');

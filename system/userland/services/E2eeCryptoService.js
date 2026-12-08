@@ -314,6 +314,10 @@
     if (!privateIdentity || !privateIdentity.mlkem1024_dk_b64) {
       throw new Error('Private identity missing mlkem1024_dk_b64.');
     }
+    // Security (AUD-2026-29): Prevent KEM suite downgrade (e.g. stripping ECDH from a hybrid identity)
+    if (privateIdentity.suite_id && obj.suite_id !== privateIdentity.suite_id) {
+      throw new Error(`Wrapped key suite (${obj.suite_id}) does not match identity suite (${privateIdentity.suite_id}).`);
+    }
 
     const dk = fromBase64(privateIdentity.mlkem1024_dk_b64);
     const mlkemCt = fromBase64(obj.mlkem1024_ct_b64);
@@ -465,7 +469,11 @@
     const header = JSON.parse(utf8Decode(u8.subarray(9, 9 + headerLen)));
     const suite = assertAllowedSuite(header.suite_id);
     const fileId = String(header.file_id || '');
-    const chunkCount = Number(header.chunk_count) || 0;
+    const chunkCount = Number(header.chunk_count);
+    // Security (AUD-2026-10): Reject zero/negative/non-integer chunk_count to prevent silent AEAD truncation bypass
+    if (!Number.isInteger(chunkCount) || chunkCount < 1 || chunkCount > 1000000) {
+      throw new Error('Invalid ATE2 chunk_count in envelope header.');
+    }
 
     const dekWrapKey = await hkdfDeriveBytes(folderKeyBytes, fromBase64(header.dek_salt_b64), `atelier-dek-v1:${suite.id}`, suite.hash, 32);
     let dek;
@@ -499,9 +507,13 @@
       }
 
       const fullPlain = concatBytes(...plainChunks);
-      const origSize = (typeof meta.orig_size === 'number' && meta.orig_size >= 0 && meta.orig_size <= fullPlain.length)
-        ? meta.orig_size
-        : fullPlain.length;
+      // Security (AUD-2026-10): Enforce exact decrypted byte length against authenticated metadata (never silently clamp)
+      const expectedPad = (typeof meta.pad_len === 'number' && Number.isInteger(meta.pad_len) && meta.pad_len >= 0) ? meta.pad_len : 0;
+      if (typeof meta.orig_size !== 'number' || !Number.isInteger(meta.orig_size) || meta.orig_size < 0
+          || fullPlain.length !== (meta.orig_size + expectedPad)) {
+        throw new Error('E2EE decrypted payload length does not match authenticated metadata.');
+      }
+      const origSize = meta.orig_size;
       return {
         bytes: origSize < fullPlain.length ? fullPlain.slice(0, origSize) : fullPlain,
         origName: String(meta.orig_name || ''),
@@ -562,7 +574,11 @@
     const header = JSON.parse(utf8Decode(u8.subarray(9, 9 + headerLen)));
     const suite = assertAllowedSuite(header.suite_id);
     const fileId = String(header.file_id || '');
-    const chunkCount = Number(header.chunk_count) || 0;
+    const chunkCount = Number(header.chunk_count);
+    // Security (AUD-2026-10): Reject zero/negative/non-integer chunk_count
+    if (!Number.isInteger(chunkCount) || chunkCount < 1 || chunkCount > 1000000) {
+      throw new Error('Invalid ATE2 chunk_count in envelope header.');
+    }
 
     const metaRaw = await aesGcmDecrypt(dek, fromBase64(header.meta_iv_b64), fromBase64(header.meta_ct_b64), utf8Encode(`meta|${fileId}|${suite.id}`));
     const meta = JSON.parse(utf8Decode(metaRaw));
@@ -587,9 +603,12 @@
     }
 
     const fullPlain = concatBytes(...plainChunks);
-    const origSize = (typeof meta.orig_size === 'number' && meta.orig_size >= 0 && meta.orig_size <= fullPlain.length)
-      ? meta.orig_size
-      : fullPlain.length;
+    const expectedPad = (typeof meta.pad_len === 'number' && Number.isInteger(meta.pad_len) && meta.pad_len >= 0) ? meta.pad_len : 0;
+    if (typeof meta.orig_size !== 'number' || !Number.isInteger(meta.orig_size) || meta.orig_size < 0
+        || fullPlain.length !== (meta.orig_size + expectedPad)) {
+      throw new Error('E2EE decrypted payload length does not match authenticated metadata.');
+    }
+    const origSize = meta.orig_size;
     return {
       bytes: origSize < fullPlain.length ? fullPlain.slice(0, origSize) : fullPlain,
       origName: String(meta.orig_name || ''),

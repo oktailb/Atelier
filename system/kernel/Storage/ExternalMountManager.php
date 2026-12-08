@@ -351,7 +351,8 @@ class ExternalMountManager {
             'sftp'     => '🔐',
             'local'    => '💾'
         ];
-        $icon = trim((string)($input['mount_icon'] ?? ($defaultIcons[$driver] ?? '☁️')));
+        $defaultIcon = $defaultIcons[$driver] ?? '☁️';
+        $icon = \Atelier\Kernel\Auth\ShareManager::sanitizeMountIcon((string)($input['mount_icon'] ?? $defaultIcon), $defaultIcon);
         $cfg = is_array($input['config'] ?? null) ? $input['config'] : [];
 
         // Non-admins cannot bypass SSRF protection for private LAN targets or enable unencrypted plain FTP

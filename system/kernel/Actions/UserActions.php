@@ -141,6 +141,9 @@ class UserActions {
             if ($cur && $targetUid !== (int)$cur['id'] && !$isAdmin) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
+            if (!AuthManager::canManageTargetUser($project_root, $targetUid)) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
 
             $binary = '';
             if (!empty($_FILES['avatar']['tmp_name']) && is_uploaded_file($_FILES['avatar']['tmp_name'])) {
@@ -173,6 +176,9 @@ class UserActions {
             }
             if ($cur && $targetUid !== (int)$cur['id'] && !$isAdmin) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
+            if (!AuthManager::canManageTargetUser($project_root, $targetUid)) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
             }
             $res = UserManager::deleteUserAvatar($project_root, $targetUid);
             return ['status' => $res['status'], 'data' => $res];
@@ -263,9 +269,20 @@ class UserActions {
             if (!AuthManager::isLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
             }
+            $groups = UserManager::listGroups($project_root);
+            if (!AuthManager::isAdminLoggedIn()) {
+                // Security (AUD-2026-33): Strip internal membership & RBAC overrides for non-admin share pickers
+                $groups = array_map(static function (array $g): array {
+                    return [
+                        'id'           => (int)($g['id'] ?? 0),
+                        'name'         => (string)($g['name'] ?? ''),
+                        'display_name' => (string)($g['display_name'] ?? ($g['name'] ?? ''))
+                    ];
+                }, $groups);
+            }
             return ['status' => 200, 'data' => [
                 'success' => true,
-                'groups'  => UserManager::listGroups($project_root)
+                'groups'  => $groups
             ]];
         }
 
@@ -315,6 +332,9 @@ class UserActions {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $uid = (int)($in['user_id'] ?? $in['id'] ?? 0);
+            if (!AuthManager::canManageTargetUser($project_root, $uid)) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => 'Only a superadmin may modify permissions of a superadmin account.']];
+            }
             $overrides = $in['permission_overrides'] ?? $in['permissions'] ?? [];
             $scoped = array_key_exists('scoped_permissions', $in) ? $in['scoped_permissions'] : null;
             $res = UserManager::setUserPermissions($project_root, $uid, $overrides, $scoped);
@@ -367,13 +387,13 @@ class UserActions {
         }
 
         if ($action === 'access_share_link') {
-            $token = (string)($in['token'] ?? '');
+            $token = preg_replace('/[^a-fA-F0-9]/', '', trim((string)($in['token'] ?? '')));
             $password = (string)($in['password'] ?? '');
-            $rlKey = 'share_link_' . md5($token) . '_' . RateLimiter::getClientIp();
+            $rlKey = 'share_link_' . md5((string)$token) . '_' . RateLimiter::getClientIp();
             if (!RateLimiter::check($rlKey, 10, 900)) {
                 return ['status' => 429, 'data' => ['success' => false, 'error' => __t('api.err_rate_limit')]];
             }
-            $res = ShareManager::accessShareLink($project_root, $token, $password);
+            $res = ShareManager::accessShareLink($project_root, (string)$token, $password);
             if (empty($res['success']) && ($res['status'] ?? 0) === 401) {
                 RateLimiter::increment($rlKey);
             } elseif (!empty($res['success'])) {
@@ -384,8 +404,8 @@ class UserActions {
 
         // 5b. Phase D: Client Delivery Gallery & Proofing API
         if ($action === 'delivery_get_gallery') {
-            $token = trim((string)($in['token'] ?? ''));
-            $resolved = \Atelier\Kernel\Media\DeliveryGalleryService::resolveLink($project_root, $token);
+            $token = preg_replace('/[^a-fA-F0-9]/', '', trim((string)($in['token'] ?? '')));
+            $resolved = \Atelier\Kernel\Media\DeliveryGalleryService::resolveLink($project_root, (string)$token);
             if (empty($resolved['ok'])) {
                 return ['status' => (int)$resolved['status'], 'data' => ['success' => false, 'error' => (string)$resolved['error']]];
             }
@@ -394,7 +414,7 @@ class UserActions {
                 return ['status' => 401, 'data' => [
                     'success'           => false,
                     'requires_password' => true,
-                    'label'             => (string)($link['label'] ?? ''),
+                    'label'             => '',
                     'error'             => 'Password required.'
                 ]];
             }
@@ -440,7 +460,7 @@ class UserActions {
         }
 
         if ($action === 'delivery_toggle_favorite' || $action === 'delivery_set_rating') {
-            $token = trim((string)($in['token'] ?? ''));
+            $token = (string)preg_replace('/[^a-fA-F0-9]/', '', trim((string)($in['token'] ?? '')));
             $resolved = \Atelier\Kernel\Media\DeliveryGalleryService::resolveLink($project_root, $token);
             if (empty($resolved['ok'])) {
                 return ['status' => (int)$resolved['status'], 'data' => ['success' => false, 'error' => (string)$resolved['error']]];
@@ -449,7 +469,7 @@ class UserActions {
             if (!\Atelier\Kernel\Media\DeliveryGalleryService::isUnlockedForSession($link)) {
                 return ['status' => 401, 'data' => ['success' => false, 'requires_password' => true, 'error' => 'Password required.']];
             }
-            $rlKey = 'delivery_pf_' . md5($token . '|' . RateLimiter::getClientIp());
+            $rlKey = 'delivery_pf_' . md5((string)$link['token'] . '|' . RateLimiter::getClientIp());
             if (!RateLimiter::check($rlKey, 180, 300)) {
                 return ['status' => 429, 'data' => ['success' => false, 'error' => __t('api.err_rate_limit')]];
             }
@@ -474,7 +494,7 @@ class UserActions {
         }
 
         if ($action === 'delivery_add_comment') {
-            $token = trim((string)($in['token'] ?? ''));
+            $token = (string)preg_replace('/[^a-fA-F0-9]/', '', trim((string)($in['token'] ?? '')));
             $resolved = \Atelier\Kernel\Media\DeliveryGalleryService::resolveLink($project_root, $token);
             if (empty($resolved['ok'])) {
                 return ['status' => (int)$resolved['status'], 'data' => ['success' => false, 'error' => (string)$resolved['error']]];
@@ -483,7 +503,7 @@ class UserActions {
             if (!\Atelier\Kernel\Media\DeliveryGalleryService::isUnlockedForSession($link)) {
                 return ['status' => 401, 'data' => ['success' => false, 'requires_password' => true, 'error' => 'Password required.']];
             }
-            $rlKey = 'delivery_cmt_' . md5($token . '|' . RateLimiter::getClientIp());
+            $rlKey = 'delivery_cmt_' . md5((string)$link['token'] . '|' . RateLimiter::getClientIp());
             if (!RateLimiter::check($rlKey, 40, 300)) {
                 return ['status' => 429, 'data' => ['success' => false, 'error' => __t('api.err_rate_limit')]];
             }
@@ -500,7 +520,7 @@ class UserActions {
         }
 
         if ($action === 'delivery_submit_selection') {
-            $token = trim((string)($in['token'] ?? ''));
+            $token = (string)preg_replace('/[^a-fA-F0-9]/', '', trim((string)($in['token'] ?? '')));
             $resolved = \Atelier\Kernel\Media\DeliveryGalleryService::resolveLink($project_root, $token);
             if (empty($resolved['ok'])) {
                 return ['status' => (int)$resolved['status'], 'data' => ['success' => false, 'error' => (string)$resolved['error']]];
@@ -509,7 +529,7 @@ class UserActions {
             if (!\Atelier\Kernel\Media\DeliveryGalleryService::isUnlockedForSession($link)) {
                 return ['status' => 401, 'data' => ['success' => false, 'requires_password' => true, 'error' => 'Password required.']];
             }
-            $rlKey = 'delivery_sub_' . md5($token . '|' . RateLimiter::getClientIp());
+            $rlKey = 'delivery_sub_' . md5((string)$link['token'] . '|' . RateLimiter::getClientIp());
             if (!RateLimiter::check($rlKey, 10, 600)) {
                 return ['status' => 429, 'data' => ['success' => false, 'error' => __t('api.err_rate_limit')]];
             }

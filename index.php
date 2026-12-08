@@ -434,7 +434,7 @@ $effective_brand_initial = mb_strtoupper(mb_substr($effective_brand_title !== ''
       <?php include __DIR__ . '/' . $app_info['template_entry']; ?>
     <?php endif; ?>
   <?php endforeach; ?>
-  <script>
+  <script nonce="<?= htmlspecialchars($csp_nonce, ENT_QUOTES, 'UTF-8') ?>">
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
       window.addEventListener('load', function() {
         navigator.serviceWorker.register('sw.js').catch(function() {});

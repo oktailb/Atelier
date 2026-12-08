@@ -201,32 +201,65 @@ class RegistrationService {
             $quotaBytes = max(0, (int)$inviteMeta['quota_bytes']);
         }
 
-        $created = UserManager::createUser($projectRoot, $mediaDir, [
-            'username'          => $username,
-            'display_name'      => $displayName !== '' ? $displayName : $username,
-            'email'             => $email,
-            'password'          => $password,
-            'role'              => $role,
-            'quota_bytes'       => $quotaBytes,
-            'is_active'         => $activateNow ? 1 : 0,
-            'approval_status'   => $needsApproval ? 'pending' : 'approved',
-            'email_verified_at' => $requireVerify ? null : time(),
-            'create_home'       => $activateNow
-        ]);
-
-        if (empty($created['success'])) {
-            return $created;
+        // Security (AUD-2026-23): Serialize invite redemption with an exclusive flock to prevent single-use replay races
+        $inviteLockFp = null;
+        if ($inviteRow) {
+            $lockDir = \Atelier\Kernel\Config\ConfigStore::getStorageDir($projectRoot);
+            if (!is_dir($lockDir)) {
+                @mkdir($lockDir, 0755, true);
+            }
+            $inviteLockFp = @fopen($lockDir . '/.invite_redeem.lock', 'c+');
+            if ($inviteLockFp) {
+                @flock($inviteLockFp, LOCK_EX);
+                // Re-verify token is still unused after acquiring the lock
+                $freshInvite = self::findValidToken($projectRoot, $inviteToken, 'invite');
+                if (!$freshInvite || !empty($freshInvite['used_at'])) {
+                    @flock($inviteLockFp, LOCK_UN);
+                    @fclose($inviteLockFp);
+                    return ['success' => false, 'status' => 403, 'error' => 'Invitation link has already been used or expired.'];
+                }
+                $inviteRow = $freshInvite;
+            }
         }
 
-        $userId = (int)$created['user']['id'];
-        $store = AtelierStore::forRoot($projectRoot);
+        try {
+            $created = UserManager::createUser($projectRoot, $mediaDir, [
+                'username'          => $username,
+                'display_name'      => $displayName !== '' ? $displayName : $username,
+                'email'             => $email,
+                'password'          => $password,
+                'role'              => $role,
+                'quota_bytes'       => $quotaBytes,
+                'is_active'         => $activateNow ? 1 : 0,
+                'approval_status'   => $needsApproval ? 'pending' : 'approved',
+                'email_verified_at' => $requireVerify ? null : time(),
+                'create_home'       => $activateNow
+            ]);
+
+            if (empty($created['success'])) {
+                return $created;
+            }
+
+            $userId = (int)$created['user']['id'];
+            $store = AtelierStore::forRoot($projectRoot);
+
+            // Consume invite token atomically while still holding the exclusive lock
+            $now = time();
+            if ($inviteRow) {
+                $store->update('auth_tokens', ['used_at' => $now], ['id' => (int)$inviteRow['id']]);
+            }
+        } finally {
+            if ($inviteLockFp) {
+                @flock($inviteLockFp, LOCK_UN);
+                @fclose($inviteLockFp);
+            }
+        }
 
         // Assign default groups configured by admin (or invite group_ids)
         $groupIds = is_array($cfg['default_group_ids'] ?? null) ? $cfg['default_group_ids'] : [];
         if ($inviteRow && !empty($inviteMeta['group_ids']) && is_array($inviteMeta['group_ids'])) {
             $groupIds = array_values(array_unique(array_merge($groupIds, $inviteMeta['group_ids'])));
         }
-        $now = time();
         foreach ($groupIds as $gid) {
             $gid = (int)$gid;
             if ($gid > 0 && $store->selectOne('groups', ['id' => $gid]) !== null) {
@@ -239,11 +272,6 @@ class RegistrationService {
                     ]);
                 } catch (\Throwable $e) {}
             }
-        }
-
-        // Consume invite token if used
-        if ($inviteRow) {
-            $store->update('auth_tokens', ['used_at' => $now], ['id' => (int)$inviteRow['id']]);
         }
 
         $mailResult = null;

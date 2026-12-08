@@ -12,9 +12,16 @@ Options -Indexes
 <IfModule mod_rewrite.c>
     RewriteEngine On
 
-    # Block direct HTTP access to storage, internal backend, config, tests, CLI workers, and PHP files inside apps/
+    # AUD-2026-17: Block all hidden dotfiles & dot-directories anywhere in the path (e.g. /.git/*, /apps/external/*/.git/*)
+    RewriteRule (^|/)\. - [F,L]
+
+    # Block direct HTTP access to storage, internal backend, config, tests, CLI workers, and PHP files inside apps/ & static dirs
     RewriteRule ^(storage|config|tests|bin|docker|system/kernel|system/boot)(/|$) - [F,L,NC]
     RewriteRule ^apps/.*\.php$ - [F,L,NC]
+    RewriteRule ^apps/.*\.(phtml|php[0-9]|phps|phar|pht|shtml)$ - [F,L,NC]
+    RewriteRule ^(users|assets|themes|wm-styles|docs|locales|css|js|system/userland)/.*\.(php[0-9]?|phtml|phar|phps|pht|shtml)$ - [F,L,NC]
+    RewriteRule ^(Dockerfile|docker-compose\.ya?ml|phpstan\.neon|SECURITY\.md|README\.md|CHANGELOG\.md|LICENSE)$ - [F,L,NC]
+    RewriteRule \.(sqlite3?|db|bak|sql|log|orig|swp)$ - [F,L,NC]
 
     RewriteRule ^api\.php$ system/endpoints/api.php [L,QSA]
     RewriteRule ^thumb\.php$ system/endpoints/thumb.php [L,QSA]
@@ -44,6 +51,13 @@ Options -Indexes
     RewriteRule ^(apps/(?:[^/]+/)?[^/]+)/app/(snippets/.+)$ $1/$2 [L]
 </IfModule>
 
+# Fallback defense when mod_rewrite is disabled (blocks dot-dirs, internal dirs & sensitive metadata)
+<IfModule mod_alias.c>
+    RedirectMatch 403 (^|/)\.
+    RedirectMatch 403 (?i)^/(storage|config|tests|bin|docker|system/kernel|system/boot)(/|$)
+    RedirectMatch 403 (?i)^/apps/.*\.(php[0-9]?|phtml|phar|phps|pht|shtml)$
+</IfModule>
+
 # Protect Sensitive Dotfiles (.password, .private, .desc, .comment, .title, .theme, .bg, .git, etc.)
 <FilesMatch "^\.">
     <IfModule mod_authz_core.c>
@@ -55,8 +69,8 @@ Options -Indexes
     </IfModule>
 </FilesMatch>
 
-# Protect PHP Configuration, Core, Tests & Password Setup Utilities from Direct External Web Access
-<FilesMatch "^(config\.php|functions\.php|set_admin_password\.php|\.user\.ini|\.admin_password_hash|run_tests\.php|SecurityUnitTest\.php|BUILD_INFO\.json)$">
+# Protect PHP Configuration, Core, Tests, Infra & DB files from Direct External Web Access
+<FilesMatch "(?i)^(config\.php|functions\.php|set_admin_password\.php|\.user\.ini|\.admin_password_hash|run_tests\.php|SecurityUnitTest\.php|BUILD_INFO\.json|Dockerfile|docker-compose\.ya?ml|phpstan\.neon)$|\.(?i)(sqlite3?|db|bak|sql|log|orig|swp|md)$">
     <IfModule mod_authz_core.c>
         Require all denied
     </IfModule>
@@ -66,15 +80,15 @@ Options -Indexes
     </IfModule>
 </FilesMatch>
 
-# Security Headers (parity with docker/nginx.conf) & strict SVG CSP
+# Security Headers (parity with docker/nginx.conf) & strict case-insensitive SVG CSP
 <IfModule mod_headers.c>
     Header always set X-Content-Type-Options "nosniff"
-    Header always set X-Frame-Options "SAMEORIGIN"
+    Header always setifempty X-Frame-Options "SAMEORIGIN"
     Header always set Referrer-Policy "strict-origin-when-cross-origin"
-    <FilesMatch "\.(svg|svgz)$">
-        Header set Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; sandbox;"
-        Header set X-Content-Type-Options "nosniff"
-        Header set Content-Disposition "inline"
+    <FilesMatch "(?i)\.(svg|svgz)$">
+        Header always set Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; sandbox;"
+        Header always set X-Content-Type-Options "nosniff"
+        Header always set Content-Disposition "inline"
     </FilesMatch>
 </IfModule>
 

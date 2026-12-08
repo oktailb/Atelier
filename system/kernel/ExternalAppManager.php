@@ -33,7 +33,8 @@ class ExternalAppManager {
 
     /** Server-side web executable extensions ALWAYS hard-blocked (never strippable via opt-in) */
     private const HARD_FORBIDDEN_SERVER_EXTS = [
-        'php', 'phtml', 'php3', 'php4', 'php5', 'php7', 'php8', 'phps', 'phar', 'inc', 'cgi'
+        'php', 'phtml', 'php3', 'php4', 'php5', 'php7', 'php8', 'phps', 'phar', 'pht',
+        'inc', 'cgi', 'shtml', 'asp', 'aspx', 'jsp', 'jspx', 'war'
     ];
 
     /** Non-web script/binary extensions blocked by default, but purgeable upon explicit admin confirmation */
@@ -43,8 +44,9 @@ class ExternalAppManager {
 
     /** Complete set of extensions forbidden inside extracted web app bundles */
     private const FORBIDDEN_BUNDLE_EXTS = [
-        'php', 'phtml', 'php3', 'php4', 'php5', 'php7', 'php8', 'phps', 'phar', 'inc',
-        'cgi', 'pl', 'py', 'rb', 'sh', 'bash', 'zsh', 'exe', 'dll', 'bat', 'cmd', 'com', 'ps1', 'vbs', 'msi'
+        'php', 'phtml', 'php3', 'php4', 'php5', 'php7', 'php8', 'phps', 'phar', 'pht', 'inc',
+        'cgi', 'shtml', 'asp', 'aspx', 'jsp', 'jspx', 'war',
+        'pl', 'py', 'rb', 'sh', 'bash', 'zsh', 'exe', 'dll', 'bat', 'cmd', 'com', 'ps1', 'vbs', 'msi'
     ];
 
     private static function getRegistryPath(string $projectRoot): string {
@@ -1235,8 +1237,12 @@ class ExternalAppManager {
         if ($state['entry_count'] > $maxEntries) {
             return ['success' => false, 'status' => 400, 'error' => "Archive entry count out of allowed bounds (max {$maxEntries})."];
         }
-        if (strpos($name, "\0") !== false) {
+        if (strpos($name, "\0") !== false || preg_match('/[\x00-\x1f\x7f]/', $rawName) || preg_match('/[\x00-\x1f\x7f]/', $name)) {
             return ['success' => false, 'status' => 400, 'error' => 'Unsafe archive entry detected.'];
+        }
+        // Security (AUD-2026-02): Block leading-dash entry paths to prevent CLI option injection in tar/7z
+        if ($rawName !== '' && ($rawName[0] === '-' || $name[0] === '-')) {
+            return ['success' => false, 'status' => 400, 'error' => 'Archive contains unsafe leading-dash entry path (blocked).'];
         }
         if ($name[0] === '/' || preg_match('#^[a-zA-Z]:/#', $name)) {
             return ['success' => false, 'status' => 400, 'error' => 'Archive contains absolute paths (blocked).'];
@@ -1472,7 +1478,10 @@ class ExternalAppManager {
                     $policy,
                     $state,
                     function () use ($tarBin, $extractFlag, $archiveFilePath, $rawPath): string {
-                        $ht = self::runCommandCapture($tarBin, [$extractFlag, $archiveFilePath, $rawPath], 65536);
+                        if ($rawPath === '' || $rawPath[0] === '-' || preg_match('/[\x00-\x1f\x7f]/', $rawPath)) {
+                            return '';
+                        }
+                        $ht = self::runCommandCapture($tarBin, ['--no-wildcards', $extractFlag, $archiveFilePath, '--', $rawPath], 65536);
                         return $ht['code'] === 0 ? $ht['stdout'] : '';
                     }
                 );
@@ -1489,6 +1498,16 @@ class ExternalAppManager {
             $targetForList = $archiveFilePath;
             $tempTarDir = null;
             if ($format === 'tar.gz' || $format === 'tar.bz2') {
+                // Security (AUD-2026-28): Pre-check outer compressed stream declared size via `7z l -slt` before decompressing
+                $hardTotalBytes = (int)$policy['hard_uncompressed_mb'] * 1048576;
+                $outerList = self::runCommandCapture($sevenZ, ['l', '-slt', '--', $archiveFilePath]);
+                if ($outerList['code'] === 0) {
+                    foreach (self::parseSevenZSltListing($outerList['stdout']) as $oEnt) {
+                        if ((int)($oEnt['size'] ?? 0) > $hardTotalBytes) {
+                            return ['success' => false, 'status' => 400, 'error' => "Archive total uncompressed size exceeds configured hard ceiling ({$policy['hard_uncompressed_mb']} MB Zip-Bomb blocked)."];
+                        }
+                    }
+                }
                 $tempTarDir = ConfigStore::getStorageDir($projectRoot) . '/.app_7ztar_' . bin2hex(random_bytes(5));
                 @mkdir($tempTarDir, 0755, true);
                 $decRes = self::runCommandCapture($sevenZ, ['x', '-y', '-bd', '-o' . $tempTarDir, '--', $archiveFilePath]);
@@ -1501,7 +1520,6 @@ class ExternalAppManager {
                     self::rrmdir($tempTarDir);
                     return ['success' => false, 'status' => 400, 'error' => 'Compressed archive did not yield a valid TAR stream.'];
                 }
-                $hardTotalBytes = (int)$policy['hard_uncompressed_mb'] * 1048576;
                 if ((int)@filesize($innerFiles[0]) > $hardTotalBytes) {
                     self::rrmdir($tempTarDir);
                     return ['success' => false, 'status' => 400, 'error' => "Archive total uncompressed size exceeds configured hard ceiling ({$policy['hard_uncompressed_mb']} MB Zip-Bomb blocked)."];
@@ -1565,20 +1583,22 @@ class ExternalAppManager {
             if ($line === '') continue;
             $typeChar = $line[0];
             if (!in_array($typeChar, ['-', 'd', 'l', 'h', 'b', 'c', 'p'], true)) {
-                continue;
+                // Fail closed on unexpected non-empty tar listing lines (AUD-2026-02)
+                return [];
             }
             // Match both GNU tar (`-rw-r--r-- owner/group 1234 2026-01-01 12:00 path`)
             // and BSD tar (`-rw-r--r--  0 owner group 1234 Jan  1 12:00 path` or `Jan  1  2026 path`)
             $size = 0;
             $name = '';
-            if (preg_match('/^[a-zA-Z-]{10}\s+\S+\s+(\d+)\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+(.+)$/', $line, $m)) {
+            if (preg_match('/^[a-zA-Z-]{10}[+@.]?\s+\S+\s+(\d+)\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+(.+)$/', $line, $m)) {
                 $size = (int)$m[1];
                 $name = $m[2];
-            } elseif (preg_match('/^[a-zA-Z-]{10}\s+\d+\s+\S+\s+\S+\s+(\d+)\s+[A-Za-z]{3}\s+\d{1,2}\s+(?:\d{2}:\d{2}|\d{4})\s+(.+)$/', $line, $m)) {
+            } elseif (preg_match('/^[a-zA-Z-]{10}[+@.]?\s+\d+\s+\S+\s+\S+\s+(\d+)\s+[A-Za-z]{3}\s+\d{1,2}\s+(?:\d{2}:\d{2}|\d{4})\s+(.+)$/', $line, $m)) {
                 $size = (int)$m[1];
                 $name = $m[2];
             } else {
-                continue;
+                // Fail closed: never skip unparseable lines so no unaudited entry can reach `tar -xf`
+                return [];
             }
             $isLink = in_array($typeChar, ['l', 'h', 'b', 'c', 'p'], true);
             if ($isLink && strpos($name, ' -> ') !== false) {
@@ -1784,7 +1804,7 @@ class ExternalAppManager {
                 return ['success' => false, 'status' => 500, 'error' => 'tar binary unavailable on server.'];
             }
             $flag = ($format === 'tar.gz') ? '-xzf' : (($format === 'tar.bz2') ? '-xjf' : '-xf');
-            $res = self::runCommandCapture($tarBin, [$flag, $archiveFilePath, '-C', $stagingDir]);
+            $res = self::runCommandCapture($tarBin, ['--no-same-owner', '--no-same-permissions', $flag, $archiveFilePath, '-C', $stagingDir]);
             if ($res['code'] !== 0) {
                 return ['success' => false, 'status' => 400, 'error' => 'Archive extraction failed (tar error).'];
             }

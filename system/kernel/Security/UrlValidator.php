@@ -30,52 +30,60 @@ class UrlValidator {
             return false;
         }
 
-        // Check IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1, ::ffff:7f00:1)
+        // Check IPv6: unpack ALL IPv4-embedded/transition prefixes & enforce strict Global Unicast 2000::/3 (AUD-2026-11)
         if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
             $packed = @inet_pton($ip);
             if ($packed === false || strlen($packed) !== 16) {
                 return false;
             }
-            // ::ffff:0:0/96 prefix (10 zero bytes + 2 0xff bytes)
-            if (substr($packed, 0, 12) === "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff") {
-                $mapped_v4 = @inet_ntop(substr($packed, 12, 4));
-                if ($mapped_v4 === false) {
-                    return false;
-                }
-                return self::isSafePublicIp($mapped_v4);
+            $prefix12 = substr($packed, 0, 12);
+            // ::ffff:0:0/96 (IPv4-mapped), ::/96 (IPv4-compatible), 64:ff9b::/96 (RFC 6052 NAT64)
+            if ($prefix12 === "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff"
+                || $prefix12 === "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                || $prefix12 === "\x00\x64\xff\x9b\x00\x00\x00\x00\x00\x00\x00\x00"
+                || $prefix12 === "\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\x00\x00") {
+                $v4 = @inet_ntop(substr($packed, 12, 4));
+                return $v4 !== false && self::isSafePublicIp($v4);
             }
-            // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) embedding IPv4 in the last 32 bits (SEC-AUD-27)
-            if (substr($packed, 0, 12) === "\x00\x64\xff\x9b\x00\x00\x00\x00\x00\x00\x00\x00") {
-                $nat64_v4 = @inet_ntop(substr($packed, 12, 4));
-                if ($nat64_v4 === false) {
-                    return false;
-                }
-                return self::isSafePublicIp($nat64_v4);
+            // RFC 8215 NAT64 Local-Use 64:ff9b:1::/48
+            if (substr($packed, 0, 6) === "\x00\x64\xff\x9b\x00\x01") {
+                return false;
             }
-            // Reject IPv6 loopback (::1), unspecified (::), ULA (fc00::/7), link-local (fe80::/10), multicast (ff00::/8)
             $first_byte = ord($packed[0]);
             $second_byte = ord($packed[1]);
-            if (($first_byte & 0xfe) === 0xfc) return false; // fc00::/7
-            if ($first_byte === 0xfe && ($second_byte & 0xc0) === 0x80) return false; // fe80::/10
-            if ($first_byte === 0xff) return false; // ff00::/8
+            // Strict IPv6 Global Unicast allowlist: 2000::/3 only (rejects ::/128, ::1, fc00::/7, fe80::/10, fec0::/10, ff00::/8)
+            if (($first_byte & 0xe0) !== 0x20) {
+                return false;
+            }
+            // Reject 6to4 (2002::/16), Teredo (2001:0000::/32), Documentation (2001:0db8::/32), Benchmarking (2001:0002::/48), Orchid (2001:0010::/28)
+            if ($first_byte === 0x20 && $second_byte === 0x02) return false;
+            if (substr($packed, 0, 4) === "\x20\x01\x00\x00") return false;
+            if (substr($packed, 0, 4) === "\x20\x01\x0d\xb8") return false;
+            if (substr($packed, 0, 6) === "\x20\x01\x00\x02\x00\x00") return false;
+            if (substr($packed, 0, 3) === "\x20\x01\x00" && (ord($packed[3]) & 0xf0) === 0x10) return false;
         }
 
         if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
             return false;
         }
 
-        // Additional explicit IPv4 checks: loopback, link-local, 0/8, CGNAT 100.64.0.0/10, multicast/reserved
+        // Additional explicit IPv4 checks: 0/8, loopback, link-local, CGNAT, benchmark, TEST-NET, multicast/reserved (AUD-2026-11)
         if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
             $long = ip2long($ip);
             if ($long === false) {
                 return false;
             }
             $u = (int)sprintf('%u', $long);
-            // 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 100.64.0.0/10 (CGNAT)
-            if (($u & 0xFF000000) === 0x00000000) return false;
-            if (($u & 0xFF000000) === 0x7F000000) return false;
-            if (($u & 0xFFFF0000) === 0xA9FE0000) return false;
-            if (($u & 0xFFC00000) === 0x64400000) return false;
+            if (($u & 0xFF000000) === 0x00000000) return false; // 0.0.0.0/8
+            if (($u & 0xFF000000) === 0x7F000000) return false; // 127.0.0.0/8
+            if (($u & 0xFFFF0000) === 0xA9FE0000) return false; // 169.254.0.0/16
+            if (($u & 0xFFC00000) === 0x64400000) return false; // 100.64.0.0/10 CGNAT
+            if (($u & 0xFFFE0000) === 0xC6120000) return false; // 198.18.0.0/15 Benchmarking
+            if (($u & 0xFFFFFF00) === 0xC0000200) return false; // 192.0.2.0/24 TEST-NET-1
+            if (($u & 0xFFFFFF00) === 0xC6336400) return false; // 198.51.100.0/24 TEST-NET-2
+            if (($u & 0xFFFFFF00) === 0xCB007100) return false; // 203.0.113.0/24 TEST-NET-3
+            if (($u & 0xF0000000) === 0xE0000000) return false; // 224.0.0.0/4 Multicast
+            if (($u & 0xF0000000) === 0xF0000000) return false; // 240.0.0.0/4 Reserved
         }
 
         return true;
@@ -83,7 +91,7 @@ class UrlValidator {
 
     /**
      * Detects cloud instance metadata / link-local / unspecified IPs across IPv4, IPv6,
-     * IPv4-mapped IPv6, and NAT64 — blocked EVEN when `allow_private_lan = true` (SEC-AUD-22).
+     * IPv4-mapped IPv6, IPv4-compatible, SIIT, 6to4, and NAT64 — blocked EVEN when `allow_private_lan = true` (SEC-AUD-22 / AUD-2026-11).
      */
     public static function isCloudMetadataIp(string $ip): bool {
         $ip = trim($ip, " \t\n\r\0\x0B[]");
@@ -98,10 +106,23 @@ class UrlValidator {
             if ($packed === str_repeat("\x00", 16)) {
                 return true; // :: unspecified
             }
-            // IPv4-mapped ::ffff:0:0/96 or NAT64 64:ff9b::/96
-            if (substr($packed, 0, 12) === "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff"
-                || substr($packed, 0, 12) === "\x00\x64\xff\x9b\x00\x00\x00\x00\x00\x00\x00\x00") {
+            $prefix12 = substr($packed, 0, 12);
+            // IPv4-mapped ::ffff:0:0/96, IPv4-compatible ::/96, SIIT ::ffff:0:0:0/96, NAT64 64:ff9b::/96
+            if ($prefix12 === "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff"
+                || $prefix12 === "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                || $prefix12 === "\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\x00\x00"
+                || $prefix12 === "\x00\x64\xff\x9b\x00\x00\x00\x00\x00\x00\x00\x00") {
                 $v4 = @inet_ntop(substr($packed, 12, 4));
+                return $v4 === false || self::isCloudMetadataIp($v4);
+            }
+            // RFC 8215 NAT64 Local-Use 64:ff9b:1::/48 (embedded IPv4 in bytes 12..15)
+            if (substr($packed, 0, 6) === "\x00\x64\xff\x9b\x00\x01") {
+                $v4 = @inet_ntop(substr($packed, 12, 4));
+                return $v4 === false || self::isCloudMetadataIp($v4);
+            }
+            // 6to4 2002::/16 (embedded IPv4 in bytes 2..5)
+            if (ord($packed[0]) === 0x20 && ord($packed[1]) === 0x02) {
+                $v4 = @inet_ntop(substr($packed, 2, 4));
                 return $v4 === false || self::isCloudMetadataIp($v4);
             }
             // Link-local fe80::/10
@@ -145,7 +166,7 @@ class UrlValidator {
         if ($port < 1 || $port > 65535) return null;
 
         $rawHost = trim((string)$parts['host'], '[]');
-        $hostLower = strtolower($rawHost);
+        $hostLower = rtrim(strtolower($rawHost), '.');
         if ($hostLower === '' || in_array($hostLower, ['169.254.169.254', 'metadata.google.internal', 'metadata', 'fd00:ec2::254', '100.100.100.200'], true)) {
             return null;
         }
@@ -162,7 +183,7 @@ class UrlValidator {
         }
 
         $resolved = [];
-        $records = @dns_get_record($rawHost, DNS_A + (defined('DNS_AAAA') ? DNS_AAAA : 0));
+        $records = @dns_get_record($hostLower, DNS_A + (defined('DNS_AAAA') ? DNS_AAAA : 0));
         if (is_array($records)) {
             foreach ($records as $r) {
                 if (!empty($r['ip'])) $resolved[] = $r['ip'];
@@ -170,15 +191,19 @@ class UrlValidator {
             }
         }
         if (empty($resolved)) {
-            $v4s = @gethostbynamel($rawHost);
+            $v4s = @gethostbynamel($hostLower);
             if (is_array($v4s)) {
                 $resolved = $v4s;
             } else {
-                $v4 = @gethostbyname($rawHost);
-                if ($v4 && $v4 !== $rawHost) $resolved[] = $v4;
+                $v4 = @gethostbyname($hostLower);
+                if ($v4 && $v4 !== $hostLower) $resolved[] = $v4;
             }
         }
         $resolved = array_values(array_unique($resolved));
+        // Security (AUD-2026-11): Fail closed when DNS resolution returns no IP (prevents unpinned DNS rebinding / IMDS)
+        if (empty($resolved)) {
+            return null;
+        }
         foreach ($resolved as $rip) {
             if (self::isCloudMetadataIp($rip)) {
                 return null;
@@ -222,7 +247,7 @@ class UrlValidator {
         }
 
         $raw_host = trim($parts['host'], '[]');
-        $host_lower = strtolower($raw_host);
+        $host_lower = rtrim(strtolower($raw_host), '.');
         if ($host_lower === '') {
             return null;
         }
@@ -433,7 +458,11 @@ class UrlValidator {
         }
 
         $current_url = $url;
-        $initial_host = strtolower((string)(parse_url($url, PHP_URL_HOST) ?? ''));
+        $init_parts = parse_url($url) ?: [];
+        $init_scheme = strtolower((string)($init_parts['scheme'] ?? ''));
+        $init_host = strtolower((string)($init_parts['host'] ?? ''));
+        $init_port = isset($init_parts['port']) ? (int)$init_parts['port'] : ($init_scheme === 'https' ? 443 : 80);
+        $initial_origin = $init_scheme . '://' . $init_host . ':' . $init_port;
         $hops = 0;
 
         while (true) {
@@ -457,12 +486,13 @@ class UrlValidator {
             $host = $validated['host'];
             $port = $validated['port'];
 
-            // Strip sensitive headers if redirected to another host
+            // Security (AUD-2026-33): Strip sensitive headers on ANY origin change (host, port, or HTTPS->HTTP downgrade)
+            $hop_origin = strtolower((string)$validated['scheme']) . '://' . strtolower((string)$host) . ':' . (int)$port;
             $hop_headers = [];
-            $is_cross_host = ($hops > 0 && strtolower($host) !== $initial_host);
+            $is_cross_origin = ($hops > 0 && $hop_origin !== $initial_origin);
             foreach ($headers as $h) {
                 if (!is_string($h) || trim($h) === '') continue;
-                if ($is_cross_host && preg_match('/^(cookie|authorization)\s*:/i', trim($h))) {
+                if ($is_cross_origin && preg_match('/^(cookie|authorization)\s*:/i', trim($h))) {
                     continue;
                 }
                 $hop_headers[] = trim($h);

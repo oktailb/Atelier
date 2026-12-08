@@ -22,6 +22,8 @@ class AuthManager {
                 || (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower($_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https');
 
             if (!headers_sent()) {
+                @ini_set('session.use_strict_mode', '1');
+                @ini_set('session.use_only_cookies', '1');
                 @ini_set('session.gc_maxlifetime', '86400');
                 session_set_cookie_params([
                     'lifetime' => 0,
@@ -64,6 +66,31 @@ class AuthManager {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Checks whether the current actor is permitted to manage/modify security settings
+     * of a target user account (AUD-2026-18: regular admins may never target superadmins).
+     */
+    public static function canManageTargetUser(string $projectRoot, int $targetUserId): bool {
+        if ($targetUserId <= 0) {
+            return false;
+        }
+        $cur = self::getCurrentUser();
+        if ($cur && (int)$cur['id'] === $targetUserId) {
+            return true;
+        }
+        if (self::isSuperAdminLoggedIn()) {
+            return true;
+        }
+        if (!self::isAdminLoggedIn()) {
+            return false;
+        }
+        $target = UserManager::findById($projectRoot, $targetUserId);
+        if ($target && strtolower((string)($target['role'] ?? '')) === 'superadmin') {
+            return false;
+        }
+        return true;
     }
 
     /**

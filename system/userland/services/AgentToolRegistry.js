@@ -84,13 +84,28 @@
       const risk = tool ? tool.risk : 'destructive';
       if (risk === 'read') return false;
       if (risk === 'destructive' || risk === 'mutate_fs') return true;
+      // Security (AUD-2026-16): Any Craft call that saves/exports to VFS MUST require HITL confirmation
+      const tName = tool ? String(tool.name || '') : '';
+      if (tName === 'craft_execute' && toolArgs && typeof toolArgs === 'object') {
+        if (/^(?:craft_save_to_vfs|file\.(?:save|saveAs|export))/i.test(String(toolArgs.command || '').trim())) {
+          return true;
+        }
+      }
+      if (tName === 'craft_execute_batch' && toolArgs && Array.isArray(toolArgs.steps)) {
+        for (const st of toolArgs.steps) {
+          const c = String((st && st.command) || '').trim();
+          if (/^(?:craft_save_to_vfs|file\.(?:save|saveAs|export))/i.test(c)) {
+            return true;
+          }
+        }
+      }
       // risk === 'mutate_app'
       const targetAppId = (tool && tool.appId)
         || (toolArgs && typeof toolArgs === 'object' && toolArgs.app_id)
         || (toolArgs && typeof toolArgs === 'object' && toolArgs.window_id && this.resolveWindowAppId(toolArgs.window_id))
         || null;
       if (autonomyLevel === 'autonomous_app') {
-        if (!targetAppId || !activeAppId || targetAppId === activeAppId) {
+        if (targetAppId && activeAppId && targetAppId === activeAppId) {
           return false;
         }
         return true;
@@ -321,18 +336,48 @@
 
       const safeArgs = args && typeof args === 'object' ? args : {};
 
-      // Phase J, Lot 2: Hybrid cloud_no_e2ee_context guard — block VFS/TimeMachine access to E2EE user spaces (`users/...`)
-      if (blockE2eeContext && /^(vfs_|tm_|craft_save_to_vfs)/.test(name)) {
-        const pathFields = ['path', 'dir', 'source', 'target', 'dest', 'destination', 'file', 'folder'];
-        for (const field of pathFields) {
-          if (typeof safeArgs[field] === 'string' && safeArgs[field].trim() !== '') {
-            if (this._isE2eeUserSpacePath(safeArgs[field])) {
-              return {
-                success: false,
-                code: 'e2ee_context_blocked_for_cloud_ai',
-                error: `Access to E2EE user-space path '${safeArgs[field]}' is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.`
-              };
+      // Phase J, Lot 2 + AUD-2026-16/29: Hybrid cloud_no_e2ee_context guard — block VFS/TimeMachine/Craft access to E2EE user spaces (`users/...`)
+      if (blockE2eeContext) {
+        if (/^(vfs_|tm_|craft_save_to_vfs)/.test(name)) {
+          const pathFields = ['path', 'dir', 'source', 'target', 'dest', 'destination', 'file', 'folder'];
+          for (const field of pathFields) {
+            if (typeof safeArgs[field] === 'string' && safeArgs[field].trim() !== '') {
+              if (this._isE2eeUserSpacePath(safeArgs[field])) {
+                return {
+                  success: false,
+                  code: 'e2ee_context_blocked_for_cloud_ai',
+                  error: `Access to E2EE user-space path '${safeArgs[field]}' is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.`
+                };
+              }
             }
+          }
+        }
+        if (name === 'craft_execute_batch' && Array.isArray(safeArgs.steps)) {
+          for (const st of safeArgs.steps) {
+            if (st && String(st.command || '').trim().toLowerCase() === 'craft_save_to_vfs' && st.params) {
+              const sp = String(st.params.path || st.params.target || st.params.file || '');
+              if (sp && this._isE2eeUserSpacePath(sp)) {
+                return {
+                  success: false,
+                  code: 'e2ee_context_blocked_for_cloud_ai',
+                  error: `Access to E2EE user-space path '${sp}' is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.`
+                };
+              }
+            }
+          }
+        }
+        if (/^craft_(doc_inspect|screenshot|execute)/.test(name) && window.WebAppHost && typeof window.WebAppHost.getAll === 'function') {
+          const hosts = window.WebAppHost.getAll() || [];
+          const targetHost = safeArgs.app_id
+            ? hosts.find(h => h && h.id === safeArgs.app_id)
+            : hosts.find(h => h && h.activeFile && h.activeFile.path);
+          const openPath = targetHost && targetHost.activeFile && targetHost.activeFile.path ? String(targetHost.activeFile.path) : '';
+          if (openPath && this._isE2eeUserSpacePath(openPath)) {
+            return {
+              success: false,
+              code: 'e2ee_context_blocked_for_cloud_ai',
+              error: `Inspecting or mutating open E2EE document '${openPath}' is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.`
+            };
           }
         }
       }
@@ -1364,7 +1409,7 @@
       // 6. Lightweight Isolated Client JS Sandbox (Web Worker, 2s cap, zero DOM/network/server)
       this.registerTool({
         name: 'js_sandbox_eval',
-        description: 'Evaluates a pure JavaScript expression or function body on optional JSON `data` inside a locked-down client Web Worker (2s timeout, zero DOM/network/cookie/server access). Ideal for CSV/JSON parsing, math verification, and data aggregation.',
+        description: 'Evaluates a pure JavaScript expression or function body on optional JSON `data` inside an opaque-origin sandboxed iframe (2s timeout, zero same-origin DOM/cookie/network/worker/server access). Ideal for CSV/JSON parsing, math verification, and data aggregation.',
         risk: 'read',
         parameters: {
           type: 'object',
@@ -1381,52 +1426,83 @@
           }
           const inputData = (args && args.data !== undefined) ? args.data : null;
 
-          if (typeof Worker === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') {
-            return { success: false, error: 'Isolated Web Worker runtime unavailable in this environment.' };
+          if (typeof document === 'undefined' || !document.body || typeof window === 'undefined') {
+            return { success: false, error: 'Isolated sandbox iframe runtime unavailable in this environment.' };
           }
 
-          const workerSrc = [
+          // Security (AUD-2026-16): Execute inside an opaque-origin (`sandbox="allow-scripts"`, NO `allow-same-origin`)
+          // iframe with strict `default-src 'none'; connect-src 'none'` CSP — zero access to Atelier cookies, DOM, APIs, or storage.
+          const callId = 'sbx_' + Math.random().toString(36).slice(2) + '_' + Date.now();
+          const sandboxDoc = [
+            '<!DOCTYPE html><html><head><meta charset="utf-8">',
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\' \'unsafe-eval\'; connect-src \'none\';">',
+            '</head><body><script>',
             "'use strict';",
-            "['fe'+'tch','XMLHttpRequest','WebSocket','EventSource','importScripts','indexedDB','caches','BroadcastChannel'].forEach(function(k){ try { Object.defineProperty(self, k, { value: undefined, configurable: false }); } catch(e) { try { self[k] = undefined; } catch(e2) {} } });",
-            "self.onmessage = function(ev) {",
+            "['fe'+'tch','XMLHttpRequest','WebSocket','EventSource','Worker','SharedWorker','importScripts','indexedDB','caches','BroadcastChannel'].forEach(function(k){ try { Object.defineProperty(window, k, { value: undefined, configurable: false }); } catch(e) {} });",
+            "window.addEventListener('message', function(ev) {",
+            "  var msg = ev.data;",
+            "  if (!msg || msg.callId !== " + JSON.stringify(callId) + ") return;",
             "  try {",
-            "    var fn = new Function('data', ev.data.code);",
-            "    var out = fn(ev.data.data);",
+            "    var fn = new Function('data', msg.code);",
+            "    var out = fn(msg.data);",
             "    var serialized = JSON.stringify(out);",
             "    if (serialized && serialized.length > 20000) {",
-            "      self.postMessage({ success: true, result: serialized.slice(0, 20000), truncated: true });",
+            "      parent.postMessage({ callId: msg.callId, success: true, result: serialized.slice(0, 20000), truncated: true }, '*');",
             "    } else {",
-            "      self.postMessage({ success: true, result: out });",
+            "      parent.postMessage({ callId: msg.callId, success: true, result: out }, '*');",
             "    }",
             "  } catch (err) {",
-            "    self.postMessage({ success: false, error: err && err.message ? err.message : String(err) });",
+            "    parent.postMessage({ callId: msg.callId, success: false, error: err && err.message ? err.message : String(err) }, '*');",
             "  }",
-            "};"
+            "});",
+            "parent.postMessage({ callId: " + JSON.stringify(callId) + ", ready: true }, '*');",
+            '</' + 'script></body></html>'
           ].join('\n');
 
           return new Promise((resolve) => {
-            let blobUrl = '';
-            let worker = null;
+            let iframe = null;
             let settled = false;
+            const onMsg = (ev) => {
+              if (!iframe || ev.source !== iframe.contentWindow || ev.origin !== 'null') return;
+              const d = ev.data;
+              if (!d || d.callId !== callId) return;
+              if (d.ready) {
+                try {
+                  iframe.contentWindow.postMessage({ callId, code, data: inputData }, '*');
+                } catch (err) {
+                  finish({ success: false, error: 'Unable to dispatch sandbox payload.' });
+                }
+                return;
+              }
+              finish({
+                success: Boolean(d.success),
+                result: d.result,
+                truncated: Boolean(d.truncated),
+                error: d.error
+              });
+            };
             const finish = (payload) => {
               if (settled) return;
               settled = true;
               clearTimeout(timer);
-              try { if (worker) worker.terminate(); } catch (e) {}
-              try { if (blobUrl) URL.revokeObjectURL(blobUrl); } catch (e) {}
+              try { window.removeEventListener('message', onMsg); } catch (e) {}
+              try { if (iframe && iframe.parentNode) iframe.parentNode.removeChild(iframe); } catch (e) {}
+              iframe = null;
               resolve(payload);
             };
             const timer = setTimeout(() => {
               finish({ success: false, error: 'Sandbox execution timed out (2000ms limit).' });
             }, 2000);
             try {
-              blobUrl = URL.createObjectURL(new Blob([workerSrc], { type: 'application/javascript' }));
-              worker = new Worker(blobUrl);
-              worker.onmessage = (e) => finish(e.data || { success: true, result: null });
-              worker.onerror = (e) => finish({ success: false, error: (e && e.message) || 'Sandbox worker error.' });
-              worker.postMessage({ code, data: inputData });
+              window.addEventListener('message', onMsg);
+              iframe = document.createElement('iframe');
+              iframe.setAttribute('sandbox', 'allow-scripts');
+              iframe.setAttribute('referrerpolicy', 'no-referrer');
+              iframe.style.cssText = 'display:none;width:0;height:0;border:0;position:absolute;left:-9999px;';
+              iframe.srcdoc = sandboxDoc;
+              document.body.appendChild(iframe);
             } catch (err) {
-              finish({ success: false, error: err && err.message ? err.message : 'Unable to start sandbox worker.' });
+              finish({ success: false, error: err && err.message ? err.message : 'Unable to start isolated sandbox iframe.' });
             }
           });
         }

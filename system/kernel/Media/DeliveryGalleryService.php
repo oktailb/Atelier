@@ -829,6 +829,48 @@ class DeliveryGalleryService {
     }
 
     /**
+     * Atomically checks & increments `download_count` under an exclusive file lock
+     * when `max_downloads` is configured on a share link (AUD-2026-20).
+     */
+    public static function consumeDownloadSlot(string $projectRoot, array $link, bool $alwaysIncrement = false): bool {
+        $maxDownloads = !empty($link['max_downloads']) ? (int)$link['max_downloads'] : 0;
+        if ($maxDownloads <= 0 && !$alwaysIncrement) {
+            return true;
+        }
+        $linkId = (int)($link['id'] ?? 0);
+        if ($linkId <= 0) {
+            return false;
+        }
+        $lockDir = ConfigStore::getStorageDir($projectRoot);
+        if (!is_dir($lockDir)) {
+            @mkdir($lockDir, 0755, true);
+        }
+        $fp = @fopen($lockDir . '/.share_dl.lock', 'c+');
+        if ($fp) {
+            @flock($fp, LOCK_EX);
+        }
+        try {
+            $store = AtelierStore::forRoot($projectRoot);
+            $fresh = $store->selectOne('share_links', ['id' => $linkId]);
+            if (!$fresh || !empty($fresh['revoked_at'])) {
+                return false;
+            }
+            $curCount = (int)($fresh['download_count'] ?? 0);
+            $freshMax = !empty($fresh['max_downloads']) ? (int)$fresh['max_downloads'] : 0;
+            if ($freshMax > 0 && $curCount >= $freshMax) {
+                return false;
+            }
+            $store->update('share_links', ['download_count' => $curCount + 1], ['id' => $linkId]);
+            return true;
+        } finally {
+            if ($fp) {
+                @flock($fp, LOCK_UN);
+                @fclose($fp);
+            }
+        }
+    }
+
+    /**
      * Builds a temporary selective HD ZIP archive for the delivery gallery.
      * Enforces `allow_hd_download`, `allow_zip`, `max_downloads`, and strict containment inside `target_path`.
      *
@@ -899,6 +941,25 @@ class DeliveryGalleryService {
             return ['success' => false, 'status' => 400, 'error' => 'No valid files selected for ZIP download.'];
         }
 
+        // Security (AUD-2026-20): Cap aggregate uncompressed ZIP input bytes (2 GiB) to prevent disk exhaustion DoS
+        $maxZipBytes = 2147483648;
+        $accBytes = 0;
+        foreach ($toInclude as $absPath) {
+            $accBytes += max(0, (int)@filesize($absPath));
+            if ($accBytes > $maxZipBytes) {
+                return ['success' => false, 'status' => 413, 'error' => 'Selected archive exceeds the 2 GB synchronous download cap.'];
+            }
+        }
+
+        if (!self::consumeDownloadSlot($projectRoot, $link, true)) {
+            return [
+                'success' => false,
+                'status'  => 410,
+                'code'    => 'download_limit_reached',
+                'error'   => 'Download quota for this delivery gallery has been reached.'
+            ];
+        }
+
         $tmpDir = ConfigStore::getStorageDir($projectRoot) . '/cache/archives';
         if (!is_dir($tmpDir)) {
             @mkdir($tmpDir, 0700, true);
@@ -912,11 +973,6 @@ class DeliveryGalleryService {
             $zip->addFile($absPath, $localRel);
         }
         $zip->close();
-
-        $store = AtelierStore::forRoot($projectRoot);
-        $store->update('share_links', [
-            'download_count' => (int)($link['download_count'] ?? 0) + 1
-        ], ['id' => (int)$link['id']]);
 
         AuditLogger::log($projectRoot, 'delivery_zip_download', (string)$link['target_path'], 'ok', [
             'link_id'        => (int)$link['id'],

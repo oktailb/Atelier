@@ -118,8 +118,20 @@ if ($publicBase !== '') {
 header('Content-Type: text/html; charset=utf-8');
 header('X-Content-Type-Options: nosniff');
 if ($servedFromDedicatedOrigin) {
-    // Allow framing from the main Atelier origin across the dedicated SOP boundary
-    $ancestors = (stripos($extOrigin, 'https://') === 0) ? "'self' https:" : "'self' https: http:";
+    // Security (AUD-2026-14): Restrict frame-ancestors to the configured main Atelier origin when known
+    $authCfg = \Atelier\Kernel\Auth\AuthSettings::load($project_root);
+    $pubBase = trim((string)($authCfg['public_base_url'] ?? ''));
+    $mainOrigin = '';
+    if ($pubBase !== '') {
+        $mp = @parse_url($pubBase);
+        if (is_array($mp) && !empty($mp['scheme']) && !empty($mp['host'])) {
+            $mainOrigin = strtolower((string)$mp['scheme']) . '://' . strtolower((string)$mp['host'])
+                . (!empty($mp['port']) ? (':' . (int)$mp['port']) : '');
+        }
+    }
+    $ancestors = $mainOrigin !== ''
+        ? ("'self' " . $mainOrigin)
+        : ((stripos($extOrigin, 'https://') === 0) ? "'self' https:" : "'self' https: http:");
     header("Content-Security-Policy: frame-ancestors {$ancestors};");
 } else {
     header('X-Frame-Options: SAMEORIGIN');

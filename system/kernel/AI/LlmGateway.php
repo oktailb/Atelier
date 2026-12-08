@@ -45,7 +45,7 @@ class LlmGateway {
         }
 
         $scheme = strtolower((string)$parts['scheme']);
-        $host = strtolower(trim((string)$parts['host'], '[]'));
+        $host = rtrim(strtolower(trim((string)$parts['host'], '[]')), '.');
         $port = isset($parts['port']) ? (int)$parts['port'] : ($scheme === 'https' ? 443 : 80);
         if ($host === '' || $port < 1 || $port > 65535) {
             return null;

@@ -369,6 +369,12 @@ class ArchiveEngine {
                     continue;
                 }
 
+                if (is_link($out_path)) {
+                    @fclose($in_stream);
+                    $skipped[] = ['entry' => $norm_name, 'reason' => 'symlink_target_blocked'];
+                    continue;
+                }
+
                 $out_fp = @fopen($out_path, 'wb');
                 if (!$out_fp) {
                     @fclose($in_stream);
@@ -399,9 +405,14 @@ class ArchiveEngine {
                     break;
                 }
 
-                // AUD-J-07: Sanitize extracted SVG files to strip <script>, on* handlers, XXE & javascript: URIs
+                // AUD-J-07 / AUD-2026-27: Sanitize extracted SVG files and fail closed if sanitization fails
                 if ($ext === 'svg') {
-                    SecurityManager::sanitizeSvgContent($out_path);
+                    if (!SecurityManager::sanitizeSvgContent($out_path)) {
+                        @unlink($out_path);
+                        $skipped[] = ['entry' => $norm_name, 'reason' => 'svg_sanitization_failed'];
+                        continue;
+                    }
+                    $entry_bytes = (int)@filesize($out_path);
                 }
 
                 $total_bytes += $entry_bytes;

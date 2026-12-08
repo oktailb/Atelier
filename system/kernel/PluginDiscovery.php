@@ -121,13 +121,15 @@ class PluginDiscovery {
 
         foreach ($app_dirs as $rel_key => $app_path) {
             $folder = basename($app_path);
+            $parent_dir = (strpos($rel_key, '/') !== false) ? dirname($rel_key) : '';
+            $is_neutral_container = in_array(strtolower($parent_dir), ['external', 'externals', 'third-party', '3rdparty'], true);
             $manifest_file = $app_path . '/manifest.json';
             $manifest = [];
             $is_standalone_web = false;
 
             $has_atelier_manifest = false;
             $decoded_manifest = null;
-            if (file_exists($manifest_file)) {
+            if (!$is_neutral_container && file_exists($manifest_file)) {
                 $content = @file_get_contents($manifest_file);
                 $decoded_manifest = @json_decode($content, true);
                 if (is_array($decoded_manifest) && StandaloneWebAppManifestSynthesizer::isAtelierManifest($decoded_manifest, $app_path)) {
@@ -138,9 +140,34 @@ class PluginDiscovery {
             if (!$has_atelier_manifest && StandaloneWebAppManifestSynthesizer::isStandaloneWebApp($app_path, $folder)) {
                 $manifest = StandaloneWebAppManifestSynthesizer::synthesize($app_path, $rel_key, $project_root);
                 $is_standalone_web = true;
+            } elseif ($is_neutral_container) {
+                // Security (AUD-2026-01): Never load non-standalone folders under apps/external/ as native apps
+                continue;
             } elseif (!$has_atelier_manifest && is_array($decoded_manifest)) {
                 $manifest = $decoded_manifest;
             }
+
+            $real_app_path = realpath($app_path);
+            $real_app_prefix = $real_app_path !== false ? rtrim(str_replace('\\', '/', $real_app_path), '/') . '/' : '';
+            $resolve_app_rel = static function (string $candidate) use ($app_path, $real_app_prefix): ?string {
+                $clean = ltrim(str_replace('\\', '/', trim($candidate)), '/');
+                if ($clean === '' || strpos($clean, '..') !== false || strpos($clean, "\0") !== false) {
+                    return null;
+                }
+                $full = $app_path . '/' . $clean;
+                if (!file_exists($full) || !is_file($full) || is_link($full)) {
+                    return null;
+                }
+                $rp = realpath($full);
+                if ($rp === false || $real_app_prefix === '') {
+                    return null;
+                }
+                $rpNorm = str_replace('\\', '/', $rp);
+                if (strpos($rpNorm, $real_app_prefix) !== 0) {
+                    return null;
+                }
+                return $clean;
+            };
 
             $app_id = $manifest['id'] ?? $folder;
             $is_enabled = !in_array($app_id, $disabled_ids, true);
@@ -169,11 +196,12 @@ class PluginDiscovery {
                 }
             }
 
-            // Find JS entry point
+            // Find JS entry point (never for standalone / external web apps)
             $js_entry = null;
-            if (!$is_standalone_web) {
-                if (!empty($manifest['entry']['js']) && file_exists($app_path . '/' . $manifest['entry']['js'])) {
-                    $js_entry = 'apps/' . $rel_key . '/' . $manifest['entry']['js'];
+            if (!$is_standalone_web && !$is_neutral_container) {
+                $candJs = !empty($manifest['entry']['js']) ? $resolve_app_rel((string)$manifest['entry']['js']) : null;
+                if ($candJs !== null) {
+                    $js_entry = 'apps/' . $rel_key . '/' . $candJs;
                 } elseif (file_exists($app_path . '/app.js')) {
                     $js_entry = 'apps/' . $rel_key . '/app.js';
                 } elseif (file_exists($app_path . '/' . $folder . '.js')) {
@@ -184,11 +212,12 @@ class PluginDiscovery {
             // Find HTML entry point (for standalone third-party web apps or iframe-hosted apps)
             $html_entry = null;
             if (!empty($manifest['entry']['html'])) {
-                $candidate_html = $manifest['entry']['html'];
-                if (file_exists($project_root . '/' . $candidate_html)) {
-                    $html_entry = $candidate_html;
-                } elseif (file_exists($app_path . '/' . $candidate_html)) {
-                    $html_entry = 'apps/' . $rel_key . '/' . ltrim($candidate_html, '/');
+                $candidate_html = str_replace('\\', '/', (string)$manifest['entry']['html']);
+                $prefix = 'apps/' . $rel_key . '/';
+                $relHtml = (strpos($candidate_html, $prefix) === 0) ? substr($candidate_html, strlen($prefix)) : $candidate_html;
+                $safeHtml = $resolve_app_rel($relHtml);
+                if ($safeHtml !== null) {
+                    $html_entry = $prefix . $safeHtml;
                 }
             } elseif ($is_standalone_web) {
                 $detected_html = StandaloneWebAppManifestSynthesizer::detectHtmlEntryFile($app_path);
@@ -199,11 +228,13 @@ class PluginDiscovery {
 
             // Find CSS entry point
             $css_entry = null;
-            if (!$is_standalone_web) {
-                if (!empty($manifest['entry']['css']) && file_exists($app_path . '/' . $manifest['entry']['css'])) {
-                    $css_entry = 'apps/' . $rel_key . '/' . $manifest['entry']['css'];
-                } elseif (!empty($manifest['styles'][0]) && file_exists($app_path . '/' . $manifest['styles'][0])) {
-                    $css_entry = 'apps/' . $rel_key . '/' . $manifest['styles'][0];
+            if (!$is_standalone_web && !$is_neutral_container) {
+                $candCss = !empty($manifest['entry']['css']) ? $resolve_app_rel((string)$manifest['entry']['css']) : null;
+                $candStyle = !empty($manifest['styles'][0]) ? $resolve_app_rel((string)$manifest['styles'][0]) : null;
+                if ($candCss !== null) {
+                    $css_entry = 'apps/' . $rel_key . '/' . $candCss;
+                } elseif ($candStyle !== null) {
+                    $css_entry = 'apps/' . $rel_key . '/' . $candStyle;
                 } elseif (file_exists($app_path . '/app.css')) {
                     $css_entry = 'apps/' . $rel_key . '/app.css';
                 } elseif (file_exists($app_path . '/style.css')) {
@@ -213,11 +244,12 @@ class PluginDiscovery {
                 }
             }
 
-            // Find Template / HTML UI entry point
+            // Find Template / HTML UI entry point (never for standalone / external web apps — AUD-2026-01)
             $template_entry = null;
-            if (!$is_standalone_web) {
-                if (!empty($manifest['entry']['template']) && file_exists($app_path . '/' . $manifest['entry']['template'])) {
-                    $template_entry = 'apps/' . $rel_key . '/' . $manifest['entry']['template'];
+            if (!$is_standalone_web && !$is_neutral_container) {
+                $candTpl = !empty($manifest['entry']['template']) ? $resolve_app_rel((string)$manifest['entry']['template']) : null;
+                if ($candTpl !== null && preg_match('/\.(php|html)$/i', $candTpl)) {
+                    $template_entry = 'apps/' . $rel_key . '/' . $candTpl;
                 } elseif (file_exists($app_path . '/template.php')) {
                     $template_entry = 'apps/' . $rel_key . '/template.php';
                 } elseif (file_exists($app_path . '/template.html')) {
@@ -226,19 +258,18 @@ class PluginDiscovery {
             }
 
             // Category resolution (treat `apps/external/` as a neutral container folder)
-            $parent_dir = (strpos($rel_key, '/') !== false) ? dirname($rel_key) : '';
-            $is_neutral_container = in_array(strtolower($parent_dir), ['external', 'externals', 'third-party', '3rdparty'], true);
             $cat = !empty($manifest['category']) ? trim((string)$manifest['category']) : '';
             if ($cat === '' && $parent_dir !== '' && !$is_neutral_container) {
                 $cat = $parent_dir;
             }
 
-            // Find additional auxiliary JS scripts if defined in manifest
+            // Find additional auxiliary JS scripts if defined in manifest (never for standalone / external web apps)
             $scripts = [];
-            if (!empty($manifest['scripts']) && is_array($manifest['scripts'])) {
+            if (!$is_standalone_web && !$is_neutral_container && !empty($manifest['scripts']) && is_array($manifest['scripts'])) {
                 foreach ($manifest['scripts'] as $s) {
-                    if (file_exists($app_path . '/' . $s)) {
-                        $scripts[] = 'apps/' . $rel_key . '/' . $s;
+                    $safeScript = $resolve_app_rel((string)$s);
+                    if ($safeScript !== null) {
+                        $scripts[] = 'apps/' . $rel_key . '/' . $safeScript;
                     }
                 }
             }
@@ -501,12 +532,17 @@ class PluginDiscovery {
         $mutating = [];
         $apps_dir = $norm_root . '/apps';
         if (is_dir($apps_dir)) {
+            $disabled_ids = self::getDisabledAppIds($norm_root);
             $folders = @scandir($apps_dir) ?: [];
             $app_dirs = [];
             foreach ($folders as $folder) {
                 if ($folder[0] === '.') continue;
+                // Security (AUD-2026-01): External / third-party containers MUST NEVER register PHP backend routes
+                if (in_array(strtolower($folder), ['external', 'externals', 'third-party', '3rdparty'], true)) {
+                    continue;
+                }
                 $p = $apps_dir . '/' . $folder;
-                if (!is_dir($p)) continue;
+                if (!is_dir($p) || is_link($p)) continue;
                 if (file_exists($p . '/manifest.json')) {
                     $app_dirs[$folder] = $p;
                 } else {
@@ -514,7 +550,7 @@ class PluginDiscovery {
                     foreach ($subs as $sub) {
                         if ($sub[0] === '.') continue;
                         $sp = $p . '/' . $sub;
-                        if (is_dir($sp) && file_exists($sp . '/manifest.json')) {
+                        if (is_dir($sp) && !is_link($sp) && file_exists($sp . '/manifest.json')) {
                             $app_dirs[$folder . '/' . $sub] = $sp;
                         }
                     }
@@ -526,23 +562,40 @@ class PluginDiscovery {
                 if (!is_array($manifest) || empty($manifest['backend']) || !is_array($manifest['backend'])) {
                     continue;
                 }
+                $app_id = (string)($manifest['id'] ?? basename($app_path));
+                if (in_array($app_id, $disabled_ids, true)) {
+                    continue;
+                }
                 $backend = $manifest['backend'];
                 $rel_file = ltrim(str_replace('\\', '/', (string)($backend['file'] ?? '')), '/');
                 $class_name = trim((string)($backend['class'] ?? ''));
-                if ($rel_file === '' || strpos($rel_file, '..') !== false || $class_name === '') {
+                if ($rel_file === '' || strpos($rel_file, '..') !== false || strpos($rel_file, "\0") !== false || $class_name === '') {
+                    continue;
+                }
+                // Security (AUD-2026-01): Backend controllers MUST be real .php files strictly inside the native app dir
+                if (!preg_match('/\.php$/i', $rel_file)) {
                     continue;
                 }
                 $abs_file = $app_path . '/' . $rel_file;
-                if (!file_exists($abs_file) || !is_file($abs_file)) {
+                if (!file_exists($abs_file) || !is_file($abs_file) || is_link($abs_file)) {
+                    continue;
+                }
+                $real_app = realpath($app_path);
+                $real_file = realpath($abs_file);
+                if ($real_app === false || $real_file === false) {
+                    continue;
+                }
+                $real_app_norm = rtrim(str_replace('\\', '/', $real_app), '/') . '/';
+                $real_file_norm = str_replace('\\', '/', $real_file);
+                if (strpos($real_file_norm, $real_app_norm) !== 0) {
                     continue;
                 }
 
-                $app_id = (string)($manifest['id'] ?? basename($app_path));
                 if (!empty($backend['actions']) && is_array($backend['actions'])) {
                     foreach ($backend['actions'] as $act) {
                         if (is_string($act) && $act !== '') {
                             $actions[$act] = [
-                                'file'   => $abs_file,
+                                'file'   => $real_file_norm,
                                 'class'  => $class_name,
                                 'app_id' => $app_id
                             ];

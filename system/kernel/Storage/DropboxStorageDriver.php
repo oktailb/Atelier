@@ -165,10 +165,13 @@ class DropboxStorageDriver implements StorageDriverInterface {
         if ($binaryBody !== '' || strpos($endpoint, 'upload') !== false) {
             $headers[] = 'Content-Type: application/octet-stream';
         }
+        $body = '';
+        $maxRespBytes = 64 * 1024 * 1024;
+        $respTooLarge = false;
         $ch = curl_init(self::CONTENT_BASE . $endpoint);
         curl_setopt($ch, CURLOPT_POST, true);
         curl_setopt($ch, CURLOPT_POSTFIELDS, $binaryBody);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
         curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 8);
         curl_setopt($ch, CURLOPT_TIMEOUT, $timeout);
@@ -179,14 +182,26 @@ class DropboxStorageDriver implements StorageDriverInterface {
         if (defined('CURLPROTO_HTTPS')) {
             curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
         }
-        $body = curl_exec($ch);
-        $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $err = curl_error($ch);
+        curl_setopt($ch, CURLOPT_WRITEFUNCTION, static function ($chRef, $chunk) use (&$body, &$respTooLarge, $maxRespBytes) {
+            $len = strlen($chunk);
+            if ((strlen($body) + $len) > $maxRespBytes) {
+                $respTooLarge = true;
+                return 0;
+            }
+            $body .= $chunk;
+            return $len;
+        });
+        curl_exec($ch);
+        $status = $respTooLarge ? 413 : (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $err = $respTooLarge ? 'Dropbox response exceeded 64 MB limit.' : curl_error($ch);
         curl_close($ch);
+        if ($respTooLarge) {
+            return ['status' => 413, 'body' => '', 'json' => null, 'error' => $err];
+        }
         return [
             'status' => $status,
-            'body'   => is_string($body) ? $body : '',
-            'json'   => is_string($body) ? @json_decode($body, true) : null,
+            'body'   => $body,
+            'json'   => $body !== '' ? @json_decode($body, true) : null,
             'error'  => $err
         ];
     }

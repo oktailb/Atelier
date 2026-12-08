@@ -196,7 +196,7 @@
         const tooltip = vol.driver ? `${label} (${String(vol.driver).toUpperCase()} · ${vPath})` : `${label} (${vPath})`;
         return `
           <button type="button" class="sidebar-nav-item ${isActive ? 'active' : ''}" data-nav-path="${this.inst.escapeHtml(vPath)}" title="${this.inst.escapeHtml(tooltip)}">
-            <span class="sidebar-item-icon">${icon}</span>
+            <span class="sidebar-item-icon">${this.inst.escapeHtml(icon)}</span>
             <span class="sidebar-item-label">${this.inst.escapeHtml(label)}</span>
             <span class="sidebar-perm-badge ${perm === 'RW' ? 'rw' : 'ro'}">${perm}</span>
           </button>`;

@@ -667,7 +667,8 @@ class PackageManagerService {
                 'error'            => 'Catalog rejected by signature policy: ' . $sigCheck['reason']
             ];
         }
-        if ($pubKey !== '' && !empty($catalog['signature']) && empty($sigCheck['verified'])) {
+        // Security (AUD-2026-26): Whenever a catalog source has a pinned public_key, signature verification is mandatory (no stripping by omitting `signature`)
+        if ($pubKey !== '' && empty($sigCheck['verified'])) {
             return [
                 'success'          => false,
                 'source'           => $sourceMeta,

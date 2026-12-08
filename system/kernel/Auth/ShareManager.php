@@ -22,6 +22,19 @@ class ShareManager {
 
     public const CLASSIFICATIONS = ['public', 'internal', 'confidential', 'secret'];
 
+    /**
+     * Sanitizes a user-supplied mount/volume icon string (emoji or short glyph only).
+     * Rejects HTML/JS metacharacters to prevent stored XSS (AUD-2026-03).
+     */
+    public static function sanitizeMountIcon(string $icon, string $fallback = '💽'): string {
+        $clean = trim(preg_replace('/[\x00-\x1f\x7f]/u', '', $icon) ?? '');
+        if ($clean === '' || preg_match('/[<>&"\'\/\\\\=`]/', $clean)) {
+            return $fallback;
+        }
+        $clean = mb_substr($clean, 0, 16, 'UTF-8');
+        return $clean !== '' ? $clean : $fallback;
+    }
+
     public static function normalizeRelPath(string $path): string {
         $clean = str_replace('\\', '/', trim($path));
         $clean = trim($clean, '/');
@@ -354,8 +367,8 @@ class ShareManager {
         if ($mountName === '') {
             $mountName = basename($sourceRel);
         }
-        $mountIcon = trim((string)($input['mount_icon'] ?? '💽'));
-        if ($mountIcon === '') $mountIcon = '💽';
+        $mountName = mb_substr($mountName, 0, 80, 'UTF-8');
+        $mountIcon = self::sanitizeMountIcon((string)($input['mount_icon'] ?? '💽'), '💽');
         $showOnDesktop = isset($input['show_on_desktop']) ? (!empty($input['show_on_desktop']) ? 1 : 0) : 1;
         $expiresAt = !empty($input['expires_at']) ? (int)$input['expires_at'] : null;
         $ownerId = $currentUser ? (int)$currentUser['id'] : 0;
@@ -493,13 +506,17 @@ class ShareManager {
         $wmOpacity = max(10, min(90, (int)($input['watermark_opacity'] ?? 35)));
         $wmText = isset($input['watermark_text']) ? mb_substr(trim((string)$input['watermark_text']), 0, 120, 'UTF-8') : null;
         if ($wmText === '') $wmText = null;
-        $allowProofing = array_key_exists('allow_proofing', $input) ? (!empty($input['allow_proofing']) ? 1 : 0) : 1;
+        $hasE2eeKeyring = !empty($input['e2ee_keyring']);
+        // Security (AUD-2026-29): Default allow_proofing to 0 on E2EE Zero-Knowledge shares to avoid plaintext comments unless explicitly opted in
+        $allowProofing = array_key_exists('allow_proofing', $input)
+            ? (!empty($input['allow_proofing']) ? 1 : 0)
+            : ($hasE2eeKeyring ? 0 : 1);
         $allowHdDownload = array_key_exists('allow_hd_download', $input) ? (!empty($input['allow_hd_download']) ? 1 : 0) : 1;
         $clientMessage = mb_substr(trim((string)($input['client_message'] ?? '')), 0, 1000, 'UTF-8');
 
         // Zero-Knowledge E2EE Share Keyring (encrypted client-side with #k= fragment key; server only stores opaque ciphertext)
         $e2eeKeyringJson = null;
-        if (!empty($input['e2ee_keyring'])) {
+        if ($hasE2eeKeyring) {
             $krRaw = $input['e2ee_keyring'];
             if (is_string($krRaw)) {
                 $krDec = json_decode($krRaw, true);
@@ -511,9 +528,15 @@ class ShareManager {
             if (!is_array($krDec) || empty($krDec['iv_b64']) || empty($krDec['ct_b64']) || (int)($krDec['v'] ?? 0) !== 1) {
                 return ['success' => false, 'status' => 400, 'error' => 'Invalid Zero-Knowledge E2EE share keyring envelope.'];
             }
+            $ivRaw = base64_decode((string)$krDec['iv_b64'], true);
+            $ctRaw = base64_decode((string)$krDec['ct_b64'], true);
+            $krScope = isset($krDec['scope']) ? self::normalizeRelPath((string)$krDec['scope']) : $targetRel;
+            if (!is_string($ivRaw) || strlen($ivRaw) !== 12 || !is_string($ctRaw) || strlen($ctRaw) < 16 || strcasecmp($krScope, $targetRel) !== 0) {
+                return ['success' => false, 'status' => 400, 'error' => 'Malformed E2EE share keyring envelope (invalid IV, ciphertext, or scope mismatch).'];
+            }
             $encodedKr = json_encode([
                 'v'      => 1,
-                'scope'  => (string)($krDec['scope'] ?? $targetRel),
+                'scope'  => $targetRel,
                 'iv_b64' => (string)$krDec['iv_b64'],
                 'ct_b64' => (string)$krDec['ct_b64']
             ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);

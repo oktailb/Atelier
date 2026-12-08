@@ -231,16 +231,21 @@ class AiSettings {
             $spType = in_array($spIn['type'] ?? '', self::VALID_PROVIDER_TYPES, true)
                 ? (string)$spIn['type']
                 : $current['shared_provider']['type'];
+            $prevBaseUrl = (string)($current['shared_provider']['base_url'] ?? '');
+            $nextBaseUrl = array_key_exists('base_url', $spIn) ? self::sanitizeBaseUrl((string)$spIn['base_url']) : $prevBaseUrl;
             $apiKeyEnc = $current['shared_provider']['api_key_enc'];
             if (!empty($spIn['clear_api_key'])) {
                 $apiKeyEnc = '';
             } elseif (isset($spIn['api_key']) && trim((string)$spIn['api_key']) !== '') {
                 $apiKeyEnc = CredentialVault::encryptJson($projectRoot, ['api_key' => trim((string)$spIn['api_key'])]);
+            } elseif ($apiKeyEnc !== '' && self::extractOrigin($nextBaseUrl) !== self::extractOrigin($prevBaseUrl)) {
+                // Security (AUD-2026-16 / SEC-AUD-09): Changing base_url origin without supplying a new api_key MUST drop the old key
+                $apiKeyEnc = '';
             }
             $updated['shared_provider'] = [
                 'label'         => mb_substr(trim((string)($spIn['label'] ?? $current['shared_provider']['label'])) ?: 'Instance Default LLM', 0, 80),
                 'type'          => $spType,
-                'base_url'      => array_key_exists('base_url', $spIn) ? self::sanitizeBaseUrl((string)$spIn['base_url']) : $current['shared_provider']['base_url'],
+                'base_url'      => $nextBaseUrl,
                 'default_model' => array_key_exists('default_model', $spIn) ? self::sanitizeModelName((string)$spIn['default_model']) : $current['shared_provider']['default_model'],
                 'models'        => array_key_exists('models', $spIn) ? self::sanitizeModelList($spIn['models']) : $current['shared_provider']['models'],
                 'api_key_enc'   => $apiKeyEnc
@@ -423,11 +428,15 @@ class AiSettings {
                     array_unshift($models, $defaultModel);
                 }
 
+                $prevBaseUrl = (string)($prev['base_url'] ?? '');
                 $apiKey = (string)($prev['api_key'] ?? '');
                 if (!empty($p['clear_api_key'])) {
                     $apiKey = '';
                 } elseif (isset($p['api_key']) && trim((string)$p['api_key']) !== '') {
                     $apiKey = trim((string)$p['api_key']);
+                } elseif ($apiKey !== '' && self::extractOrigin($baseUrl) !== self::extractOrigin($prevBaseUrl)) {
+                    // Security (AUD-2026-16 / SEC-AUD-09): Drop stored API key if profile base_url origin changes
+                    $apiKey = '';
                 }
 
                 $nextProfiles[] = [
@@ -616,6 +625,17 @@ class AiSettings {
             'model'     => $model,
             'is_shared' => false
         ];
+    }
+
+    private static function extractOrigin(string $url): string {
+        $u = trim($url);
+        if ($u === '') return '';
+        $p = @parse_url($u);
+        if (!is_array($p) || empty($p['scheme']) || empty($p['host'])) return strtolower($u);
+        $scheme = strtolower((string)$p['scheme']);
+        $host = strtolower(trim((string)$p['host'], '[]'));
+        $port = isset($p['port']) ? (int)$p['port'] : ($scheme === 'https' ? 443 : 80);
+        return $scheme . '://' . $host . ':' . $port;
     }
 
     public static function sanitizeBaseUrl(string $raw): string {

@@ -442,7 +442,18 @@ class PermissionsManager {
         $curUser = AuthManager::getCurrentUser();
 
         if ($target_rel_path !== null) {
+            // Security (AUD-2026-07): Fail closed on any raw traversal segment or control char
+            if (strpos($target_rel_path, "\0") !== false || preg_match('/[\x00-\x1f\x7f]/', $target_rel_path)) {
+                return false;
+            }
             $norm = trim(str_replace('\\', '/', $target_rel_path), '/');
+            if ($norm !== '') {
+                foreach (explode('/', $norm) as $_seg) {
+                    if ($_seg === '..') {
+                        return false;
+                    }
+                }
+            }
 
             // 1. External Cloud/NAS Mount (`ext://<mount_id>/...`)
             $extParsed = \Atelier\Kernel\Storage\ExternalMountManager::parseExternalPath($norm);

@@ -42,6 +42,16 @@ class JobQueueManager {
     ];
 
     /**
+     * Security (AUD-2026-06): Job types enqueued exclusively by trusted kernel services
+     * (never directly via client `enqueue_job` API, preventing cross-user archive/automation IDOR).
+     */
+    public const INTERNAL_ONLY_TYPES = [
+        'run_automation',
+        'import_cloud_archive',
+        'import_gphotos_picker'
+    ];
+
+    /**
      * Enqueues a new asynchronous background job.
      */
     public static function enqueue(
@@ -324,6 +334,12 @@ class JobQueueManager {
                     $p = str_replace('\\', '/', $fInfo->getPathname());
                     $rel = ltrim(substr($p, strlen($normRoot)), '/');
                     if ($rel === '' || strpos('/' . $rel, '/.') !== false) continue;
+                    $bn = basename($rel);
+                    $ext = strtolower((string)pathinfo($bn, PATHINFO_EXTENSION));
+                    if (($ext !== '' && \Atelier\Kernel\Media\FormatRegistry::isForbiddenExtension($ext))
+                        || \Atelier\Kernel\Media\FormatRegistry::hasForbiddenDoubleExtension($bn)) {
+                        continue;
+                    }
                     $fSize = (int)$fInfo->getSize();
                     if ($count >= $maxFiles || ($totalSourceBytes + $fSize) > $maxSourceBytes) {
                         break;
@@ -465,6 +481,14 @@ class JobQueueManager {
 
     public static function formatJob(array $row): array {
         $payload = @json_decode((string)($row['payload_json'] ?? '{}'), true);
+        if (is_array($payload)) {
+            // Security (AUD-2026-06): Never expose encrypted OAuth/secret tokens back to clients
+            foreach (array_keys($payload) as $pk) {
+                if (is_string($pk) && (substr($pk, -4) === '_enc' || stripos($pk, 'token') !== false || stripos($pk, 'secret') !== false)) {
+                    unset($payload[$pk]);
+                }
+            }
+        }
         $result = isset($row['result_json']) && $row['result_json'] !== null
             ? @json_decode((string)$row['result_json'], true)
             : null;

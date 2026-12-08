@@ -7,8 +7,10 @@ services:
     image: ${ATELIER_IMAGE:-ghcr.io/oktailb/atelier:latest}
     container_name: atelier-cloud
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     ports:
-      - "${ATELIER_PORT:-8080}:80"
+      - "127.0.0.1:${ATELIER_PORT:-8080}:80"
     volumes:
       - atelier_storage:/var/www/html/storage
       - atelier_config:/var/www/html/config

@@ -539,7 +539,7 @@
         } catch (err) {
           const targetContainer = document.getElementById(`vwallWinContent-${cleanPathId}`);
           if (targetContainer) {
-            targetContainer.innerHTML = `<div style="color:#ef4444;padding:2rem;text-align:center;">Erreur de chargement: ${err.message}</div>`;
+            targetContainer.innerHTML = `<div style="color:#ef4444;padding:2rem;text-align:center;">Erreur de chargement: ${ctx.escapeHtml(err && err.message ? err.message : String(err))}</div>`;
           }
         }
         return true;
@@ -624,15 +624,22 @@
 
     resolveVideoUrl(secName, secConfig, vwallFile, ctx) {
       if (secConfig.file || secConfig.src) {
-        const rel = secConfig.file || secConfig.src;
-        if (rel.startsWith('http://') || rel.startsWith('https://') || rel.startsWith('data:')) {
+        const rel = String(secConfig.file || secConfig.src).trim();
+        // Security (AUD-2026-15): Disallow data:/javascript: URLs in .vwall
+        if (/^https?:\/\//i.test(rel)) {
           return rel;
         }
         return this.resolveAssetUrl(rel, vwallFile);
       }
 
-      if (secConfig.liveUrl && (secConfig.liveUrl.startsWith('http://') || secConfig.liveUrl.startsWith('https://') || secConfig.liveUrl.endsWith('.mp4'))) {
-        return secConfig.liveUrl;
+      if (secConfig.liveUrl) {
+        const live = String(secConfig.liveUrl).trim();
+        if (/^https?:\/\//i.test(live)) {
+          return live;
+        }
+        if (live.endsWith('.mp4') && !/^[a-z][a-z0-9+.-]*:/i.test(live)) {
+          return this.resolveAssetUrl(live, vwallFile);
+        }
       }
 
       const found = ctx.state.filteredFiles.find(f => {
@@ -670,12 +677,14 @@
       let overlayHtml = '';
       if (globals.overlay) {
         const overlayUrl = this.resolveAssetUrl(globals.overlay, file);
-        overlayHtml = `<img class="videowall-overlay-img" src="${overlayUrl}" alt="Cockpit Overlay" />`;
+        overlayHtml = `<img class="videowall-overlay-img" src="${ctx.escapeHtml(overlayUrl)}" alt="Cockpit Overlay" />`;
       }
 
       let screensHtml = '';
       const screensData = [];
-      const defaultFit = globals.fit || 'fill';
+      const ALLOWED_FITS = new Set(['fill', 'contain', 'cover', 'none', 'scale-down']);
+      const rawDefaultFit = String(globals.fit || 'fill').trim().toLowerCase();
+      const defaultFit = ALLOWED_FITS.has(rawDefaultFit) ? rawDefaultFit : 'fill';
 
       for (let secName of orderKeys) {
         const sec = sections[secName];
@@ -685,7 +694,9 @@
         const h = parseFloat(sec.height) || 300;
         const rotate = parseInt(sec.rotate, 10) || 0;
         const layer = (sec.layer === 'fg') ? 'layer-fg' : 'layer-bg';
-        const secFit = sec.fit || defaultFit;
+        const rawSecFit = String(sec.fit || defaultFit).trim().toLowerCase();
+        const secFit = ALLOWED_FITS.has(rawSecFit) ? rawSecFit : defaultFit;
+        const safeDomId = String(secName).replace(/[^a-zA-Z0-9_-]/g, '_') || 'screen';
 
         const ox = parseFloat(sec.ox);
         const oy = parseFloat(sec.oy);
@@ -726,16 +737,17 @@
         const videoUrl = this.resolveVideoUrl(secName, sec, file, ctx);
 
         screensData.push({
-          id: secName,
+          id: safeDomId,
+          label: secName,
           url: videoUrl,
           layer: sec.layer || 'bg'
         });
 
         screensHtml += `
-          <div class="videowall-screen ${layer}" id="vwall_screen_${secName}" data-screen-id="${secName}"
+          <div class="videowall-screen ${layer}" id="vwall_screen_${safeDomId}" data-screen-id="${safeDomId}"
                style="left:${leftPct}%; top:${topPct}%; width:${widthPct}%; height:${heightPct}%;">
             <span class="videowall-screen-label">${ctx.escapeHtml(secName)}</span>
-            <video id="vwall_video_${secName}" src="${videoUrl}" playsinline preload="auto"
+            <video id="vwall_video_${safeDomId}" src="${ctx.escapeHtml(videoUrl)}" playsinline preload="auto"
                    style="${videoStyle}" muted></video>
           </div>
         `;
@@ -758,7 +770,7 @@
               </div>
 
               <select id="vwallAudioSelect" class="videowall-audio-select" title="Piste audio active">
-                ${screensData.map(s => `<option value="${s.id}">🔊 Audio: ${s.id}</option>`).join('')}
+                ${screensData.map(s => `<option value="${ctx.escapeHtml(s.id)}">🔊 Audio: ${ctx.escapeHtml(s.label)}</option>`).join('')}
               </select>
 
               <select id="vwallFitSelect" class="videowall-audio-select" title="Mode de cadrage (Fit)">
