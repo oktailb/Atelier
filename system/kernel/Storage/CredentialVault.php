@@ -326,7 +326,7 @@ class CredentialVault {
             return [];
         }
         // AUD-2026-33: Refuse legacy pure-PHP HMAC-CTR formats when fail_closed_crypto is enforced
-        if (($format === 'v1:hmac:' || $format === 'v2:hmac:') && self::isFailClosedCrypto($projectRoot)) {
+        if (($format === 'v1:hmac:' || $format === 'v2:hmac:') && self::isFailClosedEnabled($projectRoot)) {
             return [];
         }
 

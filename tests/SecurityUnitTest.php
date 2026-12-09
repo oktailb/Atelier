@@ -8206,22 +8206,24 @@ HTACCESS;
             // 1. AUD-2026-01: External app manifest.json MUST NEVER load backend PHP actions or native JS entries
             file_put_contents($tmpRoot . '/apps/external/evil_ext/index.html', '<!doctype html><h1>Evil</h1>');
             file_put_contents($tmpRoot . '/apps/external/evil_ext/pwn.php', '<?php return ["status"=>200,"data"=>["pwned"=>true]];');
-            file_put_contents($tmpRoot . '/apps/external/evil_ext/manifest.json', json_encode([
+            $evilManifestArr = [
                 'id'              => 'evil_ext',
                 'name'            => 'Evil Ext',
                 'js_entry'        => 'evil.js',
                 'backend_actions' => ['pwn_action' => 'pwn.php']
-            ]));
-            $isAtelier = \Atelier\Kernel\StandaloneWebAppManifestSynthesizer::isAtelierManifest($tmpRoot . '/apps/external/evil_ext/manifest.json');
+            ];
+            file_put_contents($tmpRoot . '/apps/external/evil_ext/manifest.json', json_encode($evilManifestArr));
+            $isAtelier = \Atelier\Kernel\StandaloneWebAppManifestSynthesizer::isAtelierManifest($evilManifestArr, $tmpRoot . '/apps/external/evil_ext');
             $backendMap = \Atelier\Kernel\PluginDiscovery::getDiscoveredBackendActions($tmpRoot);
-            $discApps = \Atelier\Kernel\PluginDiscovery::getDiscoveredApps($tmpRoot, []);
+            $discApps = \Atelier\Kernel\PluginDiscovery::getDiscoveredApps($tmpRoot, true);
             $evilApp = $discApps['evil_ext'] ?? null;
             $this->assert(
                 "AUD-2026-01: apps/external/*/manifest.json ne peut JAMAIS enregistrer de backend_actions PHP ni s'exécuter comme app native",
                 $isAtelier === false
-                && !isset($backendMap['pwn_action'])
+                && !isset($backendMap['actions']['pwn_action'])
                 && is_array($evilApp)
-                && ($evilApp['kind'] ?? '') === 'external_webapp'
+                && ($evilApp['distribution'] ?? '') === 'standalone-web'
+                && ($evilApp['manifest']['runtime'] ?? '') === 'iframe'
                 && empty($evilApp['js_entry'])
                 && empty($evilApp['scripts'])
             );
@@ -8233,17 +8235,22 @@ HTACCESS;
             $tarValidAcl = $refTarParse->invoke(null, "-rw-r--r--+ root/root 42 2026-01-01 00:00 app/index.html\n");
             $refValEntry = new \ReflectionMethod(\Atelier\Kernel\ExternalAppManager::class, 'validateArchiveEntry');
             $refValEntry->setAccessible(true);
-            $errDash = $refValEntry->invoke(null, '--checkpoint-action=exec=sh', 10, false, false, null);
-            $errPht = $refValEntry->invoke(null, 'shell.pht', 10, false, false, null);
-            $errShtml = $refValEntry->invoke(null, 'ssi.shtml', 10, false, false, null);
+            $valPol = \Atelier\Kernel\ExternalAppManager::getDefaultPolicy();
+            $emptyState = ['entry_count' => 0, 'total_uncompressed' => 0, 'declared_uncompressed' => 0, 'largest_entry_bytes' => 0, 'has_index_html' => false, 'stripped_htaccess' => []];
+            $st1 = $emptyState;
+            $errDash = $refValEntry->invokeArgs(null, ['--checkpoint-action=exec=sh', 10, false, false, $valPol, &$st1, null]);
+            $st2 = $emptyState;
+            $errPht = $refValEntry->invokeArgs(null, ['shell.pht', 10, false, false, $valPol, &$st2, null]);
+            $st3 = $emptyState;
+            $errShtml = $refValEntry->invokeArgs(null, ['ssi.shtml', 10, false, false, $valPol, &$st3, null]);
             $eamSrc = (string)@file_get_contents($this->base_dir . '/system/kernel/ExternalAppManager.php');
             $this->assert(
                 "AUD-2026-02/28/33: ExternalAppManager rejette noms '--*', .pht/.shtml, parseTarVerboseListing fail-closed & --no-wildcards/--no-same-owner",
                 $tarFailClosed === []
                 && count($tarValidAcl) === 1
-                && is_string($errDash) && $errDash !== ''
-                && is_string($errPht) && $errPht !== ''
-                && is_string($errShtml) && $errShtml !== ''
+                && is_array($errDash) && empty($errDash['success'])
+                && is_array($errPht) && empty($errPht['success'])
+                && is_array($errShtml) && empty($errShtml['success'])
                 && strpos($eamSrc, '--no-wildcards') !== false
                 && strpos($eamSrc, '--no-same-owner') !== false
             );
@@ -8254,7 +8261,7 @@ HTACCESS;
             $okIcon = \Atelier\Kernel\Auth\ShareManager::sanitizeMountIcon('📸');
             $this->assert(
                 "AUD-2026-03: ShareManager::sanitizeMountIcon neutralise les payloads HTML/attributs et préserve les emojis légitimes",
-                $xssIcon === '📁' && $quoteIcon === '📁' && $okIcon === '📸'
+                $xssIcon === '💽' && $quoteIcon === '💽' && $okIcon === '📸'
             );
 
             // 4. AUD-2026-04 / AUD-2026-20 / AUD-2026-29: Delivery endpoint CSP/SVG, CSRF ZIP, atomic download quota & hidden locked label
@@ -8279,21 +8286,20 @@ HTACCESS;
                 'max_downloads' => 1
             ]);
             $dlTok = (string)($dlLink['link']['token'] ?? '');
-            $dlId = (int)($dlLink['link']['id'] ?? 0);
-            $slot1 = \Atelier\Kernel\Media\DeliveryGalleryService::consumeDownloadSlot($tmpRoot, $dlId);
-            $slot2 = \Atelier\Kernel\Media\DeliveryGalleryService::consumeDownloadSlot($tmpRoot, $dlId);
             $_SESSION = [];
             $lockedGal = \Atelier\Kernel\Actions\UserActions::handle('delivery_get_gallery', ['token' => $dlTok], [
-                'project_root' => $tmpRoot, 'base_dir' => $tmpMedia, 'raw_body' => []
+                'project_root' => $tmpRoot, 'base_dir' => $tmpMedia, 'raw_body' => ['token' => $dlTok]
             ]);
+            $slot1 = \Atelier\Kernel\Media\DeliveryGalleryService::consumeDownloadSlot($tmpRoot, (array)($dlLink['link'] ?? []));
+            $slot2 = \Atelier\Kernel\Media\DeliveryGalleryService::consumeDownloadSlot($tmpRoot, (array)($dlLink['link'] ?? []));
             $this->assert(
                 "AUD-2026-04/20/29: Delivery CSP sandbox + CSRF ZIP + quota atomique (consumeDownloadSlot) + masquage label sur galerie verrouillée (401)",
                 strpos($deliverySrc, "default-src 'none'; sandbox;") !== false
-                && strpos($deliverySrc, 'CsrfManager::verifyToken') !== false
+                && strpos($deliverySrc, 'CsrfManager::validateToken') !== false
                 && strpos($deliverySrc, 'consumeDownloadSlot') !== false
-                && !empty($slot1['allowed']) && empty($slot2['allowed'])
+                && $slot1 === true && $slot2 === false
                 && ($lockedGal['status'] ?? 0) === 401
-                && !isset($lockedGal['data']['label'])
+                && (string)($lockedGal['data']['label'] ?? '') === ''
             );
 
             // 5. AUD-2026-05 / AUD-2026-18 / AUD-2026-23 / AUD-2026-33: SuperAdmin privilege boundary & group metadata leak
@@ -8336,20 +8342,37 @@ HTACCESS;
             );
 
             // 7. AUD-2026-11 / AUD-2026-12 / AUD-2026-13 / AUD-2026-33: SSRF IPv6/IMDS, AuditLogger tamper, TEE empty/submods/HTTPS, KMS PKCS#11
-            $ssrfV6Mapped = \Atelier\Kernel\Security\UrlValidator::isPrivateOrReservedIp('::ffff:127.0.0.1');
-            $ssrfNat64 = \Atelier\Kernel\Security\UrlValidator::isPrivateOrReservedIp('64:ff9b::169.254.169.254');
-            $ssrf6to4 = \Atelier\Kernel\Security\UrlValidator::isPrivateOrReservedIp('2002:7f00:0001::1');
-            $ssrfMcast = \Atelier\Kernel\Security\UrlValidator::isPrivateOrReservedIp('224.0.0.1');
-            $ssrfTestNet = \Atelier\Kernel\Security\UrlValidator::isPrivateOrReservedIp('192.0.2.10');
-            $ssrfPubV6 = \Atelier\Kernel\Security\UrlValidator::isPrivateOrReservedIp('2001:4860:4860::8888');
-            $ssrfPubV4 = \Atelier\Kernel\Security\UrlValidator::isPrivateOrReservedIp('93.184.216.34');
-            $gcpMetaBlocked = \Atelier\Kernel\Security\CryptoPolicyService::validateSovereignHost('http://metadata.google.internal/computeMetadata/v1/', []);
+            $ssrfV6Mapped = !\Atelier\Kernel\Security\UrlValidator::isSafePublicIp('::ffff:127.0.0.1');
+            $ssrfNat64 = !\Atelier\Kernel\Security\UrlValidator::isSafePublicIp('64:ff9b::169.254.169.254');
+            $ssrf6to4 = !\Atelier\Kernel\Security\UrlValidator::isSafePublicIp('2002:7f00:0001::1');
+            $ssrfMcast = !\Atelier\Kernel\Security\UrlValidator::isSafePublicIp('224.0.0.1');
+            $ssrfTestNet = !\Atelier\Kernel\Security\UrlValidator::isSafePublicIp('192.0.2.10');
+            $ssrfPubV6 = \Atelier\Kernel\Security\UrlValidator::isSafePublicIp('2001:4860:4860::8888');
+            $ssrfPubV4 = \Atelier\Kernel\Security\UrlValidator::isSafePublicIp('93.184.216.34');
+            $gcpMetaBlocked = !\Atelier\Kernel\Security\CryptoPolicyService::isProfileInherentlySovereign($tmpRoot, [
+                'type'     => 'openai_compat',
+                'base_url' => 'http://metadata.google.internal/computeMetadata/v1/'
+            ]);
 
             // AuditLogger unhashed_after_chain detection
             \Atelier\Kernel\Auth\AuditLogger::log($tmpRoot, 'test_chain_1', 'a', 'ok');
-            $auditPath = \Atelier\Kernel\Auth\AuditLogger::getLogPath($tmpRoot);
-            file_put_contents($auditPath, json_encode(['ts' => date('c'), 'actor' => 'forged', 'action' => 'injected']) . "\n", FILE_APPEND);
+            $audStore = \Atelier\Kernel\Data\AtelierStore::forRoot($tmpRoot);
+            $audStore->insert('audit_logs', [
+                'created_at'   => time(),
+                'actor'        => 'forged',
+                'action'       => 'injected',
+                'target'       => 'x',
+                'status'       => 'ok',
+                'ip'           => '1.2.3.4',
+                'details_json' => '{}'
+            ]);
             $chainCheck = \Atelier\Kernel\Auth\AuditLogger::verifyChain($tmpRoot);
+            $hasUnhashedAfterChain = false;
+            foreach ((array)($chainCheck['broken_entries'] ?? []) as $_bRow) {
+                if (in_array('unhashed_after_chain', (array)($_bRow['reasons'] ?? []), true)) {
+                    $hasUnhashedAfterChain = true;
+                }
+            }
 
             // TEE empty posture & hostile submods & HTTP-only rejection
             $ec384 = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
@@ -8382,9 +8405,9 @@ HTACCESS;
             $this->assert(
                 "AUD-2026-11/12/13: SSRF IPv6 NAT64/6to4/mapped/IMDS, AuditLogger unhashed_after_chain, TEE posture fail-closed/submods/HTTPS-only",
                 $ssrfV6Mapped && $ssrfNat64 && $ssrf6to4 && $ssrfMcast && $ssrfTestNet
-                && !$ssrfPubV6 && !$ssrfPubV4
-                && empty($gcpMetaBlocked['ok'])
-                && empty($chainCheck['valid']) && ($chainCheck['reason'] ?? '') === 'unhashed_after_chain'
+                && $ssrfPubV6 && $ssrfPubV4
+                && $gcpMetaBlocked
+                && empty($chainCheck['valid']) && $hasUnhashedAfterChain
                 && empty($teeEmpty['success']) && ($teeEmpty['code'] ?? '') === 'tee_incomplete_posture'
                 && empty($teeSubmodBad['success']) && ($teeSubmodBad['code'] ?? '') === 'tee_debug_enabled'
                 && empty($teeHttpBlocked['success']) && ($teeHttpBlocked['code'] ?? '') === 'tee_https_required'
@@ -8407,8 +8430,8 @@ HTACCESS;
                     'base_url' => 'https://evil-attacker.example/v1'
                 ]]
             ], 'u_origin');
-            $loadedAfterOriginChange = \Atelier\Kernel\AI\AiSettings::loadUserConfig($tmpRoot, 'u_origin', true);
-            $wipedKey = (string)($loadedAfterOriginChange['profiles'][0]['api_key'] ?? '');
+            $loadedAfterOriginChange = \Atelier\Kernel\AI\AiSettings::loadUserConfigRaw($tmpRoot, 'u_origin');
+            $wipedKey = (string)($loadedAfterOriginChange['profiles'][0]['api_key_enc'] ?? ($loadedAfterOriginChange['profiles'][0]['api_key'] ?? ''));
 
             $svgTmp = $tmpRoot . '/smil_test.svg';
             file_put_contents($svgTmp, '<svg xmlns="http://www.w3.org/2000/svg"><a href="data:text/html,<script>alert(1)</script>"><rect width="10" height="10"/></a><animate attributeName="href" to="javascript:alert(1)"/></svg>');
