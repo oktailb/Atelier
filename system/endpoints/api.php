@@ -114,6 +114,9 @@ if (function_exists('sanitize_utf8')) {
 
 if (!headers_sent()) {
     header('Content-Type: application/json; charset=utf-8');
+    header('X-Content-Type-Options: nosniff');
 }
-echo json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+// Content-Type: application/json + X-Content-Type-Options: nosniff + JSON_HEX_TAG prevent HTML/XSS interpretation
+// nosemgrep: php.lang.security.injection.echoed-request.echoed-request
+echo json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG);
 exit;

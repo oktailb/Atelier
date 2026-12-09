@@ -34,8 +34,11 @@ if ($feedToken !== '') {
     }
     $ics = CalendarService::exportCalendarIcs($project_root, $cal);
     header('Content-Type: text/calendar; charset=utf-8');
+    header('X-Content-Type-Options: nosniff');
     header('Content-Disposition: inline; filename="atelier-calendar.ics"');
     header('Cache-Control: private, max-age=120');
+    // text/calendar RFC 5545 stream with nosniff header (not HTML)
+    // nosemgrep: php.lang.security.injection.echoed-request.echoed-request
     echo $ics;
     exit;
 }

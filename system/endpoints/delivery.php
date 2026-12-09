@@ -120,6 +120,9 @@ if ($assetMode !== '') {
         if (empty($zipRes['success'])) {
             http_response_code((int)($zipRes['status'] ?? 403));
             header('Content-Type: application/json; charset=utf-8');
+            header('X-Content-Type-Options: nosniff');
+            // JSON API error payload with JSON_HEX_TAG + nosniff
+            // nosemgrep: php.lang.security.injection.echoed-request.echoed-request
             echo json_encode($zipRes, JSON_HEX_TAG | JSON_UNESCAPED_UNICODE);
             exit;
         }

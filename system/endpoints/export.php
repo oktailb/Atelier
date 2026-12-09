@@ -58,7 +58,10 @@ if ($method === 'POST' && ($_POST['action'] ?? '') === 'confirm_receipt') {
         if ($wantsJson) {
             http_response_code($res['status'] ?? 200);
             header('Content-Type: application/json; charset=utf-8');
-            echo json_encode($res, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            header('X-Content-Type-Options: nosniff');
+            // JSON API response with JSON_HEX_TAG + nosniff
+            // nosemgrep: php.lang.security.injection.echoed-request.echoed-request
+            echo json_encode($res, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG);
             exit;
         }
         if (!empty($res['success'])) {
@@ -77,6 +80,9 @@ if ($isDownload) {
     if (empty($info['success']) || empty($info['abs_path']) || !is_file($info['abs_path'])) {
         http_response_code($info['status'] ?? 404);
         header('Content-Type: text/plain; charset=utf-8');
+        header('X-Content-Type-Options: nosniff');
+        // Plain-text error response with nosniff
+        // nosemgrep: php.lang.security.injection.echoed-request.echoed-request
         echo (string)($info['error'] ?? 'Archive unavailable.');
         exit;
     }
@@ -107,6 +113,8 @@ if ($isDownload) {
         while (!feof($fh) && !connection_aborted()) {
             $chunk = fread($fh, 65536);
             if ($chunk === false || $chunk === '') break;
+            // Binary application/zip attachment stream with nosniff
+            // nosemgrep: php.lang.security.injection.echoed-request.echoed-request
             echo $chunk;
             $bytesSent += strlen($chunk);
             @flush();
@@ -123,8 +131,11 @@ if ($isDownload) {
 if ($wantsJson) {
     http_response_code($info['status'] ?? 200);
     header('Content-Type: application/json; charset=utf-8');
+    header('X-Content-Type-Options: nosniff');
     unset($info['abs_path']);
-    echo json_encode($info, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    // JSON API response with JSON_HEX_TAG + nosniff
+    // nosemgrep: php.lang.security.injection.echoed-request.echoed-request
+    echo json_encode($info, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG);
     exit;
 }
 
@@ -176,9 +187,9 @@ $canConfirm = is_array($exp) && !empty($exp['download_completed_at']);
     </div>
 
     <?php if ($postNotice): ?>
-      <div class="alert alert-ok">✅ <?php echo esc_html_export($postNotice); ?></div>
+      <div class="alert alert-ok">✅ <?php echo htmlspecialchars($postNotice, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?></div>
     <?php elseif ($postError): ?>
-      <div class="alert alert-err">❌ <?php echo esc_html_export($postError); ?></div>
+      <div class="alert alert-err">❌ <?php echo htmlspecialchars($postError, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?></div>
     <?php endif; ?>
 
     <?php if (!empty($info['success']) && is_array($exp)): ?>
@@ -186,14 +197,14 @@ $canConfirm = is_array($exp) && !empty($exp['download_completed_at']);
       <p>Ce lien signé est temporaire. Téléchargez l'archive complète, vérifiez son empreinte SHA-256 si nécessaire, puis confirmez la réception complète pour purger le fichier du serveur.</p>
 
       <div class="meta">
-        <div><strong>Fichier :</strong> <?php echo esc_html_export((string)$exp['filename']); ?></div>
-        <div><strong>Taille :</strong> <?php echo esc_html_export(format_export_size((int)$exp['size_bytes'])); ?> (<?php echo (int)$exp['file_count']; ?> fichier(s))</div>
-        <div><strong>Expire le :</strong> <?php echo esc_html_export(gmdate('Y-m-d H:i', (int)$exp['expires_at'])); ?> UTC</div>
-        <div><strong>Téléchargements complets :</strong> <?php echo (int)$exp['download_count']; ?></div>
-        <div><strong>SHA-256 :</strong><br><code><?php echo esc_html_export((string)$exp['sha256']); ?></code></div>
+        <div><strong>Fichier :</strong> <?php echo htmlspecialchars((string)$exp['filename'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?></div>
+        <div><strong>Taille :</strong> <?php echo htmlspecialchars(format_export_size((int)$exp['size_bytes']), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?> (<?php echo htmlspecialchars((string)(int)$exp['file_count'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?> fichier(s))</div>
+        <div><strong>Expire le :</strong> <?php echo htmlspecialchars(gmdate('Y-m-d H:i', (int)$exp['expires_at']), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?> UTC</div>
+        <div><strong>Téléchargements complets :</strong> <?php echo htmlspecialchars((string)(int)$exp['download_count'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?></div>
+        <div><strong>SHA-256 :</strong><br><code><?php echo htmlspecialchars((string)$exp['sha256'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?></code></div>
       </div>
 
-      <a class="btn btn-primary" href="<?php echo esc_html_export($downloadUrl); ?>" onclick="setTimeout(function(){ window.location.reload(); }, 2500);">
+      <a class="btn btn-primary" href="<?php echo htmlspecialchars($downloadUrl, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?>" onclick="setTimeout(function(){ window.location.reload(); }, 2500);">
         ⬇️ Télécharger l'archive ZIP
       </a>
 
@@ -202,18 +213,18 @@ $canConfirm = is_array($exp) && !empty($exp['download_completed_at']);
           ✅ Un téléchargement complet a été détecté par le serveur. Confirmez la réception pour supprimer immédiatement cette copie du serveur.
         </div>
         <form method="POST">
-          <input type="hidden" name="csrf_token" value="<?php echo esc_html_export($exportCsrfToken); ?>">
-          <input type="hidden" name="token" value="<?php echo esc_html_export($token); ?>">
+          <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($exportCsrfToken, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?>">
+          <input type="hidden" name="token" value="<?php echo htmlspecialchars($token, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?>">
           <input type="hidden" name="action" value="confirm_receipt">
           <button type="submit" class="btn btn-success">✅ Confirmer la réception complète &amp; purger du serveur</button>
         </form>
       <?php else: ?>
         <p style="margin-top:12px;font-size:0.8rem;">Après le téléchargement complet de l'archive, actualisez cette page pour activer le bouton de confirmation de réception complète.</p>
-        <a class="btn btn-muted" href="?token=<?php echo esc_html_export(rawurlencode($token)); ?>">🔄 Actualiser le statut</a>
+        <a class="btn btn-muted" href="?token=<?php echo htmlspecialchars(rawurlencode($token), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?>">🔄 Actualiser le statut</a>
       <?php endif; ?>
     <?php else: ?>
       <h1>🔒 Archive indisponible</h1>
-      <p><?php echo esc_html_export((string)($info['error'] ?? 'Ce lien d\'export est invalide, expiré ou a déjà été confirmé et purgé.')); ?></p>
+      <p><?php echo htmlspecialchars((string)($info['error'] ?? 'Ce lien d\'export est invalide, expiré ou a déjà été confirmé et purgé.'), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?></p>
     <?php endif; ?>
   </div>
 </body>

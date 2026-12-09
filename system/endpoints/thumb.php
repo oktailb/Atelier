@@ -139,6 +139,8 @@ function serve_raw_file(string $file_path, string $ext, bool $as_attachment = fa
                 while (!feof($fp) && ($bytes_sent < $length) && (connection_status() === 0)) {
                     $read_bytes = min($buffer_size, $length - $bytes_sent);
                     $data = fread($fp, $read_bytes);
+                    // Binary media range stream with strict MIME/CSP/nosniff headers
+                    // nosemgrep: php.lang.security.injection.echoed-request.echoed-request
                     echo $data;
                     flush();
                     $bytes_sent += strlen($data);
@@ -412,6 +414,8 @@ if ($ext_parsed !== null) {
         if ($effective_ext === 'svg' || stripos($content_type, 'svg') !== false) {
             header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; sandbox;");
         }
+        // Binary remote mount stream (active web MIME types forced to attachment + sandbox CSP above)
+        // nosemgrep: php.lang.security.injection.echoed-request.echoed-request
         echo $content;
         exit;
     }

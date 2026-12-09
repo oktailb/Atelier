@@ -483,6 +483,8 @@ class TribuneProxyController {
         header("Content-Security-Policy: sandbox; default-src 'none'; img-src 'self';");
         header('X-Content-Type-Options: nosniff');
         header('Cache-Control: public, max-age=604800');
+        // Binary raster image validated via detectSafeImageMime() and served with sandbox CSP + nosniff
+        // nosemgrep: php.lang.security.injection.echoed-request.echoed-request
         echo $img_data;
         exit;
     }

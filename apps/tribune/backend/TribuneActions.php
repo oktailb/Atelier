@@ -462,6 +462,8 @@ class TribuneActions {
             header('X-Content-Type-Options: nosniff');
             header('Referrer-Policy: no-referrer');
             header('Cache-Control: no-store, private');
+            // $json_payload is strictly encoded with JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT
+            // nosemgrep: php.lang.security.injection.echoed-request.echoed-request
             echo '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Authentification Réussie</title></head><body style="font-family:sans-serif; background:#0f172a; color:#f8fafc; display:flex; flex-direction:column; align-items:center; justify-content:center; height:100vh; margin:0;"><div style="font-size:3rem; margin-bottom:12px;">🔑</div><h2 style="margin:0 0 8px 0; color:#34d399;">Connexion OAuth2 Réussie !</h2><p style="color:#94a3b8; margin:0;">Fermeture de la fenêtre...</p><script>(function() { var payload = ' . $json_payload . '; var target = (window.opener && !window.opener.closed) ? window.opener : (window.parent && window.parent !== window ? window.parent : null); if (target) { try { target.postMessage(payload, window.location.origin); } catch (e) {} } setTimeout(function() { try { window.close(); } catch (e) {} }, 400); })();</script></body></html>';
             exit;
         }

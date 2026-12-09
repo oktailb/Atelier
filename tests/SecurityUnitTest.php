@@ -8354,16 +8354,17 @@ HTACCESS;
                 'base_url' => 'http://metadata.google.internal/computeMetadata/v1/'
             ]);
 
-            // AuditLogger unhashed_after_chain detection
+            // AuditLogger unhashed_after_chain detection (exact SQLite/JSON schema columns)
             \Atelier\Kernel\Auth\AuditLogger::log($tmpRoot, 'test_chain_1', 'a', 'ok');
             $audStore = \Atelier\Kernel\Data\AtelierStore::forRoot($tmpRoot);
             $audStore->insert('audit_logs', [
-                'created_at'   => time(),
-                'actor'        => 'forged',
+                'user_id'      => null,
+                'username'     => 'forged',
                 'action'       => 'injected',
-                'target'       => 'x',
+                'target_path'  => 'x',
+                'ip_address'   => '1.2.3.4',
                 'status'       => 'ok',
-                'ip'           => '1.2.3.4',
+                'created_at'   => time(),
                 'details_json' => '{}'
             ]);
             $chainCheck = \Atelier\Kernel\Auth\AuditLogger::verifyChain($tmpRoot);

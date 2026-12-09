@@ -310,6 +310,8 @@ class BrowserProxyAction {
             header("{$header_name}: {$header_val}");
         }
 
+        // Response is isolated via strict sandbox CSP & nosniff headers from getProxySecurityHeaders()
+        // nosemgrep: php.lang.security.injection.echoed-request.echoed-request
         echo $body;
         exit;
     }

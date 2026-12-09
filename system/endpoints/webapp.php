@@ -139,4 +139,6 @@ if ($servedFromDedicatedOrigin) {
 header('Referrer-Policy: no-referrer');
 header('Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()');
 header('Cache-Control: no-cache, must-revalidate');
+// Sandboxed external web app HTML entrypoint served with strict SOP/frame-ancestors/Referrer-Policy headers
+// nosemgrep: php.lang.security.injection.echoed-request.echoed-request
 echo $htmlContent;

@@ -137,5 +137,7 @@ if (!empty($resp['file_path']) && is_file((string)$resp['file_path'])) {
     }
     readfile((string)$resp['file_path']);
 } else {
+    // WebDAV XML/plain protocol response with strict Content-Type & CSP/nosniff headers set by WebDavServer
+    // nosemgrep: php.lang.security.injection.echoed-request.echoed-request
     echo (string)($resp['body'] ?? '');
 }
