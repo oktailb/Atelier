@@ -45,7 +45,9 @@ class SqliteStoreDriver implements AtelierStoreInterface {
         'calendars',
         'calendar_shares',
         'calendar_events',
-        'share_proofing'
+        'share_proofing',
+        'polls',
+        'poll_responses'
     ];
 
     public function __construct(string $dbPath) {
@@ -771,6 +773,61 @@ class SqliteStoreDriver implements AtelierStoreInterface {
 
                 $ins = $this->pdo->prepare("INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)");
                 $ins->execute([14, 'atelier_e2ee_zk_share_links', time()]);
+                $this->pdo->commit();
+            } catch (\Throwable $e) {
+                $this->pdo->rollBack();
+                throw $e;
+            }
+        }
+
+        if (empty($applied[15])) {
+            $this->pdo->beginTransaction();
+            try {
+                $this->pdo->exec("
+                    CREATE TABLE IF NOT EXISTS polls (
+                        id TEXT PRIMARY KEY,
+                        owner_user_id INTEGER NOT NULL DEFAULT 0,
+                        owner_username TEXT NOT NULL DEFAULT '',
+                        token TEXT NOT NULL UNIQUE,
+                        kind TEXT NOT NULL DEFAULT 'date_poll',
+                        title TEXT NOT NULL,
+                        description TEXT NOT NULL DEFAULT '',
+                        location TEXT NOT NULL DEFAULT '',
+                        timezone TEXT NOT NULL DEFAULT 'Europe/Paris',
+                        schema_json TEXT NOT NULL DEFAULT '[]',
+                        settings_json TEXT NOT NULL DEFAULT '{}',
+                        password_hash TEXT DEFAULT NULL,
+                        expires_at INTEGER DEFAULT NULL,
+                        max_responses INTEGER DEFAULT NULL,
+                        status TEXT NOT NULL DEFAULT 'open',
+                        calendar_event_id TEXT DEFAULT NULL,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_polls_owner ON polls(owner_user_id, updated_at);
+                    CREATE INDEX IF NOT EXISTS idx_polls_token ON polls(token);
+
+                    CREATE TABLE IF NOT EXISTS poll_responses (
+                        id TEXT PRIMARY KEY,
+                        poll_id TEXT NOT NULL,
+                        respondent_user_id INTEGER DEFAULT NULL,
+                        respondent_name TEXT NOT NULL DEFAULT '',
+                        respondent_email TEXT NOT NULL DEFAULT '',
+                        answers_json TEXT NOT NULL DEFAULT '{}',
+                        comment TEXT NOT NULL DEFAULT '',
+                        ip_hash TEXT NOT NULL DEFAULT '',
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        FOREIGN KEY (poll_id) REFERENCES polls(id) ON DELETE CASCADE
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_poll_responses_poll ON poll_responses(poll_id, created_at);
+                ");
+
+                $metaIns = $this->pdo->prepare("INSERT OR REPLACE INTO storage_meta (meta_key, meta_value, updated_at) VALUES (?, ?, ?)");
+                $metaIns->execute(['storage_schema_version', '15', time()]);
+
+                $ins = $this->pdo->prepare("INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)");
+                $ins->execute([15, 'atelier_feat13_polls_and_forms', time()]);
                 $this->pdo->commit();
             } catch (\Throwable $e) {
                 $this->pdo->rollBack();

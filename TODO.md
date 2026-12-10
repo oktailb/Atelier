@@ -19,7 +19,7 @@ Ce document recense les évolutions produit restantes (**Phase 4**) pour **Ateli
 | `FEAT-09` | 📚 Guide & Kit Développeur d'Applications WebOS (`docs/apps-guide.md` + `template-app`) | **P4 (Moyenne)** | `S` | — | ✅ Fait |
 | `FEAT-31` | 💰 Compagnon FinOps BYOK — Observabilité Tokens, Caching, Routage & Coupe-Circuits | **P4 (Haute)** | `M` | `LlmGateway`, `AiCopilotService` | ✅ Fait |
 | `FEAT-12` | 📅 Calendrier, Agenda Partagé & CalDAV (`.ics`, rappels worker, Compagnon) | **P4 (Haute)** | `M` | `AtelierStore`, `Mailer` | ✅ Fait |
-| `FEAT-13` | 🗳️ Sondages, Prise de Date & Formulaires Publics (`/f/<token>`, façon Framadate) | **P4 (Haute)** | `S` | `FEAT-12` *(optionnel)* | ⬜ À faire |
+| `FEAT-13` | 🗳️ Sondages, Prise de Date & Formulaires Publics (`/f/<token>`, façon Framadate) | **P4 (Haute)** | `S` | `FEAT-12` *(optionnel)* | ✅ Fait |
 | `FEAT-15` | ✅ Kanban & Gestionnaire de Tâches (`apps/tasks`, VFS + Compagnon) | **P4 (Haute)** | `M` | — | ⬜ À faire |
 | `FEAT-16` | 🧠 Notes & Second Cerveau Wiki (`apps/notes`, `.md` + `[[wiki-links]]` + graphe) | **P4 (Haute)** | `M` | `doc-viewer` | ⬜ À faire |
 | `FEAT-22` | 📸 Timeline Photos, Albums Virtuels & Déduplication (`apps/photos`, découplé `image-viewer`/`maps`) | **P4 (Haute)** | `M–L` | `FileIndexManager`, `image-viewer`, `maps` | ⬜ À faire |
@@ -218,7 +218,7 @@ Ce document recense les évolutions produit restantes (**Phase 4**) pour **Ateli
 
 ---
 
-### - [ ] `FEAT-13` — 🗳️ Sondages, Prise de Date & Formulaires Publics (`apps/polls`)
+### - [x] `FEAT-13` — 🗳️ Sondages, Prise de Date & Formulaires Publics (`apps/polls`)
 - **Priorité** : `P4 (Haute)` | **Complexité** : `S` | **Dépendances** : `FEAT-12` *(intégration optionnelle)*
 - **Description technique** :
   - Catégorie `productivity` | Icône `🗳️` | Locales autonomes `apps/polls/locales/{fr,en,ja}.json`.
@@ -226,7 +226,8 @@ Ce document recense les évolutions produit restantes (**Phase 4**) pour **Ateli
   - **Formulaires légers** : collecte structurée (texte, choix unique/multiple, date, note) avec export 1-clic des réponses en `.csv` dans le VFS et création directe de l'événement retenu dans `apps/calendar`.
   - **Compagnon-First** : création guidée d'un sondage, synthèse des résultats et détection automatique du créneau majoritaire.
 - **Rapport d'exécution** :
-  - *Statut* : `À faire` | *Date / Commit* : `—` | *Tests* : `—`
+  - *Statut* : `✅ Fait` | *Migration* : `v15 (atelier_feat13_polls_and_forms)` | *Composants* : `apps/polls/{manifest.json,app.js,app.css,locales/{fr,en,ja}.json,backend/{PollService,PollActions}.php}`, `system/endpoints/poll_public.php` (`/f/<token>`), `AgentToolRegistry.js` (4 outils globaux + `[UNTRUSTED_POLL_RESPONSES]`), `.htaccess` & `docker/nginx.conf`.
+  - *Tests* : `SecurityUnitTest.php` `[FEAT-13]` + `test_js_runtime.mjs` + `PHPStan Level 6`.
 
 ---
 

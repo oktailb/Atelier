@@ -6717,6 +6717,40 @@ try {
           zeroChunkRejected && jsSandboxOpaque && batchHitlHardened && copilotE2eeCompaction && frontendHardeningOk,
           `zeroChunk=${zeroChunkRejected},sandbox=${jsSandboxOpaque},batch=${batchHitlHardened},copilot=${copilotE2eeCompaction},fe=${frontendHardeningOk}`
         );
+
+        // FEAT-13: Polls, Date Scheduling & Public Forms (`apps/polls` + `/f/<token>` + Compagnon-First)
+        const pollsAppSrc = fs.readFileSync(path.join(rootDir, 'apps', 'polls', 'app.js'), 'utf8');
+        const pollsCssSrc = fs.readFileSync(path.join(rootDir, 'apps', 'polls', 'app.css'), 'utf8');
+        const pollsManifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'apps', 'polls', 'manifest.json'), 'utf8'));
+        const pollsFrK = Object.keys(JSON.parse(fs.readFileSync(path.join(rootDir, 'apps', 'polls', 'locales', 'fr.json'), 'utf8'))).sort();
+        const pollsEnK = Object.keys(JSON.parse(fs.readFileSync(path.join(rootDir, 'apps', 'polls', 'locales', 'en.json'), 'utf8'))).sort();
+        const pollsJaK = Object.keys(JSON.parse(fs.readFileSync(path.join(rootDir, 'apps', 'polls', 'locales', 'ja.json'), 'utf8'))).sort();
+        const pollsLocParity = pollsFrK.length >= 60
+          && JSON.stringify(pollsFrK) === JSON.stringify(pollsEnK)
+          && JSON.stringify(pollsFrK) === JSON.stringify(pollsJaK);
+        const pollsClean = !/\bfetch\s*\(/.test(pollsAppSrc)
+          && !pollsAppSrc.includes('var(--bg-panel)')
+          && !pollsCssSrc.includes('var(--bg-panel)')
+          && !/this\.t\([^)]*\)\s*\|\|/.test(pollsAppSrc)
+          && !/\bon(?:click|change|input|submit|error|load)\s*=/i.test(pollsAppSrc)
+          && pollsAppSrc.includes('getAgentContext(')
+          && pollsAppSrc.includes('getAgentTools(')
+          && pollsAppSrc.includes('executeAgentTool(')
+          && pollsAppSrc.includes('polls_create_calendar_event')
+          && pollsAppSrc.includes('polls_export_csv')
+          && pollsManifest.id === 'polls'
+          && pollsManifest.category === 'productivity';
+        const pollsAgentOk = atrSrcAud.includes("name: 'polls_list'")
+          && atrSrcAud.includes("name: 'polls_get_results'")
+          && atrSrcAud.includes("name: 'polls_create'")
+          && atrSrcAud.includes("name: 'polls_promote_to_calendar'")
+          && atrSrcAud.includes('[UNTRUSTED_POLL_RESPONSES]')
+          && atrSrcAud.includes("!disabled.has('polls')");
+
+        assert("FEAT-13 (Sondages, Dates & Formulaires): App PollsApp (/f/<token>, Calendrier, CSV VFS, zéro fetch/fallback/--bg-panel/inline, parité FR/EN/JA) & 4 outils globaux Compagnon [UNTRUSTED_POLL_RESPONSES]",
+          pollsLocParity && pollsClean && pollsAgentOk,
+          `loc=${pollsLocParity}(${pollsFrK.length}),clean=${pollsClean},agent=${pollsAgentOk}`
+        );
       }
     }
   }

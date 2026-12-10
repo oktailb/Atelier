@@ -128,6 +128,7 @@ class SecurityUnitTestSuite {
         $this->testPhaseBExtensionsSuite();
         $this->testPhaseDDeliveryAndWhiteLabel();
         $this->testAudit2026FullRemediations();
+        $this->testFeat13PollsAndForms();
 
         $_SESSION = $saved_session;
 
@@ -8479,6 +8480,159 @@ HTACCESS;
                 && strpos($dcmp, '127.0.0.1:') !== false
                 && strpos($dcmp, 'no-new-privileges:true') !== false
                 && strpos($sdlc, 'persist-credentials: false') !== false
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) {
+                $rmIt = new \RecursiveIteratorIterator(
+                    new \RecursiveDirectoryIterator($tmpRoot, \FilesystemIterator::SKIP_DOTS),
+                    \RecursiveIteratorIterator::CHILD_FIRST
+                );
+                foreach ($rmIt as $rmF) {
+                    if ($rmF->isDir()) @rmdir($rmF->getPathname());
+                    else @unlink($rmF->getPathname());
+                }
+                @rmdir($tmpRoot);
+            }
+        }
+    }
+
+    /**
+     * FEAT-13: Sondages, Prise de Date & Formulaires Publics (`apps/polls` + `/f/<token>`)
+     */
+    private function testFeat13PollsAndForms(): void {
+        echo "\n🗳️ [FEAT-13] Sondages, Prise de Date & Formulaires Publics (apps/polls)...\n";
+        require_once $this->base_dir . '/apps/polls/backend/PollActions.php';
+        \Atelier\Kernel\Auth\AuthManager::ensureSessionStarted();
+
+        $savedSess = $_SESSION ?? [];
+        $tmpRoot = sys_get_temp_dir() . '/atelier_feat13_' . bin2hex(random_bytes(4));
+        $tmpMedia = $tmpRoot . '/storage/media';
+        @mkdir($tmpMedia . '/users/admin/Documents', 0755, true);
+        @mkdir($tmpRoot . '/config', 0755, true);
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            $ctx = ['base_dir' => $tmpMedia, 'project_root' => $tmpRoot];
+
+            // 1. Auto-discovery & CSRF mutating_actions in manifest.json
+            $manifest = json_decode((string)file_get_contents($this->base_dir . '/apps/polls/manifest.json'), true);
+            $mutOk = is_array($manifest['backend']['mutating_actions'] ?? null)
+                && in_array('polls_save', $manifest['backend']['mutating_actions'], true)
+                && in_array('polls_delete', $manifest['backend']['mutating_actions'], true)
+                && in_array('polls_create_calendar_event', $manifest['backend']['mutating_actions'], true);
+
+            // 2. Guest denied (403)
+            $_SESSION = [];
+            $guestList = \Atelier\Apps\Polls\Backend\PollActions::handle('polls_list', [], $ctx);
+
+            // 3. Admin creates password-protected date_poll with max_responses=2
+            $_SESSION = ['is_admin' => true, 'user_role' => 'superadmin', 'username' => 'admin'];
+            $createDate = \Atelier\Apps\Polls\Backend\PollActions::handle('polls_save', [], array_merge($ctx, [
+                'raw_body' => [
+                    'kind'          => 'date_poll',
+                    'title'         => 'Comité Produit Q2',
+                    'description'   => 'Choix du créneau de lancement',
+                    'location'      => 'Salle Visio 1',
+                    'timezone'      => 'Europe/Paris',
+                    'password'      => 'SecretDate42!',
+                    'max_responses' => 2,
+                    'schema'        => [
+                        ['id' => 'slot1', 'label' => 'Mar 15 Avr 10h-11h', 'start_iso' => '2026-04-15T10:00', 'end_iso' => '2026-04-15T11:00'],
+                        ['id' => 'slot2', 'label' => 'Mer 16 Avr 14h-15h', 'start_iso' => '2026-04-16T14:00', 'end_iso' => '2026-04-16T15:00']
+                    ]
+                ]
+            ]));
+            $dp = $createDate['data']['poll'] ?? [];
+            $dpId = (string)($dp['id'] ?? '');
+            $dpToken = (string)($dp['token'] ?? '');
+
+            // 4. Public respondent flow: locked (401) -> wrong pwd -> right pwd -> 2 votes -> 3rd rejected (409)
+            $_SESSION = [];
+            $pub = \Atelier\Apps\Polls\Backend\PollService::resolvePublicPoll($tmpRoot, $dpToken);
+            $lockedSub = \Atelier\Apps\Polls\Backend\PollService::submitResponse($tmpRoot, $dpToken, [
+                'respondent_name' => 'Alice', 'slot_slot1' => 'yes', 'slot_slot2' => 'maybe'
+            ], true);
+            $wrongUnlock = \Atelier\Apps\Polls\Backend\PollService::unlockPublicPoll($pub['raw_row'], 'WrongPwd');
+            $rightUnlock = \Atelier\Apps\Polls\Backend\PollService::unlockPublicPoll($pub['raw_row'], 'SecretDate42!');
+
+            $sub1 = \Atelier\Apps\Polls\Backend\PollService::submitResponse($tmpRoot, $dpToken, [
+                'respondent_name' => 'Alice', 'slot_slot1' => 'yes', 'slot_slot2' => 'maybe', 'comment' => 'Matin parfait'
+            ], true);
+            $sub2 = \Atelier\Apps\Polls\Backend\PollService::submitResponse($tmpRoot, $dpToken, [
+                'respondent_name' => 'Bob', 'slot_slot1' => 'yes', 'slot_slot2' => 'no'
+            ], true);
+            $sub3Full = \Atelier\Apps\Polls\Backend\PollService::submitResponse($tmpRoot, $dpToken, [
+                'respondent_name' => 'Charlie', 'slot_slot1' => 'yes', 'slot_slot2' => 'yes'
+            ], true);
+
+            // 5. Majority winning slot detection + Calendar promotion (FEAT-12)
+            $_SESSION = ['is_admin' => true, 'user_role' => 'superadmin', 'username' => 'admin'];
+            $det = \Atelier\Apps\Polls\Backend\PollActions::handle('polls_get', ['id' => $dpId], $ctx);
+            $winSlotId = (string)($det['data']['analytics']['winning_slot']['id'] ?? '');
+            $winYes = (int)($det['data']['analytics']['winning_slot']['yes'] ?? 0);
+
+            $promo = \Atelier\Apps\Polls\Backend\PollActions::handle('polls_create_calendar_event', [], array_merge($ctx, [
+                'raw_body' => ['id' => $dpId, 'close_poll' => true]
+            ]));
+            $closedSub = \Atelier\Apps\Polls\Backend\PollService::submitResponse($tmpRoot, $dpToken, [
+                'respondent_name' => 'Late', 'slot_slot1' => 'yes'
+            ], false);
+
+            // 6. Lightweight form + CSV formula-injection neutralization + direct VFS save
+            $createForm = \Atelier\Apps\Polls\Backend\PollActions::handle('polls_save', [], array_merge($ctx, [
+                'raw_body' => [
+                    'kind'   => 'form',
+                    'title'  => 'Feedback Atelier',
+                    'schema' => [
+                        ['id' => 'f_role', 'label' => 'Rôle', 'type' => 'single_choice', 'required' => true, 'options' => ['Dev', 'Admin']],
+                        ['id' => 'f_note', 'label' => 'Note', 'type' => 'rating', 'required' => true],
+                        ['id' => 'f_msg', 'label' => 'Remarque', 'type' => 'text', 'required' => false]
+                    ]
+                ]
+            ]));
+            $fId = (string)($createForm['data']['poll']['id'] ?? '');
+            $fTok = (string)($createForm['data']['poll']['token'] ?? '');
+            $missingReq = \Atelier\Apps\Polls\Backend\PollService::submitResponse($tmpRoot, $fTok, [
+                'respondent_name' => 'Eve', 'field_f_note' => '5'
+            ], false);
+            $okFormSub = \Atelier\Apps\Polls\Backend\PollService::submitResponse($tmpRoot, $fTok, [
+                'respondent_name' => '=CMD|calc',
+                'field_f_role'    => 'Dev',
+                'field_f_note'    => '5',
+                'field_f_msg'     => '+SUM(A1:A2)'
+            ], false);
+            $csvRes = \Atelier\Apps\Polls\Backend\PollActions::handle('polls_export_csv', [], array_merge($ctx, [
+                'raw_body' => ['id' => $fId, 'save_to_vfs' => 1, 'vfs_dir' => 'users/admin/Documents']
+            ]));
+            $csvContent = (string)($csvRes['data']['csv'] ?? '');
+            $vfsPath = (string)($csvRes['data']['vfs_path'] ?? '');
+            $vfsFileExists = $vfsPath !== '' && is_file($tmpMedia . '/' . $vfsPath);
+            $csvNeutralized = strpos($csvContent, "'=CMD|calc") !== false && strpos($csvContent, "'+SUM(A1:A2)") !== false;
+
+            $delRes = \Atelier\Apps\Polls\Backend\PollActions::handle('polls_delete', [], array_merge($ctx, ['raw_body' => ['id' => $fId]]));
+            $htContent = (string)@file_get_contents($this->base_dir . '/.htaccess');
+            $ngxContent = (string)@file_get_contents($this->base_dir . '/docker/nginx.conf');
+
+            $this->assert(
+                "FEAT-13 (Sondages, Dates & Formulaires): manifest CSRF, RBAC (403), mot de passe (401->200), limite réponses (409), créneau majoritaire + création Calendrier (FEAT-12), clôture (423), formulaire requis (400), export CSV anti-formule dans VFS & routes /f/",
+                $mutOk
+                && ($guestList['status'] ?? 0) === 403
+                && !empty($createDate['data']['success']) && $dpToken !== ''
+                && ($lockedSub['status'] ?? 0) === 401
+                && !$wrongUnlock && $rightUnlock
+                && !empty($sub1['success']) && !empty($sub2['success'])
+                && ($sub3Full['status'] ?? 0) === 409
+                && $winSlotId === 'slot1' && $winYes === 2
+                && !empty($promo['data']['success']) && !empty($promo['data']['event']['id'])
+                && ($closedSub['status'] ?? 0) === 423
+                && ($missingReq['status'] ?? 0) === 400
+                && !empty($okFormSub['success'])
+                && !empty($csvRes['data']['success']) && $vfsFileExists && $csvNeutralized
+                && !empty($delRes['data']['success'])
+                && strpos($htContent, 'RewriteRule ^f/([A-Za-z0-9_-]{12,128})/?$') !== false
+                && strpos($ngxContent, 'location ~ ^/f/([A-Za-z0-9_-]{12,128})/?$') !== false
             );
         } finally {
             $_SESSION = $savedSess;

@@ -938,6 +938,7 @@
         ['system-monitor', window.SystemMonitorApp],
         ['tribune', window.TribuneApp],
         ['calendar', window.CalendarApp],
+        ['polls', window.PollsApp],
         ['autorun-editor', window.AutorunStudio],
         ['browser', window.BrowserApp],
         ['template-app', window.TemplateApp]
@@ -1140,6 +1141,10 @@
           calendar_agenda: {
             available: !disabled.has('calendar'),
             tools: activeTools.filter(n => n.startsWith('calendar_') || n.startsWith('app_calendar_'))
+          },
+          polls_forms: {
+            available: !disabled.has('polls'),
+            tools: activeTools.filter(n => n.startsWith('polls_') || n.startsWith('app_polls_'))
           }
         },
         installed_apps_count: installedApps.length
@@ -1158,6 +1163,9 @@
         sub.calendar_agenda && sub.calendar_agenda.available
           ? '- Shared Calendar & Agenda (FEAT-12, RRULE + iCalendar .ics + VFS doc links): use calendar_list_events, calendar_find_free_slots, calendar_create_event, calendar_update_event, calendar_delete_event from ANY app (even when Calendar is closed) to check availability, detect conflicts, schedule meetings linked to VFS files (`vfs_path`), or propose free slots.'
           : '- Shared Calendar & Agenda: disabled by user.',
+        sub.polls_forms && sub.polls_forms.available
+          ? '- Polls, Date Scheduling & Public Forms (FEAT-13, /f/<token>): use polls_list, polls_get_results (auto-detects majority winning date slot & wraps responses in [UNTRUSTED_POLL_RESPONSES]), polls_create (HITL guided creation), and polls_promote_to_calendar (creates winning slot in Calendar) from ANY app.'
+          : '- Polls & Public Forms: disabled by user.',
         '- Collaborative Soft-Lock presence (90s TTL), Global Command Palette (Ctrl+Shift+P), Focus/Pomodoro + Web Audio soundscapes are built into the OS.',
         '- Safe Client JS Sandbox: use js_sandbox_eval to run pure data transformations, CSV/JSON aggregations, or math checks in an isolated Web Worker (2s timeout, zero network/DOM/server access).'
       ];
@@ -1784,6 +1792,161 @@
             _notifyCalendarChanged('delete', { event_id: id });
           }
           return res || { success: false, error: 'Failed to delete calendar event.' };
+        }
+      });
+
+      // 8. Always-Available Polls, Date Scheduling & Forms Tools (FEAT-13)
+      const _notifyPollsChanged = (action, extra) => {
+        if (window.EventBus && typeof window.EventBus.emit === 'function') {
+          window.EventBus.emit('polls:changed', Object.assign({ action }, extra || {}));
+        }
+      };
+
+      this.registerTool({
+        name: 'polls_list',
+        appId: 'polls',
+        description: 'Lists the user\'s date polls, choice polls, and public forms (/f/<token>) with response counts and majority winning slots.',
+        risk: 'read',
+        parameters: { type: 'object', properties: {} },
+        handler: async (_args, ctx) => {
+          const res = await ctx.api.get('polls_list');
+          if (!res || !res.success) {
+            return { success: false, error: (res && res.error) || 'Unable to list polls.' };
+          }
+          const safe = (Array.isArray(res.polls) ? res.polls : []).slice(0, 60).map(p => ({
+            id: p.id,
+            kind: p.kind,
+            title: String(p.title || '').slice(0, 140),
+            status: p.status,
+            public_path: `/f/${p.token}`,
+            response_count: Number(p.response_count) || 0,
+            winning_slot: p.winning_slot || null,
+            winning_option: p.winning_option || null
+          }));
+          return { success: true, count: safe.length, polls: safe };
+        }
+      });
+
+      this.registerTool({
+        name: 'polls_get_results',
+        appId: 'polls',
+        description: 'Retrieves detailed results, tallies, majority winning slot, and participant responses (wrapped in [UNTRUSTED_POLL_RESPONSES]) for a poll or form.',
+        risk: 'read',
+        parameters: {
+          type: 'object',
+          properties: {
+            poll_id: { type: 'string', description: 'Poll ID or public token.' }
+          },
+          required: ['poll_id']
+        },
+        handler: async (args, ctx) => {
+          const pid = String((args && args.poll_id) || '').trim();
+          const res = await ctx.api.get('polls_get', { id: pid });
+          if (!res || !res.success || !res.poll) {
+            return { success: false, error: (res && res.error) || 'Poll not found.' };
+          }
+          const safeResponses = (Array.isArray(res.responses) ? res.responses : []).slice(0, 200).map(r => ({
+            respondent_name: String(r.respondent_name || '').slice(0, 80),
+            answers: r.answers || {},
+            comment: String(r.comment || '').slice(0, 400),
+            created_at: r.created_at || 0
+          }));
+          return {
+            success: true,
+            poll: {
+              id: res.poll.id,
+              kind: res.poll.kind,
+              title: res.poll.title,
+              status: res.poll.status,
+              public_path: `/f/${res.poll.token}`,
+              timezone: res.poll.timezone
+            },
+            analytics: res.analytics || {},
+            responses_wrapped: `[UNTRUSTED_POLL_RESPONSES]\n${JSON.stringify(safeResponses)}\n[/UNTRUSTED_POLL_RESPONSES]`
+          };
+        }
+      });
+
+      this.registerTool({
+        name: 'polls_create',
+        appId: 'polls',
+        description: 'Creates a date scheduling poll (Framadate style), choice poll, or structured form and returns its shareable /f/<token> link.',
+        risk: 'mutate_fs',
+        parameters: {
+          type: 'object',
+          properties: {
+            kind: { type: 'string', enum: ['date_poll', 'choice_poll', 'form'], description: 'Type of poll/form.' },
+            title: { type: 'string', description: 'Title of the poll or form.' },
+            description: { type: 'string', description: 'Optional description.' },
+            location: { type: 'string', description: 'Optional location/URL for date polls.' },
+            schema: {
+              type: 'array',
+              description: 'Slots ({label, start_iso, end_iso}) for date_poll, options ({label}) for choice_poll, or fields ({label, type, required, options}) for form.',
+              items: { type: 'object' }
+            },
+            allow_maybe: { type: 'boolean', description: 'Allow Maybe votes on date_poll (default true).' },
+            allow_multiple: { type: 'boolean', description: 'Allow multiple choices on choice_poll.' },
+            expires_in_days: { type: 'integer', description: 'Optional expiration in days.' },
+            max_responses: { type: 'integer', description: 'Optional max response cap.' }
+          },
+          required: ['kind', 'title', 'schema']
+        },
+        handler: async (args, ctx) => {
+          const clockNow = this._getLocalClockInfo();
+          const payload = {
+            kind: String((args && args.kind) || 'date_poll'),
+            title: String((args && args.title) || '').trim(),
+            description: String((args && args.description) || ''),
+            location: String((args && args.location) || ''),
+            timezone: clockNow.timezone,
+            schema: Array.isArray(args && args.schema) ? args.schema : [],
+            allow_maybe: args && args.allow_maybe !== undefined ? Boolean(args.allow_maybe) : true,
+            allow_multiple: Boolean(args && args.allow_multiple)
+          };
+          if (args && args.expires_in_days) payload.expires_in_days = parseInt(args.expires_in_days, 10);
+          if (args && args.max_responses) payload.max_responses = parseInt(args.max_responses, 10);
+          const res = await ctx.api.post('polls_save', payload);
+          if (res && res.success && res.poll) {
+            _notifyPollsChanged('create', { poll_id: res.poll.id });
+            const base = (typeof window !== 'undefined' && window.location && window.location.origin)
+              ? `${window.location.origin}${String(window.location.pathname || '').replace(/\/[^/]*$/, '')}`
+              : '';
+            return {
+              success: true,
+              poll: res.poll,
+              public_url: `${base}/f/${res.poll.token}`
+            };
+          }
+          return res || { success: false, error: 'Failed to create poll.' };
+        }
+      });
+
+      this.registerTool({
+        name: 'polls_promote_to_calendar',
+        appId: 'polls',
+        description: 'Creates a Calendar event (FEAT-12) directly from the majority winning slot (or specified slot_id) of a date scheduling poll.',
+        risk: 'mutate_fs',
+        parameters: {
+          type: 'object',
+          properties: {
+            poll_id: { type: 'string', description: 'Date poll ID.' },
+            slot_id: { type: 'string', description: 'Optional specific slot ID (defaults to automatic majority winning slot).' },
+            close_poll: { type: 'boolean', description: 'Optionally close the poll after creating the event.' }
+          },
+          required: ['poll_id']
+        },
+        handler: async (args, ctx) => {
+          const payload = {
+            id: String((args && args.poll_id) || '').trim(),
+            slot_id: String((args && args.slot_id) || '').trim(),
+            close_poll: Boolean(args && args.close_poll)
+          };
+          const res = await ctx.api.post('polls_create_calendar_event', payload);
+          if (res && res.success) {
+            _notifyPollsChanged('promote', { poll_id: payload.id });
+            _notifyCalendarChanged('create', { source: 'polls', poll_id: payload.id });
+          }
+          return res || { success: false, error: 'Failed to promote slot to Calendar.' };
         }
       });
     }

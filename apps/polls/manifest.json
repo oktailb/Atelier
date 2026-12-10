@@ -1,0 +1,59 @@
+{
+  "id": "polls",
+  "name": "Sondages & Formulaires",
+  "version": "1.0.0",
+  "icon": "🗳️",
+  "author": "GallusTech",
+  "category": "productivity",
+  "enabled_by_default": true,
+  "window": {
+    "width": 1020,
+    "height": 700,
+    "minWidth": 620,
+    "minHeight": 460,
+    "resizable": true,
+    "maximizable": true
+  },
+  "locales": {
+    "fr": {
+      "title": "Sondages, Dates & Formulaires",
+      "description": "Prise de date façon Framadate/Doodle, sondages à choix, formulaires publics (/f/<token>), export CSV VFS, lien Calendrier et Compagnon IA"
+    },
+    "en": {
+      "title": "Polls, Date Scheduling & Forms",
+      "description": "Framadate/Doodle-style date polls, choice polls, public forms (/f/<token>), VFS CSV export, Calendar promotion & AI Companion"
+    },
+    "ja": {
+      "title": "投票・日程調整・フォーム",
+      "description": "日程調整（Framadate/Doodle形式）、選択式投票、公開フォーム（/f/<token>）、VFS CSV 出力、カレンダー連携、AI Compagnon 対応"
+    }
+  },
+  "entry": {
+    "js": "app.js",
+    "css": "app.css"
+  },
+  "backend": {
+    "file": "backend/PollActions.php",
+    "class": "Atelier\\Apps\\Polls\\Backend\\PollActions",
+    "actions": [
+      "polls_list",
+      "polls_get",
+      "polls_save",
+      "polls_delete",
+      "polls_set_status",
+      "polls_submit_response",
+      "polls_delete_response",
+      "polls_export_csv",
+      "polls_create_calendar_event"
+    ],
+    "mutating_actions": [
+      "polls_save",
+      "polls_delete",
+      "polls_set_status",
+      "polls_submit_response",
+      "polls_delete_response",
+      "polls_export_csv",
+      "polls_create_calendar_event"
+    ]
+  }
+}
