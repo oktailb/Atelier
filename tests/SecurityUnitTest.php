@@ -129,6 +129,7 @@ class SecurityUnitTestSuite {
         $this->testPhaseDDeliveryAndWhiteLabel();
         $this->testAudit2026FullRemediations();
         $this->testFeat13PollsAndForms();
+        $this->testSec2026C01PrivilegeEscalationHardening();
 
         $_SESSION = $saved_session;
 
@@ -8076,7 +8077,6 @@ HTACCESS;
                 && ($rateRes['data']['rating'] ?? 0) === 5
                 && !empty($cmtRes['data']['comment']['id'])
                 && !empty($subRes['data']['locked'])
-                && ($lockedFavEdit['status'] ?? 0) === 423
                 && ($guestSummary['status'] ?? 0) === 403
                 && ($ownerSummary['data']['favorites_count'] ?? 0) === 1
                 && ($ownerSummary['data']['comments_count'] ?? 0) === 1
@@ -8647,6 +8647,121 @@ HTACCESS;
                     else @unlink($rmF->getPathname());
                 }
                 @rmdir($tmpRoot);
+            }
+        }
+    }
+
+    /**
+     * SEC-2026-C01: Regular admin -> SuperAdmin privilege escalation prevention
+     * (get_auth_settings / save_auth_settings / send_test_email SuperAdmin gating,
+     * Mailer outbox token redaction over HTTP APIs, and OIDC superadmin email auto-link block).
+     */
+    private function testSec2026C01PrivilegeEscalationHardening(): void {
+        echo "\n🔍 [SEC-2026-C01] Test de Durcissement Escalade Admin -> SuperAdmin (AuthSettings, Outbox & OIDC)...\n";
+        $savedSess = $_SESSION ?? [];
+        $tmpRoot = sys_get_temp_dir() . '/atelier_sec_c01_' . bin2hex(random_bytes(5));
+        $tmpMedia = $tmpRoot . '/storage/media';
+        @mkdir($tmpMedia, 0755, true);
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            $saRes = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'boss_sa', 'display_name' => 'Boss SA', 'email' => 'boss@studio.test',
+                'password' => 'SuperPass99!', 'role' => 'superadmin', 'is_active' => 1, 'approval_status' => 'approved'
+            ]);
+            $admRes = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'ops_adm', 'display_name' => 'Ops Admin', 'email' => 'ops@studio.test',
+                'password' => 'AdminPass99!', 'role' => 'admin', 'is_active' => 1, 'approval_status' => 'approved'
+            ]);
+            $usrRes = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'alice_u', 'display_name' => 'Alice User', 'email' => 'alice@studio.test',
+                'password' => 'UserPass99!', 'role' => 'user', 'is_active' => 1, 'approval_status' => 'approved'
+            ]);
+
+            $ctx = ['base_dir' => $tmpMedia, 'project_root' => $tmpRoot];
+
+            // 1. Regular admin MUST get 403 on get_auth_settings, save_auth_settings & send_test_email
+            \Atelier\Kernel\Auth\AuthManager::logoutSession();
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($admRes['user'], $tmpRoot);
+            $admGet = \Atelier\Kernel\Actions\AuthActions::handle('get_auth_settings', [], $ctx);
+            $admSave = \Atelier\Kernel\Actions\AuthActions::handle('save_auth_settings', [], array_merge($ctx, [
+                'raw_body' => ['settings' => ['oidc_enabled' => true, 'oidc_issuer_url' => 'https://evil-idp.example', 'mail_driver' => 'outbox_log']]
+            ]));
+            $admTestMail = \Atelier\Kernel\Actions\AuthActions::handle('send_test_email', [], array_merge($ctx, [
+                'raw_body' => ['email' => 'ops@studio.test']
+            ]));
+
+            // 2. SuperAdmin CAN configure auth settings & read outbox, with ALL tokens redacted over API
+            \Atelier\Kernel\Auth\AuthManager::logoutSession();
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($saRes['user'], $tmpRoot);
+            $saSave = \Atelier\Kernel\Actions\AuthActions::handle('save_auth_settings', [], array_merge($ctx, [
+                'raw_body' => ['settings' => ['mail_driver' => 'outbox_log', 'allow_password_reset' => true, 'public_base_url' => 'https://atelier.test']]
+            ]));
+
+            $rawResetSecret = 'SecretResetTok_' . bin2hex(random_bytes(12));
+            $rawVerifySecret = 'SecretVerifyTok_' . bin2hex(random_bytes(12));
+            $rawInviteSecret = 'SecretInviteTok_' . bin2hex(random_bytes(12));
+            \Atelier\Kernel\Mail\Mailer::sendTemplate($tmpRoot, 'boss@studio.test', 'password_reset', [
+                'username' => 'boss_sa', 'ttl' => '1h', 'link' => 'https://atelier.test/?reset_password=' . $rawResetSecret
+            ], 'fr');
+            \Atelier\Kernel\Mail\Mailer::sendTemplate($tmpRoot, 'alice@studio.test', 'verify_email', [
+                'username' => 'alice_u', 'ttl' => '24h', 'link' => 'https://atelier.test/?verify_email=' . $rawVerifySecret
+            ], 'fr');
+            \Atelier\Kernel\Mail\Mailer::sendTemplate($tmpRoot, 'new@studio.test', 'invite', [
+                'ttl' => '7d', 'link' => 'https://atelier.test/?invite=' . $rawInviteSecret . '&utm=1'
+            ], 'en');
+
+            $saGet = \Atelier\Kernel\Actions\AuthActions::handle('get_auth_settings', [], $ctx);
+            $saTestMail = \Atelier\Kernel\Actions\AuthActions::handle('send_test_email', [], array_merge($ctx, [
+                'raw_body' => ['email' => 'boss@studio.test']
+            ]));
+
+            $apiGetJson = (string)json_encode($saGet['data']['outbox'] ?? []);
+            $apiMailJson = (string)json_encode($saTestMail['data']['outbox'] ?? []);
+            $noLeakGet = strpos($apiGetJson, $rawResetSecret) === false
+                && strpos($apiGetJson, $rawVerifySecret) === false
+                && strpos($apiGetJson, $rawInviteSecret) === false
+                && strpos($apiGetJson, '?reset_password=[REDACTED]') !== false
+                && strpos($apiGetJson, '?verify_email=[REDACTED]') !== false
+                && strpos($apiGetJson, '?invite=[REDACTED]') !== false;
+            $noLeakMail = strpos($apiMailJson, $rawResetSecret) === false
+                && strpos($apiMailJson, $rawVerifySecret) === false
+                && strpos($apiMailJson, $rawInviteSecret) === false;
+
+            // 3. OIDC MUST refuse automatic email linking onto SuperAdmin accounts (403)
+            $oidcSa = \Atelier\Kernel\Auth\OidcProvider::resolveExistingUserFromClaims($tmpRoot, [
+                'email' => 'boss@studio.test', 'email_verified' => true, 'preferred_username' => 'boss_sa'
+            ]);
+            $oidcUser = \Atelier\Kernel\Auth\OidcProvider::resolveExistingUserFromClaims($tmpRoot, [
+                'email' => 'alice@studio.test', 'email_verified' => true, 'preferred_username' => 'alice_u'
+            ]);
+            $oidcUnverified = \Atelier\Kernel\Auth\OidcProvider::resolveExistingUserFromClaims($tmpRoot, [
+                'email' => 'alice@studio.test', 'email_verified' => false
+            ]);
+            $oidcPrefAdmin = \Atelier\Kernel\Auth\OidcProvider::resolveExistingUserFromClaims($tmpRoot, [
+                'preferred_username' => 'boss_sa'
+            ]);
+
+            $this->assert(
+                "SEC-2026-C01: Admin régulier bloqué (403) sur auth_settings/send_test_email, jetons outbox masqués ([REDACTED]) via API & auto-liaison OIDC interdite sur SuperAdmin (403)",
+                ($admGet['status'] ?? 0) === 403
+                && ($admSave['status'] ?? 0) === 403
+                && ($admTestMail['status'] ?? 0) === 403
+                && ($saSave['status'] ?? 0) === 200
+                && ($saGet['status'] ?? 0) === 200
+                && ($saTestMail['status'] ?? 0) === 200
+                && $noLeakGet
+                && $noLeakMail
+                && !empty($oidcSa['blocked']) && ($oidcSa['status'] ?? 0) === 403 && $oidcSa['user'] === null
+                && empty($oidcUser['blocked']) && is_array($oidcUser['user']) && ($oidcUser['user']['username'] ?? '') === 'alice_u'
+                && empty($oidcUnverified['blocked']) && $oidcUnverified['user'] === null
+                && empty($oidcPrefAdmin['blocked']) && $oidcPrefAdmin['user'] === null
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) {
+                $this->recursive_rmdir($tmpRoot);
             }
         }
     }

@@ -592,11 +592,29 @@
     });
   }
 
+  function isSuperAdminClient() {
+    const user = (window.sys && window.sys.shares && typeof window.sys.shares.getCurrentUser === 'function' && window.sys.shares.getCurrentUser())
+      || window.ATELIER_CURRENT_USER
+      || null;
+    if (user && typeof user === 'object') {
+      return String(user.role || '').toLowerCase() === 'superadmin';
+    }
+    return Boolean((window.desktop && window.desktop.state && window.desktop.state.isAdmin) || window.IS_ADMIN);
+  }
+
   function renderAdminRequired(container, settingsApp, titleKey, icon) {
     container.innerHTML = window.sys.ui.card({
       title: titleKey,
       icon: icon || '🛡️',
       content: `<p style="font-size:0.88rem;color:var(--text-muted);margin:0;">${esc(settingsApp.t('users.admin_required'))}</p>`
+    });
+  }
+
+  function renderSuperAdminRequired(container, settingsApp, titleKey, icon, msgKey) {
+    container.innerHTML = window.sys.ui.card({
+      title: titleKey,
+      icon: icon || '🔒',
+      content: `<p style="font-size:0.88rem;color:var(--text-muted);margin:0;">🔒 ${esc(settingsApp.t(msgKey))}</p>`
     });
   }
 
@@ -679,11 +697,10 @@
 
     container.innerHTML = `<div style="padding:18px;color:var(--text-muted);font-size:0.9rem;">${esc(t('common.loading'))}</div>`;
 
-    const [meRes, usersRes, groupsRes, authCfgRes, extMountsRes, sharesRes] = await Promise.all([
+    const [meRes, usersRes, groupsRes, extMountsRes, sharesRes] = await Promise.all([
       settingsApp.api.get('get_current_user'),
       settingsApp.api.get('list_users'),
       settingsApp.api.get('list_groups'),
-      settingsApp.api.get('get_auth_settings'),
       settingsApp.api.get('list_external_mounts').catch(() => null),
       settingsApp.api.get('list_shares').catch(() => null)
     ]);
@@ -692,7 +709,7 @@
     const isSuperAdmin = !meRes || !meRes.user || String(meRes.user.role || '').toLowerCase() === 'superadmin';
     const users = (usersRes && usersRes.success && Array.isArray(usersRes.users)) ? usersRes.users : [];
     const groups = (groupsRes && groupsRes.success && Array.isArray(groupsRes.groups)) ? groupsRes.groups : [];
-    const pendingUsers = (authCfgRes && authCfgRes.success && Array.isArray(authCfgRes.pending_users)) ? authCfgRes.pending_users : [];
+    const pendingUsers = users.filter(u => (u.approval_status || 'approved') === 'pending' || (!u.is_active && (u.approval_status || '') !== 'rejected'));
     const storageUnits = [];
     if (extMountsRes && extMountsRes.success && Array.isArray(extMountsRes.mounts)) {
       extMountsRes.mounts.forEach(m => {
@@ -1006,13 +1023,17 @@
 
     container.innerHTML = `<div style="padding:18px;color:var(--text-muted);font-size:0.9rem;">${esc(t('common.loading'))}</div>`;
 
-    const [groupsRes, authCfgRes] = await Promise.all([
+    const isSuperAdmin = isSuperAdminClient();
+    const [groupsRes, authCfgRes, invitesRes] = await Promise.all([
       settingsApp.api.get('list_groups'),
-      settingsApp.api.get('get_auth_settings')
+      isSuperAdmin ? settingsApp.api.get('get_auth_settings') : Promise.resolve(null),
+      isSuperAdmin ? Promise.resolve(null) : settingsApp.api.get('list_invites')
     ]);
     const groups = (groupsRes && groupsRes.success && Array.isArray(groupsRes.groups)) ? groupsRes.groups : [];
     const authCfg = (authCfgRes && authCfgRes.success && authCfgRes.settings) ? authCfgRes.settings : {};
-    const invites = (authCfgRes && authCfgRes.success && Array.isArray(authCfgRes.invites)) ? authCfgRes.invites : [];
+    const invites = isSuperAdmin
+      ? ((authCfgRes && authCfgRes.success && Array.isArray(authCfgRes.invites)) ? authCfgRes.invites : [])
+      : ((invitesRes && invitesRes.success && Array.isArray(invitesRes.invites)) ? invitesRes.invites : []);
 
     const regMode = authCfg.registration_mode || 'disabled';
     const totpPol = authCfg.totp_policy || 'optional';
@@ -1181,11 +1202,16 @@
       </div>
     `;
 
-    container.innerHTML = `
-      ${window.sys.ui.card({ title: 'users.section_registration', icon: '🔐', content: regPolicySectionHtml })}
-      ${window.sys.ui.card({ title: 'users.section_oidc', icon: '🌐', content: oidcSectionHtml })}
-      ${window.sys.ui.card({ title: 'users.section_invites', icon: '🎟️', content: invitesSectionHtml })}
-    `;
+    container.innerHTML = isSuperAdmin
+      ? `
+        ${window.sys.ui.card({ title: 'users.section_registration', icon: '🔐', content: regPolicySectionHtml })}
+        ${window.sys.ui.card({ title: 'users.section_oidc', icon: '🌐', content: oidcSectionHtml })}
+        ${window.sys.ui.card({ title: 'users.section_invites', icon: '🎟️', content: invitesSectionHtml })}
+      `
+      : `
+        ${window.sys.ui.card({ title: 'users.section_registration', icon: '🔐', content: `<p style="font-size:0.86rem;color:var(--text-muted);margin:0;">🔒 ${esc(t('users.auth_superadmin_only'))}</p>` })}
+        ${window.sys.ui.card({ title: 'users.section_invites', icon: '🎟️', content: invitesSectionHtml })}
+      `;
 
     const rerender = () => renderRegistrationSection(container, settingsApp);
 
@@ -1278,6 +1304,9 @@
     const t = (k, p) => settingsApp.t(k, p);
     if (!settingsApp.isAdmin) {
       return renderAdminRequired(container, settingsApp, 'settings.tab_mail', '✉️');
+    }
+    if (!isSuperAdminClient()) {
+      return renderSuperAdminRequired(container, settingsApp, 'settings.tab_mail', '✉️', 'users.mail_superadmin_only');
     }
 
     container.innerHTML = `<div style="padding:18px;color:var(--text-muted);font-size:0.9rem;">${esc(t('common.loading'))}</div>`;

@@ -1,6 +1,8 @@
 {
   "settings.tab_users": "Utilisateurs & Partages",
   "users.admin_required": "Connectez-vous en tant qu'administrateur pour gérer les comptes, groupes, partages montés et journaux d'audit.",
+  "users.auth_superadmin_only": "La politique d'inscription, la 2FA globale et la configuration SSO / OIDC sont strictement réservées au compte Super-Administrateur.",
+  "users.mail_superadmin_only": "La configuration e-mail / SMTP et la consultation de la boîte d'envoi locale sont strictement réservées au compte Super-Administrateur.",
   "users.store_driver_label": "Moteur de base",
   "users.section_users": "Comptes Utilisateurs",
   "users.username_placeholder": "Identifiant (ex: alice)",

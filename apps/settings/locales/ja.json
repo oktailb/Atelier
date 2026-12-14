@@ -1,6 +1,8 @@
 {
   "settings.tab_users": "ユーザーと共有",
   "users.admin_required": "ユーザーアカウント、グループ、共有マウント、監査ログを管理するには管理者としてログインしてください。",
+  "users.auth_superadmin_only": "登録ポリシー、全体 2FA ルール、および SSO / OIDC プロバイダー設定はスーパー管理者アカウント専用です。",
+  "users.mail_superadmin_only": "メール / SMTP 送信設定およびローカル送信箱ログの閲覧はスーパー管理者アカウント専用です。",
   "users.store_driver_label": "ストレージエンジン",
   "users.section_users": "ユーザーアカウント",
   "users.username_placeholder": "ユーザー名 (例: alice)",

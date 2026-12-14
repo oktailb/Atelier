@@ -528,7 +528,8 @@ class AuthActions {
         // ---------------------------------------------------------------------
 
         if ($action === 'get_auth_settings') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            // Security (SEC-2026-C01): Global auth policy, OIDC config, SMTP settings & outbox are SuperAdmin-only
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $allUsers = UserManager::listUsers($project_root);
@@ -541,12 +542,13 @@ class AuthActions {
                 'policy'        => AuthSettings::getPublicPolicy($project_root),
                 'invites'       => RegistrationService::listInvites($project_root),
                 'pending_users' => $pendingUsers,
-                'outbox'        => Mailer::listOutbox($project_root, 15)
+                'outbox'        => Mailer::listOutbox($project_root, 15, true)
             ]];
         }
 
         if ($action === 'save_auth_settings') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            // Security (SEC-2026-C01): Prevent regular admins from hijacking OIDC/SMTP/auth policy
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $payload = $in['settings'] ?? $in;
@@ -558,7 +560,8 @@ class AuthActions {
         }
 
         if ($action === 'send_test_email') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            // Security (SEC-2026-C01): Mail transport testing & redacted outbox inspection are SuperAdmin-only
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $to = trim((string)($in['email'] ?? $in['to'] ?? ''));
@@ -568,7 +571,7 @@ class AuthActions {
                 'link'  => AuthSettings::resolvePublicBaseUrl($cfg) . '/'
             ], $lang);
             return ['status' => !empty($res['success']) ? 200 : 400, 'data' => array_merge($res, [
-                'outbox' => Mailer::listOutbox($project_root, 15)
+                'outbox' => Mailer::listOutbox($project_root, 15, true)
             ])];
         }
 

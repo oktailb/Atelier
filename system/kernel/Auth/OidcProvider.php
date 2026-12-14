@@ -144,25 +144,23 @@ class OidcProvider {
             }
         }
 
-        $email = strtolower(trim((string)($claims['email'] ?? '')));
-        // Require explicit email_verified === true before linking an existing local account by email (SEC-AUD-15)
-        $rawEv = $claims['email_verified'] ?? false;
-        $emailVerified = ($rawEv === true || $rawEv === 1 || $rawEv === '1' || $rawEv === 'true');
-        $preferred = (string)($claims['preferred_username'] ?? $claims['nickname'] ?? '');
-        if ($preferred === '' && $email !== '') {
-            $preferred = explode('@', $email)[0];
+        $resolved = self::resolveExistingUserFromClaims($projectRoot, $claims);
+        if (!empty($resolved['blocked'])) {
+            AuditLogger::log($projectRoot, 'oidc_login_blocked_superadmin', (string)($resolved['email'] ?? 'oidc'), 'denied', [
+                'username' => (string)($resolved['blocked_username'] ?? ''),
+                'reason'   => 'superadmin_email_autolink_forbidden'
+            ]);
+            return [
+                'success' => false,
+                'status'  => (int)($resolved['status'] ?? 403),
+                'error'   => (string)($resolved['error'] ?? 'OIDC automatic linking onto SuperAdmin accounts is forbidden.')
+            ];
         }
-        $displayName = trim((string)($claims['name'] ?? $preferred));
 
-        $user = ($email !== '' && $emailVerified) ? UserManager::findByEmail($projectRoot, $email) : null;
-        if (!$user && $email === '' && $preferred !== '') {
-            // Security (AUD-2026-24): Never auto-link OIDC by preferred_username alone onto admin/superadmin accounts
-            $candidate = UserManager::findByUsername($projectRoot, $preferred);
-            $candRole = strtolower((string)($candidate['role'] ?? 'user'));
-            if ($candidate && empty($candidate['email']) && !in_array($candRole, ['admin', 'superadmin'], true)) {
-                $user = $candidate;
-            }
-        }
+        $email = (string)$resolved['email'];
+        $preferred = (string)$resolved['preferred'];
+        $displayName = (string)$resolved['display_name'];
+        $user = is_array($resolved['user']) ? $resolved['user'] : null;
 
         if (!$user) {
             if (empty($cfg['oidc_auto_create'])) {
@@ -213,6 +211,66 @@ class OidcProvider {
             'is_admin'        => AuthManager::isAdminLoggedIn(),
             'mounted_volumes' => ShareManager::getMountedVolumesForCurrentUser($mediaDir),
             'csrf_token'      => get_csrf_token()
+        ];
+    }
+
+    /**
+     * Resolves an existing local account from verified OIDC claims while preventing
+     * automatic privilege escalation onto SuperAdmin accounts (SEC-2026-C01 / SEC-AUD-15 / AUD-2026-24).
+     */
+    public static function resolveExistingUserFromClaims(string $projectRoot, array $claims): array {
+        $email = strtolower(trim((string)($claims['email'] ?? '')));
+        // Require explicit email_verified === true before linking an existing local account by email (SEC-AUD-15)
+        $rawEv = $claims['email_verified'] ?? false;
+        $emailVerified = ($rawEv === true || $rawEv === 1 || $rawEv === '1' || $rawEv === 'true');
+        $preferred = (string)($claims['preferred_username'] ?? $claims['nickname'] ?? '');
+        if ($preferred === '' && $email !== '') {
+            $preferred = explode('@', $email)[0];
+        }
+        $displayName = trim((string)($claims['name'] ?? $preferred));
+
+        $user = null;
+        if ($email !== '' && $emailVerified) {
+            $candidate = UserManager::findByEmail($projectRoot, $email);
+            if (is_array($candidate)) {
+                $candRole = strtolower((string)($candidate['role'] ?? 'user'));
+                // Security (SEC-2026-C01): Never allow automatic OIDC email linking onto SuperAdmin accounts
+                if ($candRole === 'superadmin') {
+                    return [
+                        'blocked'          => true,
+                        'status'           => 403,
+                        'error'            => 'OIDC automatic linking onto SuperAdmin accounts is forbidden. Sign in with local credentials or a Passkey.',
+                        'blocked_username' => (string)($candidate['username'] ?? ''),
+                        'user'             => null,
+                        'email'            => $email,
+                        'email_verified'   => $emailVerified,
+                        'preferred'        => $preferred,
+                        'display_name'     => $displayName
+                    ];
+                }
+                $user = $candidate;
+            }
+        }
+
+        if (!$user && $email === '' && $preferred !== '') {
+            // Security (AUD-2026-24): Never auto-link OIDC by preferred_username alone onto admin/superadmin accounts
+            $candidate = UserManager::findByUsername($projectRoot, $preferred);
+            $candRole = strtolower((string)($candidate['role'] ?? 'user'));
+            if ($candidate && empty($candidate['email']) && !in_array($candRole, ['admin', 'superadmin'], true)) {
+                $user = $candidate;
+            }
+        }
+
+        return [
+            'blocked'          => false,
+            'status'           => 200,
+            'error'            => '',
+            'blocked_username' => '',
+            'user'             => $user,
+            'email'            => $email,
+            'email_verified'   => $emailVerified,
+            'preferred'        => $preferred,
+            'display_name'     => $displayName
         ];
     }
 

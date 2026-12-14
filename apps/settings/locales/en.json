@@ -1,6 +1,8 @@
 {
   "settings.tab_users": "Users & Shares",
   "users.admin_required": "Sign in as an administrator to manage user accounts, groups, mounted shares, and audit logs.",
+  "users.auth_superadmin_only": "Registration policy, global 2FA rules, and SSO / OIDC provider settings are strictly restricted to the Super-Administrator account.",
+  "users.mail_superadmin_only": "Email / SMTP transport configuration and the local outbox log are strictly restricted to the Super-Administrator account.",
   "users.store_driver_label": "Storage Engine",
   "users.section_users": "User Accounts",
   "users.username_placeholder": "Username (e.g. alice)",

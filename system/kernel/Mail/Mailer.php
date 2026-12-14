@@ -97,7 +97,23 @@ class Mailer {
         }
     }
 
-    public static function listOutbox(string $projectRoot, int $limit = 20): array {
+    /**
+     * Redacts sensitive authentication/recovery tokens from email text or HTML
+     * before exposing local outbox messages over administrative HTTP APIs (SEC-2026-C01).
+     */
+    public static function redactSensitiveText(string $content): string {
+        if ($content === '') {
+            return '';
+        }
+        $redacted = preg_replace(
+            '/((?:\?|&amp;|&)(?:reset_password|reset_token|verify_email|verify_token|invite|token|code|secret)=)([^&\s"\'<>#]+)/i',
+            '$1[REDACTED]',
+            $content
+        );
+        return is_string($redacted) ? $redacted : $content;
+    }
+
+    public static function listOutbox(string $projectRoot, int $limit = 20, bool $redactSecrets = false): array {
         self::purgeExpiredOutbox($projectRoot);
         $dir = self::getOutboxDir($projectRoot);
         if (!is_dir($dir)) {
@@ -111,6 +127,15 @@ class Mailer {
         foreach ($files as $f) {
             $decoded = @json_decode((string)@file_get_contents($f), true);
             if (is_array($decoded)) {
+                if ($redactSecrets) {
+                    if (isset($decoded['text']) && is_string($decoded['text'])) {
+                        $decoded['text'] = self::redactSensitiveText($decoded['text']);
+                    }
+                    if (isset($decoded['html']) && is_string($decoded['html'])) {
+                        $decoded['html'] = self::redactSensitiveText($decoded['html']);
+                    }
+                    $decoded['redacted'] = true;
+                }
                 $messages[] = $decoded;
             }
         }
