@@ -901,14 +901,7 @@
                   ${canDownloadItem ? `<a href="${pdfUrl}" download="${effectiveCtx.escapeHtml(file.name)}" class="app-menu-pill" style="font-size:0.75rem;padding:4px 10px;text-decoration:none;color:#fff;background:var(--accent-primary, #6366f1);border-radius:8px;"><span data-i18n="lightbox.download">📥 Télécharger</span></a>` : ''}
                 </div>
               </div>
-              <object class="doc-pdf-iframe" data="${pdfUrl}" type="application/pdf" style="width:100%;height:100%;border:none;flex:1;">
-                <iframe class="doc-pdf-iframe" src="${pdfUrl}" title="${effectiveCtx.escapeHtml(file.name)}" style="width:100%;height:100%;border:none;flex:1;">
-                  <div style="padding:2rem;text-align:center;color:var(--text-main, #fff);">
-                    <p>Votre navigateur ne prend pas en charge l'affichage PDF direct.</p>
-                    <a href="${pdfUrl}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-primary, #60a5fa);">Ouvrir le PDF</a>
-                  </div>
-                </iframe>
-              </object>
+              <iframe id="docPdfEmbed-${cleanPathId}" class="doc-pdf-iframe" src="${pdfUrl}" title="${effectiveCtx.escapeHtml(file.name)}" sandbox="allow-scripts allow-downloads" referrerpolicy="no-referrer" style="width:100%;height:100%;border:none;flex:1;"></iframe>
             </div>
           `;
         } else if (isText) {
@@ -1729,9 +1722,7 @@
           const pdfRawUrl = file.file_url + (file.file_url.includes('?') ? '&' : '?') + 'v=' + (file.mtime || Date.now());
           window.sys.e2ee.resolveFileObjectUrl(pdfRawUrl, file.path, 'application/pdf').then((resolvedPdfUrl) => {
             if (!resolvedPdfUrl || resolvedPdfUrl === pdfRawUrl || !win.element) return;
-            const obj = win.element.querySelector('object.doc-pdf-iframe');
             const ifr = win.element.querySelector('iframe.doc-pdf-iframe');
-            if (obj) obj.setAttribute('data', resolvedPdfUrl);
             if (ifr) ifr.setAttribute('src', resolvedPdfUrl);
             win.element.querySelectorAll('a[download], a[target="_blank"]').forEach((a) => {
               a.setAttribute('href', resolvedPdfUrl);

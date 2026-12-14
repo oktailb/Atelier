@@ -28,6 +28,72 @@
 
   const FORBIDDEN_CURVE_RE = /(p-?256|secp256|prime256|x25519|ed25519|curve25519|rsa-?2048)/i;
 
+  // Security (SEC-2026-C06): Strict allowlist for client-side decrypted Blob URLs
+  // Blocks active web MIME types (HTML, SVG, XHTML, XML, JS, Flash) from executing on same-origin blob: URLs.
+  const SAFE_BLOB_MIME_ALLOWLIST = new Set([
+    'application/pdf',
+    'application/octet-stream',
+    'application/json',
+    'application/zip',
+    'text/plain',
+    'text/csv',
+    'text/markdown',
+    'image/jpeg',
+    'image/png',
+    'image/webp',
+    'image/gif',
+    'image/avif',
+    'image/bmp',
+    'image/x-icon',
+    'video/mp4',
+    'video/webm',
+    'video/ogg',
+    'video/quicktime',
+    'video/x-matroska',
+    'audio/mpeg',
+    'audio/ogg',
+    'audio/wav',
+    'audio/flac',
+    'audio/mp4',
+    'audio/aac',
+    'audio/webm'
+  ]);
+  const SAFE_RASTER_IMAGE_MIMES = new Set([
+    'image/jpeg',
+    'image/png',
+    'image/webp',
+    'image/gif',
+    'image/avif',
+    'image/bmp'
+  ]);
+  const ACTIVE_WEB_MIME_RE = /(html|svg|xml|javascript|ecmascript|vbscript|shockwave|flash|xhtml|xsl|xbl|mhtml|multipart\/related)/i;
+
+  function sanitizeBlobMime(rawMime, fallbackMime = 'application/octet-stream') {
+    const clean = (m) => String(m || '').split(';')[0].trim().toLowerCase();
+    const isSafe = (m) => m !== '' && !ACTIVE_WEB_MIME_RE.test(m) && SAFE_BLOB_MIME_ALLOWLIST.has(m);
+    const primary = clean(rawMime);
+    if (isSafe(primary)) return primary;
+    const fb = clean(fallbackMime);
+    if (isSafe(fb)) return fb;
+    return 'application/octet-stream';
+  }
+
+  function hasPdfMagicBytes(bytes) {
+    if (!(bytes instanceof Uint8Array) || bytes.length < 5) return false;
+    let start = 0;
+    // Skip optional UTF-8 BOM or leading ASCII whitespace (max 32 bytes)
+    if (bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) start = 3;
+    while (start < bytes.length && start < 32 && (bytes[start] === 0x20 || bytes[start] === 0x09 || bytes[start] === 0x0A || bytes[start] === 0x0D)) {
+      start++;
+    }
+    return start + 5 <= bytes.length
+      && bytes[start] === 0x25     // %
+      && bytes[start + 1] === 0x50 // P
+      && bytes[start + 2] === 0x44 // D
+      && bytes[start + 3] === 0x46 // F
+      && bytes[start + 4] === 0x2D; // -
+  }
+
   function getCrypto() {
     const c = (typeof globalThis !== 'undefined' && globalThis.crypto) || (window && window.crypto);
     if (!c || !c.subtle) throw new Error('WebCrypto API (crypto.subtle) is unavailable (HTTPS or localhost required).');
@@ -881,8 +947,11 @@
   // =========================================================================
 
   class E2eeCryptoService {
+    // Security (SEC-2026-C06): Encapsulate volatile RAM key material in a true ES private field
+    // so window.sys.e2ee._session NEVER exposes homeFolderKey, vaultRootKey, or privateKey.
+    #session = null;
+
     constructor() {
-      this._session = null; // RAM-only: { suiteId, publicKey, privateKey, homeFolderKey, folderKeys: Map }
       this._policy = window.ATELIER_CRYPTO_POLICY || null;
       this._bundleCache = null;
       this._objectUrls = new Map();
@@ -947,18 +1016,18 @@
     }
 
     isUnlocked() {
-      return Boolean(this._session && this._session.homeFolderKey instanceof Uint8Array);
+      return Boolean(this.#session && this.#session.homeFolderKey instanceof Uint8Array);
     }
 
     lock() {
-      if (this._session) {
-        zeroize(this._session.vaultRootKey);
-        zeroize(this._session.homeFolderKey);
-        if (this._session.folderKeys instanceof Map) {
-          this._session.folderKeys.forEach(k => zeroize(k));
-          this._session.folderKeys.clear();
+      if (this.#session) {
+        zeroize(this.#session.vaultRootKey);
+        zeroize(this.#session.homeFolderKey);
+        if (this.#session.folderKeys instanceof Map) {
+          this.#session.folderKeys.forEach(k => zeroize(k));
+          this.#session.folderKeys.clear();
         }
-        this._session = null;
+        this.#session = null;
       }
       if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
         this._objectUrls.forEach(u => { try { URL.revokeObjectURL(u); } catch (e) {} });
@@ -989,7 +1058,7 @@
       return createZeroKnowledgeShareKeyring(
         res.path || targetPath,
         res.files || [],
-        (fullPath) => this.getFolderKeyForPath(fullPath)
+        (fullPath) => this.#getFolderKeyForPath(fullPath)
       );
     }
 
@@ -1010,8 +1079,8 @@
     _resolveEffectiveHomeDir(bundle = null) {
       const localHome = this._resolveCurrentHomeDir();
       if (localHome) return localHome;
-      if (this._session && this._session.homeDir) {
-        return normalizeVfsPath(this._session.homeDir);
+      if (this.#session && this.#session.homeDir) {
+        return normalizeVfsPath(this.#session.homeDir);
       }
       if (bundle && bundle.home_dir) {
         return normalizeVfsPath(bundle.home_dir);
@@ -1019,8 +1088,12 @@
       return '';
     }
 
-    getFolderKeyForPath(relPath) {
-      if (!this._session) return null;
+    hasFolderKeyForPath(relPath) {
+      return this.#getFolderKeyForPath(relPath) instanceof Uint8Array;
+    }
+
+    #getFolderKeyForPath(relPath) {
+      if (!this.#session) return null;
       const clean = normalizeVfsPath(relPath);
       if (!clean || clean.includes('..')) return null;
 
@@ -1028,14 +1101,14 @@
       // Security (SEC-2026-C03): User's own homeDir ALWAYS uses the vaultRootKey-authenticated homeFolderKey.
       // Shared folderKeys can NEVER shadow or override homeDir.
       if (homeDir && isPathWithinDir(clean, homeDir)) {
-        return this._session.homeFolderKey;
+        return this.#session.homeFolderKey;
       }
 
       // Security (SEC-2026-C03): Longest-prefix match on shared folderKeys, strictly excluding homeDir overlaps and 'users' root
       let bestFolder = '';
       let bestKey = null;
-      if (this._session.folderKeys instanceof Map) {
-        for (const [folder, key] of this._session.folderKeys.entries()) {
+      if (this.#session.folderKeys instanceof Map) {
+        for (const [folder, key] of this.#session.folderKeys.entries()) {
           const normFolder = normalizeVfsPath(folder);
           if (!normFolder || normFolder === 'users' || normFolder.includes('..')) continue;
           if (homeDir && doPathsOverlap(normFolder, homeDir)) continue;
@@ -1053,7 +1126,7 @@
       if (homeDir) {
         return null;
       }
-      return this._session.homeFolderKey;
+      return this.#session.homeFolderKey;
     }
 
     async refreshBundle() {
@@ -1134,7 +1207,7 @@
         throw new Error((res && res.error) || 'Failed to register Zero-Knowledge vault.');
       }
 
-      this._session = {
+      this.#session = {
         suiteId,
         fingerprint: (res.bundle && res.bundle.fingerprint) || res.fingerprint || null,
         ownerUserId: ownerUserId || ((res.bundle && res.bundle.owner_user_id != null) ? String(res.bundle.owner_user_id) : ''),
@@ -1272,7 +1345,7 @@
         }
       }
 
-      this._session = {
+      this.#session = {
         suiteId: b.suite_id,
         fingerprint: b.fingerprint || null,
         ownerUserId,
@@ -1293,13 +1366,13 @@
       }
 
       if (window.EventBus && typeof window.EventBus.emit === 'function') {
-        window.EventBus.emit('e2ee:unlocked', { suiteId: this._session.suiteId });
+        window.EventBus.emit('e2ee:unlocked', { suiteId: this.#session.suiteId });
       }
       return true;
     }
 
     async rewrapSessionToActiveSuite(passphrase, existingWrappedRecovery = '') {
-      if (!this._session) return false;
+      if (!this.#session) return false;
       const api = window.sys && window.sys.api;
       if (!api) return false;
       const policy = this.getPolicy();
@@ -1307,8 +1380,8 @@
 
       const newIdentity = await generateIdentityKeys(targetSuite);
       const homeDir = this._resolveEffectiveHomeDir();
-      const ownerUserId = this._session.ownerUserId != null ? String(this._session.ownerUserId) : this._resolveCurrentUserId();
-      newIdentity.privateKey.home_key_sha384 = await computeKeySha384B64u(this._session.homeFolderKey);
+      const ownerUserId = this.#session.ownerUserId != null ? String(this.#session.ownerUserId) : this._resolveCurrentUserId();
+      newIdentity.privateKey.home_key_sha384 = await computeKeySha384B64u(this.#session.homeFolderKey);
 
       const salt = randBytes(32);
       const { keyBytes: masterKey, kdfParams } = await deriveMasterKey(passphrase, salt, policy);
@@ -1318,10 +1391,10 @@
       let wrappedRecoveryStr = existingWrappedRecovery;
       let wrappedHome;
       try {
-        if (this._session.vaultRootKey instanceof Uint8Array) {
+        if (this.#session.vaultRootKey instanceof Uint8Array) {
           // AUD-J-04: Re-wrap private key under the immutable vaultRootKey so existingWrappedRecovery remains 100% valid!
-          const encRk = await aesGcmEncrypt(masterKey, this._session.vaultRootKey, utf8Encode('atelier-rk-v2'));
-          const encPriv = await aesGcmEncrypt(this._session.vaultRootKey, privBytes, utf8Encode(`atelier-priv-v2:${targetSuite}`));
+          const encRk = await aesGcmEncrypt(masterKey, this.#session.vaultRootKey, utf8Encode('atelier-rk-v2'));
+          const encPriv = await aesGcmEncrypt(this.#session.vaultRootKey, privBytes, utf8Encode(`atelier-priv-v2:${targetSuite}`));
           wrappedPrivateStr = JSON.stringify({
             v: 2,
             rk_iv_b64: toBase64(encRk.iv),
@@ -1330,7 +1403,7 @@
             pk_ct_b64: toBase64(encPriv.ct)
           });
           // SEC-2026-C03: Keep homeFolderKey AEAD-authenticated under vaultRootKey
-          wrappedHome = await wrapHomeFolderKeyWithVaultRoot(this._session.homeFolderKey, this._session.vaultRootKey, {
+          wrappedHome = await wrapHomeFolderKeyWithVaultRoot(this.#session.homeFolderKey, this.#session.vaultRootKey, {
             owner_user_id: ownerUserId,
             home_dir: homeDir
           });
@@ -1341,7 +1414,7 @@
           if (!wrappedRecoveryStr) {
             wrappedRecoveryStr = wrappedPrivateStr;
           }
-          wrappedHome = await encapsulateKeyForRecipient(this._session.homeFolderKey, newIdentity.publicKey, targetSuite, {
+          wrappedHome = await encapsulateKeyForRecipient(this.#session.homeFolderKey, newIdentity.publicKey, targetSuite, {
             purpose: 'home_folder_key',
             folder_path: homeDir,
             owner_user_id: ownerUserId
@@ -1354,8 +1427,8 @@
 
       // AUD-J-04 + SEC-2026-C03: Re-encapsulate ALL non-home shared folder keys with full v2 context binding
       const rewrapFolderKeys = [];
-      if (this._session.folderKeys instanceof Map && this._session.folderKeys.size > 0) {
-        for (const [folderPath, rawFolderKey] of this._session.folderKeys.entries()) {
+      if (this.#session.folderKeys instanceof Map && this.#session.folderKeys.size > 0) {
+        for (const [folderPath, rawFolderKey] of this.#session.folderKeys.entries()) {
           try {
             const normFolder = normalizeVfsPath(folderPath);
             if (!normFolder || normFolder === 'users' || (homeDir && doPathsOverlap(normFolder, homeDir))) continue;
@@ -1384,19 +1457,19 @@
         recovery_confirmed: true,
         migration_status: 'completed'
       };
-      if (this._session.fingerprint) {
-        vaultPayload.expected_previous_fingerprint = this._session.fingerprint;
+      if (this.#session.fingerprint) {
+        vaultPayload.expected_previous_fingerprint = this.#session.fingerprint;
       }
 
       const res = await api.post('crypto_register_vault', { vault: vaultPayload });
       if (res && res.success) {
-        this._session.suiteId = targetSuite;
-        this._session.fingerprint = (res.bundle && res.bundle.fingerprint) || res.fingerprint || this._session.fingerprint;
-        this._session.publicKey = newIdentity.publicKey;
-        this._session.privateKey = newIdentity.privateKey;
-        if (this._session.folderKeyVersions instanceof Map) {
+        this.#session.suiteId = targetSuite;
+        this.#session.fingerprint = (res.bundle && res.bundle.fingerprint) || res.fingerprint || this.#session.fingerprint;
+        this.#session.publicKey = newIdentity.publicKey;
+        this.#session.privateKey = newIdentity.privateKey;
+        if (this.#session.folderKeyVersions instanceof Map) {
           for (const item of rewrapFolderKeys) {
-            this._session.folderKeyVersions.set(item.folder_path, (this._session.folderKeyVersions.get(item.folder_path) || 1) + 1);
+            this.#session.folderKeyVersions.set(item.folder_path, (this.#session.folderKeyVersions.get(item.folder_path) || 1) + 1);
           }
         }
         return true;
@@ -1416,7 +1489,7 @@
       if (!unlocked) {
         throw new Error('E2EE vault is locked.');
       }
-      const folderKey = this.getFolderKeyForPath(targetDir);
+      const folderKey = this.#getFolderKeyForPath(targetDir);
       if (!(folderKey instanceof Uint8Array)) {
         throw new Error(`No authorized E2EE folder key available for path '${targetDir}'.`);
       }
@@ -1446,7 +1519,7 @@
       if (!unlocked) {
         throw new Error('E2EE vault is locked.');
       }
-      const folderKey = this.getFolderKeyForPath(filePath);
+      const folderKey = this.#getFolderKeyForPath(filePath);
       if (!(folderKey instanceof Uint8Array)) {
         throw new Error(`No authorized E2EE folder key available for path '${filePath}'.`);
       }
@@ -1478,9 +1551,18 @@
         return url;
       }
       const dec = await this.decryptBytesForPath(u8, filePath);
-      const mime = (dec.origMime && dec.origMime !== 'application/octet-stream')
-        ? dec.origMime
-        : (mimeHint || this._guessMimeFromPath(filePath));
+      const guessed = this._guessMimeFromPath(filePath);
+      const safeHint = sanitizeBlobMime(mimeHint, '');
+      const safeOrig = sanitizeBlobMime(dec.origMime, '');
+      const safeGuessed = sanitizeBlobMime(guessed, 'application/octet-stream');
+      // Security (SEC-2026-C06): Never allow untrusted ATE2 orig_mime to override a caller's safe mimeHint
+      // or escalate to any active web MIME (HTML/SVG/XML/JS). Verify %PDF- magic bytes for PDFs.
+      let mime = (mimeHint && safeHint !== 'application/octet-stream')
+        ? safeHint
+        : ((safeOrig && safeOrig !== 'application/octet-stream') ? safeOrig : safeGuessed);
+      if (mime === 'application/pdf' && !hasPdfMagicBytes(dec.bytes)) {
+        mime = 'application/octet-stream';
+      }
       const blob = new Blob([dec.bytes], { type: mime });
       const objUrl = URL.createObjectURL(blob);
       this._objectUrls.set(cacheKey, objUrl);
@@ -1559,8 +1641,8 @@
         return;
       }
       const dec = await this.decryptBytesForPath(u8, filePath);
-      const mime = dec.origMime || this._guessMimeFromPath(filePath);
-      const blobUrl = URL.createObjectURL(new Blob([dec.bytes], { type: mime }));
+      // Security (SEC-2026-C06): Force inert application/octet-stream for decrypted download Blobs
+      const blobUrl = URL.createObjectURL(new Blob([dec.bytes], { type: 'application/octet-stream' }));
       triggerLink(blobUrl, fileName || dec.origName);
       setTimeout(() => { try { URL.revokeObjectURL(blobUrl); } catch (e) {} }, 10000);
     }
@@ -1580,7 +1662,8 @@
       try {
         const cached = await this._loadEncryptedThumbFromIdb(filePath, mtime);
         if (cached && cached.bytes && cached.bytes.length > 0) {
-          const cachedUrl = URL.createObjectURL(new Blob([cached.bytes], { type: cached.mime || 'image/webp' }));
+          const cachedMime = SAFE_RASTER_IMAGE_MIMES.has(String(cached.mime || '').toLowerCase()) ? String(cached.mime).toLowerCase() : 'image/webp';
+          const cachedUrl = URL.createObjectURL(new Blob([cached.bytes], { type: cachedMime }));
           this._thumbUrls.set(cacheKey, cachedUrl);
           return cachedUrl;
         }
@@ -1589,13 +1672,15 @@
       const api = window.sys && window.sys.api;
       if (!api || typeof api.getArrayBuffer !== 'function') return null;
       try {
+        const guessedImgMime = String(this._guessMimeFromPath(filePath) || '').toLowerCase();
+        // Security (SEC-2026-C06): Never create active SVG/HTML/XML blob URLs in client thumbnail generator
+        if (!SAFE_RASTER_IMAGE_MIMES.has(guessedImgMime)) return null;
         const baseUrl = fileUrl || `system/endpoints/thumb.php?file=${encodeURIComponent(filePath)}&raw=1`;
         const url = baseUrl + (baseUrl.includes('?') ? '&' : '?') + '_e2ee=' + (mtime || Date.now());
         const buf = await api.getArrayBuffer(url, { cache: 'no-store' });
         const u8 = new Uint8Array(buf);
         const plainBytes = isEncryptedEnvelope(u8) ? (await this.decryptBytesForPath(u8, filePath)).bytes : u8;
-        const mime = this._guessMimeFromPath(filePath);
-        const srcUrl = URL.createObjectURL(new Blob([plainBytes], { type: mime }));
+        const srcUrl = URL.createObjectURL(new Blob([plainBytes], { type: guessedImgMime }));
         try {
           const thumbBlob = await new Promise((resolve) => {
             const img = new Image();
@@ -1768,7 +1853,7 @@
           if (isEncryptedEnvelope(u8)) {
             encrypted++;
           } else {
-            const folderKey = this.getFolderKeyForPath(f.dir);
+            const folderKey = this.#getFolderKeyForPath(f.dir);
             if (!(folderKey instanceof Uint8Array)) {
               throw new Error(`No authorized E2EE folder key available for path '${f.dir}'.`);
             }
@@ -1834,7 +1919,7 @@
           if (!isEncryptedEnvelope(u8)) {
             decrypted++;
           } else {
-            const folderKey = this.getFolderKeyForPath(f.dir);
+            const folderKey = this.#getFolderKeyForPath(f.dir);
             if (!(folderKey instanceof Uint8Array)) {
               throw new Error(`No authorized E2EE folder key available for path '${f.dir}'.`);
             }
@@ -2003,7 +2088,7 @@
 
     async _deriveThumbCacheKey(scope) {
       const suite = assertAllowedSuite(this.getPolicy().active_suite_id || 'p384-mlkem1024-aes256gcm-sha384');
-      return hkdfDeriveBytes(this._session.homeFolderKey, utf8Encode('atelier-thumb-cache-v1'), scope, suite.hash, 32);
+      return hkdfDeriveBytes(this.#session.homeFolderKey, utf8Encode('atelier-thumb-cache-v1'), scope, suite.hash, 32);
     }
 
     async _thumbRecordId(scope, filePath, mtime) {
@@ -2106,7 +2191,7 @@
       if (!this.isUnlocked()) return false;
       const scope = this._resolveCurrentHomeDir() || 'default';
       const suite = assertAllowedSuite(this.getPolicy().active_suite_id || 'p384-mlkem1024-aes256gcm-sha384');
-      const idxKey = await hkdfDeriveBytes(this._session.homeFolderKey, utf8Encode('atelier-search-idx-v1'), scope, suite.hash, 32);
+      const idxKey = await hkdfDeriveBytes(this.#session.homeFolderKey, utf8Encode('atelier-search-idx-v1'), scope, suite.hash, 32);
       try {
         const plain = utf8Encode(JSON.stringify({ v: 1, updated_at: Date.now(), entries: Array.isArray(entries) ? entries : [] }));
         const enc = await aesGcmEncrypt(idxKey, plain, utf8Encode(`search-idx|${scope}`));
@@ -2143,7 +2228,7 @@
       db.close();
       if (!record || !record.iv || !record.ct) return [];
       const suite = assertAllowedSuite(this.getPolicy().active_suite_id || 'p384-mlkem1024-aes256gcm-sha384');
-      const idxKey = await hkdfDeriveBytes(this._session.homeFolderKey, utf8Encode('atelier-search-idx-v1'), scope, suite.hash, 32);
+      const idxKey = await hkdfDeriveBytes(this.#session.homeFolderKey, utf8Encode('atelier-search-idx-v1'), scope, suite.hash, 32);
       try {
         const plain = await aesGcmDecrypt(idxKey, fromBase64(record.iv), fromBase64(record.ct), utf8Encode(`search-idx|${scope}`));
         const parsed = JSON.parse(utf8Decode(plain));
@@ -2162,7 +2247,7 @@
 
     async _deriveManifestKey(folderPath) {
       const cleanFolder = String(folderPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-      const fk = this.getFolderKeyForPath(cleanFolder);
+      const fk = this.#getFolderKeyForPath(cleanFolder);
       if (!(fk instanceof Uint8Array)) return null;
       const suite = assertAllowedSuite(this.getPolicy().active_suite_id || 'p384-mlkem1024-aes256gcm-sha384');
       return hkdfDeriveBytes(fk, utf8Encode('atelier-manifest-v1'), cleanFolder, suite.hash, 32);
@@ -2540,6 +2625,8 @@
     toBase64Url,
     fromBase64Url,
     isEncryptedEnvelope,
+    sanitizeBlobMime,
+    hasPdfMagicBytes,
     service
   };
 })(window, typeof document !== 'undefined' ? document : null);

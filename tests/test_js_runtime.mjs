@@ -6042,7 +6042,7 @@ try {
           return { success: true };
         }
       };
-      e2ee.service._session = { suiteId: 'p384-mlkem1024-aes256gcm-sha384', homeFolderKey: secretFolderKey, folderKeys: new Map() };
+      await e2ee.service.initializeUserVault('AliceMigPass!2026', e2ee.generateRecoveryKey(), true);
       const migRes = await e2ee.service.migrateExistingHomeFiles();
       const diskEncryptedOk = migRes.total === 2 && migRes.encrypted === 2 && migRes.errors === 0
         && e2ee.isEncryptedEnvelope(mockDisk.get('users/alice/Documents/note.txt'))
@@ -6063,7 +6063,7 @@ try {
       const hardeningPanelSrc = fs.readFileSync(path.join(rootDir, 'apps/settings/hardening-panel.js'), 'utf8');
 
       // 5a. Encrypted client-side search index round-trip + zeroization on lock()
-      e2ee.service._session = { suiteId: 'p384-mlkem1024-aes256gcm-sha384', homeFolderKey: secretFolderKey, folderKeys: new Map() };
+      await e2ee.service.initializeUserVault('AliceIdxPass!2026', e2ee.generateRecoveryKey(), true);
       await e2ee.service.saveEncryptedSearchIndex([
         { path: 'users/alice/Documents/rapport_secret.pdf', name: 'rapport_secret.pdf', dir: 'users/alice/Documents', ext: 'pdf', size: 1200, mtime: 1700000000, tags: ['confidentiel'] },
         { path: 'users/alice/Pictures/calanques.jpg', name: 'calanques.jpg', dir: 'users/alice/Pictures', ext: 'jpg', size: 4200, mtime: 1700000100, tags: ['vacances'] }
@@ -6270,7 +6270,17 @@ try {
       await e2eeAudWin.sys.e2ee.initializeUserVault('StrongPass!2026', recKeyObj, true);
       const origBundle = Object.assign({ fingerprint: 'uid:1:fp_v1' }, lastRegisteredVault);
       const sharedRawFk = globalThis.crypto.getRandomValues(new Uint8Array(32));
-      e2eeAudWin.sys.e2ee._session.folderKeys.set('users/alice/SharedDocs', Uint8Array.from(sharedRawFk));
+      const wrappedSharedInit = await e2eeAudWin.AtelierE2ee.encapsulateKeyForRecipient(sharedRawFk, origBundle.public_key, origBundle.suite_id, {
+        purpose: 'folder_key', folder_path: 'users/alice/SharedDocs', owner_user_id: ''
+      });
+      e2eeAudWin.sys.e2ee.lock();
+      await e2eeAudWin.sys.e2ee.unlockWithPassphrase('StrongPass!2026', {
+        success: true,
+        initialized: true,
+        needs_rewrap: false,
+        bundle: origBundle,
+        folder_keys: [{ folder_path: 'users/alice/SharedDocs', wrapped_folder_key: JSON.stringify(wrappedSharedInit), key_version: 1 }]
+      });
       // Upgrade active suite to pure Level-5 ML-KEM-1024 and trigger rewrap
       e2eeAudWin.sys.e2ee.setPolicy({
         user_storage_mode: 'e2ee_encrypted',
@@ -6290,10 +6300,11 @@ try {
         bundle: rotatedVault,
         folder_keys: rewrappedFkMatch ? [{ folder_path: 'users/alice/SharedDocs', wrapped_folder_key: rewrappedFkMatch.wrapped_folder_key, key_version: 2 }] : []
       });
-      const recoveredSharedFk = e2eeAudWin.sys.e2ee.getFolderKeyForPath('users/alice/SharedDocs/plan.md');
-      const sharedFkIntact = recoveredSharedFk instanceof Uint8Array
-        && recoveredSharedFk.length === 32
-        && recoveredSharedFk.every((b, i) => b === sharedRawFk[i]);
+      const sharedProbePlain = new TextEncoder().encode('Shared plan after suite upgrade');
+      const sharedProbeEnv = await e2eeAudWin.AtelierE2ee.encryptFileBytes(sharedProbePlain, sharedRawFk, { orig_name: 'plan.md' }, { active_suite_id: 'mlkem1024-pure-aes256gcm-sha512' });
+      const sharedProbeDec = await e2eeAudWin.sys.e2ee.decryptBytesForPath(sharedProbeEnv, 'users/alice/SharedDocs/plan.md');
+      const sharedFkIntact = sharedProbeDec.encrypted === true
+        && new TextDecoder().decode(sharedProbeDec.bytes) === 'Shared plan after suite upgrade';
 
       // 7c. AUD-J-08: Zero inline on*= handlers across core & built-in apps
       const inlineHandlerRe = /\bon(click|error|load|submit|change|input|keydown|keyup|mouseover|focus|blur)=/i;
@@ -6441,7 +6452,7 @@ try {
           return { success: true };
         }
       };
-      e2eeAudWin.sys.e2ee._session = { suiteId: 'p384-mlkem1024-aes256gcm-sha384', homeFolderKey: globalThis.crypto.getRandomValues(new Uint8Array(32)), folderKeys: new Map() };
+      await e2eeAudWin.sys.e2ee.initializeUserVault('ManPass!2026', e2eeAudWin.AtelierE2ee.generateRecoveryKey(), true);
       const opqName = e2eeAudWin.sys.e2ee.generateOpaqueBlobName();
       const opqValidName = e2eeAudWin.sys.e2ee.isOpaqueBlobName(opqName);
       await e2eeAudWin.sys.e2ee.registerOpaqueFileInManifest('users/alice/Documents', opqName, {
@@ -6787,7 +6798,9 @@ try {
         new Function('window', c03E2eeSrc)(c03Win);
         const c03Rec = c03Win.AtelierE2ee.generateRecoveryKey();
         await c03Win.sys.e2ee.initializeUserVault('AliceVaultPass!2026', c03Rec, true);
-        const c03OrigHomeKey = Uint8Array.from(c03Win.sys.e2ee._session.homeFolderKey);
+        // Encrypt a home reference file using Alice's authentic homeFolderKey before testing attacks
+        const c03HomeProbeEnc = await c03Win.sys.e2ee.encryptBlobForPath(new Blob(['alice-home-secret']), 'users/alice/Documents', 'secret.txt');
+        const c03HomeProbeBytes = new Uint8Array(await c03HomeProbeEnc.blob.arrayBuffer());
         const c03WrappedHomeParsed = JSON.parse(c03Bundle.wrapped_home_folder_key);
         const c03HomeIsAeadV2 = c03WrappedHomeParsed.v === 2 && c03WrappedHomeParsed.alg === 'aead-vault-root-v2' && !c03WrappedHomeParsed.mlkem1024_ct_b64;
 
@@ -6852,28 +6865,34 @@ try {
           ]
         });
 
-        // Even if someone mutates _session.folderKeys directly, homeDir must NEVER be shadowed
-        c03Win.sys.e2ee._session.folderKeys.set('users/alice', evilKey);
-        const resolvedHome = c03Win.sys.e2ee.getFolderKeyForPath('users/alice/Documents/secret.pdf');
-        const homeProtected = resolvedHome instanceof Uint8Array && resolvedHome.every((b, i) => b === c03OrigHomeKey[i]);
-        const shadowStripped = !c03Win.sys.e2ee._session.folderKeys.has('users/alice/Documents')
-          && !c03Win.sys.e2ee._session.folderKeys.has('users')
-          && !c03Win.sys.e2ee._session.folderKeys.has('users/bob/Other');
-        const resolvedChild = c03Win.sys.e2ee.getFolderKeyForPath('users/bob/Shared/Sub/plan.md');
-        const resolvedParent = c03Win.sys.e2ee.getFolderKeyForPath('users/bob/Shared/readme.md');
-        const longestPrefixOk = resolvedChild instanceof Uint8Array && resolvedChild.every((b, i) => b === sharedChildKey[i])
-          && resolvedParent instanceof Uint8Array && resolvedParent.every((b, i) => b === sharedParentKey[i]);
-        const foreignNull = c03Win.sys.e2ee.getFolderKeyForPath('users/charlie/Private/doc.pdf') === null;
+        // Home file MUST still decrypt with authentic homeFolderKey (evil shadow keys ignored) & cross-folder replay stripped
+        const c03HomeDec = await c03Win.sys.e2ee.decryptBytesForPath(c03HomeProbeBytes, 'users/alice/Documents/secret.txt');
+        const homeProtected = c03HomeDec.encrypted === true && new TextDecoder().decode(c03HomeDec.bytes) === 'alice-home-secret';
+        const shadowStripped = !c03Win.sys.e2ee.hasFolderKeyForPath('users/bob/Other/file.txt')
+          && !c03Win.sys.e2ee.hasFolderKeyForPath('users/charlie/Private/doc.pdf');
+
+        // Longest-prefix match verified end-to-end by decrypting files encrypted with parent vs child keys
+        const childEnv = await c03Win.AtelierE2ee.encryptFileBytes(new TextEncoder().encode('child-secret'), sharedChildKey, { orig_name: 'plan.md' }, { active_suite_id: c03Bundle.suite_id });
+        const parentEnv = await c03Win.AtelierE2ee.encryptFileBytes(new TextEncoder().encode('parent-secret'), sharedParentKey, { orig_name: 'readme.md' }, { active_suite_id: c03Bundle.suite_id });
+        const decChild = await c03Win.sys.e2ee.decryptBytesForPath(childEnv, 'users/bob/Shared/Sub/plan.md');
+        const decParent = await c03Win.sys.e2ee.decryptBytesForPath(parentEnv, 'users/bob/Shared/readme.md');
+        const longestPrefixOk = new TextDecoder().decode(decChild.bytes) === 'child-secret'
+          && new TextDecoder().decode(decParent.bytes) === 'parent-secret';
+        const foreignNull = c03Win.sys.e2ee.hasFolderKeyForPath('users/charlie/Private/doc.pdf') === false;
         let foreignEncryptBlocked = false;
         try {
           await c03Win.sys.e2ee.encryptBlobForPath(new Blob(['top-secret']), 'users/charlie/Private', 'doc.txt');
         } catch (err) {
           foreignEncryptBlocked = true;
         }
-        // Direct KEM v2 cross-purpose replay check
+        // Direct KEM v2 cross-purpose replay check on a freshly generated identity pair
+        const c03IdPair = await c03Win.AtelierE2ee.generateIdentityKeys(c03Bundle.suite_id);
+        const c03WrappedTest = await c03Win.AtelierE2ee.encapsulateKeyForRecipient(sharedParentKey, c03IdPair.publicKey, c03Bundle.suite_id, {
+          purpose: 'folder_key', folder_path: 'users/bob/Shared', owner_user_id: '42'
+        });
         let crossPurposeBlocked = false;
         try {
-          await c03Win.AtelierE2ee.decapsulateKeyWithIdentity(wrappedParent, c03Win.sys.e2ee._session.privateKey, {
+          await c03Win.AtelierE2ee.decapsulateKeyWithIdentity(c03WrappedTest, c03IdPair.privateKey, {
             purpose: 'home_folder_key', folder_path: 'users/bob/Shared', owner_user_id: '42', strict: true
           });
         } catch (err) {
@@ -7165,6 +7184,118 @@ try {
         assert("SEC-2026-C05 (WebAppHost Sandbox & Origine Externe): isExternalApp() + webapp.php?app=..., normalisation casse/top-navigation*, getConfiguredExternalOrigin() & blocage self-origin",
           c05Ok,
           `sameSrc=${c05SameSrc},sameSb=${c05SameSandbox},selfSb=${c05SelfOriginSandbox},crossSrc=${c05CrossSrc},crossSb=${c05CrossSandbox}`
+        );
+
+        // SEC-2026-C06: Active same-origin blob: XSS via untrusted ATE2 orig_mime & E2EE RAM key encapsulation (#session)
+        const c06Blobs = [];
+        const c06MockDisk = new Map();
+        const c06Win = {
+          crypto: globalThis.crypto,
+          TextEncoder: globalThis.TextEncoder,
+          TextDecoder: globalThis.TextDecoder,
+          btoa: globalThis.btoa,
+          atob: globalThis.atob,
+          Blob: globalThis.Blob,
+          URL: {
+            createObjectURL: (blob) => {
+              const id = `blob:https://atelier.test/${c06Blobs.length}`;
+              c06Blobs.push({ id, type: blob.type, size: blob.size });
+              return id;
+            },
+            revokeObjectURL: () => {}
+          },
+          ATELIER_CURRENT_USER: { id: 77, username: 'alice', home_dir: 'users/alice' },
+          ATELIER_USER_HOME: 'users/alice',
+          ATELIER_CRYPTO_POLICY: {
+            user_storage_mode: 'e2ee_encrypted',
+            active_suite_id: 'p384-mlkem1024-aes256gcm-sha384',
+            pbkdf2_iterations: 10000
+          },
+          sys: {
+            api: {
+              post: async () => ({ success: true, fingerprint: 'uid:77:fp1' }),
+              getArrayBuffer: async (rawUrl) => {
+                const m = rawUrl.match(/file=([^&]+)/);
+                const p = m ? decodeURIComponent(m[1]) : '';
+                const d = c06MockDisk.get(p);
+                if (!d) throw new Error('404 ' + p);
+                return d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength);
+              }
+            }
+          }
+        };
+        const c06FakeDoc = {
+          createElement: () => ({ click: () => {}, remove: () => {} }),
+          body: { appendChild: () => {} }
+        };
+        new Function('window', c03MlKemSrc)(c06Win);
+        new Function('window', 'document', 'URL', c03E2eeSrc)(c06Win, c06FakeDoc, c06Win.URL);
+        await c06Win.sys.e2ee.initializeUserVault('C06VaultPass!2026', c06Win.AtelierE2ee.generateRecoveryKey(), true);
+
+        // 1. Private #session encapsulation: zero raw key exposure on window.sys.e2ee
+        const c06SessionPrivate = c06Win.sys.e2ee._session === undefined
+          && typeof c06Win.sys.e2ee.getFolderKeyForPath === 'undefined'
+          && !Object.getOwnPropertyNames(c06Win.sys.e2ee).includes('_session')
+          && !Object.keys(c06Win.sys.e2ee).includes('_session');
+
+        // 2. Hostile ATE2 orig_mime="text/html" on fake .pdf (HTML payload) -> MUST downgrade to application/octet-stream
+        const fakePdfBlob = new Blob(['<html><script>alert(1)</script></html>'], { type: 'text/html' });
+        const encFakePdf = await c06Win.sys.e2ee.encryptBlobForPath(fakePdfBlob, 'users/alice', 'evil.pdf');
+        c06MockDisk.set('users/alice/evil.pdf', new Uint8Array(await encFakePdf.blob.arrayBuffer()));
+        const fakePdfUrl = await c06Win.sys.e2ee.resolveFileObjectUrl('system/endpoints/thumb.php?file=users%2Falice%2Fevil.pdf&raw=1', 'users/alice/evil.pdf', 'application/pdf');
+        const fakePdfBlobRec = c06Blobs.find(b => b.id === fakePdfUrl);
+
+        // 3. Real %PDF- bytes with hostile ATE2 orig_mime="text/html" -> MUST stay application/pdf (never text/html)
+        const realPdfBlob = new Blob(['%PDF-1.7\n%ok\n'], { type: 'text/html' });
+        const encRealPdf = await c06Win.sys.e2ee.encryptBlobForPath(realPdfBlob, 'users/alice', 'real.pdf');
+        c06MockDisk.set('users/alice/real.pdf', new Uint8Array(await encRealPdf.blob.arrayBuffer()));
+        const realPdfUrl = await c06Win.sys.e2ee.resolveFileObjectUrl('system/endpoints/thumb.php?file=users%2Falice%2Freal.pdf&raw=1', 'users/alice/real.pdf', 'application/pdf');
+        const realPdfBlobRec = c06Blobs.find(b => b.id === realPdfUrl);
+
+        // 4. SVG ATE2 file with orig_mime="image/svg+xml" -> MUST downgrade to application/octet-stream & thumbnailer returns null
+        const svgBlob = new Blob(['<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>'], { type: 'image/svg+xml' });
+        const encSvg = await c06Win.sys.e2ee.encryptBlobForPath(svgBlob, 'users/alice', 'pic.svg');
+        c06MockDisk.set('users/alice/pic.svg', new Uint8Array(await encSvg.blob.arrayBuffer()));
+        const svgObjUrl = await c06Win.sys.e2ee.resolveFileObjectUrl('system/endpoints/thumb.php?file=users%2Falice%2Fpic.svg&raw=1', 'users/alice/pic.svg');
+        const svgBlobRec = c06Blobs.find(b => b.id === svgObjUrl);
+        c06Win.Image = function MockImage() {};
+        const svgThumbNull = (await c06Win.sys.e2ee.generateClientThumbnailUrl('users/alice/pic.svg')) === null;
+
+        // 5. downloadDecryptedFile ALWAYS forces application/octet-stream
+        const blobsBeforeDl = c06Blobs.length;
+        await c06Win.sys.e2ee.downloadDecryptedFile('users/alice/evil.pdf', 'evil.pdf');
+        const dlBlobRec = c06Blobs[blobsBeforeDl];
+
+        // 6. sanitizeBlobMime strips all active web MIMEs (including whitespace/params/XML/XHTML/JS)
+        const sb = c06Win.AtelierE2ee.sanitizeBlobMime;
+        const mimeFilterOk = sb(' text/html ; charset=utf-8 ') === 'application/octet-stream'
+          && sb('image/svg+xml') === 'application/octet-stream'
+          && sb('application/xhtml+xml') === 'application/octet-stream'
+          && sb('application/xml') === 'application/octet-stream'
+          && sb('text/javascript') === 'application/octet-stream'
+          && sb('image/jpeg') === 'image/jpeg'
+          && sb('application/pdf') === 'application/pdf';
+
+        // 7. QuickLook & DocViewer render PDFs inside sandboxed <iframe> (zero <object> tags)
+        const qlSrcC06 = fs.readFileSync(path.join(rootDir, 'apps/explorer/scripts/explorer-quicklook.js'), 'utf8');
+        const docSrcC06 = fs.readFileSync(path.join(rootDir, 'apps/doc-viewer/viewer.js'), 'utf8');
+        const pdfViewersSandboxed = qlSrcC06.includes("resolveUrl('application/pdf')")
+          && qlSrcC06.includes('sandbox="allow-scripts allow-downloads"')
+          && !docSrcC06.includes('<object class="doc-pdf-iframe"')
+          && docSrcC06.includes('class="doc-pdf-iframe"')
+          && docSrcC06.includes('sandbox="allow-scripts allow-downloads"');
+        c06Win.sys.e2ee.lock();
+
+        assert("SEC-2026-C06 (Anti-XSS Blob MIME & Encapsulation #session): #session privé, liste blanche MIME + magic %PDF-, SVG/HTML rétrogradés en octet-stream, download inerte & PDF sandboxés sans <object>",
+          c06SessionPrivate
+          && fakePdfBlobRec && fakePdfBlobRec.type === 'application/octet-stream'
+          && realPdfBlobRec && realPdfBlobRec.type === 'application/pdf'
+          && svgBlobRec && svgBlobRec.type === 'application/octet-stream'
+          && svgThumbNull
+          && dlBlobRec && dlBlobRec.type === 'application/octet-stream'
+          && mimeFilterOk
+          && pdfViewersSandboxed,
+          `priv=${c06SessionPrivate},fakePdf=${fakePdfBlobRec && fakePdfBlobRec.type},realPdf=${realPdfBlobRec && realPdfBlobRec.type},svg=${svgBlobRec && svgBlobRec.type},svgThumb=${svgThumbNull},dl=${dlBlobRec && dlBlobRec.type},mime=${mimeFilterOk},pdfSb=${pdfViewersSandboxed}`
         );
       }
     }

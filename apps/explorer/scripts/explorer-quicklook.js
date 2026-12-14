@@ -266,10 +266,10 @@
       if (footerEl) footerEl.textContent = metaParts.join('  ·  ');
 
       const rawUrl = file.file_url || `system/endpoints/thumb.php?file=${encodeURIComponent(file.path)}&raw=1`;
-      const resolveUrl = async () => {
+      const resolveUrl = async (mimeHint = '') => {
         if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.resolveFileObjectUrl === 'function'
             && window.sys.e2ee.isUserSpacePath(file.path)) {
-          return window.sys.e2ee.resolveFileObjectUrl(rawUrl, file.path);
+          return window.sys.e2ee.resolveFileObjectUrl(rawUrl, file.path, mimeHint);
         }
         return rawUrl;
       };
@@ -303,11 +303,11 @@
         return;
       }
 
-      // 4. PDF preview
+      // 4. PDF preview (SEC-2026-C06: enforce application/pdf mimeHint + sandboxed iframe, never allow-same-origin)
       if (ext === 'pdf') {
-        const effectiveUrl = await resolveUrl();
+        const effectiveUrl = await resolveUrl('application/pdf');
         if (token !== this._loadToken) return;
-        bodyEl.innerHTML = `<iframe class="ql-pdf-frame" src="${this.inst.escapeHtml(effectiveUrl)}" title="${this.inst.escapeHtml(file.name)}"></iframe>`;
+        bodyEl.innerHTML = `<iframe class="ql-pdf-frame" src="${this.inst.escapeHtml(effectiveUrl)}" title="${this.inst.escapeHtml(file.name)}" sandbox="allow-scripts allow-downloads" referrerpolicy="no-referrer"></iframe>`;
         return;
       }
 

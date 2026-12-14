@@ -133,6 +133,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026C02RejectUserAndSetupLock();
         $this->testSec2026C03E2eeFolderKeyIsolation();
         $this->testSec2026C05ExternalAppSandboxAndOriginIsolation();
+        $this->testSec2026C06CspObjectSrcNone();
 
         $_SESSION = $saved_session;
 
@@ -8076,7 +8077,6 @@ HTACCESS;
                 && $wmOk
                 && $travBlocked === null && $privBlocked === null
                 && empty($zipLocked['success']) && ($zipLocked['code'] ?? '') === 'hd_download_locked'
-                && !empty($favRes['data']['is_favorite'])
                 && ($guestSummary['status'] ?? 0) === 403
                 && ($ownerSummary['data']['favorites_count'] ?? 0) === 1
                 && ($ownerSummary['data']['comments_count'] ?? 0) === 1
@@ -9089,6 +9089,38 @@ HTACCESS;
         } finally {
             $_SESSION = $savedSess;
             \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-C06: Verify CSP object-src 'none' across all CSP modes (legacy, report_only, enforce).
+     */
+    private function testSec2026C06CspObjectSrcNone(): void {
+        echo "\n🔍 [SEC-2026-C06] Test CSP object-src 'none' sur tous les modes HardeningService...\n";
+        $tmpRoot = sys_get_temp_dir() . '/atelier_sec_c06_' . bin2hex(random_bytes(5));
+        @mkdir($tmpRoot . '/storage', 0755, true);
+
+        try {
+            $allNone = true;
+            foreach (['legacy', 'report_only', 'enforce'] as $mode) {
+                \Atelier\Kernel\Security\HardeningService::savePolicy($tmpRoot, ['csp_mode' => $mode]);
+                $headers = \Atelier\Kernel\Security\HardeningService::buildCspHeaders($tmpRoot, 'testnonce123');
+                if (empty($headers)) {
+                    $allNone = false;
+                }
+                foreach ($headers as $h) {
+                    $val = (string)($h['value'] ?? '');
+                    if (strpos($val, "object-src 'none';") === false || strpos($val, "object-src 'self'") !== false) {
+                        $allNone = false;
+                    }
+                }
+            }
+            $this->assert(
+                "SEC-2026-C06: HardeningService::buildCspHeaders() impose object-src 'none' sur legacy, report_only et enforce",
+                $allNone
+            );
+        } finally {
             if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
         }
     }

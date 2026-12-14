@@ -246,10 +246,10 @@ class HardeningService {
     public static function buildCspHeaders(string $projectRoot, string $nonce): array {
         $pol = self::getPolicy($projectRoot);
         $extOrigin = !empty($pol['external_apps_origin']) ? (' ' . $pol['external_apps_origin']) : '';
-        $legacyCsp = "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data: blob: https: http:; media-src 'self' blob: data:; font-src 'self' data: https://cdn.jsdelivr.net; connect-src 'self' blob: data: https://cdn.jsdelivr.net{$extOrigin}; worker-src 'self' blob:; frame-src 'self' https: http: blob: data:{$extOrigin}; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-ancestors 'self';";
+        $legacyCsp = "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data: blob: https: http:; media-src 'self' blob: data:; font-src 'self' data: https://cdn.jsdelivr.net; connect-src 'self' blob: data: https://cdn.jsdelivr.net{$extOrigin}; worker-src 'self' blob:; frame-src 'self' https: http: blob: data:{$extOrigin}; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self';";
 
-        // AUD-J-08: Strict nonce CSP removes third-party CDN (`cdn.jsdelivr.net`) from script-src to prevent CDN-hosted gadget bypasses
-        $strictCsp = "default-src 'self'; script-src 'self' 'nonce-{$nonce}' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data: blob: https: http:; media-src 'self' blob: data:; font-src 'self' data: https://cdn.jsdelivr.net; connect-src 'self' blob: data:{$extOrigin}; worker-src 'self' blob:; frame-src 'self' blob: data:{$extOrigin}; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; report-uri system/endpoints/api.php?action=csp_report;";
+        // AUD-J-08 / SEC-2026-C06: Strict nonce CSP removes third-party CDN (`cdn.jsdelivr.net`) from script-src & blocks <object>/<embed> (`object-src 'none'`)
+        $strictCsp = "default-src 'self'; script-src 'self' 'nonce-{$nonce}' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data: blob: https: http:; media-src 'self' blob: data:; font-src 'self' data: https://cdn.jsdelivr.net; connect-src 'self' blob: data:{$extOrigin}; worker-src 'self' blob:; frame-src 'self' blob: data:{$extOrigin}; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; report-uri system/endpoints/api.php?action=csp_report;";
 
         if ($pol['csp_mode'] === 'enforce') {
             return [
