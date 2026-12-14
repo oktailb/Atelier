@@ -167,14 +167,20 @@
     return '';
   }
 
-  /**
-   * Strict DOM allowlist HTML sanitizer for rendered Markdown (SEC-AUD-02).
-   * Strips active tags (<script>, <iframe>, <svg>, <object>, <form>, <style>, etc.),
-   * all on* event handlers, unsafe URI schemes, and arbitrary style/id attributes.
-   */
-  function sanitizeMarkdownHtml(rawHtml) {
-    if (!rawHtml || typeof rawHtml !== 'string') return '';
+  function escapeAngleBracketsInHtmlAttrs(rawHtml) {
+    return String(rawHtml || '').replace(/<([a-zA-Z][a-zA-Z0-9:-]*)((?:\s+(?:[^>"']|"[^"]*"|'[^']*')*)?)\s*(\/?)>/g, (full, tag, attrs, selfClose) => {
+      if (!attrs) return full;
+      const safeAttrs = attrs.replace(/(\s+[a-zA-Z0-9:_-]+\s*=\s*)("([^"]*)"|'([^']*)')/g, (m, prefix, quoted, dq, sq) => {
+        const q = quoted[0];
+        const val = dq !== undefined ? dq : sq;
+        const safeVal = val.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        return `${prefix}${q}${safeVal}${q}`;
+      });
+      return `<${tag}${safeAttrs}${selfClose ? ' /' : ''}>`;
+    });
+  }
 
+  function sanitizeDomSubtree(root) {
     const ALLOWED_TAGS = new Set([
       'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
       'P', 'BR', 'HR', 'BLOCKQUOTE', 'PRE', 'CODE',
@@ -198,77 +204,350 @@
       DETAILS: new Set(['open'])
     };
 
+    const walk = (parent) => {
+      const children = Array.from(parent.childNodes);
+      for (const node of children) {
+        if (node.nodeType === 8) { // Comment
+          node.remove();
+          continue;
+        }
+        if (node.nodeType !== 1) continue; // Keep text nodes
+        const tag = node.tagName.toUpperCase();
+        if (DROP_SUBTREE_TAGS.has(tag)) {
+          node.remove();
+          continue;
+        }
+        if (!ALLOWED_TAGS.has(tag)) {
+          walk(node);
+          while (node.firstChild) {
+            parent.insertBefore(node.firstChild, node);
+          }
+          node.remove();
+          continue;
+        }
+        if (tag === 'INPUT') {
+          if ((node.getAttribute('type') || '').toLowerCase() !== 'checkbox') {
+            node.remove();
+            continue;
+          }
+          node.setAttribute('disabled', '');
+        }
+
+        const tagAttrs = TAG_ALLOWED_ATTRS[tag] || null;
+        for (const attr of Array.from(node.attributes)) {
+          const name = attr.name.toLowerCase();
+          if (name.startsWith('on') || (!GLOBAL_ALLOWED_ATTRS.has(name) && !(tagAttrs && tagAttrs.has(name)))) {
+            node.removeAttribute(attr.name);
+            continue;
+          }
+          if (name === 'href') {
+            const safe = sanitizeUrl(attr.value, false);
+            if (safe) node.setAttribute('href', safe);
+            else node.removeAttribute('href');
+          } else if (name === 'src') {
+            const safe = sanitizeUrl(attr.value, true);
+            if (safe) node.setAttribute('src', safe);
+            else node.removeAttribute('src');
+          } else if (name === 'class') {
+            const safeClasses = attr.value.split(/\s+/).filter(c => /^[a-zA-Z0-9_-]{1,64}$/.test(c)).join(' ');
+            if (safeClasses) node.setAttribute('class', safeClasses);
+            else node.removeAttribute('class');
+          }
+        }
+
+        if (tag === 'A' && node.hasAttribute('href')) {
+          node.setAttribute('target', '_blank');
+          node.setAttribute('rel', 'noopener noreferrer');
+        }
+        walk(node);
+      }
+    };
+    walk(root);
+  }
+
+  /**
+   * Strict DOM allowlist HTML sanitizer for rendered Markdown (SEC-AUD-02 / SEC-2026-C04).
+   * Strips active tags (<script>, <iframe>, <svg>, <object>, <form>, <style>, etc.),
+   * all on* event handlers, unsafe URI schemes, and arbitrary style/id attributes.
+   */
+  function sanitizeMarkdownHtml(rawHtml) {
+    if (!rawHtml || typeof rawHtml !== 'string') return '';
+
     if (typeof DOMParser === 'function') {
       const parser = new DOMParser();
       const doc = parser.parseFromString(`<body>${rawHtml}</body>`, 'text/html');
-      const walk = (parent) => {
-        const children = Array.from(parent.childNodes);
-        for (const node of children) {
-          if (node.nodeType === 8) { // Comment
-            node.remove();
-            continue;
-          }
-          if (node.nodeType !== 1) continue; // Keep text nodes
-          const tag = node.tagName.toUpperCase();
-          if (DROP_SUBTREE_TAGS.has(tag)) {
-            node.remove();
-            continue;
-          }
-          if (!ALLOWED_TAGS.has(tag)) {
-            walk(node);
-            while (node.firstChild) {
-              parent.insertBefore(node.firstChild, node);
-            }
-            node.remove();
-            continue;
-          }
-          if (tag === 'INPUT') {
-            if ((node.getAttribute('type') || '').toLowerCase() !== 'checkbox') {
-              node.remove();
-              continue;
-            }
-            node.setAttribute('disabled', '');
-          }
-
-          const tagAttrs = TAG_ALLOWED_ATTRS[tag] || null;
-          for (const attr of Array.from(node.attributes)) {
-            const name = attr.name.toLowerCase();
-            if (name.startsWith('on') || (!GLOBAL_ALLOWED_ATTRS.has(name) && !(tagAttrs && tagAttrs.has(name)))) {
-              node.removeAttribute(attr.name);
-              continue;
-            }
-            if (name === 'href') {
-              const safe = sanitizeUrl(attr.value, false);
-              if (safe) node.setAttribute('href', safe);
-              else node.removeAttribute('href');
-            } else if (name === 'src') {
-              const safe = sanitizeUrl(attr.value, true);
-              if (safe) node.setAttribute('src', safe);
-              else node.removeAttribute('src');
-            } else if (name === 'class') {
-              const safeClasses = attr.value.split(/\s+/).filter(c => /^[a-zA-Z0-9_-]{1,64}$/.test(c)).join(' ');
-              if (safeClasses) node.setAttribute('class', safeClasses);
-              else node.removeAttribute('class');
-            }
-          }
-
-          if (tag === 'A' && node.hasAttribute('href')) {
-            node.setAttribute('target', '_blank');
-            node.setAttribute('rel', 'noopener noreferrer');
-          }
-          walk(node);
-        }
-      };
-      walk(doc.body);
+      sanitizeDomSubtree(doc.body);
       return doc.body.innerHTML;
     }
 
-    // Headless fallback (e.g. Node unit tests without DOMParser): strip active tags & unsafe handlers/URIs
-    return rawHtml
-      .replace(/<\s*(script|style|iframe|object|embed|svg|form|base|meta|link)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '')
-      .replace(/<\s*(script|style|iframe|object|embed|svg|form|base|meta|link)\b[^>]*\/?>/gi, '')
+    // Headless fallback (e.g. Node unit tests without DOMParser): strip active tags, unsafe handlers/URIs & escape < > in attrs
+    const stripped = rawHtml
+      .replace(/<\s*(script|style|iframe|object|embed|svg|math|form|base|meta|link)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '')
+      .replace(/<\s*(script|style|iframe|object|embed|svg|math|form|base|meta|link)\b[^>]*\/?>/gi, '')
       .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
       .replace(/\s+(href|src)\s*=\s*(?:"\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^"]*"|'\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^']*')/gi, '');
+    return escapeAngleBracketsInHtmlAttrs(stripped);
+  }
+
+  /**
+   * Strict sanitizer for KaTeX-rendered DOM fragments (defense-in-depth against MathML/SVG mXSS).
+   */
+  function sanitizeKatexStyleValue(rawStyle) {
+    const SAFE_CSS_PROPS = new Set([
+      'height', 'width', 'min-width', 'max-width', 'top', 'bottom', 'left', 'right',
+      'margin', 'margin-left', 'margin-right', 'margin-top', 'margin-bottom',
+      'padding', 'padding-left', 'padding-right', 'padding-top', 'padding-bottom',
+      'border-bottom-width', 'border-top-width', 'border-right-width', 'border-left-width',
+      'vertical-align', 'font-size', 'color', 'background-color', 'border-color',
+      'position', 'display', 'transform', 'line-height'
+    ]);
+    const out = [];
+    for (const part of String(rawStyle || '').split(';')) {
+      const idx = part.indexOf(':');
+      if (idx === -1) continue;
+      const prop = part.slice(0, idx).trim().toLowerCase();
+      const val = part.slice(idx + 1).trim();
+      if (!SAFE_CSS_PROPS.has(prop) || !val) continue;
+      if (/url\s*\(|expression\s*\(|javascript:|@import|behavior\s*:/i.test(val)) continue;
+      if (!/^[a-zA-Z0-9#.%(),+\-\s/_]+$/.test(val)) continue;
+      out.push(`${prop}:${val}`);
+    }
+    return out.join(';');
+  }
+
+  function sanitizeKatexNode(targetDoc, katexHtml) {
+    const KATEX_ALLOWED_TAGS = new Set([
+      'SPAN', 'DIV',
+      'MATH', 'SEMANTICS', 'MROW', 'MI', 'MO', 'MN', 'MS', 'MTEXT', 'MSPACE',
+      'MSUP', 'MSUB', 'MSUBSUP', 'MFRAC', 'MSQRT', 'MROOT', 'MOVER', 'MUNDER',
+      'MUNDEROVER', 'MTABLE', 'MTR', 'MTD', 'MPADDED', 'MPHANTOM', 'MSTYLE', 'MENCLOSE',
+      'ANNOTATION',
+      'SVG', 'PATH', 'LINE', 'RECT', 'G'
+    ]);
+    const KATEX_DROP_TAGS = new Set([
+      'SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'FOREIGNOBJECT', 'ANNOTATION-XML',
+      'A', 'FORM', 'INPUT', 'BUTTON', 'LINK', 'META', 'BASE', 'TEMPLATE', 'NOSCRIPT', 'IMAGE', 'USE'
+    ]);
+    const KATEX_ALLOWED_ATTRS = new Set([
+      'class', 'style', 'aria-hidden', 'xmlns', 'display', 'mathvariant', 'stretchy',
+      'fence', 'separator', 'lspace', 'rspace', 'accent', 'accentunder', 'linethickness',
+      'columnalign', 'rowspacing', 'columnspacing', 'width', 'height', 'viewbox',
+      'preserveaspectratio', 'd', 'x1', 'y1', 'x2', 'y2', 'x', 'y', 'encoding'
+    ]);
+
+    const parser = new DOMParser();
+    const kDoc = parser.parseFromString(`<body>${katexHtml}</body>`, 'text/html');
+    const cleanWalk = (parent) => {
+      for (const node of Array.from(parent.childNodes)) {
+        if (node.nodeType === 8) {
+          node.remove();
+          continue;
+        }
+        if (node.nodeType !== 1) continue;
+        const tag = node.tagName.toUpperCase();
+        if (KATEX_DROP_TAGS.has(tag) || !KATEX_ALLOWED_TAGS.has(tag)) {
+          node.remove();
+          continue;
+        }
+        // Keep <annotation> strictly plain-text (never nested markup, preventing mXSS)
+        if (tag === 'ANNOTATION') {
+          node.textContent = node.textContent || '';
+        }
+        for (const attr of Array.from(node.attributes)) {
+          const name = attr.name.toLowerCase();
+          if (name.startsWith('on') || !KATEX_ALLOWED_ATTRS.has(name)) {
+            node.removeAttribute(attr.name);
+            continue;
+          }
+          if (name === 'style') {
+            const safeStyle = sanitizeKatexStyleValue(attr.value);
+            if (safeStyle) node.setAttribute('style', safeStyle);
+            else node.removeAttribute('style');
+          } else if (name === 'class') {
+            const safeCls = attr.value.split(/\s+/).filter(c => /^[a-zA-Z0-9_-]{1,64}$/.test(c)).join(' ');
+            if (safeCls) node.setAttribute('class', safeCls);
+            else node.removeAttribute('class');
+          }
+        }
+        cleanWalk(node);
+      }
+    };
+    cleanWalk(kDoc.body);
+    const frag = targetDoc.createDocumentFragment();
+    for (const child of Array.from(kDoc.body.childNodes)) {
+      frag.appendChild(targetDoc.importNode(child, true));
+    }
+    return frag;
+  }
+
+  function makeMathPlaceholderNonce() {
+    try {
+      const c = (typeof globalThis !== 'undefined' && globalThis.crypto) || (window && window.crypto);
+      if (c && typeof c.getRandomValues === 'function') {
+        const bytes = new Uint8Array(8);
+        c.getRandomValues(bytes);
+        return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+      }
+    } catch (e) {}
+    return Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 10);
+  }
+
+  function renderMathFallbackNode(doc, formula, isDisplay) {
+    if (isDisplay) {
+      const div = doc.createElement('div');
+      div.className = 'katex-display';
+      const code = doc.createElement('code');
+      code.textContent = `$$${formula}$$`;
+      div.appendChild(code);
+      return div;
+    }
+    const code = doc.createElement('code');
+    code.className = 'md-inline-code';
+    code.textContent = `$${formula}$`;
+    return code;
+  }
+
+  function renderMathDomFragment(doc, formula, isDisplay) {
+    if (window.katex && typeof window.katex.renderToString === 'function') {
+      try {
+        const rendered = window.katex.renderToString(formula, { displayMode: isDisplay, throwOnError: false, trust: false, strict: false });
+        return sanitizeKatexNode(doc, rendered);
+      } catch (e) {
+        return renderMathFallbackNode(doc, formula, isDisplay);
+      }
+    }
+    return renderMathFallbackNode(doc, formula, isDisplay);
+  }
+
+  function restoreMathAndCodeInSanitizedDom(doc, nonce, mathBlocks, mathInlines) {
+    const tokenRe = new RegExp(`ATELIERMATH_${nonce}_(BLOCK|INLINE)_(\\d+)_END`, 'g');
+    const restorePlain = (str) => String(str || '').replace(tokenRe, (m, kind, idx) => {
+      const i = Number(idx);
+      if (kind === 'BLOCK') return `$$${mathBlocks[i] || ''}$$`;
+      return `$${mathInlines[i] || ''}$`;
+    });
+
+    // 1. Restore any math placeholder that landed inside an element attribute as inert plain text (SEC-2026-C04)
+    const allEls = doc.body.querySelectorAll('*');
+    for (const el of allEls) {
+      for (const attr of Array.from(el.attributes)) {
+        if (attr.value && attr.value.includes(`ATELIERMATH_${nonce}_`)) {
+          const restored = restorePlain(attr.value);
+          const lname = attr.name.toLowerCase();
+          if (lname === 'href') {
+            const safe = sanitizeUrl(restored, false);
+            if (safe) el.setAttribute('href', safe);
+            else el.removeAttribute('href');
+          } else if (lname === 'src') {
+            const safe = sanitizeUrl(restored, true);
+            if (safe) el.setAttribute('src', safe);
+            else el.removeAttribute('src');
+          } else if (lname === 'class') {
+            const safeCls = restored.split(/\s+/).filter(c => /^[a-zA-Z0-9_-]{1,64}$/.test(c)).join(' ');
+            if (safeCls) el.setAttribute('class', safeCls);
+            else el.removeAttribute('class');
+          } else {
+            el.setAttribute(attr.name, restored);
+          }
+        }
+      }
+    }
+
+    // 2. Render math strictly inside Node.TEXT_NODEs (skipping CODE/PRE/raw text ancestors)
+    const SKIP_MATH_ANCESTORS = new Set(['CODE', 'PRE', 'SCRIPT', 'STYLE', 'TEXTAREA', 'TITLE', 'NOSCRIPT']);
+    const textNodes = [];
+    if (typeof doc.createTreeWalker === 'function') {
+      const showText = (typeof NodeFilter !== 'undefined' && NodeFilter.SHOW_TEXT) ? NodeFilter.SHOW_TEXT : 4;
+      const walker = doc.createTreeWalker(doc.body, showText);
+      let n;
+      while ((n = walker.nextNode())) {
+        if (n.nodeValue && n.nodeValue.includes(`ATELIERMATH_${nonce}_`)) {
+          textNodes.push(n);
+        }
+      }
+    } else {
+      const collectText = (parent) => {
+        for (const child of Array.from(parent.childNodes)) {
+          if (child.nodeType === 3 && child.nodeValue && child.nodeValue.includes(`ATELIERMATH_${nonce}_`)) {
+            textNodes.push(child);
+          } else if (child.nodeType === 1) {
+            collectText(child);
+          }
+        }
+      };
+      collectText(doc.body);
+    }
+
+    for (const textNode of textNodes) {
+      const parent = textNode.parentNode;
+      if (!parent) continue;
+      let skip = false;
+      let anc = parent;
+      while (anc && anc.nodeType === 1) {
+        if (SKIP_MATH_ANCESTORS.has(anc.tagName.toUpperCase())) {
+          skip = true;
+          break;
+        }
+        anc = anc.parentNode;
+      }
+      if (skip) {
+        textNode.nodeValue = restorePlain(textNode.nodeValue);
+        continue;
+      }
+
+      const raw = textNode.nodeValue || '';
+      const frag = doc.createDocumentFragment();
+      let lastIndex = 0;
+      tokenRe.lastIndex = 0;
+      let match;
+      while ((match = tokenRe.exec(raw)) !== null) {
+        if (match.index > lastIndex) {
+          frag.appendChild(doc.createTextNode(raw.slice(lastIndex, match.index)));
+        }
+        const kind = match[1];
+        const idx = Number(match[2]);
+        const formula = kind === 'BLOCK' ? (mathBlocks[idx] || '') : (mathInlines[idx] || '');
+        frag.appendChild(renderMathDomFragment(doc, formula, kind === 'BLOCK'));
+        lastIndex = tokenRe.lastIndex;
+      }
+      if (lastIndex < raw.length) {
+        frag.appendChild(doc.createTextNode(raw.slice(lastIndex)));
+      }
+      parent.replaceChild(frag, textNode);
+    }
+
+    // 3. Enhance <pre><code> blocks directly in the sanitized DOM (never via regex on serialized HTML)
+    const preCodes = Array.from(doc.body.querySelectorAll('pre > code'));
+    for (const codeEl of preCodes) {
+      const preEl = codeEl.parentElement;
+      if (!preEl || !preEl.parentNode) continue;
+      if (preEl.closest && (preEl.closest('.md-codeblock-container') || preEl.closest('.katex-display'))) continue;
+
+      const langMatch = (codeEl.className || '').match(/(?:^|\s)language-([a-zA-Z0-9_+-]+)/);
+      const safeLang = langMatch ? langMatch[1] : '';
+      const displayLang = (safeLang || 'code').toUpperCase();
+      const codeId = 'code-' + Math.random().toString(36).slice(2, 9);
+
+      const container = doc.createElement('div');
+      container.className = 'md-codeblock-container';
+      const header = doc.createElement('div');
+      header.className = 'md-codeblock-header';
+      const langSpan = doc.createElement('span');
+      langSpan.textContent = displayLang;
+      const copyBtn = doc.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'md-code-copy-btn';
+      copyBtn.setAttribute('data-code-id', codeId);
+      copyBtn.textContent = '📋 Copier';
+      header.appendChild(langSpan);
+      header.appendChild(copyBtn);
+
+      codeEl.id = codeId;
+      codeEl.className = safeLang ? `language-${safeLang}` : '';
+      preEl.parentNode.replaceChild(container, preEl);
+      container.appendChild(header);
+      container.appendChild(preEl);
+    }
   }
 
   /**
@@ -426,26 +705,29 @@
 
   /**
    * Enhanced Modern Markdown-to-HTML parser with KaTeX, Prism & GitHub Callouts
+   * Security (SEC-2026-C04): Uses unpredictable per-render placeholders and restores
+   * KaTeX & codeblock wrappers strictly on sanitized DOM TEXT_NODEs / elements (never via raw string regex into attributes).
    */
   function renderMarkdownHtml(md) {
     if (!md || typeof md !== 'string') return '';
 
     const mathBlocks = [];
     const mathInlines = [];
+    const nonce = makeMathPlaceholderNonce();
     let processed = md;
 
     // 1. Extract & Protect Math Blocks: $$...$$
     processed = processed.replace(/\$\$([\s\S]*?)\$\$/g, (match, formula) => {
       const idx = mathBlocks.length;
       mathBlocks.push(formula.trim());
-      return `@@MATH_BLOCK_${idx}@@`;
+      return `ATELIERMATH_${nonce}_BLOCK_${idx}_END`;
     });
 
     // 2. Extract & Protect Inline Math: $...$
     processed = processed.replace(/(^|[^\\])\$([^\$\n]+?)\$/g, (match, prefix, formula) => {
       const idx = mathInlines.length;
       mathInlines.push(formula.trim());
-      return `${prefix}@@MATH_INLINE_${idx}@@`;
+      return `${prefix}ATELIERMATH_${nonce}_INLINE_${idx}_END`;
     });
 
     // 3. GitHub Alerts / Callouts: > [!NOTE], > [!TIP], > [!IMPORTANT], > [!WARNING], > [!CAUTION]
@@ -475,35 +757,52 @@
       html = fallbackPureJsMarkdown(processed);
     }
 
-    // Strict DOM allowlist sanitization BEFORE restoring KaTeX / code block UI wrappers (SEC-AUD-02)
+    // Browser path: sanitize in DOMParser, then expand math strictly on TEXT_NODEs & enhance <pre><code> via DOM APIs
+    if (typeof DOMParser === 'function') {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(`<body>${html}</body>`, 'text/html');
+      sanitizeDomSubtree(doc.body);
+      restoreMathAndCodeInSanitizedDom(doc, nonce, mathBlocks, mathInlines);
+      return doc.body.innerHTML;
+    }
+
+    // Headless fallback (Node without DOMParser): sanitize first, then expand placeholders ONLY in text segments outside HTML tags/attributes & code/pre blocks
     html = sanitizeMarkdownHtml(html);
-
-    // 4. Restore and Render Math with KaTeX
-    html = html.replace(/@@MATH_BLOCK_(\d+)@@/g, (match, idx) => {
-      const formula = mathBlocks[Number(idx)] || '';
-      if (window.katex && typeof window.katex.renderToString === 'function') {
-        try {
-          return window.katex.renderToString(formula, { displayMode: true, throwOnError: false, trust: false });
-        } catch (e) {
-          return `<div class="katex-display"><code>$$${escapeHtmlLocal(formula)}$$</code></div>`;
+    const tokenRe = new RegExp(`ATELIERMATH_${nonce}_(BLOCK|INLINE)_(\\d+)_END`, 'g');
+    const segments = html.split(/(<(?:[^>"']|"[^"]*"|'[^']*')*>)/g);
+    let codeDepth = 0;
+    let preDepth = 0;
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (!seg) continue;
+      if (seg.startsWith('<') && seg.endsWith('>')) {
+        // Inside an HTML tag/attribute: NEVER inject HTML tags — restore escaped plain text only
+        if (seg.includes(`ATELIERMATH_${nonce}_`)) {
+          segments[i] = seg.replace(tokenRe, (m, kind, idx) => {
+            const formula = kind === 'BLOCK' ? (mathBlocks[Number(idx)] || '') : (mathInlines[Number(idx)] || '');
+            return escapeHtmlLocal(kind === 'BLOCK' ? `$$${formula}$$` : `$${formula}$`);
+          });
         }
-      }
-      return `<div class="katex-display"><code>$$${escapeHtmlLocal(formula)}$$</code></div>`;
-    });
-
-    html = html.replace(/@@MATH_INLINE_(\d+)@@/g, (match, idx) => {
-      const formula = mathInlines[Number(idx)] || '';
-      if (window.katex && typeof window.katex.renderToString === 'function') {
-        try {
-          return window.katex.renderToString(formula, { displayMode: false, throwOnError: false, trust: false });
-        } catch (e) {
+        if (/^<\s*code\b/i.test(seg) && !/\/>\s*$/.test(seg)) codeDepth++;
+        else if (/^<\s*\/\s*code\s*>/i.test(seg)) codeDepth = Math.max(0, codeDepth - 1);
+        else if (/^<\s*pre\b/i.test(seg) && !/\/>\s*$/.test(seg)) preDepth++;
+        else if (/^<\s*\/\s*pre\s*>/i.test(seg)) preDepth = Math.max(0, preDepth - 1);
+      } else if (seg.includes(`ATELIERMATH_${nonce}_`)) {
+        segments[i] = seg.replace(tokenRe, (m, kind, idx) => {
+          const formula = kind === 'BLOCK' ? (mathBlocks[Number(idx)] || '') : (mathInlines[Number(idx)] || '');
+          if (codeDepth > 0 || preDepth > 0) {
+            return escapeHtmlLocal(kind === 'BLOCK' ? `$$${formula}$$` : `$${formula}$`);
+          }
+          if (kind === 'BLOCK') {
+            return `<div class="katex-display"><code>$$${escapeHtmlLocal(formula)}$$</code></div>`;
+          }
           return `<code class="md-inline-code">$${escapeHtmlLocal(formula)}$</code>`;
-        }
+        });
       }
-      return `<code class="md-inline-code">$${escapeHtmlLocal(formula)}$</code>`;
-    });
+    }
+    html = segments.join('');
 
-    // 5. Enhance code blocks with Container, Language Header, and Copy Button
+    // Enhance real <pre><code> blocks (attributes already have < > escaped so attribute breakout is impossible)
     html = html.replace(/<pre><code(?:\s+class="language-([^"]*)")?>([\s\S]*?)<\/code><\/pre>/gi, (match, lang, code) => {
       const safeLang = (lang || '').replace(/[^a-zA-Z0-9_+-]/g, '');
       const displayLang = escapeHtmlLocal((safeLang || 'code').toUpperCase());

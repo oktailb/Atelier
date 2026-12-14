@@ -6885,6 +6885,221 @@ try {
           c03HomeIsAeadV2 && c03KemSubBlocked && c03CrossUserHomeBlocked && homeProtected && shadowStripped && longestPrefixOk && foreignNull && foreignEncryptBlocked && crossPurposeBlocked,
           `aeadV2=${c03HomeIsAeadV2},kemSub=${c03KemSubBlocked},xUser=${c03CrossUserHomeBlocked},home=${homeProtected},strip=${shadowStripped},lpm=${longestPrefixOk},null=${foreignNull},encBlk=${foreignEncryptBlocked},xPurp=${crossPurposeBlocked}`
         );
+
+        // SEC-2026-C04: Stored DOM XSS in doc-viewer Markdown/LaTeX via post-sanitization @@MATH_*@@ & <pre><code> attribute breakout
+        const c04Src = fs.readFileSync(path.join(rootDir, 'apps', 'doc-viewer', 'viewer.js'), 'utf8');
+        const c04Win = {
+          crypto: globalThis.crypto,
+          WindowManager: { createWindow: () => ({}), windows: new Map() },
+          MediaViewerRegistry: { register: () => {} },
+          marked: { parse: (s) => s }
+        };
+        const c04Plugin = new Function('window', c04Src + '\nreturn window.DocViewerApp;')(c04Win);
+
+        // 1. Attribute breakout via inline math ($x$) inside allowed title/alt attribute
+        const c04AttrMath = c04Plugin.renderMarkdownHtml('<a title="$x$ <img src=x onerror=alert(1)>">hover</a>');
+        const c04AttrMathSafe = !c04AttrMath.includes('<code')
+          && !/<img\b/i.test(c04AttrMath)
+          && !/\sonerror\s*=/i.test(c04AttrMath)
+          && c04AttrMath.includes('$x$');
+
+        // 2. Attribute breakout via block math ($$a+b$$) + quote inside alt attribute
+        const c04BlockAttr = c04Plugin.renderMarkdownHtml('<img alt="$$a+b$$ &quot; onmouseover=alert(1)" src="https://example.com/a.png">');
+        const c04BlockAttrSafe = !c04BlockAttr.includes('<div')
+          && !c04BlockAttr.includes('katex-display')
+          && !/\sonmouseover\s*=/i.test(c04BlockAttr.replace(/alt="[^"]*"/i, ''));
+
+        // 3. Forged literal @@MATH_INLINE_0@@ / @@MATH_BLOCK_0@@ markers MUST NEVER expand
+        const c04ForgedMarker = c04Plugin.renderMarkdownHtml('<a title="x @@MATH_INLINE_0@@ <img src=x onerror=alert(1)>">hover</a>\n$ok$\n$$blk$$');
+        const c04ForgedSafe = c04ForgedMarker.includes('@@MATH_INLINE_0@@')
+          && !/<img\b/i.test(c04ForgedMarker)
+          && c04ForgedMarker.includes('<code class="md-inline-code">$ok$</code>')
+          && c04ForgedMarker.includes('<div class="katex-display"><code>$$blk$$</code></div>');
+
+        // 4. Attribute breakout via <pre><code> inside title attribute MUST NEVER wrap into .md-codeblock-container
+        const c04PreAttr = c04Plugin.renderMarkdownHtml('<a title="<pre><code>x</code></pre><img src=x onerror=alert(1)>">hover</a>');
+        const c04PreAttrSafe = !c04PreAttr.includes('md-codeblock-container')
+          && !/<img\b/i.test(c04PreAttr);
+
+        // 5. Math inside <code> stays plain text, while prose math & real <pre><code> still render properly
+        const c04ProseAndCode = c04Plugin.renderMarkdownHtml('<p>Formule $E=mc^2$ et <code>$literal$</code></p>\n<pre><code class="language-js">const x = 1;</code></pre>');
+        const c04ProseAndCodeOk = c04ProseAndCode.includes('<code class="md-inline-code">$E=mc^2$</code>')
+          && c04ProseAndCode.includes('<code>$literal$</code>')
+          && c04ProseAndCode.includes('md-codeblock-container')
+          && c04ProseAndCode.includes('language-js');
+
+        // 6. Exercise real DOMParser + TreeWalker + sanitizeKatexNode code path with hostile KaTeX output
+        class MiniNode {
+          constructor(type, tag = '', val = '') {
+            this.nodeType = type; this.tagName = tag; this.nodeValue = val;
+            this.childNodes = []; this.parentNode = null; this._attrs = new Map();
+          }
+          get parentElement() { return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null; }
+          get firstChild() { return this.childNodes[0] || null; }
+          get attributes() { return Array.from(this._attrs.entries()).map(([name, value]) => ({ name, value })); }
+          get className() { return this._attrs.get('class') || ''; }
+          set className(v) { this._attrs.set('class', String(v || '')); }
+          get id() { return this._attrs.get('id') || ''; }
+          set id(v) { this._attrs.set('id', String(v || '')); }
+          get textContent() { return this.nodeType === 3 ? this.nodeValue : this.childNodes.map(c => c.textContent).join(''); }
+          set textContent(v) {
+            if (this.nodeType === 3) { this.nodeValue = String(v); return; }
+            this.childNodes = [];
+            if (v !== '') this.appendChild(new MiniNode(3, '', String(v)));
+          }
+          setAttribute(k, v) { this._attrs.set(k.toLowerCase(), String(v)); }
+          getAttribute(k) { return this._attrs.has(k.toLowerCase()) ? this._attrs.get(k.toLowerCase()) : null; }
+          hasAttribute(k) { return this._attrs.has(k.toLowerCase()); }
+          removeAttribute(k) { this._attrs.delete(k.toLowerCase()); }
+          appendChild(child) {
+            if (child.nodeType === 11) {
+              for (const c of Array.from(child.childNodes)) this.appendChild(c);
+              child.childNodes = [];
+              return child;
+            }
+            if (child.parentNode) child.remove();
+            child.parentNode = this;
+            this.childNodes.push(child);
+            return child;
+          }
+          insertBefore(child, ref) {
+            if (child.parentNode) child.remove();
+            const idx = this.childNodes.indexOf(ref);
+            child.parentNode = this;
+            if (idx === -1) this.childNodes.push(child);
+            else this.childNodes.splice(idx, 0, child);
+            return child;
+          }
+          replaceChild(nu, old) {
+            const idx = this.childNodes.indexOf(old);
+            if (idx === -1) return old;
+            old.parentNode = null;
+            if (nu.nodeType === 11) {
+              const items = Array.from(nu.childNodes);
+              nu.childNodes = [];
+              items.forEach(c => { c.parentNode = this; });
+              this.childNodes.splice(idx, 1, ...items);
+            } else {
+              if (nu.parentNode) nu.remove();
+              nu.parentNode = this;
+              this.childNodes.splice(idx, 1, nu);
+            }
+            return old;
+          }
+          remove() {
+            if (!this.parentNode) return;
+            const i = this.parentNode.childNodes.indexOf(this);
+            if (i >= 0) this.parentNode.childNodes.splice(i, 1);
+            this.parentNode = null;
+          }
+          cloneNode(deep) {
+            const c = new MiniNode(this.nodeType, this.tagName, this.nodeValue);
+            this._attrs.forEach((v, k) => c._attrs.set(k, v));
+            if (deep) this.childNodes.forEach(ch => c.appendChild(ch.cloneNode(true)));
+            return c;
+          }
+          querySelectorAll(sel) {
+            const out = [];
+            const walk = (n) => {
+              for (const c of n.childNodes) {
+                if (c.nodeType === 1) {
+                  if (sel === '*' || (sel === 'pre > code' && c.tagName === 'CODE' && n.tagName === 'PRE')) out.push(c);
+                  walk(c);
+                }
+              }
+            };
+            walk(this);
+            return out;
+          }
+          get innerHTML() {
+            const escAttr = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+            const escTxt = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            const ser = (n) => {
+              if (n.nodeType === 3) return escTxt(n.nodeValue);
+              if (n.nodeType !== 1) return '';
+              const t = n.tagName.toLowerCase();
+              const a = Array.from(n._attrs.entries()).map(([k, v]) => ` ${k}="${escAttr(v)}"`).join('');
+              return `<${t}${a}>${n.childNodes.map(ser).join('')}</${t}>`;
+            };
+            return this.childNodes.map(ser).join('');
+          }
+        }
+        class MiniDOMParser {
+          parseFromString(htmlStr) {
+            const body = new MiniNode(1, 'BODY');
+            const inner = String(htmlStr).replace(/^<body>([\s\S]*)<\/body>$/i, '$1');
+            const stack = [body];
+            const parts = inner.split(/(<(?:[^>"']|"[^"]*"|'[^']*')*>)/g);
+            for (const p of parts) {
+              if (!p) continue;
+              if (p.startsWith('<') && p.endsWith('>')) {
+                const closeM = p.match(/^<\/\s*([a-zA-Z0-9:-]+)\s*>$/);
+                if (closeM) {
+                  if (stack.length > 1) stack.pop();
+                  continue;
+                }
+                const openM = p.match(/^<\s*([a-zA-Z0-9:-]+)([\s\S]*?)(\/?)>$/);
+                if (!openM) continue;
+                const el = new MiniNode(1, openM[1].toUpperCase());
+                const attrStr = openM[2] || '';
+                const attrRe = /([a-zA-Z0-9:_-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+                let am;
+                while ((am = attrRe.exec(attrStr)) !== null) {
+                  el.setAttribute(am[1], am[2] ?? am[3] ?? am[4] ?? '');
+                }
+                stack[stack.length - 1].appendChild(el);
+                if (!openM[3] && !['IMG', 'BR', 'HR', 'INPUT'].includes(el.tagName)) stack.push(el);
+              } else {
+                stack[stack.length - 1].appendChild(new MiniNode(3, '', p));
+              }
+            }
+            return {
+              body,
+              createElement: (t) => new MiniNode(1, String(t).toUpperCase()),
+              createTextNode: (v) => new MiniNode(3, '', String(v)),
+              createDocumentFragment: () => new MiniNode(11),
+              importNode: (n, deep) => n.cloneNode(Boolean(deep)),
+              createTreeWalker: (root) => {
+                const flat = [];
+                const w = (n) => { for (const c of n.childNodes) { if (c.nodeType === 3) flat.push(c); else if (c.nodeType === 1) w(c); } };
+                w(root);
+                let idx = 0;
+                return { nextNode: () => (idx < flat.length ? flat[idx++] : null) };
+              }
+            };
+          }
+        }
+        const c04DomWin = {
+          crypto: globalThis.crypto,
+          DOMParser: MiniDOMParser,
+          WindowManager: { createWindow: () => ({}), windows: new Map() },
+          MediaViewerRegistry: { register: () => {} },
+          marked: { parse: (s) => s },
+          katex: {
+            renderToString: (formula) => `<span class="katex"><script>alert(9)</script><span class="mord" onclick="evil()" style="height:1em;background:url(javascript:alert(1))">${formula}</span></span>`
+          }
+        };
+        const c04DomPlugin = new Function('window', 'DOMParser', c04Src + '\nreturn window.DocViewerApp;')(c04DomWin, MiniDOMParser);
+        const c04DomOut = c04DomPlugin.renderMarkdownHtml('<a title="$x$ <img src=x onerror=alert(1)>">link</a><p>Prose $y$ and <code>$z$</code></p>');
+        const c04DomBranchOk = c04DomOut.includes('title="$x$ <img src=x onerror=alert(1)>"')
+          && c04DomOut.includes('<span class="katex"><span class="mord" style="height:1em">y</span></span>')
+          && c04DomOut.includes('<code>$z$</code>')
+          && !c04DomOut.includes('<script>')
+          && !c04DomOut.includes('onclick')
+          && !c04DomOut.includes('url(javascript:');
+
+        // 7. Verify DOM-only TreeWalker & KaTeX sanitizer architecture in viewer.js source (zero legacy @@MATH_*@@ post-sanitization regex)
+        const c04DomArchOk = !c04Src.includes('@@MATH_BLOCK_')
+          && !c04Src.includes('@@MATH_INLINE_')
+          && c04Src.includes('restoreMathAndCodeInSanitizedDom(')
+          && c04Src.includes('doc.createTreeWalker(')
+          && c04Src.includes('sanitizeKatexNode(')
+          && c04Src.includes('makeMathPlaceholderNonce(');
+
+        assert("SEC-2026-C04 (DocViewer Anti-XSS Math/LaTeX): nonce aléatoire, rendu DOM TEXT_NODE + TreeWalker, sanitiseur KaTeX/MathML & zéro breakout d'attribut (math/pre/forged)",
+          c04AttrMathSafe && c04BlockAttrSafe && c04ForgedSafe && c04PreAttrSafe && c04ProseAndCodeOk && c04DomBranchOk && c04DomArchOk,
+          `attrMath=${c04AttrMathSafe},blockAttr=${c04BlockAttrSafe},forged=${c04ForgedSafe},preAttr=${c04PreAttrSafe},proseCode=${c04ProseAndCodeOk},domBranch=${c04DomBranchOk},domArch=${c04DomArchOk}`
+        );
       }
     }
   }
