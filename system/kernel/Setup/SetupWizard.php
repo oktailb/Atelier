@@ -3,10 +3,11 @@
  * Atelier by GallusTech - First-Run Web Setup Wizard Engine (Phase C)
  *
  * Self-locking initial onboarding engine:
- *   - Active ONLY when NO legacy `.admin_password_hash` exists AND ZERO active admin/superadmin users exist.
+ *   - Active ONLY when NO legacy `.admin_password_hash` exists, NO `setup_completed` marker exists in `storage_meta`,
+ *     AND ZERO admin/superadmin users exist (regardless of active status).
  *   - Provides PHP/storage environment diagnostics.
  *   - Creates the first SuperAdmin account + optional public base URL & registration policy.
- *   - Permanently self-locks (HTTP 403) the instant an admin exists.
+ *   - Permanently self-locks (HTTP 403) the instant onboarding finishes or any admin row exists.
  */
 
 namespace Atelier\Kernel\Setup;
@@ -35,15 +36,24 @@ class SetupWizard {
 
         try {
             $store = AtelierStore::forRoot($root);
+            // Security (SEC-2026-C02): Persistent setup_completed marker permanently locks /setup
+            $setupMeta = $store->selectOne('storage_meta', ['meta_key' => 'setup_completed']);
+            if (is_array($setupMeta) && trim((string)($setupMeta['meta_value'] ?? '')) !== '') {
+                return false;
+            }
+            // Security (SEC-2026-C02): Any admin/superadmin row (active or disabled) keeps /setup locked
             $users = $store->select('users', []);
             foreach ($users as $u) {
-                if (!empty($u['is_active']) && in_array($u['role'] ?? '', ['superadmin', 'admin'], true)) {
+                $role = strtolower((string)($u['role'] ?? ''));
+                if (in_array($role, ['superadmin', 'admin'], true)) {
                     return false;
                 }
             }
         } catch (\Throwable $e) {
             // Fail-closed if an existing database could not be read (prevents transient SQLite lock unlocking /setup)
-            if (is_file($storageDir . '/atelier.sqlite') || is_file($storageDir . '/atelier_db/users.json')) {
+            if (is_file($storageDir . '/atelier.sqlite')
+                || is_file($storageDir . '/atelier_db/users.json')
+                || is_file($storageDir . '/atelier_db/storage_meta.json')) {
                 return false;
             }
         }
@@ -133,6 +143,14 @@ class SetupWizard {
             if (empty($created['success'])) {
                 return $created;
             }
+
+            // Security (SEC-2026-C02): Persist durable setup_completed marker in storage_meta
+            $completedAt = time();
+            AtelierStore::forRoot($projectRoot)->upsert('storage_meta', 'meta_key', [
+                'meta_key'   => 'setup_completed',
+                'meta_value' => (string)$completedAt,
+                'updated_at' => $completedAt
+            ]);
 
             if ($publicBaseUrl !== '' && preg_match('#^https?://#i', $publicBaseUrl)
                 && !preg_match('/[\x00-\x1f\x7f]/', $publicBaseUrl)

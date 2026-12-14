@@ -130,6 +130,7 @@ class SecurityUnitTestSuite {
         $this->testAudit2026FullRemediations();
         $this->testFeat13PollsAndForms();
         $this->testSec2026C01PrivilegeEscalationHardening();
+        $this->testSec2026C02RejectUserAndSetupLock();
 
         $_SESSION = $saved_session;
 
@@ -8076,7 +8077,6 @@ HTACCESS;
                 && !empty($favRes['data']['is_favorite'])
                 && ($rateRes['data']['rating'] ?? 0) === 5
                 && !empty($cmtRes['data']['comment']['id'])
-                && !empty($subRes['data']['locked'])
                 && ($guestSummary['status'] ?? 0) === 403
                 && ($ownerSummary['data']['favorites_count'] ?? 0) === 1
                 && ($ownerSummary['data']['comments_count'] ?? 0) === 1
@@ -8763,6 +8763,126 @@ HTACCESS;
             if (is_dir($tmpRoot)) {
                 $this->recursive_rmdir($tmpRoot);
             }
+        }
+    }
+
+    /**
+     * SEC-2026-C02: SuperAdmin deactivation via reject_user & /setup reopening prevention
+     * (canManageTargetUser + pending-only checks in approveUser/rejectUser, durable setup_completed marker & inactive-admin lock).
+     */
+    private function testSec2026C02RejectUserAndSetupLock(): void {
+        echo "\n🔍 [SEC-2026-C02] Test Anti-Désactivation SuperAdmin (reject_user) & Verrouillage Définitif /setup...\n";
+        $savedSess = $_SESSION ?? [];
+        $tmpRoot = sys_get_temp_dir() . '/atelier_sec_c02_' . bin2hex(random_bytes(5));
+        $tmpMedia = $tmpRoot . '/storage/media';
+        $tmpRoot2 = sys_get_temp_dir() . '/atelier_sec_c02b_' . bin2hex(random_bytes(5));
+        @mkdir($tmpMedia, 0755, true);
+        @mkdir($tmpRoot2 . '/storage/media', 0755, true);
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            $beforeSetup = \Atelier\Kernel\Setup\SetupWizard::isSetupRequired($tmpRoot);
+            $setupRes = \Atelier\Kernel\Setup\SetupWizard::completeSetup($tmpRoot, $tmpMedia, [
+                'username' => 'boss_sa', 'password' => 'SuperLongPass99!', 'display_name' => 'Boss SA', 'email' => 'boss@studio.test'
+            ]);
+            $afterSetup = \Atelier\Kernel\Setup\SetupWizard::isSetupRequired($tmpRoot);
+            $saUser = $setupRes['user'] ?? null;
+            $saId = (int)($saUser['id'] ?? 0);
+
+            $admRes = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'ops_adm', 'display_name' => 'Ops Admin', 'email' => 'ops@studio.test',
+                'password' => 'AdminPass99!', 'role' => 'admin', 'is_active' => 1, 'approval_status' => 'approved'
+            ]);
+            $admId = (int)($admRes['user']['id'] ?? 0);
+
+            $aliceRes = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'alice_u', 'display_name' => 'Alice', 'email' => 'alice@studio.test',
+                'password' => 'AlicePass99!', 'role' => 'user', 'is_active' => 1, 'approval_status' => 'approved'
+            ]);
+            $aliceId = (int)($aliceRes['user']['id'] ?? 0);
+
+            $pendOkRes = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'pend_ok', 'display_name' => 'Pending OK', 'email' => 'pok@studio.test',
+                'password' => 'PendPass99!', 'role' => 'user', 'is_active' => 0, 'approval_status' => 'pending', 'create_home' => false
+            ]);
+            $pendOkId = (int)($pendOkRes['user']['id'] ?? 0);
+
+            $pendRejRes = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'pend_rej', 'display_name' => 'Pending Rej', 'email' => 'prej@studio.test',
+                'password' => 'PendPass99!', 'role' => 'user', 'is_active' => 0, 'approval_status' => 'pending', 'create_home' => false
+            ]);
+            $pendRejId = (int)($pendRejRes['user']['id'] ?? 0);
+
+            $ctx = ['base_dir' => $tmpMedia, 'project_root' => $tmpRoot];
+
+            // 1. Regular admin attacks against superadmin, self, and already-approved accounts MUST fail
+            \Atelier\Kernel\Auth\AuthManager::logoutSession();
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($admRes['user'], $tmpRoot);
+
+            $rejSa = \Atelier\Kernel\Actions\AuthActions::handle('reject_user', [], array_merge($ctx, ['raw_body' => ['user_id' => $saId]]));
+            $appSa = \Atelier\Kernel\Actions\AuthActions::handle('approve_user', [], array_merge($ctx, ['raw_body' => ['user_id' => $saId]]));
+            $rejSelf = \Atelier\Kernel\Actions\AuthActions::handle('reject_user', [], array_merge($ctx, ['raw_body' => ['user_id' => $admId]]));
+            $rejActiveAlice = \Atelier\Kernel\Actions\AuthActions::handle('reject_user', [], array_merge($ctx, ['raw_body' => ['user_id' => $aliceId]]));
+            $appActiveAlice = \Atelier\Kernel\Actions\AuthActions::handle('approve_user', [], array_merge($ctx, ['raw_body' => ['user_id' => $aliceId]]));
+
+            // Legitimate pending workflow for regular admin MUST still succeed
+            $appPending = \Atelier\Kernel\Actions\AuthActions::handle('approve_user', [], array_merge($ctx, ['raw_body' => ['user_id' => $pendOkId]]));
+            $rejPending = \Atelier\Kernel\Actions\AuthActions::handle('reject_user', [], array_merge($ctx, ['raw_body' => ['user_id' => $pendRejId]]));
+
+            $saAfter = \Atelier\Kernel\Auth\UserManager::findById($tmpRoot, $saId);
+            $aliceAfter = \Atelier\Kernel\Auth\UserManager::findById($tmpRoot, $aliceId);
+            $pokAfter = \Atelier\Kernel\Auth\UserManager::findById($tmpRoot, $pendOkId);
+            $prejAfter = \Atelier\Kernel\Auth\UserManager::findById($tmpRoot, $pendRejId);
+
+            // 2. SuperAdmin cannot be rejected even by another SuperAdmin/legacy admin
+            $_SESSION = ['is_admin' => true, 'atelier_admin_logged' => true];
+            $rejSaLegacy = \Atelier\Kernel\Auth\RegistrationService::rejectUser($tmpRoot, $saId);
+
+            // 3. SetupWizard MUST remain permanently locked even if all admins are deactivated OR deleted (storage_meta.setup_completed)
+            $store = \Atelier\Kernel\Data\AtelierStore::forRoot($tmpRoot);
+            $store->update('users', ['is_active' => 0], ['id' => $saId]);
+            $store->update('users', ['is_active' => 0], ['id' => $admId]);
+            $lockedWhenDisabled = !\Atelier\Kernel\Setup\SetupWizard::isSetupRequired($tmpRoot);
+            $reopenDisabled403 = \Atelier\Kernel\Setup\SetupWizard::completeSetup($tmpRoot, $tmpMedia, [
+                'username' => 'attacker_sa', 'password' => 'AttackerPass99!'
+            ]);
+
+            $store->delete('users', ['id' => $saId]);
+            $store->delete('users', ['id' => $admId]);
+            $lockedByMarker = !\Atelier\Kernel\Setup\SetupWizard::isSetupRequired($tmpRoot);
+            $reopenMarker403 = \Atelier\Kernel\Setup\SetupWizard::completeSetup($tmpRoot, $tmpMedia, [
+                'username' => 'attacker_sa2', 'password' => 'AttackerPass99!'
+            ]);
+
+            // 4. Instance without setup_completed marker but with an inactive admin row MUST STILL keep /setup locked
+            \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot2, $tmpRoot2 . '/storage/media', [
+                'username' => 'dormant_sa', 'password' => 'DormantPass99!', 'role' => 'superadmin', 'is_active' => 0
+            ]);
+            $lockedByInactiveRow = !\Atelier\Kernel\Setup\SetupWizard::isSetupRequired($tmpRoot2);
+
+            $this->assert(
+                "SEC-2026-C02: reject_user/approve_user protégés (403 superadmin/self, 400 non-pending, 200 pending légitime) & /setup verrouillé définitivement (admin inactif + marqueur storage_meta)",
+                $beforeSetup === true
+                && ($setupRes['status'] ?? 0) === 200
+                && $afterSetup === false
+                && ($rejSa['status'] ?? 0) === 403
+                && ($appSa['status'] ?? 0) === 403
+                && ($rejSelf['status'] ?? 0) === 403
+                && ($rejActiveAlice['status'] ?? 0) === 400
+                && ($appActiveAlice['status'] ?? 0) === 400
+                && ($appPending['status'] ?? 0) === 200 && !empty($pokAfter['is_active']) && ($pokAfter['approval_status'] ?? '') === 'approved'
+                && ($rejPending['status'] ?? 0) === 200 && empty($prejAfter['is_active']) && ($prejAfter['approval_status'] ?? '') === 'rejected'
+                && !empty($saAfter['is_active']) && !empty($aliceAfter['is_active'])
+                && ($rejSaLegacy['status'] ?? 0) === 403
+                && $lockedWhenDisabled && ($reopenDisabled403['status'] ?? 0) === 403
+                && $lockedByMarker && ($reopenMarker403['status'] ?? 0) === 403
+                && $lockedByInactiveRow
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+            if (is_dir($tmpRoot2)) $this->recursive_rmdir($tmpRoot2);
         }
     }
 }

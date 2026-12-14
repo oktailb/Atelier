@@ -534,7 +534,7 @@ class AuthActions {
             }
             $allUsers = UserManager::listUsers($project_root);
             $pendingUsers = array_values(array_filter($allUsers, function ($u) {
-                return ($u['approval_status'] ?? 'approved') === 'pending' || (empty($u['is_active']) && ($u['approval_status'] ?? '') !== 'rejected');
+                return strtolower((string)($u['approval_status'] ?? 'approved')) === 'pending';
             }));
             return ['status' => 200, 'data' => [
                 'success'       => true,
@@ -607,6 +607,10 @@ class AuthActions {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $uid = (int)($in['user_id'] ?? $in['id'] ?? 0);
+            // Security (SEC-2026-C02): Regular admins may never target superadmin accounts
+            if (!AuthManager::canManageTargetUser($project_root, $uid)) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
             $res = RegistrationService::approveUser($project_root, $base_dir, $uid, $lang);
             return ['status' => $res['status'], 'data' => $res];
         }
@@ -616,6 +620,10 @@ class AuthActions {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $uid = (int)($in['user_id'] ?? $in['id'] ?? 0);
+            // Security (SEC-2026-C02): Regular admins may never reject/disable superadmin accounts
+            if (!AuthManager::canManageTargetUser($project_root, $uid)) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
+            }
             $res = RegistrationService::rejectUser($project_root, $uid);
             return ['status' => $res['status'], 'data' => $res];
         }

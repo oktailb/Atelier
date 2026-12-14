@@ -709,7 +709,7 @@
     const isSuperAdmin = !meRes || !meRes.user || String(meRes.user.role || '').toLowerCase() === 'superadmin';
     const users = (usersRes && usersRes.success && Array.isArray(usersRes.users)) ? usersRes.users : [];
     const groups = (groupsRes && groupsRes.success && Array.isArray(groupsRes.groups)) ? groupsRes.groups : [];
-    const pendingUsers = users.filter(u => (u.approval_status || 'approved') === 'pending' || (!u.is_active && (u.approval_status || '') !== 'rejected'));
+    const pendingUsers = users.filter(u => String(u.approval_status || 'approved').toLowerCase() === 'pending');
     const storageUnits = [];
     if (extMountsRes && extMountsRes.success && Array.isArray(extMountsRes.mounts)) {
       extMountsRes.mounts.forEach(m => {

@@ -551,10 +551,21 @@ class RegistrationService {
     }
 
     public static function approveUser(string $projectRoot, string $mediaDir, int $userId, string $lang = 'fr'): array {
+        // Security (SEC-2026-C02): Defense-in-depth RBAC check on target account
+        if (!AuthManager::isAdminLoggedIn() || !AuthManager::canManageTargetUser($projectRoot, $userId)) {
+            return ['success' => false, 'status' => 403, 'error' => 'Insufficient permissions to approve this account.'];
+        }
         $store = AtelierStore::forRoot($projectRoot);
         $user = $store->selectOne('users', ['id' => $userId]);
         if (!$user) {
             return ['success' => false, 'status' => 404, 'error' => 'User not found.'];
+        }
+        $targetRole = strtolower((string)($user['role'] ?? 'user'));
+        if ($targetRole === 'superadmin') {
+            return ['success' => false, 'status' => 403, 'error' => 'SuperAdmin accounts cannot be modified via registration approval.'];
+        }
+        if (strtolower((string)($user['approval_status'] ?? 'approved')) !== 'pending') {
+            return ['success' => false, 'status' => 400, 'error' => 'Account is not pending approval.'];
         }
 
         $now = time();
@@ -588,10 +599,46 @@ class RegistrationService {
     }
 
     public static function rejectUser(string $projectRoot, int $userId): array {
+        // Security (SEC-2026-C02): Defense-in-depth RBAC + anti-lockout guards
+        if (!AuthManager::isAdminLoggedIn() || !AuthManager::canManageTargetUser($projectRoot, $userId)) {
+            return ['success' => false, 'status' => 403, 'error' => 'Insufficient permissions to reject this account.'];
+        }
+        $cur = AuthManager::getCurrentUser();
+        if ($cur && (int)($cur['id'] ?? 0) === $userId) {
+            return ['success' => false, 'status' => 403, 'error' => 'You cannot reject your own account.'];
+        }
+
         $store = AtelierStore::forRoot($projectRoot);
         $user = $store->selectOne('users', ['id' => $userId]);
         if (!$user) {
             return ['success' => false, 'status' => 404, 'error' => 'User not found.'];
+        }
+
+        $targetRole = strtolower((string)($user['role'] ?? 'user'));
+        if ($targetRole === 'superadmin') {
+            AuditLogger::log($projectRoot, 'user_reject_blocked', (string)$user['home_dir'], 'denied', [
+                'target_user_id' => $userId,
+                'reason'         => 'cannot_reject_superadmin'
+            ]);
+            return ['success' => false, 'status' => 403, 'error' => 'SuperAdmin accounts cannot be rejected or disabled via registration workflow.'];
+        }
+
+        if (strtolower((string)($user['approval_status'] ?? 'approved')) !== 'pending') {
+            return ['success' => false, 'status' => 400, 'error' => 'Only accounts with pending approval status can be rejected.'];
+        }
+
+        // Never disable the last active administrator account
+        if (in_array($targetRole, ['admin', 'superadmin'], true) && !empty($user['is_active'])) {
+            $otherActiveAdmins = 0;
+            foreach ($store->select('users', []) as $uRow) {
+                $r = strtolower((string)($uRow['role'] ?? 'user'));
+                if ((int)($uRow['id'] ?? 0) !== $userId && !empty($uRow['is_active']) && in_array($r, ['admin', 'superadmin'], true)) {
+                    $otherActiveAdmins++;
+                }
+            }
+            if ($otherActiveAdmins === 0) {
+                return ['success' => false, 'status' => 400, 'error' => 'Cannot disable the last active administrator account.'];
+            }
         }
 
         $store->update('users', [
@@ -599,6 +646,7 @@ class RegistrationService {
             'is_active'       => 0,
             'updated_at'      => time()
         ], ['id' => $userId]);
+        SessionRegistry::revokeAllForUser($projectRoot, $userId);
 
         AuditLogger::log($projectRoot, 'user_reject', (string)$user['home_dir'], 'ok', ['username' => $user['username']]);
         return [
