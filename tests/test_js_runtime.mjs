@@ -6751,6 +6751,140 @@ try {
           pollsLocParity && pollsClean && pollsAgentOk,
           `loc=${pollsLocParity}(${pollsFrK.length}),clean=${pollsClean},agent=${pollsAgentOk}`
         );
+
+        // SEC-2026-C03: E2EE Key Substitution Defense (vaultRootKey-authenticated homeFolderKey, KEM v2 context binding, anti-shadowing, longest-prefix & fail-closed)
+        let c03Bundle = null;
+        const c03Win = {
+          crypto: globalThis.crypto,
+          TextEncoder: globalThis.TextEncoder,
+          TextDecoder: globalThis.TextDecoder,
+          btoa: globalThis.btoa,
+          atob: globalThis.atob,
+          Blob: globalThis.Blob,
+          ATELIER_CURRENT_USER: { id: 42, username: 'alice', home_dir: 'users/alice' },
+          ATELIER_USER_HOME: 'users/alice',
+          ATELIER_CRYPTO_POLICY: {
+            user_storage_mode: 'e2ee_encrypted',
+            active_suite_id: 'p384-mlkem1024-aes256gcm-sha384',
+            pbkdf2_iterations: 10000
+          },
+          sys: {
+            api: {
+              post: async (act, body) => {
+                if (act === 'crypto_register_vault') {
+                  c03Bundle = Object.assign({ owner_user_id: 42, home_dir: 'users/alice', fingerprint: 'uid:42:fp1' }, body.vault);
+                  return { success: true, fingerprint: 'uid:42:fp1', bundle: c03Bundle };
+                }
+                return { success: true };
+              },
+              get: async () => ({ success: true, initialized: true, bundle: c03Bundle, folder_keys: [] })
+            }
+          }
+        };
+        const c03MlKemSrc = fs.readFileSync(path.join(rootDir, 'system/userland/crypto/MlKem1024.js'), 'utf8');
+        const c03E2eeSrc = fs.readFileSync(path.join(rootDir, 'system/userland/services/E2eeCryptoService.js'), 'utf8');
+        new Function('window', c03MlKemSrc)(c03Win);
+        new Function('window', c03E2eeSrc)(c03Win);
+        const c03Rec = c03Win.AtelierE2ee.generateRecoveryKey();
+        await c03Win.sys.e2ee.initializeUserVault('AliceVaultPass!2026', c03Rec, true);
+        const c03OrigHomeKey = Uint8Array.from(c03Win.sys.e2ee._session.homeFolderKey);
+        const c03WrappedHomeParsed = JSON.parse(c03Bundle.wrapped_home_folder_key);
+        const c03HomeIsAeadV2 = c03WrappedHomeParsed.v === 2 && c03WrappedHomeParsed.alg === 'aead-vault-root-v2' && !c03WrappedHomeParsed.mlkem1024_ct_b64;
+
+        // Attack 1: Compromised server substitutes wrapped_home_folder_key with a KEM-wrapped evil key using Alice's public_key
+        const evilKey = globalThis.crypto.getRandomValues(new Uint8Array(32));
+        const evilKemHome = await c03Win.AtelierE2ee.encapsulateKeyForRecipient(evilKey, c03Bundle.public_key, c03Bundle.suite_id, {
+          purpose: 'home_folder_key', folder_path: 'users/alice', owner_user_id: '42'
+        });
+        c03Win.sys.e2ee.lock();
+        let c03KemSubBlocked = false;
+        try {
+          await c03Win.sys.e2ee.unlockWithPassphrase('AliceVaultPass!2026', {
+            success: true, initialized: true,
+            bundle: Object.assign({}, c03Bundle, { wrapped_home_folder_key: JSON.stringify(evilKemHome) }),
+            folder_keys: []
+          });
+        } catch (err) {
+          c03KemSubBlocked = true;
+        }
+
+        // Attack 2: Compromised server replays Alice's v2 wrapped_home_folder_key under another user/home_dir
+        c03Win.ATELIER_CURRENT_USER = { id: 99, username: 'mallory', home_dir: 'users/mallory' };
+        c03Win.ATELIER_USER_HOME = 'users/mallory';
+        let c03CrossUserHomeBlocked = false;
+        try {
+          await c03Win.sys.e2ee.unlockWithPassphrase('AliceVaultPass!2026', {
+            success: true, initialized: true,
+            bundle: Object.assign({}, c03Bundle, { owner_user_id: 99, home_dir: 'users/mallory' }),
+            folder_keys: []
+          });
+        } catch (err) {
+          c03CrossUserHomeBlocked = true;
+        }
+        c03Win.ATELIER_CURRENT_USER = { id: 42, username: 'alice', home_dir: 'users/alice' };
+        c03Win.ATELIER_USER_HOME = 'users/alice';
+
+        // Attack 3 & 4: folder_keys shadowing users/alice + cross-folder replay + longest-prefix + fail-closed foreign path
+        const sharedParentKey = globalThis.crypto.getRandomValues(new Uint8Array(32));
+        const sharedChildKey = globalThis.crypto.getRandomValues(new Uint8Array(32));
+        const wrappedShadowHome = await c03Win.AtelierE2ee.encapsulateKeyForRecipient(evilKey, c03Bundle.public_key, c03Bundle.suite_id, {
+          purpose: 'folder_key', folder_path: 'users/alice/Documents', owner_user_id: '42'
+        });
+        const wrappedShadowRoot = await c03Win.AtelierE2ee.encapsulateKeyForRecipient(evilKey, c03Bundle.public_key, c03Bundle.suite_id, {
+          purpose: 'folder_key', folder_path: 'users', owner_user_id: '42'
+        });
+        const wrappedParent = await c03Win.AtelierE2ee.encapsulateKeyForRecipient(sharedParentKey, c03Bundle.public_key, c03Bundle.suite_id, {
+          purpose: 'folder_key', folder_path: 'users/bob/Shared', owner_user_id: '42'
+        });
+        const wrappedChild = await c03Win.AtelierE2ee.encapsulateKeyForRecipient(sharedChildKey, c03Bundle.public_key, c03Bundle.suite_id, {
+          purpose: 'folder_key', folder_path: 'users/bob/Shared/Sub', owner_user_id: '42'
+        });
+        await c03Win.sys.e2ee.unlockWithPassphrase('AliceVaultPass!2026', {
+          success: true, initialized: true,
+          bundle: c03Bundle,
+          folder_keys: [
+            { folder_path: 'users/alice/Documents', wrapped_folder_key: JSON.stringify(wrappedShadowHome), key_version: 1 },
+            { folder_path: 'users', wrapped_folder_key: JSON.stringify(wrappedShadowRoot), key_version: 1 },
+            // Cross-folder replay attack: wrappedParent (bound to users/bob/Shared) replayed as users/bob/Other
+            { folder_path: 'users/bob/Other', wrapped_folder_key: JSON.stringify(wrappedParent), key_version: 1 },
+            { folder_path: 'users/bob/Shared', wrapped_folder_key: JSON.stringify(wrappedParent), key_version: 1 },
+            { folder_path: 'users/bob/Shared/Sub', wrapped_folder_key: JSON.stringify(wrappedChild), key_version: 1 }
+          ]
+        });
+
+        // Even if someone mutates _session.folderKeys directly, homeDir must NEVER be shadowed
+        c03Win.sys.e2ee._session.folderKeys.set('users/alice', evilKey);
+        const resolvedHome = c03Win.sys.e2ee.getFolderKeyForPath('users/alice/Documents/secret.pdf');
+        const homeProtected = resolvedHome instanceof Uint8Array && resolvedHome.every((b, i) => b === c03OrigHomeKey[i]);
+        const shadowStripped = !c03Win.sys.e2ee._session.folderKeys.has('users/alice/Documents')
+          && !c03Win.sys.e2ee._session.folderKeys.has('users')
+          && !c03Win.sys.e2ee._session.folderKeys.has('users/bob/Other');
+        const resolvedChild = c03Win.sys.e2ee.getFolderKeyForPath('users/bob/Shared/Sub/plan.md');
+        const resolvedParent = c03Win.sys.e2ee.getFolderKeyForPath('users/bob/Shared/readme.md');
+        const longestPrefixOk = resolvedChild instanceof Uint8Array && resolvedChild.every((b, i) => b === sharedChildKey[i])
+          && resolvedParent instanceof Uint8Array && resolvedParent.every((b, i) => b === sharedParentKey[i]);
+        const foreignNull = c03Win.sys.e2ee.getFolderKeyForPath('users/charlie/Private/doc.pdf') === null;
+        let foreignEncryptBlocked = false;
+        try {
+          await c03Win.sys.e2ee.encryptBlobForPath(new Blob(['top-secret']), 'users/charlie/Private', 'doc.txt');
+        } catch (err) {
+          foreignEncryptBlocked = true;
+        }
+        // Direct KEM v2 cross-purpose replay check
+        let crossPurposeBlocked = false;
+        try {
+          await c03Win.AtelierE2ee.decapsulateKeyWithIdentity(wrappedParent, c03Win.sys.e2ee._session.privateKey, {
+            purpose: 'home_folder_key', folder_path: 'users/bob/Shared', owner_user_id: '42', strict: true
+          });
+        } catch (err) {
+          crossPurposeBlocked = true;
+        }
+        c03Win.sys.e2ee.lock();
+
+        assert("SEC-2026-C03 (E2EE Anti-Substitution): homeFolderKey AEAD vaultRootKey, rejet substitution KEM/cross-user, liaison contexte KEM v2, anti-recouvrement homeDir, plus long préfixe & fail-closed",
+          c03HomeIsAeadV2 && c03KemSubBlocked && c03CrossUserHomeBlocked && homeProtected && shadowStripped && longestPrefixOk && foreignNull && foreignEncryptBlocked && crossPurposeBlocked,
+          `aeadV2=${c03HomeIsAeadV2},kemSub=${c03KemSubBlocked},xUser=${c03CrossUserHomeBlocked},home=${homeProtected},strip=${shadowStripped},lpm=${longestPrefixOk},null=${foreignNull},encBlk=${foreignEncryptBlocked},xPurp=${crossPurposeBlocked}`
+        );
       }
     }
   }

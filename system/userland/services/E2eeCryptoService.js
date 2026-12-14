@@ -246,11 +246,126 @@
     return { suiteId: suite.id, publicKey, privateKey };
   }
 
+  function normalizeVfsPath(p) {
+    return String(p || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  }
+
+  function isPathWithinDir(path, dir) {
+    const cleanPath = normalizeVfsPath(path);
+    const cleanDir = normalizeVfsPath(dir);
+    if (!cleanPath || !cleanDir) return false;
+    return cleanPath === cleanDir || cleanPath.startsWith(cleanDir + '/');
+  }
+
+  function doPathsOverlap(a, b) {
+    return isPathWithinDir(a, b) || isPathWithinDir(b, a);
+  }
+
+  function normalizeWrapContext(ctx = {}) {
+    const c = (ctx && typeof ctx === 'object') ? ctx : {};
+    return {
+      purpose: String(c.purpose || 'folder_key').trim() || 'folder_key',
+      folder_path: normalizeVfsPath(c.folder_path || ''),
+      owner_user_id: (c.owner_user_id != null && c.owner_user_id !== '') ? String(c.owner_user_id) : ''
+    };
+  }
+
+  async function computeRecipientPubBinding(suite, ekBytes, ecdhJwkOrPubRaw) {
+    let recEcdhRaw = null;
+    if (suite.hybrid) {
+      if (ecdhJwkOrPubRaw instanceof Uint8Array) {
+        recEcdhRaw = ecdhJwkOrPubRaw;
+      } else if (ecdhJwkOrPubRaw && typeof ecdhJwkOrPubRaw === 'object') {
+        const pubOnlyJwk = {
+          kty: ecdhJwkOrPubRaw.kty || 'EC',
+          crv: ecdhJwkOrPubRaw.crv,
+          x: ecdhJwkOrPubRaw.x,
+          y: ecdhJwkOrPubRaw.y,
+          ext: true
+        };
+        const pubKey = await getCrypto().subtle.importKey(
+          'jwk',
+          pubOnlyJwk,
+          { name: 'ECDH', namedCurve: suite.eccCurve },
+          true,
+          []
+        );
+        recEcdhRaw = new Uint8Array(await getCrypto().subtle.exportKey('raw', pubKey));
+      } else {
+        throw new Error(`Missing recipient ECDH ${suite.eccCurve} public key for KEM transcript binding.`);
+      }
+    }
+    const pubBindBytes = recEcdhRaw ? concatBytes(ekBytes, recEcdhRaw) : ekBytes;
+    const digest = new Uint8Array(await getCrypto().subtle.digest(suite.hash, pubBindBytes));
+    return { recEcdhRaw, pkHashB64u: toBase64Url(digest) };
+  }
+
+  function buildKemContextTag(ctx, pkHashB64u) {
+    return `purpose=${ctx.purpose}|folder=${ctx.folder_path}|owner=${ctx.owner_user_id}|pk=${pkHashB64u}`;
+  }
+
+  function buildHomeKeyAad(ownerUserId, homeDir) {
+    const uid = (ownerUserId != null && ownerUserId !== '') ? String(ownerUserId) : '';
+    const home = normalizeVfsPath(homeDir || '');
+    return utf8Encode(`atelier-home-fk-v2|uid:${uid}|home:${home}`);
+  }
+
+  async function computeKeySha384B64u(rawKeyBytes) {
+    const digest = new Uint8Array(await getCrypto().subtle.digest('SHA-384', rawKeyBytes));
+    return toBase64Url(digest);
+  }
+
+  function constantTimeEqualStrings(a, b) {
+    const sa = String(a || '');
+    const sb = String(b || '');
+    if (sa.length !== sb.length || sa.length === 0) return false;
+    let diff = 0;
+    for (let i = 0; i < sa.length; i++) {
+      diff |= (sa.charCodeAt(i) ^ sb.charCodeAt(i));
+    }
+    return diff === 0;
+  }
+
+  async function wrapHomeFolderKeyWithVaultRoot(homeFolderKey, vaultRootKey, bindingCtx = {}) {
+    if (!(homeFolderKey instanceof Uint8Array) || homeFolderKey.length !== 32) {
+      throw new Error('Invalid homeFolderKey (expected 32 bytes).');
+    }
+    if (!(vaultRootKey instanceof Uint8Array) || vaultRootKey.length !== 32) {
+      throw new Error('vaultRootKey is required to authenticate homeFolderKey.');
+    }
+    const aad = buildHomeKeyAad(bindingCtx.owner_user_id, bindingCtx.home_dir);
+    const enc = await aesGcmEncrypt(vaultRootKey, homeFolderKey, aad);
+    return {
+      v: 2,
+      alg: 'aead-vault-root-v2',
+      iv_b64: toBase64(enc.iv),
+      ct_b64: toBase64(enc.ct)
+    };
+  }
+
+  async function unwrapHomeFolderKeyWithVaultRoot(wrappedObj, vaultRootKey, bindingCtx = {}) {
+    const obj = typeof wrappedObj === 'string' ? JSON.parse(wrappedObj) : wrappedObj;
+    if (!obj || obj.v !== 2 || obj.alg !== 'aead-vault-root-v2' || !obj.iv_b64 || !obj.ct_b64) {
+      throw new Error('Unauthenticated or legacy wrapped_home_folder_key rejected for v2 vault (SEC-2026-C03).');
+    }
+    if (!(vaultRootKey instanceof Uint8Array) || vaultRootKey.length !== 32) {
+      throw new Error('vaultRootKey is required to unwrap authenticated homeFolderKey.');
+    }
+    const aad = buildHomeKeyAad(bindingCtx.owner_user_id, bindingCtx.home_dir);
+    const plain = await aesGcmDecrypt(vaultRootKey, fromBase64(obj.iv_b64), fromBase64(obj.ct_b64), aad);
+    if (!(plain instanceof Uint8Array) || plain.length !== 32) {
+      zeroize(plain);
+      throw new Error('Decrypted homeFolderKey has invalid length.');
+    }
+    return plain;
+  }
+
   /**
-   * Hybrid / Pure-PQ KEM Key Encapsulation: wraps `rawSecretBytes` (e.g. 32-byte FolderKey) for `recipientPublicKey`.
-   * Combiner: HKDF-SHA-384/512(IKM = ss_mlkem || ss_ecdh || ct_mlkem || eph_pub_bytes, info = 'atelier-kem-v1:' + suite_id)
+   * Hybrid / Pure-PQ KEM Key Encapsulation (v2 — SEC-2026-C03):
+   * Wraps `rawSecretBytes` (e.g. 32-byte FolderKey) for `recipientPublicKey`, binding recipient static public key
+   * (`ek` + `rec_ecdh_pub`), `folder_path`, `owner_user_id`, and `purpose` in both the HKDF transcript and AEAD AAD.
    */
-  async function encapsulateKeyForRecipient(rawSecretBytes, recipientPublicKey, suiteId) {
+  async function encapsulateKeyForRecipient(rawSecretBytes, recipientPublicKey, suiteId, context = {}) {
     const suite = assertAllowedSuite(suiteId || (recipientPublicKey && recipientPublicKey.suite_id));
     if (!recipientPublicKey || !recipientPublicKey.mlkem1024_ek_b64) {
       throw new Error('Recipient public key is missing mlkem1024_ek_b64.');
@@ -261,13 +376,15 @@
 
     const ek = fromBase64(recipientPublicKey.mlkem1024_ek_b64);
     const { ct: mlkemCt, ss: mlkemSs } = await getMlKem().encapsulate(ek);
+    const ctx = normalizeWrapContext(context);
 
     let ecdhSs = null;
     let ikm = null;
     let wrapKey = null;
     try {
-      let ikmParts = [mlkemSs];
+      let ikmParts;
       let ephJwk = null;
+      const { recEcdhRaw, pkHashB64u } = await computeRecipientPubBinding(suite, ek, recipientPublicKey.ecdh_jwk);
 
       if (suite.hybrid) {
         if (!recipientPublicKey.ecdh_jwk || recipientPublicKey.ecdh_jwk.crv !== suite.eccCurve) {
@@ -280,20 +397,24 @@
         ecdhSs = new Uint8Array(await subtle.deriveBits({ name: 'ECDH', public: recPub }, ephKp.privateKey, bitLen));
         ephJwk = await subtle.exportKey('jwk', ephKp.publicKey);
         const ephRaw = new Uint8Array(await subtle.exportKey('raw', ephKp.publicKey));
-        ikmParts = [mlkemSs, ecdhSs, mlkemCt, ephRaw];
+        ikmParts = [mlkemSs, ecdhSs, mlkemCt, ephRaw, ek, recEcdhRaw];
       } else {
-        ikmParts = [mlkemSs, mlkemCt];
+        ikmParts = [mlkemSs, mlkemCt, ek];
       }
 
       const salt = randBytes(32);
+      const ctxTag = buildKemContextTag(ctx, pkHashB64u);
       ikm = concatBytes(...ikmParts);
-      wrapKey = await hkdfDeriveBytes(ikm, salt, `atelier-kem-v1:${suite.id}`, suite.hash, 32);
-      const aad = utf8Encode(`atelier-wrap-v1:${suite.id}`);
+      wrapKey = await hkdfDeriveBytes(ikm, salt, `atelier-kem-v2:${suite.id}|${ctxTag}`, suite.hash, 32);
+      const aad = utf8Encode(`atelier-wrap-v2:${suite.id}|${ctxTag}`);
       const { iv, ct } = await aesGcmEncrypt(wrapKey, rawSecretBytes, aad);
 
       return {
-        v: 1,
+        v: 2,
         suite_id: suite.id,
+        purpose: ctx.purpose,
+        folder_path: ctx.folder_path,
+        owner_user_id: ctx.owner_user_id,
         mlkem1024_ct_b64: toBase64(mlkemCt),
         ephemeral_ecdh_jwk: ephJwk,
         hkdf_salt_b64: toBase64(salt),
@@ -308,7 +429,7 @@
     }
   }
 
-  async function decapsulateKeyWithIdentity(wrappedObj, privateIdentity) {
+  async function decapsulateKeyWithIdentity(wrappedObj, privateIdentity, expectedContext = null) {
     const obj = typeof wrappedObj === 'string' ? JSON.parse(wrappedObj) : wrappedObj;
     const suite = assertAllowedSuite(obj.suite_id);
     if (!privateIdentity || !privateIdentity.mlkem1024_dk_b64) {
@@ -319,6 +440,12 @@
       throw new Error(`Wrapped key suite (${obj.suite_id}) does not match identity suite (${privateIdentity.suite_id}).`);
     }
 
+    const strictV2 = !expectedContext || expectedContext.strict !== false;
+    const isV2 = Number(obj.v) === 2;
+    if (!isV2 && strictV2) {
+      throw new Error('Unauthenticated legacy KEM v1 wrapped key rejected (v2 context-bound envelope required).');
+    }
+
     const dk = fromBase64(privateIdentity.mlkem1024_dk_b64);
     const mlkemCt = fromBase64(obj.mlkem1024_ct_b64);
     const mlkemSs = await getMlKem().decapsulate(dk, mlkemCt);
@@ -327,23 +454,78 @@
     let ikm = null;
     let wrapKey = null;
     try {
-      let ikmParts = [mlkemSs];
-      if (suite.hybrid) {
-        const subtle = getCrypto().subtle;
-        const ephPub = await subtle.importKey('jwk', obj.ephemeral_ecdh_jwk, { name: 'ECDH', namedCurve: suite.eccCurve }, true, []);
-        const ownPriv = await subtle.importKey('jwk', privateIdentity.ecdh_jwk, { name: 'ECDH', namedCurve: suite.eccCurve }, false, ['deriveBits']);
-        const bitLen = suite.eccCurve === 'P-521' ? 528 : 384;
-        ecdhSs = new Uint8Array(await subtle.deriveBits({ name: 'ECDH', public: ephPub }, ownPriv, bitLen));
-        const ephRaw = new Uint8Array(await subtle.exportKey('raw', ephPub));
-        ikmParts = [mlkemSs, ecdhSs, mlkemCt, ephRaw];
+      let ikmParts;
+      let hkdfInfo;
+      let aad;
+
+      if (isV2) {
+        // FIPS 203 ML-KEM-1024: dk = dk_PKE(1536) || ek(1568) || H(ek)(32) || z(32)
+        if (dk.length !== 3168) {
+          throw new Error('Invalid ML-KEM-1024 decapsulation key length.');
+        }
+        const ek = dk.subarray(1536, 3104);
+        const { recEcdhRaw, pkHashB64u } = await computeRecipientPubBinding(suite, ek, privateIdentity.ecdh_jwk);
+
+        const objCtx = normalizeWrapContext(obj);
+        const effCtx = Object.assign({}, objCtx);
+        if (expectedContext && typeof expectedContext === 'object') {
+          if (expectedContext.purpose != null && expectedContext.purpose !== '') {
+            const expPurpose = String(expectedContext.purpose).trim();
+            if (objCtx.purpose !== expPurpose) {
+              throw new Error(`Wrapped key purpose mismatch: expected '${expPurpose}', got '${objCtx.purpose}'.`);
+            }
+            effCtx.purpose = expPurpose;
+          }
+          if (expectedContext.folder_path != null) {
+            const expFolder = normalizeVfsPath(expectedContext.folder_path);
+            if (objCtx.folder_path !== expFolder) {
+              throw new Error(`Wrapped key folder_path mismatch: expected '${expFolder}', got '${objCtx.folder_path}'.`);
+            }
+            effCtx.folder_path = expFolder;
+          }
+          if (expectedContext.owner_user_id != null) {
+            const expOwner = expectedContext.owner_user_id === '' ? '' : String(expectedContext.owner_user_id);
+            if (objCtx.owner_user_id !== expOwner) {
+              throw new Error(`Wrapped key owner_user_id mismatch: expected '${expOwner}', got '${objCtx.owner_user_id}'.`);
+            }
+            effCtx.owner_user_id = expOwner;
+          }
+        }
+
+        if (suite.hybrid) {
+          const subtle = getCrypto().subtle;
+          const ephPub = await subtle.importKey('jwk', obj.ephemeral_ecdh_jwk, { name: 'ECDH', namedCurve: suite.eccCurve }, true, []);
+          const ownPriv = await subtle.importKey('jwk', privateIdentity.ecdh_jwk, { name: 'ECDH', namedCurve: suite.eccCurve }, false, ['deriveBits']);
+          const bitLen = suite.eccCurve === 'P-521' ? 528 : 384;
+          ecdhSs = new Uint8Array(await subtle.deriveBits({ name: 'ECDH', public: ephPub }, ownPriv, bitLen));
+          const ephRaw = new Uint8Array(await subtle.exportKey('raw', ephPub));
+          ikmParts = [mlkemSs, ecdhSs, mlkemCt, ephRaw, ek, recEcdhRaw];
+        } else {
+          ikmParts = [mlkemSs, mlkemCt, ek];
+        }
+
+        const ctxTag = buildKemContextTag(effCtx, pkHashB64u);
+        hkdfInfo = `atelier-kem-v2:${suite.id}|${ctxTag}`;
+        aad = utf8Encode(`atelier-wrap-v2:${suite.id}|${ctxTag}`);
       } else {
-        ikmParts = [mlkemSs, mlkemCt];
+        if (suite.hybrid) {
+          const subtle = getCrypto().subtle;
+          const ephPub = await subtle.importKey('jwk', obj.ephemeral_ecdh_jwk, { name: 'ECDH', namedCurve: suite.eccCurve }, true, []);
+          const ownPriv = await subtle.importKey('jwk', privateIdentity.ecdh_jwk, { name: 'ECDH', namedCurve: suite.eccCurve }, false, ['deriveBits']);
+          const bitLen = suite.eccCurve === 'P-521' ? 528 : 384;
+          ecdhSs = new Uint8Array(await subtle.deriveBits({ name: 'ECDH', public: ephPub }, ownPriv, bitLen));
+          const ephRaw = new Uint8Array(await subtle.exportKey('raw', ephPub));
+          ikmParts = [mlkemSs, ecdhSs, mlkemCt, ephRaw];
+        } else {
+          ikmParts = [mlkemSs, mlkemCt];
+        }
+        hkdfInfo = `atelier-kem-v1:${suite.id}`;
+        aad = utf8Encode(`atelier-wrap-v1:${suite.id}`);
       }
 
       const salt = fromBase64(obj.hkdf_salt_b64);
       ikm = concatBytes(...ikmParts);
-      wrapKey = await hkdfDeriveBytes(ikm, salt, `atelier-kem-v1:${suite.id}`, suite.hash, 32);
-      const aad = utf8Encode(`atelier-wrap-v1:${suite.id}`);
+      wrapKey = await hkdfDeriveBytes(ikm, salt, hkdfInfo, suite.hash, 32);
       return await aesGcmDecrypt(wrapKey, fromBase64(obj.iv_b64), fromBase64(obj.wrapped_b64), aad);
     } finally {
       zeroize(dk);
@@ -811,15 +993,65 @@
       );
     }
 
+    _resolveCurrentUserId(bundle = null) {
+      const sharesUser = (window.sys && window.sys.shares && typeof window.sys.shares.getCurrentUser === 'function')
+        ? window.sys.shares.getCurrentUser()
+        : null;
+      const curUser = sharesUser || window.ATELIER_CURRENT_USER || null;
+      if (curUser && curUser.id != null && curUser.id !== '') {
+        return String(curUser.id);
+      }
+      if (bundle && bundle.owner_user_id != null && bundle.owner_user_id !== '') {
+        return String(bundle.owner_user_id);
+      }
+      return '';
+    }
+
+    _resolveEffectiveHomeDir(bundle = null) {
+      const localHome = this._resolveCurrentHomeDir();
+      if (localHome) return localHome;
+      if (this._session && this._session.homeDir) {
+        return normalizeVfsPath(this._session.homeDir);
+      }
+      if (bundle && bundle.home_dir) {
+        return normalizeVfsPath(bundle.home_dir);
+      }
+      return '';
+    }
+
     getFolderKeyForPath(relPath) {
       if (!this._session) return null;
-      const clean = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      const clean = normalizeVfsPath(relPath);
+      if (!clean || clean.includes('..')) return null;
+
+      const homeDir = this._resolveEffectiveHomeDir();
+      // Security (SEC-2026-C03): User's own homeDir ALWAYS uses the vaultRootKey-authenticated homeFolderKey.
+      // Shared folderKeys can NEVER shadow or override homeDir.
+      if (homeDir && isPathWithinDir(clean, homeDir)) {
+        return this._session.homeFolderKey;
+      }
+
+      // Security (SEC-2026-C03): Longest-prefix match on shared folderKeys, strictly excluding homeDir overlaps and 'users' root
+      let bestFolder = '';
+      let bestKey = null;
       if (this._session.folderKeys instanceof Map) {
         for (const [folder, key] of this._session.folderKeys.entries()) {
-          if (clean === folder || clean.startsWith(folder + '/')) {
-            return key;
+          const normFolder = normalizeVfsPath(folder);
+          if (!normFolder || normFolder === 'users' || normFolder.includes('..')) continue;
+          if (homeDir && doPathsOverlap(normFolder, homeDir)) continue;
+          if (isPathWithinDir(clean, normFolder) && normFolder.length > bestFolder.length) {
+            bestFolder = normFolder;
+            bestKey = key;
           }
         }
+      }
+      if (bestKey instanceof Uint8Array) {
+        return bestKey;
+      }
+
+      // Security (SEC-2026-C03): Fail-closed for foreign paths outside homeDir when homeDir is known
+      if (homeDir) {
+        return null;
       }
       return this._session.homeFolderKey;
     }
@@ -849,20 +1081,28 @@
       const identity = await generateIdentityKeys(suiteId);
       const vaultRootKey = randBytes(32);
       const homeFolderKey = randBytes(32);
+      const homeDir = this._resolveEffectiveHomeDir(this._bundleCache && this._bundleCache.bundle);
+      const ownerUserId = this._resolveCurrentUserId(this._bundleCache && this._bundleCache.bundle);
+
+      // Security (SEC-2026-C03): Bind SHA-384(homeFolderKey) inside vaultRootKey-encrypted privateKey
+      // and wrap homeFolderKey directly under vaultRootKey (authenticated AEAD, NEVER public-key KEM)
+      identity.privateKey.home_key_sha384 = await computeKeySha384B64u(homeFolderKey);
 
       // AUD-J-04: v2 immutable VaultRootKey indirection so recovery keys survive unlimited PQ suite upgrades
       const privBytes = utf8Encode(JSON.stringify(identity.privateKey));
-      let encRk, encPriv, encRecovery;
+      let encRk, encPriv, encRecovery, wrappedHome;
       try {
         encRk = await aesGcmEncrypt(masterKey, vaultRootKey, utf8Encode('atelier-rk-v2'));
         encPriv = await aesGcmEncrypt(vaultRootKey, privBytes, utf8Encode(`atelier-priv-v2:${suiteId}`));
         encRecovery = await aesGcmEncrypt(recoveryObj.rawBytes, vaultRootKey, utf8Encode('atelier-recovery-v2'));
+        wrappedHome = await wrapHomeFolderKeyWithVaultRoot(homeFolderKey, vaultRootKey, {
+          owner_user_id: ownerUserId,
+          home_dir: homeDir
+        });
       } finally {
         zeroize(masterKey);
         zeroize(privBytes);
       }
-
-      const wrappedHome = await encapsulateKeyForRecipient(homeFolderKey, identity.publicKey, suiteId);
 
       const res = await api.post('crypto_register_vault', {
         vault: {
@@ -897,6 +1137,8 @@
       this._session = {
         suiteId,
         fingerprint: (res.bundle && res.bundle.fingerprint) || res.fingerprint || null,
+        ownerUserId: ownerUserId || ((res.bundle && res.bundle.owner_user_id != null) ? String(res.bundle.owner_user_id) : ''),
+        homeDir: homeDir || normalizeVfsPath((res.bundle && res.bundle.home_dir) || ''),
         publicKey: identity.publicKey,
         privateKey: identity.privateKey,
         vaultRootKey,
@@ -978,22 +1220,63 @@
 
     async _activateSession(data, privateKey, passphraseForRewrap = null, vaultRootKey = null) {
       const b = data.bundle;
-      const homeFolderKey = await decapsulateKeyWithIdentity(b.wrapped_home_folder_key, privateKey);
+      const homeDir = this._resolveEffectiveHomeDir(b);
+      const ownerUserId = this._resolveCurrentUserId(b);
+
+      // Security (SEC-2026-C03): On v2 vaults (with vaultRootKey), homeFolderKey MUST be AEAD-authenticated
+      // under vaultRootKey (never unauthenticated public-key KEM) and match any privateKey commitment.
+      let homeFolderKey;
+      if (vaultRootKey instanceof Uint8Array) {
+        homeFolderKey = await unwrapHomeFolderKeyWithVaultRoot(b.wrapped_home_folder_key, vaultRootKey, {
+          owner_user_id: ownerUserId,
+          home_dir: homeDir
+        });
+      } else {
+        homeFolderKey = await decapsulateKeyWithIdentity(b.wrapped_home_folder_key, privateKey, {
+          purpose: 'home_folder_key',
+          folder_path: homeDir,
+          owner_user_id: ownerUserId,
+          strict: false
+        });
+      }
+      if (privateKey && privateKey.home_key_sha384) {
+        const actualHash = await computeKeySha384B64u(homeFolderKey);
+        if (!constantTimeEqualStrings(actualHash, privateKey.home_key_sha384)) {
+          zeroize(homeFolderKey);
+          throw new Error('Home folder key cryptographic commitment mismatch (possible key substitution detected).');
+        }
+      }
+
       const folderKeys = new Map();
       const folderKeyVersions = new Map();
       if (Array.isArray(data.folder_keys)) {
         for (const fk of data.folder_keys) {
           try {
-            const raw = await decapsulateKeyWithIdentity(fk.wrapped_folder_key, privateKey);
-            folderKeys.set(fk.folder_path, raw);
-            folderKeyVersions.set(fk.folder_path, Number(fk.key_version) || 1);
-          } catch (e) { /* skip unreadable share key */ }
+            const fkPath = normalizeVfsPath(fk && fk.folder_path);
+            // Security (SEC-2026-C03): Reject empty, traversal, 'users' root, or any path overlapping user's homeDir
+            if (!fkPath || fkPath === 'users' || fkPath.includes('..')) continue;
+            if (homeDir && doPathsOverlap(fkPath, homeDir)) continue;
+            const raw = await decapsulateKeyWithIdentity(fk.wrapped_folder_key, privateKey, {
+              purpose: 'folder_key',
+              folder_path: fkPath,
+              owner_user_id: ownerUserId,
+              strict: true
+            });
+            if (!(raw instanceof Uint8Array) || raw.length !== 32) {
+              zeroize(raw);
+              continue;
+            }
+            folderKeys.set(fkPath, raw);
+            folderKeyVersions.set(fkPath, Number(fk.key_version) || 1);
+          } catch (e) { /* skip unreadable or tampered share key */ }
         }
       }
 
       this._session = {
         suiteId: b.suite_id,
         fingerprint: b.fingerprint || null,
+        ownerUserId,
+        homeDir,
         publicKey: b.public_key,
         privateKey,
         vaultRootKey,
@@ -1023,12 +1306,17 @@
       const targetSuite = policy.active_suite_id || 'p384-mlkem1024-aes256gcm-sha384';
 
       const newIdentity = await generateIdentityKeys(targetSuite);
+      const homeDir = this._resolveEffectiveHomeDir();
+      const ownerUserId = this._session.ownerUserId != null ? String(this._session.ownerUserId) : this._resolveCurrentUserId();
+      newIdentity.privateKey.home_key_sha384 = await computeKeySha384B64u(this._session.homeFolderKey);
+
       const salt = randBytes(32);
       const { keyBytes: masterKey, kdfParams } = await deriveMasterKey(passphrase, salt, policy);
       const privBytes = utf8Encode(JSON.stringify(newIdentity.privateKey));
 
       let wrappedPrivateStr;
       let wrappedRecoveryStr = existingWrappedRecovery;
+      let wrappedHome;
       try {
         if (this._session.vaultRootKey instanceof Uint8Array) {
           // AUD-J-04: Re-wrap private key under the immutable vaultRootKey so existingWrappedRecovery remains 100% valid!
@@ -1041,6 +1329,11 @@
             pk_iv_b64: toBase64(encPriv.iv),
             pk_ct_b64: toBase64(encPriv.ct)
           });
+          // SEC-2026-C03: Keep homeFolderKey AEAD-authenticated under vaultRootKey
+          wrappedHome = await wrapHomeFolderKeyWithVaultRoot(this._session.homeFolderKey, this._session.vaultRootKey, {
+            owner_user_id: ownerUserId,
+            home_dir: homeDir
+          });
         } else {
           // Legacy v1 vault without vaultRootKey
           const encPriv = await aesGcmEncrypt(masterKey, privBytes, utf8Encode(`atelier-priv-v1:${targetSuite}`));
@@ -1048,22 +1341,31 @@
           if (!wrappedRecoveryStr) {
             wrappedRecoveryStr = wrappedPrivateStr;
           }
+          wrappedHome = await encapsulateKeyForRecipient(this._session.homeFolderKey, newIdentity.publicKey, targetSuite, {
+            purpose: 'home_folder_key',
+            folder_path: homeDir,
+            owner_user_id: ownerUserId
+          });
         }
       } finally {
         zeroize(masterKey);
         zeroize(privBytes);
       }
 
-      const wrappedHome = await encapsulateKeyForRecipient(this._session.homeFolderKey, newIdentity.publicKey, targetSuite);
-
-      // AUD-J-04: Re-encapsulate ALL shared folder keys for this user atomically alongside the new PQ identity
+      // AUD-J-04 + SEC-2026-C03: Re-encapsulate ALL non-home shared folder keys with full v2 context binding
       const rewrapFolderKeys = [];
       if (this._session.folderKeys instanceof Map && this._session.folderKeys.size > 0) {
         for (const [folderPath, rawFolderKey] of this._session.folderKeys.entries()) {
           try {
-            const wrappedFk = await encapsulateKeyForRecipient(rawFolderKey, newIdentity.publicKey, targetSuite);
+            const normFolder = normalizeVfsPath(folderPath);
+            if (!normFolder || normFolder === 'users' || (homeDir && doPathsOverlap(normFolder, homeDir))) continue;
+            const wrappedFk = await encapsulateKeyForRecipient(rawFolderKey, newIdentity.publicKey, targetSuite, {
+              purpose: 'folder_key',
+              folder_path: normFolder,
+              owner_user_id: ownerUserId
+            });
             rewrapFolderKeys.push({
-              folder_path: folderPath,
+              folder_path: normFolder,
               wrapped_folder_key: JSON.stringify(wrappedFk)
             });
           } catch (e) { /* keep remaining folder keys progressing */ }
@@ -1115,6 +1417,9 @@
         throw new Error('E2EE vault is locked.');
       }
       const folderKey = this.getFolderKeyForPath(targetDir);
+      if (!(folderKey instanceof Uint8Array)) {
+        throw new Error(`No authorized E2EE folder key available for path '${targetDir}'.`);
+      }
       const plainBytes = new Uint8Array(await blob.arrayBuffer());
       if (isEncryptedEnvelope(plainBytes)) {
         return { blob, encrypted: true };
@@ -1142,6 +1447,9 @@
         throw new Error('E2EE vault is locked.');
       }
       const folderKey = this.getFolderKeyForPath(filePath);
+      if (!(folderKey instanceof Uint8Array)) {
+        throw new Error(`No authorized E2EE folder key available for path '${filePath}'.`);
+      }
       const dec = await decryptFileBytes(u8, folderKey);
       return { bytes: dec.bytes, encrypted: true, origName: dec.origName, origMime: dec.origMime };
     }
@@ -1461,6 +1769,9 @@
             encrypted++;
           } else {
             const folderKey = this.getFolderKeyForPath(f.dir);
+            if (!(folderKey instanceof Uint8Array)) {
+              throw new Error(`No authorized E2EE folder key available for path '${f.dir}'.`);
+            }
             const env = await encryptFileBytes(u8, folderKey, { orig_name: f.name, orig_mime: f.mime }, this.getPolicy());
             // Integrity self-check before overwriting server file
             const check = await decryptFileBytes(env, folderKey);
@@ -1524,6 +1835,9 @@
             decrypted++;
           } else {
             const folderKey = this.getFolderKeyForPath(f.dir);
+            if (!(folderKey instanceof Uint8Array)) {
+              throw new Error(`No authorized E2EE folder key available for path '${f.dir}'.`);
+            }
             const dec = await decryptFileBytes(u8, folderKey);
             const up = await this._uploadReplacedFile(api, f.dir, f.name, dec.bytes, dec.origMime || this._guessMimeFromPath(f.path));
             if (up && up.success) {
@@ -2215,6 +2529,8 @@
     deriveMasterKey,
     encapsulateKeyForRecipient,
     decapsulateKeyWithIdentity,
+    wrapHomeFolderKeyWithVaultRoot,
+    unwrapHomeFolderKeyWithVaultRoot,
     encryptFileBytes,
     decryptFileBytes,
     decryptFileBytesWithDek,

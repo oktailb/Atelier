@@ -706,8 +706,9 @@ class CryptoPolicyService {
             ]);
         }
 
-        // AUD-J-04: Atomically re-wrap the actor's OWN existing shared folder keys during PQ identity rotation
+        // AUD-J-04 + SEC-2026-C03: Atomically re-wrap the actor's OWN existing non-home shared folder keys during PQ identity rotation
         $rewrappedFolderCount = 0;
+        $actorHomeNorm = trim(str_replace('\\', '/', (string)($user['home_dir'] ?? '')), '/');
         if (isset($input['rewrap_folder_keys']) && is_array($input['rewrap_folder_keys'])) {
             $existingByPath = [];
             foreach ($existingKeys as $ekRow) {
@@ -720,7 +721,8 @@ class CryptoPolicyService {
                 if (!is_array($rfk)) continue;
                 $rPath = trim(str_replace('\\', '/', (string)($rfk['folder_path'] ?? '')), '/');
                 $rWrapped = trim((string)($rfk['wrapped_folder_key'] ?? ''));
-                if ($rPath === '' || $rWrapped === '' || !isset($existingByPath[$rPath])) continue;
+                if ($rPath === '' || $rPath === 'users' || $rWrapped === '' || !isset($existingByPath[$rPath])) continue;
+                if ($actorHomeNorm !== '' && ($rPath === $actorHomeNorm || strpos($rPath, $actorHomeNorm . '/') === 0 || strpos($actorHomeNorm, $rPath . '/') === 0)) continue;
                 if (self::containsForbiddenWeakCurve($rWrapped)) continue;
                 $curRow = $existingByPath[$rPath]['row'];
                 $curMeta = $existingByPath[$rPath]['meta'];
@@ -768,6 +770,7 @@ class CryptoPolicyService {
         }
 
         $rows = $store->select('vault_keys', ['owner_user_id' => $userId]);
+        $userHomeNorm = trim(str_replace('\\', '/', (string)($user['home_dir'] ?? '')), '/');
         $identity = null;
         $folderKeys = [];
         foreach ($rows as $row) {
@@ -778,6 +781,8 @@ class CryptoPolicyService {
                 $pubEffective = is_array($pubFromUser) ? $pubFromUser : (is_array($decoded['public_key'] ?? null) ? $decoded['public_key'] : null);
                 $saltEffective = !empty($user['key_salt']) ? (string)$user['key_salt'] : (string)($decoded['key_salt'] ?? '');
                 $identity = [
+                    'owner_user_id'           => $userId,
+                    'home_dir'                => $userHomeNorm,
                     'fingerprint'             => (string)$row['key_fingerprint'],
                     'suite_id'                => (string)($decoded['suite_id'] ?? $row['algorithm']),
                     'suite_generation'        => (int)($decoded['suite_generation'] ?? 1),
@@ -793,8 +798,16 @@ class CryptoPolicyService {
                     'rotated_at'              => $row['rotated_at'] ? (int)$row['rotated_at'] : null
                 ];
             } elseif (($decoded['kind'] ?? '') === 'folder_key_v1') {
+                $fkPath = trim(str_replace('\\', '/', (string)($decoded['folder_path'] ?? '')), '/');
+                // Security (SEC-2026-C03): Never serve a shared folder key that targets 'users' root or shadows the recipient's own home_dir
+                if ($fkPath === '' || $fkPath === 'users' || strpos($fkPath, '..') !== false) {
+                    continue;
+                }
+                if ($userHomeNorm !== '' && ($fkPath === $userHomeNorm || strpos($fkPath, $userHomeNorm . '/') === 0 || strpos($userHomeNorm, $fkPath . '/') === 0)) {
+                    continue;
+                }
                 $folderKeys[] = [
-                    'folder_path'        => (string)($decoded['folder_path'] ?? ''),
+                    'folder_path'        => $fkPath,
                     'granted_by_user_id' => (int)($decoded['granted_by_user_id'] ?? 0),
                     'suite_id'           => (string)($decoded['suite_id'] ?? $row['algorithm']),
                     'key_version'        => (int)($decoded['key_version'] ?? 1),
@@ -837,7 +850,7 @@ class CryptoPolicyService {
         if (!self::isValidVaultActorId($targetUserId) || $folderPath === '' || $wrappedKey === '') {
             return ['success' => false, 'status' => 400, 'error' => 'target_user_id, folder_path and wrapped_folder_key are required.'];
         }
-        if (strpos($folderPath, '..') !== false) {
+        if (strpos($folderPath, '..') !== false || $folderPath === 'users') {
             return ['success' => false, 'status' => 400, 'error' => 'Invalid folder_path.'];
         }
         if (self::containsForbiddenWeakCurve($suiteId) || !self::isAllowedSuite($suiteId)) {
@@ -851,10 +864,31 @@ class CryptoPolicyService {
             return ['success' => false, 'status' => 404, 'error' => 'User not found.'];
         }
 
-        // AUD-J-13: Fail-closed ownership check (empty home_dir is DENIED, not bypassed; only folder owner or admin may distribute wrapped keys)
+        // Security (SEC-2026-C03): Never allow ANY actor (including admins) to inject a shared folder key
+        // targeting or shadowing the recipient's own home directory, nor another user's private home space.
         $actorHome = trim(str_replace('\\', '/', (string)($actor['home_dir'] ?? '')), '/');
+        $targetHome = trim(str_replace('\\', '/', (string)($target['home_dir'] ?? '')), '/');
         $isAdmin = in_array((string)($actor['role'] ?? ''), ['superadmin', 'admin'], true);
-        if (!$isAdmin && ($actorHome === '' || ($folderPath !== $actorHome && strpos($folderPath, $actorHome . '/') !== 0))) {
+
+        if ($targetHome !== '' && ($folderPath === $targetHome || strpos($folderPath, $targetHome . '/') === 0 || strpos($targetHome, $folderPath . '/') === 0)) {
+            AuditLogger::log($root, 'crypto_folder_key_denied', $folderPath, 'denied', [
+                'target_user_id' => $targetUserId,
+                'reason'         => 'cannot_shadow_target_home'
+            ]);
+            return ['success' => false, 'status' => 403, 'error' => 'Shared folder keys may never target or shadow a user home directory.'];
+        }
+
+        $isUserSpace = strpos($folderPath, 'users/') === 0;
+        $actorOwnsPath = $actorHome !== '' && ($folderPath === $actorHome || strpos($folderPath, $actorHome . '/') === 0);
+        if ($isUserSpace) {
+            if (!$actorOwnsPath) {
+                AuditLogger::log($root, 'crypto_folder_key_denied', $folderPath, 'denied', [
+                    'target_user_id' => $targetUserId,
+                    'reason'         => 'not_user_space_owner'
+                ]);
+                return ['success' => false, 'status' => 403, 'error' => 'Only the folder owner can manage wrapped folder keys for a user space.'];
+            }
+        } elseif (!$isAdmin) {
             return ['success' => false, 'status' => 403, 'error' => 'Only the folder owner can manage wrapped folder keys.'];
         }
 

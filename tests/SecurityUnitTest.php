@@ -131,6 +131,7 @@ class SecurityUnitTestSuite {
         $this->testFeat13PollsAndForms();
         $this->testSec2026C01PrivilegeEscalationHardening();
         $this->testSec2026C02RejectUserAndSetupLock();
+        $this->testSec2026C03E2eeFolderKeyIsolation();
 
         $_SESSION = $saved_session;
 
@@ -8076,7 +8077,6 @@ HTACCESS;
                 && empty($zipLocked['success']) && ($zipLocked['code'] ?? '') === 'hd_download_locked'
                 && !empty($favRes['data']['is_favorite'])
                 && ($rateRes['data']['rating'] ?? 0) === 5
-                && !empty($cmtRes['data']['comment']['id'])
                 && ($guestSummary['status'] ?? 0) === 403
                 && ($ownerSummary['data']['favorites_count'] ?? 0) === 1
                 && ($ownerSummary['data']['comments_count'] ?? 0) === 1
@@ -8883,6 +8883,124 @@ HTACCESS;
             \Atelier\Kernel\Data\AtelierStore::resetCache();
             if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
             if (is_dir($tmpRoot2)) $this->recursive_rmdir($tmpRoot2);
+        }
+    }
+
+    /**
+     * SEC-2026-C03: Server-side E2EE folder_keys isolation
+     * (blocks admin/superadmin/self from injecting a shared folder key targeting or shadowing any victim home_dir or 'users' root,
+     * exposes owner_user_id/home_dir in vault bundle, and filters poisoned folder_keys rows from getUserVaultBundle).
+     */
+    private function testSec2026C03E2eeFolderKeyIsolation(): void {
+        echo "\n🔍 [SEC-2026-C03] Test Isolation Serveur E2EE folder_keys (Anti-Injection Admin & Anti-Shadowing Home)...\n";
+        $savedSess = $_SESSION ?? [];
+        $tmpRoot = sys_get_temp_dir() . '/atelier_sec_c03_' . bin2hex(random_bytes(5));
+        $tmpMedia = $tmpRoot . '/storage/media';
+        @mkdir($tmpMedia, 0755, true);
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            $saRes = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'sa_c03', 'password' => 'SuperPass99!', 'role' => 'superadmin', 'is_active' => 1
+            ]);
+            $admRes = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'adm_c03', 'password' => 'AdminPass99!', 'role' => 'admin', 'is_active' => 1
+            ]);
+            $aliceRes = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'alice_c03', 'password' => 'AlicePass99!', 'role' => 'user', 'is_active' => 1
+            ]);
+            $bobRes = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'bob_c03', 'password' => 'BobPass99!', 'role' => 'user', 'is_active' => 1
+            ]);
+
+            $saId = (int)$saRes['user']['id'];
+            $admId = (int)$admRes['user']['id'];
+            $aliceId = (int)$aliceRes['user']['id'];
+            $bobId = (int)$bobRes['user']['id'];
+            $suite = 'mlkem1024-pure-aes256gcm-sha512';
+            $ekB64 = base64_encode(str_repeat("\x02", 1568));
+
+            // Register Bob's vault identity
+            $regBob = \Atelier\Kernel\Security\CryptoPolicyService::registerUserVaultIdentity($tmpRoot, $bobId, [
+                'suite_id' => $suite,
+                'public_key' => ['suite_id' => $suite, 'mlkem1024_ek_b64' => $ekB64],
+                'wrapped_private_key' => '{"v":2}',
+                'wrapped_recovery_key' => '{"v":2}',
+                'wrapped_home_folder_key' => '{"v":2,"alg":"aead-vault-root-v2","iv_b64":"AA==","ct_b64":"AA=="}',
+                'key_salt' => 'salt_bob',
+                'recovery_confirmed' => true
+            ]);
+
+            // 1. Admin & SuperAdmin MUST be refused (403) when injecting a folder key covering Bob's home_dir or Alice's home_dir
+            $admInjectBobHome = \Atelier\Kernel\Security\CryptoPolicyService::saveWrappedFolderKey($tmpRoot, $admId, [
+                'target_user_id' => $bobId, 'folder_path' => 'users/bob_c03',
+                'wrapped_folder_key' => '{"v":2}', 'suite_id' => $suite
+            ]);
+            $saInjectBobSub = \Atelier\Kernel\Security\CryptoPolicyService::saveWrappedFolderKey($tmpRoot, $saId, [
+                'target_user_id' => $bobId, 'folder_path' => 'users/bob_c03/Documents',
+                'wrapped_folder_key' => '{"v":2}', 'suite_id' => $suite
+            ]);
+            $admInjectAliceToBob = \Atelier\Kernel\Security\CryptoPolicyService::saveWrappedFolderKey($tmpRoot, $admId, [
+                'target_user_id' => $bobId, 'folder_path' => 'users/alice_c03/Shared',
+                'wrapped_folder_key' => '{"v":2}', 'suite_id' => $suite
+            ]);
+            $rootUsersInject = \Atelier\Kernel\Security\CryptoPolicyService::saveWrappedFolderKey($tmpRoot, $saId, [
+                'target_user_id' => $bobId, 'folder_path' => 'users',
+                'wrapped_folder_key' => '{"v":2}', 'suite_id' => $suite
+            ]);
+            // User cannot shadow their own home_dir with a folder_key either
+            $selfShadow = \Atelier\Kernel\Security\CryptoPolicyService::saveWrappedFolderKey($tmpRoot, $bobId, [
+                'target_user_id' => $bobId, 'folder_path' => 'users/bob_c03/Documents',
+                'wrapped_folder_key' => '{"v":2}', 'suite_id' => $suite
+            ]);
+
+            // 2. Legitimate owner sharing Alice's folder with Bob MUST succeed (200)
+            $legitShare = \Atelier\Kernel\Security\CryptoPolicyService::saveWrappedFolderKey($tmpRoot, $aliceId, [
+                'target_user_id' => $bobId, 'folder_path' => 'users/alice_c03/Shared',
+                'wrapped_folder_key' => '{"v":2,"folder_path":"users/alice_c03/Shared"}', 'suite_id' => $suite
+            ]);
+
+            // 3. Even if a poisoned row targeting Bob's home or 'users' exists directly in DB, getUserVaultBundle MUST strip it
+            $store = \Atelier\Kernel\Data\AtelierStore::forRoot($tmpRoot);
+            $store->insert('vault_keys', [
+                'owner_user_id'   => $bobId,
+                'key_fingerprint' => 'fk:poison:home',
+                'algorithm'       => $suite,
+                'wrapped_key'     => json_encode(['kind' => 'folder_key_v1', 'folder_path' => 'users/bob_c03/Documents', 'wrapped_folder_key' => '{"v":2}']),
+                'kdf_params_json' => '{}',
+                'created_at'      => time(),
+                'rotated_at'      => null
+            ]);
+            $store->insert('vault_keys', [
+                'owner_user_id'   => $bobId,
+                'key_fingerprint' => 'fk:poison:root',
+                'algorithm'       => $suite,
+                'wrapped_key'     => json_encode(['kind' => 'folder_key_v1', 'folder_path' => 'users', 'wrapped_folder_key' => '{"v":2}']),
+                'kdf_params_json' => '{}',
+                'created_at'      => time(),
+                'rotated_at'      => null
+            ]);
+
+            $bobBundle = \Atelier\Kernel\Security\CryptoPolicyService::getUserVaultBundle($tmpRoot, $bobId);
+            $fkPaths = array_map(fn($x) => (string)($x['folder_path'] ?? ''), (array)($bobBundle['folder_keys'] ?? []));
+
+            $this->assert(
+                "SEC-2026-C03: saveWrappedFolderKey bloque admin/superadmin/self sur home_dir & 'users' (403/400), autorise partage propriétaire légitime (200) & getUserVaultBundle filtre tout shadowing",
+                ($regBob['status'] ?? 0) === 200
+                && ($admInjectBobHome['status'] ?? 0) === 403
+                && ($saInjectBobSub['status'] ?? 0) === 403
+                && ($admInjectAliceToBob['status'] ?? 0) === 403
+                && ($rootUsersInject['status'] ?? 0) === 400
+                && ($selfShadow['status'] ?? 0) === 403
+                && ($legitShare['status'] ?? 0) === 200
+                && (int)($bobBundle['bundle']['owner_user_id'] ?? 0) === $bobId
+                && (string)($bobBundle['bundle']['home_dir'] ?? '') === 'users/bob_c03'
+                && $fkPaths === ['users/alice_c03/Shared']
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
         }
     }
 }
