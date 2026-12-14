@@ -292,6 +292,7 @@
   "ext_apps.uninstall_confirm": "外部アプリ「{name}」をアンインストールしますか？フォルダは完全に削除されます。",
   "ext_apps.uninstalled_toast": "外部アプリをアンインストールしました",
   "ext_apps.reload_btn": "Atelier を再読み込み",
+  "ext_apps.superadmin_only": "外部 Web アプリのインストール・更新・設定はスーパー管理者アカウント専用です。",
   "ext_apps.reload_hint": "ランチャーとファイル関連付けを反映するにはページを再読み込みしてください。",
   "ext_apps.error_generic": "処理に失敗しました。",
   "ext_apps.large_archive_confirm_title": "大容量アーカイブを検出",

@@ -363,6 +363,7 @@ class StandaloneWebAppManifestSynthesizer {
             $capabilities[] = 'drag-drop-bridge';
         }
 
+        $is_external_dir = (stripos(trim(str_replace('\\', '/', $rel_key), '/'), 'external/') === 0);
         $manifest = [
             'id'            => $app_id,
             'name'          => $name,
@@ -371,6 +372,7 @@ class StandaloneWebAppManifestSynthesizer {
             'icon'          => $icon,
             'icon_url'      => $icon_url,
             'category'      => $category,
+            'source'        => $is_external_dir ? 'external' : 'builtin',
             'distribution'  => 'standalone-web',
             'runtime'       => 'iframe',
             'synthetic'     => true,

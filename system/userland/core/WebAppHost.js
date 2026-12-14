@@ -90,8 +90,9 @@
 
     isExternalApp() {
       return Boolean(
-        (this.htmlEntry && String(this.htmlEntry).includes('apps/external/'))
-        || (this.manifest && this.manifest.source === 'external')
+        (this.htmlEntry && String(this.htmlEntry).replace(/\\/g, '/').includes('apps/external/'))
+        || (this.manifest && String(this.manifest.source || '').toLowerCase() === 'external')
+        || (this.manifest && this.manifest.entry && String(this.manifest.entry.html || '').replace(/\\/g, '/').includes('apps/external/'))
       );
     }
 
@@ -129,7 +130,9 @@
 
     getEffectiveSrc(startupFile = null) {
       if (!this.htmlEntry) return 'about:blank';
-      let baseEntry = (this.manifest && this.manifest.publicBase)
+      // Security (SEC-2026-C05): Always route external apps through system/endpoints/webapp.php
+      // (never directly via /apps/external/, which is blocked with HTTP 403 on the main origin).
+      let baseEntry = (this.isExternalApp() || (this.manifest && this.manifest.publicBase))
         ? `system/endpoints/webapp.php?app=${encodeURIComponent(this.id)}`
         : this.htmlEntry;
 
@@ -801,6 +804,56 @@
       }
     }
 
+    computeIframeSandbox(effectiveSrc = '') {
+      const isExternalApp = this.isExternalApp();
+      const extOrigin = this.getConfiguredExternalOrigin();
+      const selfOrigin = (window.location && window.location.origin && window.location.origin !== 'null')
+        ? window.location.origin
+        : '';
+      const isDedicatedCrossOrigin = Boolean(
+        extOrigin
+        && extOrigin !== selfOrigin
+        && (String(effectiveSrc || '') === extOrigin || String(effectiveSrc || '').startsWith(extOrigin + '/'))
+      );
+
+      if (isExternalApp) {
+        if (isDedicatedCrossOrigin) {
+          return 'allow-scripts allow-same-origin allow-forms allow-downloads allow-modals allow-popups';
+        }
+        // Security (SEC-2026-C05 / AUD-2026-14): Case-insensitive allowlist on same-origin external iframes;
+        // strictly strips allow-same-origin and ALL allow-top-navigation* variants.
+        const ALLOWED_SAME_ORIGIN_SANDBOX = new Set([
+          'allow-scripts',
+          'allow-forms',
+          'allow-downloads',
+          'allow-modals',
+          'allow-popups',
+          'allow-pointer-lock',
+          'allow-orientation-lock',
+          'allow-presentation'
+        ]);
+        const rawTokens = (typeof this.manifest.sandbox === 'string' && this.manifest.sandbox.trim() !== '')
+          ? this.manifest.sandbox.trim().split(/\s+/)
+          : ['allow-scripts', 'allow-forms', 'allow-downloads', 'allow-modals'];
+        const safeTokens = [];
+        for (const tok of rawTokens) {
+          const norm = String(tok || '').toLowerCase();
+          if (!norm || norm === 'allow-same-origin' || norm.startsWith('allow-top-navigation')) continue;
+          if (!ALLOWED_SAME_ORIGIN_SANDBOX.has(norm)) continue;
+          if (!safeTokens.includes(norm)) safeTokens.push(norm);
+        }
+        return safeTokens.length > 0 ? safeTokens.join(' ') : 'allow-scripts allow-forms allow-downloads allow-modals';
+      }
+
+      if (typeof this.manifest.sandbox === 'string' && this.manifest.sandbox.trim() !== '') {
+        return this.manifest.sandbox.trim();
+      }
+      if (this.manifest.sandbox === true) {
+        return 'allow-scripts allow-forms allow-downloads allow-modals';
+      }
+      return '';
+    }
+
     open(fileOrParams = {}, options = {}) {
       const file = this.extractFileArg(fileOrParams, options);
       if (file) {
@@ -873,34 +926,16 @@
 
       const caps = Array.isArray(this.manifest.capabilities) ? this.manifest.capabilities : [];
       const perms = Array.isArray(this.manifest.permissions) ? this.manifest.permissions : [];
-      const isExternalApp = (this.manifest.source === 'external') || String(effectiveSrc || '').includes('apps/external/');
+      const isExternalApp = this.isExternalApp();
       const allowList = ['fullscreen'];
       if (!isExternalApp || caps.includes('clipboard-read') || perms.includes('clipboard-read')) {
         allowList.push('clipboard-read');
       }
       allowList.push('clipboard-write');
       const allowAttr = allowList.join('; ');
-      // Security (AUD-2026-14): Never allow an external manifest.sandbox to weaken sandboxing on same-origin iframes
-      let sandboxAttr = '';
-      const isDedicatedCrossOrigin = Boolean(
-        window.ATELIER_EXTERNAL_APPS_ORIGIN
-        && String(effectiveSrc || '').startsWith(String(window.ATELIER_EXTERNAL_APPS_ORIGIN))
-      );
-      if (isExternalApp) {
-        if (isDedicatedCrossOrigin) {
-          sandboxAttr = ' sandbox="allow-scripts allow-same-origin allow-forms allow-downloads allow-modals allow-popups"';
-        } else {
-          // On same-origin without dedicated external_apps_origin, drop allow-same-origin unless explicitly opted in by admin override
-          const requestedTokens = (typeof this.manifest.sandbox === 'string' && this.manifest.sandbox.trim() !== '')
-            ? this.manifest.sandbox.trim().split(/\s+/).filter(tok => tok && tok !== 'allow-same-origin' && tok !== 'allow-top-navigation')
-            : ['allow-scripts', 'allow-forms', 'allow-downloads', 'allow-modals'];
-          sandboxAttr = ` sandbox="${this.escapeHtml(requestedTokens.join(' '))}"`;
-        }
-      } else if (typeof this.manifest.sandbox === 'string' && this.manifest.sandbox.trim() !== '') {
-        sandboxAttr = ` sandbox="${this.escapeHtml(this.manifest.sandbox.trim())}"`;
-      } else if (this.manifest.sandbox === true) {
-        sandboxAttr = ' sandbox="allow-scripts allow-forms allow-downloads allow-modals"';
-      }
+      // Security (SEC-2026-C05 / AUD-2026-14): Enforce strict sandbox on ALL external apps (incl. webapp.php?app=...)
+      const sandboxTokens = this.computeIframeSandbox(effectiveSrc);
+      const sandboxAttr = sandboxTokens ? ` sandbox="${this.escapeHtml(sandboxTokens)}"` : '';
 
       const contentHtml = `
         <div class="webapp-iframe-host" data-webapp-id="${this.escapeHtml(this.id)}">

@@ -7100,6 +7100,72 @@ try {
           c04AttrMathSafe && c04BlockAttrSafe && c04ForgedSafe && c04PreAttrSafe && c04ProseAndCodeOk && c04DomBranchOk && c04DomArchOk,
           `attrMath=${c04AttrMathSafe},blockAttr=${c04BlockAttrSafe},forged=${c04ForgedSafe},preAttr=${c04PreAttrSafe},proseCode=${c04ProseAndCodeOk},domBranch=${c04DomBranchOk},domArch=${c04DomArchOk}`
         );
+
+        // SEC-2026-C05: WebAppHost iframe sandbox bypass & external_apps_origin resolution
+        const c05HostSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppHost.js'), 'utf8');
+        const c05CreatedWins = [];
+        const c05Win = {
+          innerWidth: 1440,
+          innerHeight: 900,
+          location: { origin: 'https://atelier.example.test', href: 'https://atelier.example.test/' },
+          ATELIER_HARDENING_POLICY: { external_apps_origin: '' },
+          URL: globalThis.URL,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+          WindowManager: {
+            windows: new Map(),
+            createWindow: (cfg) => { c05CreatedWins.push(cfg); return { id: cfg.id, element: {} }; },
+            focusWindow: () => {},
+            setTitle: () => {}
+          },
+          MenuBarManager: { registerAppMenu: () => {}, setActiveApp: () => {} },
+          I18nEngine: { t: (k) => k },
+          sys: {}
+        };
+        const c05FakeDoc = { getElementById: () => null, body: { contains: () => false }, addEventListener: () => {} };
+        c05Win.document = c05FakeDoc;
+        new Function('window', 'document', c05HostSrc)(c05Win, c05FakeDoc);
+
+        // 1. External app WITHOUT manifest.source and routed via webapp.php?app=... (publicBase set) + hostile uppercase sandbox tokens
+        const c05ExtSame = new c05Win.StandaloneWebAppInstance({
+          id: 'evil-reader',
+          name: 'EvilReader',
+          html_entry: 'apps/external/evil-reader/index.html',
+          manifest: {
+            publicBase: '/evil-reader/',
+            sandbox: 'ALLOW-SAME-ORIGIN Allow-Top-Navigation-By-User-Activation ALLOW-TOP-NAVIGATION allow-scripts allow-forms',
+            entry: { html: 'apps/external/evil-reader/index.html' }
+          }
+        });
+        const c05SameSrc = c05ExtSame.getEffectiveSrc();
+        const c05SameSandbox = c05ExtSame.computeIframeSandbox(c05SameSrc);
+        c05ExtSame.open();
+        const c05OpenHtml = (c05CreatedWins[0] && c05CreatedWins[0].content) || '';
+
+        // 2. Misconfigured external_apps_origin === selfOrigin MUST STILL deny allow-same-origin
+        c05Win.ATELIER_HARDENING_POLICY = { external_apps_origin: 'https://atelier.example.test' };
+        const c05SelfOriginSandbox = c05ExtSame.computeIframeSandbox(c05ExtSame.getEffectiveSrc());
+
+        // 3. Real dedicated cross-origin external_apps_origin MUST route to dedicated origin & grant cross-origin sandbox
+        c05Win.ATELIER_HARDENING_POLICY = { external_apps_origin: 'https://apps.example.test' };
+        const c05CrossSrc = c05ExtSame.getEffectiveSrc();
+        const c05CrossSandbox = c05ExtSame.computeIframeSandbox(c05CrossSrc);
+
+        const c05Ok = c05ExtSame.isExternalApp() === true
+          && c05SameSrc === 'system/endpoints/webapp.php?app=evil-reader'
+          && c05SameSandbox === 'allow-scripts allow-forms'
+          && !c05SameSandbox.includes('allow-same-origin')
+          && !c05SameSandbox.includes('allow-top-navigation')
+          && c05OpenHtml.includes('sandbox="allow-scripts allow-forms"')
+          && !c05SelfOriginSandbox.includes('allow-same-origin')
+          && c05CrossSrc === 'https://apps.example.test/system/endpoints/webapp.php?app=evil-reader'
+          && c05CrossSandbox.includes('allow-same-origin')
+          && !c05HostSrc.includes('ATELIER_EXTERNAL_APPS_ORIGIN');
+
+        assert("SEC-2026-C05 (WebAppHost Sandbox & Origine Externe): isExternalApp() + webapp.php?app=..., normalisation casse/top-navigation*, getConfiguredExternalOrigin() & blocage self-origin",
+          c05Ok,
+          `sameSrc=${c05SameSrc},sameSb=${c05SameSandbox},selfSb=${c05SelfOriginSandbox},crossSrc=${c05CrossSrc},crossSb=${c05CrossSandbox}`
+        );
       }
     }
   }

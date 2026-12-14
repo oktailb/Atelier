@@ -292,6 +292,7 @@
   "ext_apps.uninstall_confirm": "Uninstall external app \"{name}\"? Its folder will be permanently deleted.",
   "ext_apps.uninstalled_toast": "External app uninstalled",
   "ext_apps.reload_btn": "Reload Atelier",
+  "ext_apps.superadmin_only": "Installing, updating, and configuring external web applications is strictly restricted to the Super-Administrator account.",
   "ext_apps.reload_hint": "Reload the page to refresh launcher menus and file associations.",
   "ext_apps.error_generic": "Operation failed.",
   "ext_apps.large_archive_confirm_title": "Large Archive Detected",

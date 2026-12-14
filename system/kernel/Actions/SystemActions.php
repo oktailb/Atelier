@@ -336,10 +336,10 @@ class SystemActions {
         }
 
         // -----------------------------------------------------------------
-        // External Standalone Web App Manager (Lot 2 — Admin Only)
+        // External Standalone Web App Manager (Lot 2 — SuperAdmin Only, SEC-2026-C05)
         // -----------------------------------------------------------------
         if ($action === 'list_external_apps') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $res = \Atelier\Kernel\ExternalAppManager::listExternalApps($project_root);
@@ -347,7 +347,7 @@ class SystemActions {
         }
 
         if ($action === 'install_external_app_zip') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $file = $_FILES['archive'] ?? $_FILES['file'] ?? null;
@@ -372,7 +372,7 @@ class SystemActions {
         }
 
         if ($action === 'install_external_app_url') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $url = trim((string)($raw_body['url'] ?? $_POST['url'] ?? ''));
@@ -389,7 +389,7 @@ class SystemActions {
         }
 
         if ($action === 'check_external_app_updates') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $onlyAppId = trim((string)($raw_body['app_id'] ?? $_POST['app_id'] ?? ''));
@@ -398,7 +398,7 @@ class SystemActions {
         }
 
         if ($action === 'approve_external_app_update') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $appId = trim((string)($raw_body['app_id'] ?? $_POST['app_id'] ?? ''));
@@ -413,7 +413,7 @@ class SystemActions {
         }
 
         if ($action === 'dismiss_external_app_update') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $appId = trim((string)($raw_body['app_id'] ?? $_POST['app_id'] ?? ''));
@@ -422,7 +422,7 @@ class SystemActions {
         }
 
         if ($action === 'save_external_app_override') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $appId = trim((string)($raw_body['app_id'] ?? $_POST['app_id'] ?? ''));
@@ -432,7 +432,7 @@ class SystemActions {
         }
 
         if ($action === 'save_external_apps_policy') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $input = is_array($raw_body['policy'] ?? null) ? $raw_body['policy'] : $raw_body;
@@ -441,7 +441,7 @@ class SystemActions {
         }
 
         if ($action === 'uninstall_external_app') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $appId = trim((string)($raw_body['app_id'] ?? $_POST['app_id'] ?? ''));

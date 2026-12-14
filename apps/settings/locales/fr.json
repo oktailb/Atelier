@@ -292,6 +292,7 @@
   "ext_apps.uninstall_confirm": "Désinstaller l'application externe « {name} » ? Son dossier sera supprimé définitivement.",
   "ext_apps.uninstalled_toast": "Application externe désinstallée",
   "ext_apps.reload_btn": "Recharger Atelier",
+  "ext_apps.superadmin_only": "L'installation, la mise à jour et la configuration d'applications web externes sont strictement réservées au compte Super-Administrateur.",
   "ext_apps.reload_hint": "Rechargez la page pour actualiser le lanceur et les associations de fichiers.",
   "ext_apps.error_generic": "L'opération a échoué.",
   "ext_apps.large_archive_confirm_title": "Archive volumineuse détectée",

@@ -3288,7 +3288,7 @@
       max_compression_ratio: 100,
       max_zip_entries: 5000
     };
-    if (settingsApp.isAdmin) {
+    if (isSuperAdminClient()) {
       const listRes = await settingsApp.api.get('list_external_apps');
       if (listRes && listRes.success && Array.isArray(listRes.apps)) {
         extApps = listRes.apps;
@@ -3525,6 +3525,12 @@
           ${appsListHtml}
         `
       });
+    } else if (settingsApp.isAdmin) {
+      adminCard = window.sys.ui.card({
+        title: 'ext_apps.card_title',
+        icon: '📦',
+        content: `<p style="font-size:0.86rem;color:var(--text-muted);margin:0;">🔒 ${esc(t('ext_apps.superadmin_only'))}</p>`
+      });
     }
 
     container.innerHTML = defaultsCard + adminCard;
@@ -3541,7 +3547,7 @@
       });
     });
 
-    if (!settingsApp.isAdmin) return;
+    if (!isSuperAdminClient()) return;
 
     const statusEl = container.querySelector('#extAppsStatusMsg');
     const setStatus = (msg, isError = false) => {

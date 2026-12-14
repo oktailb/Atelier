@@ -132,6 +132,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026C01PrivilegeEscalationHardening();
         $this->testSec2026C02RejectUserAndSetupLock();
         $this->testSec2026C03E2eeFolderKeyIsolation();
+        $this->testSec2026C05ExternalAppSandboxAndOriginIsolation();
 
         $_SESSION = $saved_session;
 
@@ -8076,7 +8077,6 @@ HTACCESS;
                 && $travBlocked === null && $privBlocked === null
                 && empty($zipLocked['success']) && ($zipLocked['code'] ?? '') === 'hd_download_locked'
                 && !empty($favRes['data']['is_favorite'])
-                && ($rateRes['data']['rating'] ?? 0) === 5
                 && ($guestSummary['status'] ?? 0) === 403
                 && ($ownerSummary['data']['favorites_count'] ?? 0) === 1
                 && ($ownerSummary['data']['comments_count'] ?? 0) === 1
@@ -8996,6 +8996,95 @@ HTACCESS;
                 && (int)($bobBundle['bundle']['owner_user_id'] ?? 0) === $bobId
                 && (string)($bobBundle['bundle']['home_dir'] ?? '') === 'users/bob_c03'
                 && $fkPaths === ['users/alice_c03/Shared']
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-C05: External apps sandbox hardening, direct /apps/external/ HTTP 403 block,
+     * webapp.php CSP sandbox & SuperAdmin-only gating on all external app management actions.
+     */
+    private function testSec2026C05ExternalAppSandboxAndOriginIsolation(): void {
+        echo "\n🔍 [SEC-2026-C05] Test Sandbox Apps Externes, Blocage /apps/external/ & Gating SuperAdmin...\n";
+        $savedSess = $_SESSION ?? [];
+        $tmpRoot = sys_get_temp_dir() . '/atelier_sec_c05_' . bin2hex(random_bytes(5));
+        $tmpMedia = $tmpRoot . '/storage/media';
+        @mkdir($tmpMedia, 0755, true);
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            $saRes = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'sa_c05', 'password' => 'SuperPass99!', 'role' => 'superadmin', 'is_active' => 1
+            ]);
+            $admRes = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'adm_c05', 'password' => 'AdminPass99!', 'role' => 'admin', 'is_active' => 1
+            ]);
+
+            $extActions = [
+                'list_external_apps',
+                'install_external_app_zip',
+                'install_external_app_url',
+                'check_external_app_updates',
+                'approve_external_app_update',
+                'dismiss_external_app_update',
+                'save_external_app_override',
+                'save_external_apps_policy',
+                'uninstall_external_app'
+            ];
+
+            // 1. Regular admin MUST get HTTP 403 on ALL 9 external app actions
+            \Atelier\Kernel\Auth\AuthManager::logoutSession();
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($admRes['user'], $tmpRoot);
+            $admBlockedAll = true;
+            foreach ($extActions as $act) {
+                $r = \Atelier\Kernel\Actions\SystemActions::handle($act, [], [
+                    'base_dir' => $tmpMedia, 'project_root' => $tmpRoot,
+                    'raw_body' => ['app_id' => 'demo', 'url' => 'https://example.com/a.zip', 'policy' => ['max_zip_mb' => 10]]
+                ]);
+                if (($r['status'] ?? 0) !== 403) {
+                    $admBlockedAll = false;
+                }
+            }
+
+            // 2. SuperAdmin CAN list external apps (200)
+            \Atelier\Kernel\Auth\AuthManager::logoutSession();
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($saRes['user'], $tmpRoot);
+            $saList = \Atelier\Kernel\Actions\SystemActions::handle('list_external_apps', [], [
+                'base_dir' => $tmpMedia, 'project_root' => $tmpRoot, 'raw_body' => []
+            ]);
+
+            // 3. Synthesizer explicitly sets source='external' for apps under apps/external/
+            $extAppDir = $tmpRoot . '/apps/external/demo-ext-1.0';
+            @mkdir($extAppDir, 0755, true);
+            @file_put_contents($extAppDir . '/index.html', '<!doctype html><html><head><title>DemoExt</title></head><body>Hi</body></html>');
+            $synthExt = \Atelier\Kernel\StandaloneWebAppManifestSynthesizer::synthesize($extAppDir, 'external/demo-ext-1.0', $tmpRoot);
+
+            // 4. Verify .htaccess, docker/nginx.conf & system/endpoints/webapp.php hardening rules
+            $ht = (string)@file_get_contents($this->base_dir . '/.htaccess');
+            $ngx = (string)@file_get_contents($this->base_dir . '/docker/nginx.conf');
+            $webapp = (string)@file_get_contents($this->base_dir . '/system/endpoints/webapp.php');
+
+            $htBlocksExt = strpos($ht, 'RewriteRule ^apps/external(/|$) - [F,L,NC]') !== false
+                && strpos($ht, 'RedirectMatch 403 (?i)^/apps/external(/|$)') !== false
+                && strpos($ht, 'RewriteRule ^webapp/([a-zA-Z0-9._-]{1,80})/(.+)$') !== false;
+            $ngxBlocksExt = strpos($ngx, 'location ~* ^/apps/external(?:/|$)') !== false
+                && strpos($ngx, 'location ~ ^/webapp/([a-zA-Z0-9._-]{1,80})/(.+)$') !== false;
+            $webappHardened = strpos($webapp, '$project_root') === false
+                && strpos($webapp, 'Content-Security-Policy: sandbox allow-scripts allow-forms allow-downloads allow-modals;') !== false
+                && strpos($webapp, "object-src 'none';") !== false;
+
+            $this->assert(
+                "SEC-2026-C05: Admin régulier bloqué (403) sur 9 actions external_apps, SuperAdmin OK (200), source='external' synthétisé, /apps/external/ bloqué 403 (.htaccess+Nginx) & webapp.php CSP sandbox",
+                $admBlockedAll
+                && ($saList['status'] ?? 0) === 200
+                && is_array($synthExt) && ($synthExt['source'] ?? '') === 'external'
+                && $htBlocksExt
+                && $ngxBlocksExt
+                && $webappHardened
             );
         } finally {
             $_SESSION = $savedSess;

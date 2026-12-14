@@ -15,8 +15,10 @@ Options -Indexes
     # AUD-2026-17: Block all hidden dotfiles & dot-directories anywhere in the path (e.g. /.git/*, /apps/external/*/.git/*)
     RewriteRule (^|/)\. - [F,L]
 
-    # Block direct HTTP access to storage, internal backend, config, tests, CLI workers, and PHP files inside apps/ & static dirs
+    # Block direct HTTP access to storage, internal backend, config, tests, CLI workers, external app bundles, and PHP files inside apps/ & static dirs
     RewriteRule ^(storage|config|tests|bin|docker|system/kernel|system/boot)(/|$) - [F,L,NC]
+    # SEC-2026-C05: Block direct static access to third-party apps under /apps/external/ on the main origin (must go through /webapp/<id>/ or dedicated external_apps_origin)
+    RewriteRule ^apps/external(/|$) - [F,L,NC]
     RewriteRule ^apps/.*\.php$ - [F,L,NC]
     RewriteRule ^apps/.*\.(phtml|php[0-9]|phps|phar|pht|shtml)$ - [F,L,NC]
     RewriteRule ^(users|assets|themes|wm-styles|docs|locales|css|js|system/userland)/.*\.(php[0-9]?|phtml|phar|phps|pht|shtml)$ - [F,L,NC]
@@ -48,6 +50,9 @@ Options -Indexes
     # Polls, Date Scheduling & Public Forms route (/f/<token> -> system/endpoints/poll_public.php?token=<token>)
     RewriteRule ^f/([A-Za-z0-9_-]{12,128})/?$ system/endpoints/poll_public.php?token=$1 [L,QSA]
     RewriteRule ^poll_public\.php$ system/endpoints/poll_public.php [L,QSA]
+    # Sandboxed external web app entrypoint & static asset gateway (SEC-2026-C05)
+    RewriteRule ^webapp/([a-zA-Z0-9._-]{1,80})/?$ system/endpoints/webapp.php?app=$1 [L,QSA]
+    RewriteRule ^webapp/([a-zA-Z0-9._-]{1,80})/(.+)$ system/endpoints/webapp.php?app=$1&asset=$2 [L,QSA]
 
     # Fallback for split-bundle WASM/Trunk standalone web apps whose app/*.js imports ./snippets/* located at package root
     RewriteCond %{REQUEST_FILENAME} !-f
@@ -58,6 +63,7 @@ Options -Indexes
 <IfModule mod_alias.c>
     RedirectMatch 403 (^|/)\.
     RedirectMatch 403 (?i)^/(storage|config|tests|bin|docker|system/kernel|system/boot)(/|$)
+    RedirectMatch 403 (?i)^/apps/external(/|$)
     RedirectMatch 403 (?i)^/apps/.*\.(php[0-9]?|phtml|phar|phps|pht|shtml)$
 </IfModule>
 
