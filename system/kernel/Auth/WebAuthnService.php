@@ -187,8 +187,11 @@ class WebAuthnService {
         $der = self::DER_EC_HEADERS[$crv] . $xPad . $yPad;
         $pem = "-----BEGIN PUBLIC KEY-----\n" . chunk_split(base64_encode($der), 64, "\n") . "-----END PUBLIC KEY-----\n";
 
+        $expectedAlg = ($crv === 2) ? self::COSE_ALG_ES384 : (($crv === 3) ? self::COSE_ALG_ES512 : self::COSE_ALG_ES256);
         if ($alg === 0) {
-            $alg = ($crv === 2) ? self::COSE_ALG_ES384 : (($crv === 3) ? self::COSE_ALG_ES512 : self::COSE_ALG_ES256);
+            $alg = $expectedAlg;
+        } elseif ($alg !== $expectedAlg) {
+            throw new \RuntimeException('COSE public key algorithm does not match EC curve.');
         }
 
         return [
@@ -196,6 +199,311 @@ class WebAuthnService {
             'alg'   => $alg,
             'curve' => self::CURVE_NAMES[$crv]
         ];
+    }
+
+    /**
+     * SEC-2026-H02: Extracts the 16-byte FIDO2 AAGUID extension (`1.3.6.1.4.1.45724.1.1.4`)
+     * from a parsed X.509 certificate or raw DER bytes (returns 32 lowercase hex chars, or null if absent).
+     */
+    private static function extractAaguidFromCert(array $certInfo, string $certDer): ?string {
+        $extMap = is_array($certInfo['extensions'] ?? null) ? $certInfo['extensions'] : [];
+        if (isset($extMap['1.3.6.1.4.1.45724.1.1.4']) && is_string($extMap['1.3.6.1.4.1.45724.1.1.4'])) {
+            $val = $extMap['1.3.6.1.4.1.45724.1.1.4'];
+            // ASN.1 OCTET STRING wrapping 16-byte AAGUID: 0x04 0x10 <16 bytes>
+            if (strlen($val) === 18 && $val[0] === "\x04" && $val[1] === "\x10") {
+                return strtolower(bin2hex(substr($val, 2, 16)));
+            }
+            if (strlen($val) === 16) {
+                return strtolower(bin2hex($val));
+            }
+            // OpenSSL textual hex encoding (e.g. "DER:04:10:..." or "04:10:...")
+            $hex = strtolower((string)preg_replace('/[^0-9a-f]/i', '', preg_replace('/^DER:/i', '', $val)));
+            if (strlen($hex) === 36 && substr($hex, 0, 4) === '0410') {
+                return substr($hex, 4, 32);
+            }
+            if (strlen($hex) === 32) {
+                return $hex;
+            }
+        }
+        // Fallback: direct DER scan for OID 1.3.6.1.4.1.45724.1.1.4 (\x06\x0b\x2b\x06\x01\x04\x01\x82\xe5\x1c\x01\x01\x04)
+        $oidDer = "\x06\x0b\x2b\x06\x01\x04\x01\x82\xe5\x1c\x01\x01\x04";
+        $pos = strpos($certDer, $oidDer);
+        if ($pos !== false) {
+            $tail = substr($certDer, $pos + strlen($oidDer), 28);
+            // Optional critical BOOLEAN (\x01\x01\xff or \x01\x01\x00)
+            $off = 0;
+            if (strlen($tail) >= 3 && $tail[0] === "\x01" && $tail[1] === "\x01") {
+                $off = 3;
+            }
+            if (strlen($tail) >= $off + 20
+                && $tail[$off] === "\x04" && $tail[$off + 1] === "\x12"
+                && $tail[$off + 2] === "\x04" && $tail[$off + 3] === "\x10") {
+                return strtolower(bin2hex(substr($tail, $off + 4, 16)));
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Parses BasicConstraints `pathlen:N` constraint (returns null if unconstrained).
+     */
+    private static function extractBasicConstraintsPathLen(array $certInfo): ?int {
+        $bc = (string)($certInfo['extensions']['basicConstraints'] ?? '');
+        if (preg_match('/\bpathlen\s*:\s*(\d+)\b/i', $bc, $m)) {
+            return (int)$m[1];
+        }
+        return null;
+    }
+
+    /**
+     * Normalizes an OpenSSL X.509 issuer/subject DN array for deterministic comparison.
+     *
+     * @param mixed $a
+     * @param mixed $b
+     */
+    private static function dnEquals($a, $b): bool {
+        if (!is_array($a) || !is_array($b) || empty($a) || count($a) !== count($b)) {
+            return false;
+        }
+        ksort($a);
+        ksort($b);
+        return $a === $b;
+    }
+
+    /**
+     * SEC-2026-H02: Full W3C WebAuthn §8.2.1 packed attestation verification:
+     *   - Verifies leaf cert X.509 v3, validity window, BasicConstraints CA:FALSE
+     *   - Verifies exact COSE `alg` <-> leaf EC curve correspondence + `webauthn_enforce_p384`
+     *   - Verifies ECDSA attestation signature over `authData || SHA-256(clientDataJSON)`
+     *   - Verifies FIDO AAGUID extension (`1.3.6.1.4.1.45724.1.1.4`) matches `authData` AAGUID & optional allowlist
+     *   - Verifies full X.509 chain (dates, CA:TRUE, keyUsage, pathlen, issuer/subject, signatures) to a pinned Root CA
+     */
+    private static function verifyPackedAttestation(
+        string $root,
+        string $authData,
+        string $clientDataBin,
+        array $attStmt,
+        string $aaguid,
+        array $hardPol
+    ): array {
+        if (!function_exists('openssl_x509_read')
+            || !function_exists('openssl_x509_parse')
+            || !function_exists('openssl_x509_verify')
+            || !function_exists('openssl_pkey_get_public')
+            || !function_exists('openssl_pkey_get_details')
+            || !function_exists('openssl_verify')) {
+            return ['ok' => false, 'status' => 500, 'error' => 'OpenSSL X.509 verification functions are required for hardware attestation.'];
+        }
+
+        if (empty($attStmt['sig']) || !is_string($attStmt['sig'])
+            || empty($attStmt['x5c']) || !is_array($attStmt['x5c'])
+            || count($attStmt['x5c']) > 6) {
+            return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation statement (sig + x5c certificate chain) is missing or invalid.'];
+        }
+        if (!isset($attStmt['alg']) || !is_int($attStmt['alg'])) {
+            return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation statement is missing an explicit integer COSE algorithm (alg).'];
+        }
+
+        $x5cDerList = [];
+        foreach ($attStmt['x5c'] as $derItem) {
+            if (!is_string($derItem) || $derItem === '') {
+                return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation x5c chain contains an invalid certificate entry.'];
+            }
+            $x5cDerList[] = $derItem;
+        }
+
+        // 1. Load pinned trusted Root CAs (fail-closed if none configured)
+        $pinnedPems = HardeningService::parseTrustedCaPems((string)($hardPol['webauthn_trusted_ca_pems'] ?? ''));
+        if ($pinnedPems === null || empty($pinnedPems)) {
+            AuditLogger::log($root, 'webauthn_attestation_rejected', 'no_trusted_ca', 'blocked');
+            return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation requires at least one pinned trusted root CA certificate configured in Hardening Policy.'];
+        }
+
+        $now = time();
+        $validRoots = [];
+        foreach ($pinnedPems as $rootPem) {
+            $rootRes = @openssl_x509_read($rootPem);
+            if ($rootRes === false) continue;
+            $rootInfo = @openssl_x509_parse($rootRes);
+            if (!is_array($rootInfo)) continue;
+            $vf = (int)($rootInfo['validFrom_time_t'] ?? 0);
+            $vt = (int)($rootInfo['validTo_time_t'] ?? 0);
+            if ($vf <= 0 || $vt <= 0 || $now < $vf || $now > $vt) continue;
+            $bc = (string)($rootInfo['extensions']['basicConstraints'] ?? '');
+            if (!preg_match('/\bCA\s*:\s*TRUE\b/i', $bc)) continue;
+            $ku = (string)($rootInfo['extensions']['keyUsage'] ?? '');
+            if ($ku !== '' && stripos($ku, 'Certificate Sign') === false) continue;
+            $rootPub = @openssl_pkey_get_public($rootPem);
+            if ($rootPub === false) continue;
+            $validRoots[] = [
+                'pem'     => $rootPem,
+                'info'    => $rootInfo,
+                'pub'     => $rootPub,
+                'pathlen' => self::extractBasicConstraintsPathLen($rootInfo)
+            ];
+        }
+        if (empty($validRoots)) {
+            AuditLogger::log($root, 'webauthn_attestation_rejected', 'expired_or_invalid_root_ca', 'blocked');
+            return ['ok' => false, 'status' => 400, 'error' => 'No currently valid pinned trusted root CA certificates are available for hardware attestation.'];
+        }
+
+        // 2. Validate leaf attestation certificate (`x5c[0]`) per W3C WebAuthn §8.2.1
+        $derToPem = static function (string $der): string {
+            return "-----BEGIN CERTIFICATE-----\n" . chunk_split(base64_encode($der), 64, "\n") . "-----END CERTIFICATE-----\n";
+        };
+        $leafDer = $x5cDerList[0];
+        $leafPem = $derToPem($leafDer);
+        $leafX509 = @openssl_x509_read($leafPem);
+        if ($leafX509 === false) {
+            return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation leaf certificate failed X.509 parsing.'];
+        }
+        $leafInfo = @openssl_x509_parse($leafX509);
+        if (!is_array($leafInfo)) {
+            return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation leaf certificate metadata could not be parsed.'];
+        }
+        if ((int)($leafInfo['version'] ?? -1) !== 2) {
+            return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation leaf certificate must be X.509 v3.'];
+        }
+        $leafFrom = (int)($leafInfo['validFrom_time_t'] ?? 0);
+        $leafTo = (int)($leafInfo['validTo_time_t'] ?? 0);
+        if ($leafFrom <= 0 || $leafTo <= 0 || $now < $leafFrom || $now > $leafTo) {
+            return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation leaf certificate is expired or not yet valid.'];
+        }
+        $leafBc = (string)($leafInfo['extensions']['basicConstraints'] ?? '');
+        if ($leafBc === '' || preg_match('/\bCA\s*:\s*TRUE\b/i', $leafBc) || !preg_match('/\bCA\s*:\s*FALSE\b/i', $leafBc)) {
+            return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation leaf certificate must declare BasicConstraints CA:FALSE.'];
+        }
+
+        // 3. Verify strict `alg` <-> leaf public key curve correspondence & `webauthn_enforce_p384`
+        $enforceP384 = !empty($hardPol['webauthn_enforce_p384']);
+        $attAlg = (int)$attStmt['alg'];
+        $algSpec = [
+            self::COSE_ALG_ES256 => ['curve' => 'prime256v1', 'bits' => 256, 'ssl' => OPENSSL_ALGO_SHA256],
+            self::COSE_ALG_ES384 => ['curve' => 'secp384r1',  'bits' => 384, 'ssl' => OPENSSL_ALGO_SHA384],
+            self::COSE_ALG_ES512 => ['curve' => 'secp521r1',  'bits' => 521, 'ssl' => OPENSSL_ALGO_SHA512]
+        ];
+        if (!isset($algSpec[$attAlg])) {
+            return ['ok' => false, 'status' => 400, 'error' => "Unsupported hardware attestation signature algorithm ({$attAlg})."];
+        }
+        if ($enforceP384 && $attAlg === self::COSE_ALG_ES256) {
+            return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation algorithm ES256 / P-256 rejected by strict >=384-bit policy.'];
+        }
+        $leafPub = @openssl_pkey_get_public($leafPem);
+        if ($leafPub === false) {
+            return ['ok' => false, 'status' => 400, 'error' => 'Unable to extract public key from hardware attestation leaf certificate.'];
+        }
+        $leafPubDet = @openssl_pkey_get_details($leafPub);
+        if (!is_array($leafPubDet) || ($leafPubDet['type'] ?? -1) !== OPENSSL_KEYTYPE_EC) {
+            return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation leaf certificate public key must be an EC key matching attStmt.alg.'];
+        }
+        $leafCurve = (string)($leafPubDet['ec']['curve_name'] ?? '');
+        $leafBits = (int)($leafPubDet['bits'] ?? 0);
+        if ($leafCurve !== $algSpec[$attAlg]['curve'] && $leafBits !== $algSpec[$attAlg]['bits']) {
+            return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation leaf certificate EC curve does not match attStmt.alg.'];
+        }
+        if ($enforceP384 && $leafBits < 384) {
+            return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation leaf certificate curve is below the 384-bit minimum policy.'];
+        }
+
+        // 4. Verify AAGUID extension (`1.3.6.1.4.1.45724.1.1.4`) matches `authData` AAGUID & optional allowlist
+        $normAaguid = strtolower($aaguid);
+        $certAaguid = self::extractAaguidFromCert($leafInfo, $leafDer);
+        if ($certAaguid !== null && !hash_equals($certAaguid, $normAaguid)) {
+            return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation certificate AAGUID extension does not match authenticator data AAGUID.'];
+        }
+        $allowedAaguids = is_array($hardPol['webauthn_allowed_aaguids'] ?? null) ? $hardPol['webauthn_allowed_aaguids'] : [];
+        if (!empty($allowedAaguids)) {
+            if ($normAaguid === str_repeat('0', 32) || !in_array($normAaguid, $allowedAaguids, true)) {
+                return ['ok' => false, 'status' => 400, 'error' => 'Authenticator AAGUID is not permitted by instance hardware attestation allowlist.'];
+            }
+        }
+
+        // 5. Verify packed attestation cryptographic signature over authData || SHA-256(clientDataJSON)
+        $attSigned = $authData . hash('sha256', $clientDataBin, true);
+        if (@openssl_verify($attSigned, (string)$attStmt['sig'], $leafPub, $algSpec[$attAlg]['ssl']) !== 1) {
+            return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation cryptographic signature verification failed.'];
+        }
+
+        // 6. Verify full X.509 certificate chain up to a pinned trusted Root CA (rejects self-signed & unanchored certs)
+        $seenFps = [hash('sha256', $leafDer) => true];
+        $curPem = $leafPem;
+        $curInfo = $leafInfo;
+        $chainAnchored = false;
+        $chainLen = count($x5cDerList);
+
+        for ($hop = 0; $hop < $chainLen; $hop++) {
+            // Check if current certificate is signed directly by any valid pinned Root CA
+            foreach ($validRoots as $rootEntry) {
+                if (!self::dnEquals($curInfo['issuer'] ?? null, $rootEntry['info']['subject'] ?? null)) {
+                    continue;
+                }
+                if ($rootEntry['pathlen'] !== null && $hop > $rootEntry['pathlen']) {
+                    continue;
+                }
+                if (@openssl_x509_verify($curPem, $rootEntry['pub']) === 1) {
+                    $chainAnchored = true;
+                    break 2;
+                }
+            }
+
+            $nextIdx = $hop + 1;
+            if ($nextIdx >= $chainLen) {
+                break;
+            }
+
+            $nextDer = $x5cDerList[$nextIdx];
+            $nextFp = hash('sha256', $nextDer);
+            if (isset($seenFps[$nextFp])) {
+                return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation certificate chain contains a cycle.'];
+            }
+            $seenFps[$nextFp] = true;
+
+            $nextPem = $derToPem($nextDer);
+            $nextX509 = @openssl_x509_read($nextPem);
+            if ($nextX509 === false) {
+                return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation intermediate certificate failed X.509 parsing.'];
+            }
+            $nextInfo = @openssl_x509_parse($nextX509);
+            if (!is_array($nextInfo)) {
+                return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation intermediate certificate metadata could not be parsed.'];
+            }
+            $nextFrom = (int)($nextInfo['validFrom_time_t'] ?? 0);
+            $nextTo = (int)($nextInfo['validTo_time_t'] ?? 0);
+            if ($nextFrom <= 0 || $nextTo <= 0 || $now < $nextFrom || $now > $nextTo) {
+                return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation intermediate certificate is expired or not yet valid.'];
+            }
+            $nextBc = (string)($nextInfo['extensions']['basicConstraints'] ?? '');
+            if (!preg_match('/\bCA\s*:\s*TRUE\b/i', $nextBc)) {
+                return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation intermediate certificate must declare BasicConstraints CA:TRUE.'];
+            }
+            $nextKu = (string)($nextInfo['extensions']['keyUsage'] ?? '');
+            if ($nextKu !== '' && stripos($nextKu, 'Certificate Sign') === false) {
+                return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation intermediate certificate lacks keyCertSign usage.'];
+            }
+            $nextPathLen = self::extractBasicConstraintsPathLen($nextInfo);
+            if ($nextPathLen !== null && $hop > $nextPathLen) {
+                return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation certificate chain violates BasicConstraints pathlen constraint.'];
+            }
+            if (!self::dnEquals($curInfo['issuer'] ?? null, $nextInfo['subject'] ?? null)) {
+                return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation certificate chain issuer/subject mismatch.'];
+            }
+            $nextPub = @openssl_pkey_get_public($nextPem);
+            if ($nextPub === false || @openssl_x509_verify($curPem, $nextPub) !== 1) {
+                return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation certificate chain signature verification failed.'];
+            }
+
+            $curPem = $nextPem;
+            $curInfo = $nextInfo;
+        }
+
+        if (!$chainAnchored) {
+            AuditLogger::log($root, 'webauthn_attestation_rejected', 'untrusted_chain', 'blocked', [
+                'aaguid' => $normAaguid
+            ]);
+            return ['ok' => false, 'status' => 400, 'error' => 'Hardware attestation certificate chain does not anchor to any pinned trusted root CA.'];
+        }
+
+        return ['ok' => true];
     }
 
     // -------------------------------------------------------------------------
@@ -308,32 +616,14 @@ class WebAuthnService {
             }
             $hardPol = HardeningService::getPolicy($root);
             $fmt = (string)($attestObj['fmt'] ?? 'none');
-            if (!empty($hardPol['webauthn_require_attestation'])) {
-                // Security (AUD-2026-22): Only accept attestation formats whose cryptographic signatures are verified
+            $requireAttest = !empty($hardPol['webauthn_require_attestation']);
+            if ($requireAttest) {
+                // Security (AUD-2026-22 + SEC-2026-H02): Only accept attestation formats whose full chain & signature are verified
                 if ($fmt !== 'packed') {
                     return ['success' => false, 'status' => 400, 'error' => "Hardware attestation format '{$fmt}' is not accepted (verified 'packed' attestation required by hardening policy)."];
                 }
-                // AUD-J-10: Require non-empty attestation statement with signature & valid DER X.509 certificate
-                $attStmt = $attestObj['attStmt'] ?? null;
-                if (!is_array($attStmt) || empty($attStmt['sig']) || !is_string($attStmt['sig']) || empty($attStmt['x5c']) || !is_array($attStmt['x5c']) || !is_string($attStmt['x5c'][0] ?? null)) {
+                if (!is_array($attestObj['attStmt'] ?? null)) {
                     return ['success' => false, 'status' => 400, 'error' => 'Hardware attestation statement (sig + x5c certificate) is missing or invalid.'];
-                }
-                $certDer = (string)$attStmt['x5c'][0];
-                $certPem = "-----BEGIN CERTIFICATE-----\n" . chunk_split(base64_encode($certDer), 64, "\n") . "-----END CERTIFICATE-----\n";
-                if (!function_exists('openssl_x509_read') || @openssl_x509_read($certPem) === false) {
-                    return ['success' => false, 'status' => 400, 'error' => 'Hardware attestation x5c certificate failed X.509 validation.'];
-                }
-                if (!function_exists('openssl_verify')) {
-                    return ['success' => false, 'status' => 500, 'error' => 'OpenSSL is required to verify hardware attestation signatures.'];
-                }
-                $attAlg = (int)($attStmt['alg'] ?? self::COSE_ALG_ES256);
-                $attSslAlg = ($attAlg === self::COSE_ALG_ES384)
-                    ? OPENSSL_ALGO_SHA384
-                    : (($attAlg === self::COSE_ALG_ES512) ? OPENSSL_ALGO_SHA512 : OPENSSL_ALGO_SHA256);
-                $attSigned = $attestObj['authData'] . hash('sha256', $clientDataBin, true);
-                $attPub = @openssl_pkey_get_public($certPem);
-                if ($attPub === false || @openssl_verify($attSigned, (string)$attStmt['sig'], $attPub, $attSslAlg) !== 1) {
-                    return ['success' => false, 'status' => 400, 'error' => 'Hardware attestation cryptographic signature verification failed.'];
                 }
             }
 
@@ -368,6 +658,17 @@ class WebAuthnService {
                 throw new \RuntimeException('Invalid COSE public key.');
             }
             $keyInfo = self::coseEc2ToPem($coseKey, !empty($hardPol['webauthn_enforce_p384']));
+
+            if ($requireAttest) {
+                $attCheck = self::verifyPackedAttestation($root, $authData, $clientDataBin, (array)$attestObj['attStmt'], $aaguid, $hardPol);
+                if (empty($attCheck['ok'])) {
+                    return [
+                        'success' => false,
+                        'status'  => (int)($attCheck['status'] ?? 400),
+                        'error'   => (string)($attCheck['error'] ?? 'Hardware attestation verification failed.')
+                    ];
+                }
+            }
 
             // Verify PEM loads cleanly in OpenSSL
             if (function_exists('openssl_pkey_get_public')) {

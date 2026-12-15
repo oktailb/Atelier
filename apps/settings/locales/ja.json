@@ -876,6 +876,8 @@
   "hardening.passkey_reg_fail": "パスキーの登録に失敗しました。",
   "hardening.passkey_attest_label": "FIDO2 登録時にハードウェアアテステーションを必須にする",
   "hardening.passkey_p384_label": "384ビット以上の曲線のみを厳格に許可（P-384 / P-521 — ES256/P-256 を拒否）",
+  "hardening.passkey_trusted_cas_label": "ピン留め FIDO2 ルート CA 証明書（PEM — アテステーション必須時に必要）",
+  "hardening.passkey_allowed_aaguids_label": "許可 AAGUID リスト（任意・UUID または 32 桁 16 進、1 行 1 件）",
   "hardening.passkey_empty": "登録済みの FIDO2 パスキーはありません。",
   "hardening.passkey_revoke_btn": "失効",
   "hardening.passkey_revoked_toast": "パスキーを失効させました。",

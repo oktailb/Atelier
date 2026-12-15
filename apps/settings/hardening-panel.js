@@ -95,6 +95,8 @@
       webauthn_policy: val('#hardWebauthnPolicy', 'optional'),
       webauthn_require_attestation: chk('#hardWebauthnAttest', false),
       webauthn_enforce_p384: chk('#hardWebauthnP384', false),
+      webauthn_trusted_ca_pems: val('#hardWebauthnTrustedCas', ''),
+      webauthn_allowed_aaguids: val('#hardWebauthnAllowedAaguids', ''),
       csp_mode: val('#hardCspMode', 'legacy'),
       external_apps_origin: val('#hardExtOrigin', ''),
       fail_closed_crypto: chk('#hardFailClosed', false),
@@ -266,6 +268,8 @@
       webauthn_policy: 'optional',
       webauthn_require_attestation: false,
       webauthn_enforce_p384: false,
+      webauthn_trusted_ca_pems: '',
+      webauthn_allowed_aaguids: [],
       fail_closed_crypto: false,
       kms_provider: 'local_file',
       kms_endpoint: '',
@@ -352,6 +356,16 @@
             <input type="checkbox" id="hardWebauthnP384" ${pol.webauthn_enforce_p384 ? 'checked' : ''} />
             <span>${esc(t(settingsApp, 'hardening.passkey_p384_label'))}</span>
           </label>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin-top:10px;">
+            <label style="display:flex;flex-direction:column;gap:4px;font-size:0.78rem;">
+              <span>${esc(t(settingsApp, 'hardening.passkey_trusted_cas_label'))}</span>
+              <textarea id="hardWebauthnTrustedCas" rows="3" placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----" style="${inputStyle}font-family:monospace;font-size:0.74rem;resize:vertical;">${esc(pol.webauthn_trusted_ca_pems || '')}</textarea>
+            </label>
+            <label style="display:flex;flex-direction:column;gap:4px;font-size:0.78rem;">
+              <span>${esc(t(settingsApp, 'hardening.passkey_allowed_aaguids_label'))}</span>
+              <textarea id="hardWebauthnAllowedAaguids" rows="3" placeholder="2fc0579f-8113-47ea-b116-bb5a8db9202a" style="${inputStyle}font-family:monospace;font-size:0.74rem;resize:vertical;">${esc(Array.isArray(pol.webauthn_allowed_aaguids) ? pol.webauthn_allowed_aaguids.join('\n') : '')}</textarea>
+            </label>
+          </div>
           ${credsHtml}
         </div>
 

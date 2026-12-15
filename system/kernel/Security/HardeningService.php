@@ -46,6 +46,8 @@ class HardeningService {
             'webauthn_policy'               => 'optional', // 'optional' | 'required_admins' | 'required_all'
             'webauthn_require_attestation'  => false,
             'webauthn_enforce_p384'         => false,      // When true, rejects P-256/ES256 authenticators
+            'webauthn_trusted_ca_pems'      => '',         // SEC-2026-H02: Pinned FIDO/vendor Root CA PEM bundle for packed attestation
+            'webauthn_allowed_aaguids'      => [],         // SEC-2026-H02: Optional 32-hex lowercase AAGUID allowlist
             'fail_closed_crypto'            => false,      // When true, forbids pure-PHP fallback in CredentialVault
             'kms_provider'                  => 'local_file',
             'kms_endpoint'                  => '',
@@ -75,6 +77,9 @@ class HardeningService {
         if (!in_array((string)$m['siem_format'], self::SIEM_FORMATS, true)) $m['siem_format'] = 'cef';
         $m['webauthn_require_attestation'] = !empty($m['webauthn_require_attestation']);
         $m['webauthn_enforce_p384'] = !empty($m['webauthn_enforce_p384']);
+        $m['webauthn_trusted_ca_pems'] = is_string($m['webauthn_trusted_ca_pems'] ?? null) ? trim($m['webauthn_trusted_ca_pems']) : '';
+        $normAaguids = self::normalizeAllowedAaguids($m['webauthn_allowed_aaguids'] ?? []);
+        $m['webauthn_allowed_aaguids'] = is_array($normAaguids) ? $normAaguids : [];
         $m['fail_closed_crypto'] = !empty($m['fail_closed_crypto']);
         $m['kms_allow_lan'] = !empty($m['kms_allow_lan']);
         $m['siem_enabled'] = !empty($m['siem_enabled']);
@@ -122,6 +127,88 @@ class HardeningService {
         }
         @chmod($path, 0600);
         return true;
+    }
+
+    /**
+     * SEC-2026-H02: Parses and validates a PEM bundle of pinned trusted WebAuthn Root CA certificates.
+     * Returns an array of normalized PEM strings (empty array if input is empty), or null on invalid PEM/non-CA cert.
+     *
+     * @return array<int,string>|null
+     */
+    public static function parseTrustedCaPems(string $raw): ?array {
+        $clean = trim($raw);
+        if ($clean === '') {
+            return [];
+        }
+        if (strlen($clean) > 65536) {
+            return null;
+        }
+        $count = preg_match_all('/-----BEGIN CERTIFICATE-----\s*[A-Za-z0-9+\/=\r\n]+\s*-----END CERTIFICATE-----/', $clean, $matches);
+        if ($count === false || $count === 0) {
+            return null;
+        }
+        $remainder = trim((string)preg_replace('/-----BEGIN CERTIFICATE-----\s*[A-Za-z0-9+\/=\r\n]+\s*-----END CERTIFICATE-----/', '', $clean));
+        if ($remainder !== '') {
+            return null;
+        }
+        if (count($matches[0]) > 32) {
+            return null;
+        }
+        if (!function_exists('openssl_x509_read') || !function_exists('openssl_x509_parse')) {
+            return null;
+        }
+        $out = [];
+        foreach ($matches[0] as $block) {
+            $pem = trim((string)$block) . "\n";
+            $x509 = @openssl_x509_read($pem);
+            if ($x509 === false) {
+                return null;
+            }
+            $parsed = @openssl_x509_parse($x509);
+            if (!is_array($parsed)) {
+                return null;
+            }
+            $bc = (string)($parsed['extensions']['basicConstraints'] ?? '');
+            if (!preg_match('/\bCA\s*:\s*TRUE\b/i', $bc)) {
+                return null;
+            }
+            $out[] = $pem;
+        }
+        return $out;
+    }
+
+    /**
+     * SEC-2026-H02: Normalizes an optional allowlist of FIDO2 AAGUIDs (accepts UUIDs with hyphens or 32-char hex).
+     * Returns an array of unique 32-char lowercase hex strings, or null if any entry is malformed.
+     *
+     * @param mixed $raw
+     * @return array<int,string>|null
+     */
+    public static function normalizeAllowedAaguids($raw): ?array {
+        if ($raw === null || $raw === '' || $raw === []) {
+            return [];
+        }
+        if (is_string($raw)) {
+            $items = preg_split('/[\r\n,;\s]+/', trim($raw)) ?: [];
+        } elseif (is_array($raw)) {
+            $items = $raw;
+        } else {
+            return null;
+        }
+        $out = [];
+        foreach ($items as $item) {
+            $s = trim((string)$item);
+            if ($s === '') continue;
+            $hex = strtolower(str_replace('-', '', $s));
+            if (!preg_match('/^[0-9a-f]{32}$/', $hex) || $hex === str_repeat('0', 32)) {
+                return null;
+            }
+            $out[$hex] = $hex;
+            if (count($out) > 64) {
+                return null;
+            }
+        }
+        return array_values($out);
     }
 
     /**
@@ -196,12 +283,32 @@ class HardeningService {
             $siemSecretEnc = '';
         }
 
+        $trustedCaPems = (string)$cur['webauthn_trusted_ca_pems'];
+        if (array_key_exists('webauthn_trusted_ca_pems', $input)) {
+            $parsedCAs = self::parseTrustedCaPems((string)$input['webauthn_trusted_ca_pems']);
+            if ($parsedCAs === null) {
+                return ['success' => false, 'status' => 400, 'error' => 'Invalid webauthn_trusted_ca_pems (expected valid X.509 PEM CA certificates with BasicConstraints CA:TRUE).'];
+            }
+            $trustedCaPems = implode("\n", $parsedCAs);
+        }
+
+        $allowedAaguids = is_array($cur['webauthn_allowed_aaguids'] ?? null) ? $cur['webauthn_allowed_aaguids'] : [];
+        if (array_key_exists('webauthn_allowed_aaguids', $input)) {
+            $normAaguids = self::normalizeAllowedAaguids($input['webauthn_allowed_aaguids']);
+            if ($normAaguids === null) {
+                return ['success' => false, 'status' => 400, 'error' => 'Invalid webauthn_allowed_aaguids (expected non-zero 32-hex / UUID AAGUID values).'];
+            }
+            $allowedAaguids = $normAaguids;
+        }
+
         $updated = [
             'csp_mode'                     => $cspMode,
             'external_apps_origin'         => $extOrigin,
             'webauthn_policy'              => $webauthnPol,
             'webauthn_require_attestation' => array_key_exists('webauthn_require_attestation', $input) ? !empty($input['webauthn_require_attestation']) : $cur['webauthn_require_attestation'],
             'webauthn_enforce_p384'        => array_key_exists('webauthn_enforce_p384', $input) ? !empty($input['webauthn_enforce_p384']) : $cur['webauthn_enforce_p384'],
+            'webauthn_trusted_ca_pems'     => $trustedCaPems,
+            'webauthn_allowed_aaguids'     => $allowedAaguids,
             'fail_closed_crypto'           => $failClosed,
             'kms_provider'                 => $kmsProvider,
             'kms_endpoint'                 => array_key_exists('kms_endpoint', $input) ? trim((string)$input['kms_endpoint']) : $cur['kms_endpoint'],

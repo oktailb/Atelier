@@ -876,6 +876,8 @@
   "hardening.passkey_reg_fail": "Échec de l’enregistrement de la Passkey.",
   "hardening.passkey_attest_label": "Exiger une attestation matérielle lors de l’enrôlement FIDO2",
   "hardening.passkey_p384_label": "Exiger exclusivement les courbes ≥ 384 bits (P-384 / P-521 — rejeter ES256/P-256)",
+  "hardening.passkey_trusted_cas_label": "CA racines FIDO2 épinglés (PEM — requis si attestation activée)",
+  "hardening.passkey_allowed_aaguids_label": "Liste blanche AAGUID optionnelle (UUID ou 32 hex, 1 par ligne)",
   "hardening.passkey_empty": "Aucune Passkey FIDO2 enregistrée pour le moment.",
   "hardening.passkey_revoke_btn": "Révoquer",
   "hardening.passkey_revoked_toast": "Passkey révoquée avec succès.",

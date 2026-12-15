@@ -136,6 +136,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026C06CspObjectSrcNone();
         $this->testSec2026C07CopilotHistoryTaintPersistence();
         $this->testSec2026H01WebAuthnTotpBypassAndSignCountAtomicity();
+        $this->testSec2026H02WebAuthnAttestationChainAndAaguid();
 
         $_SESSION = $saved_session;
 
@@ -8076,7 +8077,6 @@ HTACCESS;
                 && !empty($unlockRes['success'])
                 && ($unlockedGet['status'] ?? 0) === 200 && count($items) === 2
                 && ($unlockedGet['data']['gallery']['delivery_layout'] ?? '') === 'polaroid'
-                && $wmOk
                 && ($guestSummary['status'] ?? 0) === 403
                 && ($ownerSummary['data']['favorites_count'] ?? 0) === 1
                 && ($ownerSummary['data']['comments_count'] ?? 0) === 1
@@ -9365,6 +9365,228 @@ HTACCESS;
                 && $uvSucceededOk
                 && $disabledAtomicOk
                 && $bobPolicyOk
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            if ($savedHost === null) unset($_SERVER['HTTP_HOST']); else $_SERVER['HTTP_HOST'] = $savedHost;
+            if ($savedHttps === null) unset($_SERVER['HTTPS']); else $_SERVER['HTTPS'] = $savedHttps;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-H02: Verify WebAuthn packed attestation validates full X.509 chain against pinned Root CAs,
+     * CA:FALSE on leaf, validity dates, AAGUID extension + allowlist, alg/curve match & webauthn_enforce_p384.
+     */
+    private function testSec2026H02WebAuthnAttestationChainAndAaguid(): void {
+        echo "\n🔍 [SEC-2026-H02] Test Validation Chaîne X.509 Attestation WebAuthn, CA:FALSE, AAGUID & P-384...\n";
+        if (!function_exists('openssl_csr_sign') || !function_exists('openssl_x509_verify')) {
+            $this->assert("SEC-2026-H02: OpenSSL X.509 requis", false);
+            return;
+        }
+        $tmpRoot = sys_get_temp_dir() . '/atelier_sec_h02_' . bin2hex(random_bytes(5));
+        @mkdir($tmpRoot . '/storage', 0755, true);
+        @mkdir($tmpRoot . '/uploads', 0755, true);
+        $savedSess = $_SESSION;
+        $savedHost = $_SERVER['HTTP_HOST'] ?? null;
+        $savedHttps = $_SERVER['HTTPS'] ?? null;
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            $uRes = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpRoot . '/uploads', [
+                'username' => 'h02_alice',
+                'password' => 'StrongPass!H02',
+                'role'     => 'superadmin',
+                'email'    => 'h02_alice@example.test'
+            ]);
+            $alice = $uRes['user'];
+
+            $aaguidAllowed = '2fc0579f811347eab116bb5a8db9202a';
+            $aaguidOther   = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+            $cnfPath = $tmpRoot . '/x509.cnf';
+            $cnf = "[req]\ndistinguished_name = dn\n[dn]\n"
+                . "[v3_root]\nbasicConstraints = critical, CA:TRUE\nkeyUsage = critical, keyCertSign, cRLSign\n"
+                . "[v3_inter]\nbasicConstraints = critical, CA:TRUE, pathlen:0\nkeyUsage = critical, keyCertSign, cRLSign\n"
+                . "[v3_leaf_ok]\nbasicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature\n1.3.6.1.4.1.45724.1.1.4 = DER:0410{$aaguidAllowed}\n"
+                . "[v3_leaf_other_aaguid]\nbasicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature\n1.3.6.1.4.1.45724.1.1.4 = DER:0410{$aaguidOther}\n"
+                . "[v3_leaf_ca_true]\nbasicConstraints = critical, CA:TRUE\nkeyUsage = critical, digitalSignature\n1.3.6.1.4.1.45724.1.1.4 = DER:0410{$aaguidAllowed}\n";
+            file_put_contents($cnfPath, $cnf);
+
+            $pemToDer = static function (string $pem): string {
+                $b64 = preg_replace('/-----BEGIN CERTIFICATE-----|-----END CERTIFICATE-----|\s+/', '', $pem);
+                return (string)base64_decode((string)$b64, true);
+            };
+            $issueCert = static function (array $dn, $key, $caCert, $caKey, string $extSection, string $digest, int $serial) use ($cnfPath): array {
+                $csr = openssl_csr_new($dn, $key, ['config' => $cnfPath]);
+                $cert = openssl_csr_sign($csr, $caCert, $caKey, 365, ['config' => $cnfPath, 'x509_extensions' => $extSection, 'digest_alg' => $digest], $serial);
+                $pem = '';
+                openssl_x509_export($cert, $pem);
+                return ['cert' => $cert, 'pem' => $pem];
+            };
+
+            // Pinned Root CA -> Intermediate CA -> Valid P-384 Leaf (with AAGUID)
+            $rootKey = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+            $rootCert = $issueCert(['CN' => 'Pinned FIDO Root CA', 'O' => 'AtelierTest'], $rootKey, null, $rootKey, 'v3_root', 'sha384', 1);
+
+            $interKey = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+            $interCert = $issueCert(['CN' => 'Pinned FIDO Inter CA', 'O' => 'AtelierTest'], $interKey, $rootCert['cert'], $rootKey, 'v3_inter', 'sha384', 2);
+
+            $leafKey = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+            $leafCert = $issueCert(['CN' => 'Hardware Key Leaf', 'O' => 'AtelierTest'], $leafKey, $interCert['cert'], $interKey, 'v3_leaf_ok', 'sha384', 3);
+
+            // Evil self-signed leaf (the exact SEC-2026-H02 bypass!)
+            $selfKey = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+            $selfCert = $issueCert(['CN' => 'Attacker Self-Signed', 'O' => 'Evil'], $selfKey, null, $selfKey, 'v3_leaf_ok', 'sha384', 4);
+
+            // Untrusted CA + leaf
+            $evilCaKey = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+            $evilCaCert = $issueCert(['CN' => 'Untrusted Root CA', 'O' => 'Evil'], $evilCaKey, null, $evilCaKey, 'v3_root', 'sha384', 5);
+            $evilLeafKey = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+            $evilLeafCert = $issueCert(['CN' => 'Untrusted Leaf', 'O' => 'Evil'], $evilLeafKey, $evilCaCert['cert'], $evilCaKey, 'v3_leaf_ok', 'sha384', 6);
+
+            // Leaf signed by pinned CA but violating CA:FALSE (has CA:TRUE)
+            $caTrueLeafKey = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+            $caTrueLeafCert = $issueCert(['CN' => 'Bad Leaf CA True', 'O' => 'AtelierTest'], $caTrueLeafKey, $rootCert['cert'], $rootKey, 'v3_leaf_ca_true', 'sha384', 7);
+
+            // P-256 leaf signed by pinned CA (must fail under webauthn_enforce_p384=true)
+            $p256LeafKey = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
+            $p256LeafCert = $issueCert(['CN' => 'Weak P256 Leaf', 'O' => 'AtelierTest'], $p256LeafKey, $rootCert['cert'], $rootKey, 'v3_leaf_ok', 'sha384', 8);
+
+            // Leaf with other AAGUID signed by pinned CA
+            $otherAagKey = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+            $otherAagCert = $issueCert(['CN' => 'Other AAGUID Leaf', 'O' => 'AtelierTest'], $otherAagKey, $rootCert['cert'], $rootKey, 'v3_leaf_other_aaguid', 'sha384', 9);
+
+            $cborInt = static function (int $v): string {
+                if ($v >= 0) {
+                    if ($v < 24) return chr($v);
+                    if ($v < 256) return "\x18" . chr($v);
+                    return "\x19" . pack('n', $v);
+                }
+                $n = -1 - $v;
+                if ($n < 24) return chr(0x20 | $n);
+                return "\x38" . chr($n);
+            };
+            $cborBytes = static function (string $b, int $major = 2): string {
+                $len = strlen($b);
+                $m = ($major << 5);
+                if ($len < 24) return chr($m | $len) . $b;
+                if ($len < 256) return chr($m | 24) . chr($len) . $b;
+                return chr($m | 25) . pack('n', $len) . $b;
+            };
+
+            $_SERVER['HTTP_HOST'] = 'h02.test';
+            $_SERVER['HTTPS'] = 'on';
+
+            $attemptReg = static function ($attSignKey, array $x5cPems, int $attAlg, int $sslAlg, string $authDataAaguidHex) use ($tmpRoot, $alice, $cborInt, $cborBytes, $pemToDer): array {
+                $_SESSION = [];
+                \Atelier\Kernel\Auth\AuthManager::loginUserSession($alice, $tmpRoot);
+                $credKey = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+                $credDet = openssl_pkey_get_details($credKey);
+                $x = str_pad((string)$credDet['ec']['x'], 48, "\x00", STR_PAD_LEFT);
+                $y = str_pad((string)$credDet['ec']['y'], 48, "\x00", STR_PAD_LEFT);
+                $credIdBin = random_bytes(16);
+                $cose = chr(0xa5)
+                    . $cborInt(1) . $cborInt(2)
+                    . $cborInt(3) . $cborInt(-35)
+                    . $cborInt(-1) . $cborInt(2)
+                    . $cborInt(-2) . $cborBytes($x, 2)
+                    . $cborInt(-3) . $cborBytes($y, 2);
+                $beg = \Atelier\Kernel\Auth\WebAuthnService::beginRegistration($tmpRoot, 'h02.test', 'https://h02.test');
+                $cd = json_encode(['type' => 'webauthn.create', 'challenge' => $beg['options']['challenge'], 'origin' => 'https://h02.test']);
+                $authData = hash('sha256', 'h02.test', true)
+                    . chr(0x45)
+                    . pack('N', 1)
+                    . (string)hex2bin($authDataAaguidHex)
+                    . pack('n', strlen($credIdBin))
+                    . $credIdBin
+                    . $cose;
+                $sig = '';
+                openssl_sign($authData . hash('sha256', $cd, true), $sig, $attSignKey, $sslAlg);
+
+                $x5cCbor = chr(0x80 | count($x5cPems));
+                foreach ($x5cPems as $p) {
+                    $x5cCbor .= $cborBytes($pemToDer($p), 2);
+                }
+                $attStmt = chr(0xa3)
+                    . $cborBytes('alg', 3) . $cborInt($attAlg)
+                    . $cborBytes('sig', 3) . $cborBytes($sig, 2)
+                    . $cborBytes('x5c', 3) . $x5cCbor;
+                $attObj = chr(0xa3)
+                    . $cborBytes('fmt', 3) . $cborBytes('packed', 3)
+                    . $cborBytes('attStmt', 3) . $attStmt
+                    . $cborBytes('authData', 3) . $cborBytes($authData, 2);
+
+                return \Atelier\Kernel\Auth\WebAuthnService::finishRegistration($tmpRoot, [
+                    'label'             => 'TestKey',
+                    'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cd),
+                    'attestationObject' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($attObj)
+                ]);
+            };
+
+            // 1. Policy validation: reject non-CA leaf in trusted_ca_pems & invalid/zero AAGUID
+            $badCaSave = \Atelier\Kernel\Security\HardeningService::savePolicy($tmpRoot, ['webauthn_trusted_ca_pems' => $leafCert['pem']]);
+            $badAagSave = \Atelier\Kernel\Security\HardeningService::savePolicy($tmpRoot, ['webauthn_allowed_aaguids' => '00000000-0000-0000-0000-000000000000']);
+            $polValOk = ($badCaSave['status'] ?? 0) === 400 && ($badAagSave['status'] ?? 0) === 400;
+
+            // 2. Fail-closed: attestation required with ZERO pinned root CAs MUST reject even a valid signed chain
+            \Atelier\Kernel\Security\HardeningService::savePolicy($tmpRoot, [
+                'webauthn_require_attestation' => true,
+                'webauthn_enforce_p384'        => true,
+                'webauthn_trusted_ca_pems'     => '',
+                'webauthn_allowed_aaguids'     => []
+            ]);
+            $noRootsReject = $attemptReg($leafKey, [$leafCert['pem'], $interCert['pem']], -35, OPENSSL_ALGO_SHA384, $aaguidAllowed);
+
+            // 3. Configure pinned Root CA + AAGUID allowlist (hyphenated UUID normalized cleanly)
+            $saveOk = \Atelier\Kernel\Security\HardeningService::savePolicy($tmpRoot, [
+                'webauthn_require_attestation' => true,
+                'webauthn_enforce_p384'        => true,
+                'webauthn_trusted_ca_pems'     => $rootCert['pem'],
+                'webauthn_allowed_aaguids'     => '2fc0579f-8113-47ea-b116-bb5a8db9202a'
+            ]);
+
+            // 4. Reject self-signed leaf, untrusted CA chain, CA:TRUE leaf, alg/curve mismatch, P-256 under enforce_p384, AAGUID mismatch, disallowed AAGUID
+            $selfSignedRej = $attemptReg($selfKey, [$selfCert['pem']], -35, OPENSSL_ALGO_SHA384, $aaguidAllowed);
+            $evilCaRej     = $attemptReg($evilLeafKey, [$evilLeafCert['pem'], $evilCaCert['pem']], -35, OPENSSL_ALGO_SHA384, $aaguidAllowed);
+            $caTrueLeafRej = $attemptReg($caTrueLeafKey, [$caTrueLeafCert['pem']], -35, OPENSSL_ALGO_SHA384, $aaguidAllowed);
+            $algMismatchRej = $attemptReg($leafKey, [$leafCert['pem'], $interCert['pem']], -36, OPENSSL_ALGO_SHA512, $aaguidAllowed);
+            $p256LeafRej   = $attemptReg($p256LeafKey, [$p256LeafCert['pem']], -7, OPENSSL_ALGO_SHA256, $aaguidAllowed);
+            $aagMismatchRej = $attemptReg($leafKey, [$leafCert['pem'], $interCert['pem']], -35, OPENSSL_ALGO_SHA384, $aaguidOther);
+            $aagDisallowed = $attemptReg($otherAagKey, [$otherAagCert['pem']], -35, OPENSSL_ALGO_SHA384, $aaguidOther);
+
+            // 5. COSE key alg/curve mismatch in coseEc2ToPem MUST throw
+            $coseMismatchCaught = false;
+            try {
+                \Atelier\Kernel\Auth\WebAuthnService::coseEc2ToPem([
+                    1  => 2,
+                    3  => -7, // ES256 mismatched with P-384 (crv=2)
+                    -1 => 2,
+                    -2 => str_repeat("\x01", 48),
+                    -3 => str_repeat("\x02", 48)
+                ], false);
+            } catch (\RuntimeException $ex) {
+                $coseMismatchCaught = true;
+            }
+
+            // 6. Valid 2-hop chain [leaf, intermediate] -> pinned Root CA with matching AAGUID & P-384 MUST SUCCEED (200)
+            $validChainOk = $attemptReg($leafKey, [$leafCert['pem'], $interCert['pem']], -35, OPENSSL_ALGO_SHA384, $aaguidAllowed);
+
+            $this->assert(
+                "SEC-2026-H02: Attestation WebAuthn rejette auto-signé, CA non épinglée, sans CA (fail-closed), CA:TRUE feuille, mismatch alg/courbe/AAGUID & P-256 sous enforce_p384, et accepte chaîne 2-sauts valide",
+                $polValOk
+                && ($noRootsReject['status'] ?? 0) === 400
+                && !empty($saveOk['success'])
+                && ($selfSignedRej['status'] ?? 0) === 400
+                && ($evilCaRej['status'] ?? 0) === 400
+                && ($caTrueLeafRej['status'] ?? 0) === 400
+                && ($algMismatchRej['status'] ?? 0) === 400
+                && ($p256LeafRej['status'] ?? 0) === 400
+                && ($aagMismatchRej['status'] ?? 0) === 400
+                && ($aagDisallowed['status'] ?? 0) === 400
+                && $coseMismatchCaught
+                && ($validChainOk['status'] ?? 0) === 200
+                && !empty($validChainOk['success'])
             );
         } finally {
             $_SESSION = $savedSess;

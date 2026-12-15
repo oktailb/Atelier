@@ -7588,6 +7588,27 @@ try {
           `v1=${v1LiveCtxOk && v1SovDetectOk},v2=${v2ToolGuardsOk},v3=${v3DeadCodeGone},v4=${v4WindowAttOk},v5=${v5SwitchBlockedOk},v6=${v6AuxGuardOk},iso=${v56IsolationOk},v7=${v7EmptyDirOk},loc=${c07LocParity},hyg=${c07Hygiene}`
         );
       }
+
+      // SEC-2026-H02: Hardening Panel UI for pinned WebAuthn Root CAs & AAGUID allowlist + FR/EN/JA parity & hygiene
+      {
+        const hardSrcH02 = fs.readFileSync(path.join(rootDir, 'apps/settings/hardening-panel.js'), 'utf8');
+        const h02UiOk = hardSrcH02.includes('hardWebauthnTrustedCas')
+          && hardSrcH02.includes('hardWebauthnAllowedAaguids')
+          && hardSrcH02.includes('webauthn_trusted_ca_pems')
+          && hardSrcH02.includes('webauthn_allowed_aaguids')
+          && !/\bfetch\s*\(/.test(hardSrcH02)
+          && !hardSrcH02.includes('var(--bg-panel)')
+          && !/\bt\([^)]*\)\s*\|\|\s*['"`]/.test(hardSrcH02);
+        const h02LocKeys = ['hardening.passkey_trusted_cas_label', 'hardening.passkey_allowed_aaguids_label'];
+        const h02LocOk = ['fr', 'en', 'ja'].every((lang) => {
+          const loc = JSON.parse(fs.readFileSync(path.join(rootDir, `apps/settings/locales/${lang}.json`), 'utf8'));
+          return h02LocKeys.every((k) => typeof loc[k] === 'string' && loc[k].length > 0);
+        });
+        assert("SEC-2026-H02 (UI Durcissement WebAuthn): champs CA racines PEM + liste blanche AAGUID, zéro fetch/--bg-panel/fallback & parité FR/EN/JA",
+          h02UiOk && h02LocOk,
+          `ui=${h02UiOk},loc=${h02LocOk}`
+        );
+      }
     }
   }
 } catch (e) {

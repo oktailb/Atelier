@@ -876,6 +876,8 @@
   "hardening.passkey_reg_fail": "Failed to register Passkey.",
   "hardening.passkey_attest_label": "Require hardware attestation during FIDO2 enrollment",
   "hardening.passkey_p384_label": "Strictly enforce >= 384-bit curves (P-384 / P-521 — reject ES256/P-256)",
+  "hardening.passkey_trusted_cas_label": "Pinned FIDO2 Root CA certificates (PEM — required when attestation is enabled)",
+  "hardening.passkey_allowed_aaguids_label": "Optional AAGUID allowlist (UUID or 32-hex, one per line)",
   "hardening.passkey_empty": "No FIDO2 Passkeys enrolled yet.",
   "hardening.passkey_revoke_btn": "Revoke",
   "hardening.passkey_revoked_toast": "Passkey revoked successfully.",
