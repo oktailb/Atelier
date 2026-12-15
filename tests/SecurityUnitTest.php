@@ -151,6 +151,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026H14OidcJwksVerificationAndMfaEnforcement();
         $this->testSec2026H15SecretOriginPurgeAuditCheckpointAndVaultAtomicRotation();
         $this->testSec2026H16E2eeHistoryWorkerCspAndNonce();
+        $this->testSec2026M01UndefinedMethodFixes();
 
         $_SESSION = $saved_session;
 
@@ -12047,6 +12048,84 @@ PHP;
                 $e2eeStripOk && $badBlobNullOk && $workerOk && $indexNonceOk && $defaultCspOk
             );
         } finally {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-M01: Verify undefined method call fixes:
+     *   - `system/endpoints/delivery.php` calls `CsrfManager::verifyToken()` (not undefined `validateToken()`).
+     *   - `PollService::exportResponsesCsv(..., saveToVfs: true)` uses `UserManager::getUserQuotaInfo()`
+     *     (not undefined `checkQuotaForWrite()`), succeeding within quota and returning 413 when quota is exceeded.
+     */
+    private function testSec2026M01UndefinedMethodFixes(): void {
+        echo "\n🧪 [SEC-2026-M01] Correctifs méthodes indéfinies (CsrfManager::verifyToken & UserManager::getUserQuotaInfo)...\n";
+
+        $savedSess = $_SESSION;
+        $tmpRoot = sys_get_temp_dir() . '/atelier_m01_' . bin2hex(random_bytes(4));
+        $tmpMedia = $tmpRoot . '/storage/media';
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpMedia, 0755, true);
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            // 1. delivery.php uses CsrfManager::verifyToken (zero validateToken calls)
+            $delivSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/delivery.php');
+            $csrfFixed = strpos($delivSrc, 'CsrfManager::validateToken(') === false
+                && strpos($delivSrc, 'CsrfManager::verifyToken(') !== false
+                && method_exists(\Atelier\Kernel\Security\CsrfManager::class, 'verifyToken');
+
+            // 2. PollService::exportResponsesCsv with real logged-in user (within quota -> 200, over quota -> 413)
+            $uRes = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username'    => 'm01_alice',
+                'password'    => 'AlicePassM01!@#',
+                'role'        => 'user',
+                'email'       => 'm01_alice@example.test',
+                'quota_bytes' => 1048576
+            ]);
+            $alice = $uRes['user'];
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($alice, $tmpRoot);
+
+            $pollRes = \Atelier\Apps\Polls\Backend\PollService::savePoll($tmpRoot, (int)$alice['id'], [
+                'title'  => 'M01 Quota Test',
+                'kind'   => 'choice_poll',
+                'schema' => [['id' => 'opt1', 'label' => 'Yes']]
+            ]);
+            $pollId = (string)($pollRes['poll']['id'] ?? '');
+            $expOk = \Atelier\Apps\Polls\Backend\PollService::exportCsv(
+                $tmpRoot,
+                $tmpMedia,
+                (int)$alice['id'],
+                $pollId,
+                true,
+                'users/m01_alice/Documents'
+            );
+
+            // Shrink quota below CSV size -> MUST return 413 without crashing or writing
+            \Atelier\Kernel\Data\AtelierStore::forRoot($tmpRoot)->update('users', ['quota_bytes' => 5], ['id' => (int)$alice['id']]);
+            $expOver = \Atelier\Apps\Polls\Backend\PollService::exportCsv(
+                $tmpRoot,
+                $tmpMedia,
+                (int)$alice['id'],
+                $pollId,
+                true,
+                'users/m01_alice/Documents'
+            );
+
+            $pollSrc = (string)@file_get_contents($this->base_dir . '/apps/polls/backend/PollService.php');
+            $quotaFixed = strpos($pollSrc, 'checkQuotaForWrite(') === false
+                && strpos($pollSrc, 'UserManager::getUserQuotaInfo(') !== false
+                && ($expOk['status'] ?? 0) === 200
+                && !empty($expOk['vfs_path'])
+                && ($expOver['status'] ?? 0) === 413;
+
+            $this->assert(
+                "SEC-2026-M01: delivery.php utilise CsrfManager::verifyToken() & PollService::exportResponsesCsv utilise UserManager::getUserQuotaInfo() (200 sous quota, 413 hors quota)",
+                $csrfFixed && $quotaFixed
+            );
+        } finally {
+            $_SESSION = $savedSess;
             \Atelier\Kernel\Data\AtelierStore::resetCache();
             if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
         }

@@ -93,7 +93,7 @@ if ($assetMode !== '') {
             exit;
         }
         $csrfSubmitted = (string)($_POST['csrf_token'] ?? $_SERVER['HTTP_X_CSRF_TOKEN'] ?? '');
-        if (!CsrfManager::validateToken($csrfSubmitted)) {
+        if (!CsrfManager::verifyToken($csrfSubmitted)) {
             http_response_code(403);
             header('Content-Type: application/json; charset=utf-8');
             echo json_encode(['success' => false, 'error' => 'Invalid CSRF token.'], JSON_HEX_TAG);

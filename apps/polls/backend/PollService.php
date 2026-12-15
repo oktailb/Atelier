@@ -1014,9 +1014,22 @@ class PollService {
             if ($absDir === null || !is_dir($absDir)) {
                 return ['success' => false, 'status' => 404, 'error' => 'Target VFS directory not found.'];
             }
-            $curUser = AuthManager::getCurrentUser();
-            if (is_array($curUser) && !empty($curUser['id']) && !UserManager::checkQuotaForWrite($projectRoot, $mediaDir, (int)$curUser['id'], strlen($csvStr))) {
-                return ['success' => false, 'status' => 413, 'error' => 'Storage quota exceeded.'];
+            // SEC-2026-M01: Enforce disk quota using real `UserManager::getUserQuotaInfo()` on target home owner (or current user)
+            $quotaOwner = null;
+            if (preg_match('#^users/([^/]+)(?:/|$)#i', $targetDir, $um)) {
+                $quotaOwner = UserManager::findByUsername($projectRoot, $um[1]);
+            }
+            if (!is_array($quotaOwner)) {
+                $curUser = AuthManager::getCurrentUser();
+                if (is_array($curUser) && !empty($curUser['id'])) {
+                    $quotaOwner = UserManager::findById($projectRoot, (int)$curUser['id']) ?: $curUser;
+                }
+            }
+            if (is_array($quotaOwner)) {
+                $qInfo = UserManager::getUserQuotaInfo($projectRoot, $mediaDir, $quotaOwner);
+                if (!empty($qInfo['is_limited']) && ((int)$qInfo['used_bytes'] + strlen($csvStr)) > (int)$qInfo['quota_bytes']) {
+                    return ['success' => false, 'status' => 413, 'error' => 'Storage quota exceeded.'];
+                }
             }
             $destAbs = rtrim(str_replace('\\', '/', $absDir), '/') . '/' . $filename;
             if (@file_put_contents($destAbs, $csvStr, LOCK_EX) === false) {
