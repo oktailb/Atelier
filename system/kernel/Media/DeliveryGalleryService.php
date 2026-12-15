@@ -17,6 +17,7 @@ use Atelier\Kernel\Auth\ShareManager;
 use Atelier\Kernel\Config\ConfigStore;
 use Atelier\Kernel\Data\AtelierStore;
 use Atelier\Kernel\FS\ArchiveEngine;
+use Atelier\Kernel\FS\DotfileManager;
 use Atelier\Kernel\Security\PathValidator;
 
 class DeliveryGalleryService {
@@ -168,15 +169,18 @@ class DeliveryGalleryService {
             return null;
         }
 
-        // Never expose files inside a .private subfolder
-        $dirCheck = dirname($realFileNorm);
+        // SEC-2026-H09: Never expose files inside .private, .password, or implicit `private/` subfolders
+        $dirCheck = rtrim(str_replace('\\', '/', dirname($realFileNorm)), '/');
         while (strlen($dirCheck) >= strlen($realRootNorm)) {
-            if ($dirCheck !== $realRootNorm && (file_exists($dirCheck . '/.private') || file_exists($dirCheck . '/.password'))) {
+            $isShareRoot = (PHP_OS_FAMILY === 'Windows' || PHP_OS_FAMILY === 'Darwin')
+                ? (strcasecmp($dirCheck, $realRootNorm) === 0)
+                : ($dirCheck === $realRootNorm);
+            if (!$isShareRoot && DotfileManager::isDirLocallyRestricted($dirCheck, $mediaDir)) {
                 return null;
             }
-            if ($dirCheck === $realRootNorm) break;
-            $parent = dirname($dirCheck);
-            if ($parent === $dirCheck) break;
+            if ($isShareRoot) break;
+            $parent = rtrim(str_replace('\\', '/', dirname($dirCheck)), '/');
+            if ($parent === $dirCheck || $parent === '') break;
             $dirCheck = $parent;
         }
 
@@ -284,15 +288,15 @@ class DeliveryGalleryService {
 
         $items = [];
         $dirIter = new \RecursiveDirectoryIterator($realRootNorm, \FilesystemIterator::SKIP_DOTS);
-        $filterIter = new \RecursiveCallbackFilterIterator($dirIter, static function (\SplFileInfo $cur) use ($ignoreList): bool {
+        $filterIter = new \RecursiveCallbackFilterIterator($dirIter, static function (\SplFileInfo $cur) use ($ignoreList, $mediaDir): bool {
             if ($cur->isLink()) return false;
             $bn = $cur->getFilename();
             if ($bn === '' || $bn[0] === '.' || in_array($bn, $ignoreList, true)) {
                 return false;
             }
             if ($cur->isDir()) {
-                $p = $cur->getPathname();
-                if (file_exists($p . '/.private') || file_exists($p . '/.password')) {
+                // SEC-2026-H09: Delegate to canonical DotfileManager check (.private, .password & implicit `private/`)
+                if (DotfileManager::isDirLocallyRestricted($cur->getPathname(), $mediaDir)) {
                     return false;
                 }
             }

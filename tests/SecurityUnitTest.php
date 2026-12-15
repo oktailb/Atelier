@@ -143,6 +143,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026H06SftpDnsRebindingOracleAndReadCap();
         $this->testSec2026H07FfmpegFfprobeProtocolWhitelistAndImageMagick();
         $this->testSec2026H08CloudImporterPrivateDotDirAndSha256Oracle();
+        $this->testSec2026H09DeliveryGalleryImplicitPrivateSubfolderIsolation();
 
         $_SESSION = $saved_session;
 
@@ -8073,9 +8074,9 @@ HTACCESS;
                 $za = new \ZipArchive();
                 if ($za->open($zipOkRes['zip_path']) === true) {
                     $zipContainsOnlyFav = ($za->numFiles === 1 && $za->locateName('DSC_0001.jpg') !== false && $za->locateName('DSC_0002.jpg') === false);
-                    $za->close();
-                }
-                @unlink($zipOkRes['zip_path']);
+            }
+
+            $this->assert(
                 "Phase D (Galerie Livraison Client): mot de passe (401->200), filigrane GD, isolation .private/traversal, verrouillage HD (403), proofing favoris/étoiles/commentaires/soumission+verrou (423), revue Lightroom & ZIP HD sélectif",
                 !empty($created['success']) && $token !== ''
                 && ($guestSummary['status'] ?? 0) === 403
@@ -10643,6 +10644,108 @@ PHPCODE;
             $_SESSION = $savedSess;
             $_POST = $savedPost;
             $_GET = $savedGet;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-H09: Delivery Galleries (`DeliveryGalleryService`) must delegate subfolder restriction
+     * checks to `DotfileManager::isDirLocallyRestricted()` so implicit `private/` (and mixed-case
+     * `Private/`) subfolders without `.private` dotfiles are never listed, resolved, or zipped.
+     */
+    private function testSec2026H09DeliveryGalleryImplicitPrivateSubfolderIsolation(): void {
+        echo "\n[Test SEC-2026-H09] Galeries de Livraison : blocage sous-dossiers implicites private/...\n";
+
+        $tmpRoot = sys_get_temp_dir() . '/atelier_sec_h09_' . bin2hex(random_bytes(5));
+        $shootAbs = $tmpRoot . '/shoot_h09';
+        @mkdir($tmpRoot . '/storage/users', 0777, true);
+        @mkdir($tmpRoot . '/config', 0777, true);
+        @mkdir($shootAbs . '/ceremony', 0777, true);
+        @mkdir($shootAbs . '/private', 0777, true);
+        @mkdir($shootAbs . '/sub/Private', 0777, true);
+        @mkdir($shootAbs . '/marked_priv', 0777, true);
+        @mkdir($shootAbs . '/marked_pwd', 0777, true);
+
+        $savedSess = $_SESSION;
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            $miniJpg = "\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xFF\xD9";
+            file_put_contents($shootAbs . '/public_photo.jpg', $miniJpg);
+            file_put_contents($shootAbs . '/ceremony/ok.jpg', $miniJpg);
+            file_put_contents($shootAbs . '/private/outtake.jpg', $miniJpg);
+            file_put_contents($shootAbs . '/sub/Private/contract.pdf', "%PDF-1.7\n%%EOF\n");
+            file_put_contents($shootAbs . '/marked_priv/.private', '');
+            file_put_contents($shootAbs . '/marked_priv/secret.jpg', $miniJpg);
+            file_put_contents($shootAbs . '/marked_pwd/.password', password_hash('LockH09!', PASSWORD_BCRYPT));
+            file_put_contents($shootAbs . '/marked_pwd/locked.jpg', $miniJpg);
+
+            // Create delivery gallery share link as admin
+            $_SESSION = ['is_admin' => true, 'atelier_admin_logged' => true, 'user_role' => 'superadmin'];
+            $linkRes = \Atelier\Kernel\Auth\ShareManager::createShareLink($tmpRoot, $tmpRoot, [
+                'target_path'       => 'shoot_h09',
+                'mode'              => 'gallery',
+                'allow_hd_download' => 1,
+                'allow_zip'         => 1
+            ]);
+            $token = (string)($linkRes['link']['token'] ?? '');
+
+            // DotfileManager::isDirLocallyRestricted MUST report true even while admin is logged in!
+            $localCheckAdminOk = \Atelier\Kernel\FS\DotfileManager::isDirLocallyRestricted($shootAbs . '/private', $tmpRoot) === true
+                && \Atelier\Kernel\FS\DotfileManager::isDirLocallyRestricted($shootAbs . '/sub/Private', $tmpRoot) === true
+                && \Atelier\Kernel\FS\DotfileManager::isDirLocallyRestricted($shootAbs . '/marked_priv', $tmpRoot) === true
+                && \Atelier\Kernel\FS\DotfileManager::isDirLocallyRestricted($shootAbs . '/marked_pwd', $tmpRoot) === true
+                && \Atelier\Kernel\FS\DotfileManager::isDirLocallyRestricted($shootAbs . '/ceremony', $tmpRoot) === false;
+
+            // Evaluate delivery gallery as anonymous client
+            \Atelier\Kernel\Auth\AuthManager::logoutSession();
+            $resolved = \Atelier\Kernel\Media\DeliveryGalleryService::resolveLink($tmpRoot, $token);
+            $link = $resolved['link'] ?? [];
+
+            $items = \Atelier\Kernel\Media\DeliveryGalleryService::listGalleryItems($tmpRoot, $tmpRoot, $link);
+            $relNames = array_map(static fn(array $it): string => (string)$it['rel_item'], $items);
+            sort($relNames);
+            $listOk = ($relNames === ['ceremony/ok.jpg', 'public_photo.jpg']);
+
+            $resolveOk = \Atelier\Kernel\Media\DeliveryGalleryService::resolveItemInsideShare($tmpRoot, $link, 'public_photo.jpg') !== null
+                && \Atelier\Kernel\Media\DeliveryGalleryService::resolveItemInsideShare($tmpRoot, $link, 'ceremony/ok.jpg') !== null
+                && \Atelier\Kernel\Media\DeliveryGalleryService::resolveItemInsideShare($tmpRoot, $link, 'private/outtake.jpg') === null
+                && \Atelier\Kernel\Media\DeliveryGalleryService::resolveItemInsideShare($tmpRoot, $link, 'sub/Private/contract.pdf') === null
+                && \Atelier\Kernel\Media\DeliveryGalleryService::resolveItemInsideShare($tmpRoot, $link, 'marked_priv/secret.jpg') === null
+                && \Atelier\Kernel\Media\DeliveryGalleryService::resolveItemInsideShare($tmpRoot, $link, 'marked_pwd/locked.jpg') === null;
+
+            // Selective ZIP requesting only private items MUST fail (400), and full gallery ZIP excludes all private subtrees
+            $zipPrivRej = \Atelier\Kernel\Media\DeliveryGalleryService::buildSelectedZip(
+                $tmpRoot, $tmpRoot, $link, ['private/outtake.jpg', 'sub/Private/contract.pdf']
+            );
+            $zipAll = \Atelier\Kernel\Media\DeliveryGalleryService::buildSelectedZip($tmpRoot, $tmpRoot, $link);
+            $zipCleanOk = false;
+            if (!empty($zipAll['success']) && !empty($zipAll['zip_path']) && is_file($zipAll['zip_path'])) {
+                $za = new \ZipArchive();
+                if ($za->open($zipAll['zip_path']) === true) {
+                    $zipEntries = [];
+                    for ($i = 0; $i < $za->numFiles; $i++) {
+                        $zipEntries[] = (string)$za->getNameIndex($i);
+                    }
+                    sort($zipEntries);
+                    $zipCleanOk = ($zipEntries === ['ceremony/ok.jpg', 'public_photo.jpg']);
+                    $za->close();
+                }
+                @unlink($zipAll['zip_path']);
+            }
+
+            $this->assert(
+                "SEC-2026-H09: DeliveryGalleryService exclut les sous-dossiers implicites private/ & Private/ (plus .private/.password) du listing, de resolveItemInsideShare et du ZIP HD",
+                !empty($resolved['ok'])
+                && $localCheckAdminOk
+                && $listOk
+                && $resolveOk
+                && ($zipPrivRej['status'] ?? 0) === 400
+                && $zipCleanOk
+            );
+        } finally {
+            $_SESSION = $savedSess;
             \Atelier\Kernel\Data\AtelierStore::resetCache();
             if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
         }

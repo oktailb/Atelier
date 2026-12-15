@@ -31,7 +31,7 @@ class DotfileManager {
             $is_protected = false;
         } elseif ($has_private) {
             $is_private = true;
-        } elseif ($rel !== '' && basename($dir_path) === 'private') {
+        } elseif ($rel !== '' && strcasecmp(basename($dir_path), 'private') === 0) {
             $is_private = true;
         }
 
@@ -219,6 +219,20 @@ class DotfileManager {
 
         $effective = self::getEffectiveAccessInfo($dir_path, $base_dir);
         return !empty($effective['is_accessible']);
+    }
+
+    /**
+     * Returns true if $dir_path itself is locally restricted (`.private`, `.password`,
+     * or implicit `private/` folder name via `getDirAccessInfo()`).
+     * Independent of the current actor's admin/share session so shared-link subtrees
+     * (e.g. Delivery Galleries) never disclose restricted child directories (SEC-2026-H09).
+     */
+    public static function isDirLocallyRestricted(string $dir_path, string $base_dir): bool {
+        if (file_exists($dir_path . '/.private') || file_exists($dir_path . '/.password')) {
+            return true;
+        }
+        $info = self::getDirAccessInfo($dir_path, $base_dir);
+        return !empty($info['is_private']) || !empty($info['is_protected']);
     }
 
     /**
