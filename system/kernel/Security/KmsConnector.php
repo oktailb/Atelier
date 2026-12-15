@@ -45,19 +45,21 @@ class KmsConnector {
         $keyFileExists = is_file($storageDir . '/.vault_master.key') || is_file($storageDir . '/.vault_keyring.json');
         $activeKid = CredentialVault::getActiveKeyId($projectRoot);
 
+        $kmsProv = (string)($pol['kms_provider'] ?? 'local_file');
         return [
-            'openssl_available'      => $opensslLoaded,
-            'openssl_version'        => defined('OPENSSL_VERSION_TEXT') ? OPENSSL_VERSION_TEXT : ($opensslLoaded ? 'available' : 'missing'),
-            'aes_256_gcm_available'  => $hasAes256Gcm,
-            'sodium_available'       => $sodiumLoaded,
-            'sodium_version'         => defined('SODIUM_LIBRARY_VERSION') ? SODIUM_LIBRARY_VERSION : ($sodiumLoaded ? 'available' : 'missing'),
-            'fail_closed_crypto'     => !empty($pol['fail_closed_crypto']),
-            'fail_closed_ready'      => ($hasAes256Gcm || $sodiumLoaded),
-            'kms_provider'           => (string)($pol['kms_provider'] ?? 'local_file'),
-            'active_key_id'          => $activeKid,
-            'env_vault_key_present'  => $envKeySet,
-            'local_key_file_present' => $keyFileExists,
-            'php_version'            => PHP_VERSION
+            'openssl_available'          => $opensslLoaded,
+            'openssl_version'            => defined('OPENSSL_VERSION_TEXT') ? OPENSSL_VERSION_TEXT : ($opensslLoaded ? 'available' : 'missing'),
+            'aes_256_gcm_available'      => $hasAes256Gcm,
+            'sodium_available'           => $sodiumLoaded,
+            'sodium_version'             => defined('SODIUM_LIBRARY_VERSION') ? SODIUM_LIBRARY_VERSION : ($sodiumLoaded ? 'available' : 'missing'),
+            'fail_closed_crypto'         => !empty($pol['fail_closed_crypto']),
+            'fail_closed_ready'          => ($hasAes256Gcm || $sodiumLoaded),
+            'kms_provider'               => $kmsProv,
+            'external_kms_wrapping_mode' => ($kmsProv === 'local_file') ? 'local_keyring' : 'connectivity_probe_only',
+            'active_key_id'              => $activeKid,
+            'env_vault_key_present'      => $envKeySet,
+            'local_key_file_present'     => $keyFileExists,
+            'php_version'                => PHP_VERSION
         ];
     }
 
@@ -185,10 +187,28 @@ class KmsConnector {
         ];
     }
 
+    private static function atomicWriteSecretJson(string $path, string $content): bool {
+        $tmp = $path . '.tmp.' . bin2hex(random_bytes(4));
+        $oldMask = @umask(0077);
+        try {
+            if (@file_put_contents($tmp, $content, LOCK_EX) === false) {
+                return false;
+            }
+            @chmod($tmp, 0600);
+            if (!@rename($tmp, $path)) {
+                @unlink($tmp);
+                return false;
+            }
+            @chmod($path, 0600);
+            return true;
+        } finally {
+            @umask($oldMask);
+        }
+    }
+
     /**
-     * AUD-J-01: Rotates the local master key in the versioned keyring while preserving historical keys
-     * (so AuditLogger SHA-384+HMAC chains & exported Compliance dossiers remain 100% verifiable) AND
-     * re-encrypts ALL CredentialVault-protected stores under the new active key.
+     * AUD-J-01 / SEC-2026-M13: Atomically rotates the local master key under exclusive flock,
+     * preserving historical keys and atomically (temp + rename, umask 0077) re-encrypting all stores.
      */
     public static function rotateLocalMasterKey(string $projectRoot): array {
         $root = rtrim(str_replace('\\', '/', ConfigStore::resolveRoot($projectRoot)), '/');
@@ -200,13 +220,26 @@ class KmsConnector {
             ];
         }
 
+        $storageDir = rtrim(str_replace('\\', '/', ConfigStore::getStorageDir($root)), '/');
+        if (!is_dir($storageDir)) {
+            @mkdir($storageDir, 0755, true);
+        }
+        $rotLockPath = $storageDir . '/.kms_rotate.lock';
+        $oldMask = @umask(0077);
+        $rotLockFp = @fopen($rotLockPath, 'c+');
+        @umask($oldMask);
+        if ($rotLockFp !== false) {
+            @chmod($rotLockPath, 0600);
+            @flock($rotLockFp, LOCK_EX);
+        }
+
+        try {
         // 1. Append a brand-new 256-bit key to the versioned keyring (old keys stay readable for zero-loss migration & audit verification)
         $rot = CredentialVault::appendRotatedMasterKey($root);
         if (empty($rot['success'])) {
             return ['success' => false, 'status' => 500, 'error' => (string)($rot['error'] ?? 'Key rotation failed.')];
         }
         $newKid = (string)$rot['kid'];
-        $storageDir = rtrim(str_replace('\\', '/', ConfigStore::getStorageDir($root)), '/');
         $rewrapped = 0;
 
         // 2. Re-encrypt hardening_policy.json (KMS token & SIEM secret)
@@ -278,8 +311,7 @@ class KmsConnector {
                     }
                 }
                 if ($changed) {
-                    @file_put_contents($authPath, json_encode($authCfg, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n", LOCK_EX);
-                    @chmod($authPath, 0600);
+                    self::atomicWriteSecretJson($authPath, json_encode($authCfg, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n");
                 }
             }
         }
@@ -300,8 +332,7 @@ class KmsConnector {
                     }
                 }
                 if ($changed) {
-                    @file_put_contents($updPath, json_encode($updCfg, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n", LOCK_EX);
-                    @chmod($updPath, 0600);
+                    self::atomicWriteSecretJson($updPath, json_encode($updCfg, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n");
                 }
             }
         }
@@ -313,8 +344,7 @@ class KmsConnector {
                 $dec = CredentialVault::decryptJson($root, (string)$aiCfg['shared_provider']['api_key_enc']);
                 if (!empty($dec)) {
                     $aiCfg['shared_provider']['api_key_enc'] = CredentialVault::encryptJson($root, $dec);
-                    @file_put_contents($aiSetPath, json_encode($aiCfg, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n", LOCK_EX);
-                    @chmod($aiSetPath, 0600);
+                    self::atomicWriteSecretJson($aiSetPath, json_encode($aiCfg, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n");
                     $rewrapped++;
                 }
             }
@@ -329,15 +359,13 @@ class KmsConnector {
                     $dec = CredentialVault::decryptJson($root, $wrap['enc']);
                     if (!empty($dec)) {
                         $wrap['enc'] = CredentialVault::encryptJson($root, $dec);
-                        @file_put_contents($ef, json_encode($wrap, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), LOCK_EX);
-                        @chmod($ef, 0600);
+                        self::atomicWriteSecretJson($ef, json_encode($wrap, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
                         $rewrapped++;
                     }
                 } elseif (strpos($raw, 'v1:gcm:') === 0 || strpos($raw, 'v3:sodium:') === 0 || strpos($raw, 'v2:hmac:') === 0) {
                     $dec = CredentialVault::decryptJson($root, trim($raw));
                     if (!empty($dec)) {
-                        @file_put_contents($ef, CredentialVault::encryptJson($root, $dec), LOCK_EX);
-                        @chmod($ef, 0600);
+                        self::atomicWriteSecretJson($ef, CredentialVault::encryptJson($root, $dec));
                         $rewrapped++;
                     }
                 }
@@ -359,5 +387,11 @@ class KmsConnector {
             'rotated_at'     => $hardPol['kms_last_rotated_at'],
             'rewrapped'      => $rewrapped
         ];
+        } finally {
+            if ($rotLockFp !== false) {
+                @flock($rotLockFp, LOCK_UN);
+                @fclose($rotLockFp);
+            }
+        }
     }
 }

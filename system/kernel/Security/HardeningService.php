@@ -48,7 +48,7 @@ class HardeningService {
             'webauthn_enforce_p384'         => false,      // When true, rejects P-256/ES256 authenticators
             'webauthn_trusted_ca_pems'      => '',         // SEC-2026-H02: Pinned FIDO/vendor Root CA PEM bundle for packed attestation
             'webauthn_allowed_aaguids'      => [],         // SEC-2026-H02: Optional 32-hex lowercase AAGUID allowlist
-            'fail_closed_crypto'            => false,      // When true, forbids pure-PHP fallback in CredentialVault
+            'fail_closed_crypto'            => true,       // SEC-2026-M13: Fail-closed by default (forbids pure-PHP fallback in CredentialVault)
             'kms_provider'                  => 'local_file',
             'kms_endpoint'                  => '',
             'kms_allow_lan'                 => false,

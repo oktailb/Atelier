@@ -36,6 +36,7 @@ class SecurityAudit2026P2Suite {
     public function runAll(): void {
         $this->testSec2026M11WebAuthnCborCoseAndLoginP384();
         $this->testSec2026M12TeeAttestationAndRuntimeEnforcement();
+        $this->testSec2026M13CredentialVaultFlockUmaskAadAndAtomicKms();
     }
 
     /**
@@ -303,6 +304,68 @@ class SecurityAudit2026P2Suite {
             );
         } finally {
             $_SESSION = $savedSess;
+            if (is_dir($tmpRoot)) $this->rrmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-M13:
+     *   1. `HardeningService::getDefaultPolicy()` enables `fail_closed_crypto = true` by default.
+     *   2. `CredentialVault` binds `kid` + `purpose` into AEAD AAD (wrong purpose or swapped kid tag fails decryption),
+     *      serializes init/rotation with `flock(LOCK_EX)` and writes secrets atomically under `umask(0077)`.
+     *   3. `KmsConnector::rotateLocalMasterKey()` runs under exclusive flock with atomic temp+rename writes, and
+     *      `getCryptoDiagnostics()` transparently reports `external_kms_wrapping_mode`.
+     */
+    public function testSec2026M13CredentialVaultFlockUmaskAadAndAtomicKms(): void {
+        echo "\n🧪 [SEC-2026-M13] CredentialVault (flock, umask 0077, AAD kid+purpose, fail_closed_crypto défaut) & KmsConnector atomique...\n";
+
+        $tmpRoot = sys_get_temp_dir() . '/atelier_m13_' . bin2hex(random_bytes(4));
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpRoot . '/storage', 0755, true);
+
+        try {
+            // 1. Default fail_closed_crypto is true
+            $defPol = \Atelier\Kernel\Security\HardeningService::getDefaultPolicy();
+            $failClosedDefOk = ($defPol['fail_closed_crypto'] ?? false) === true
+                && \Atelier\Kernel\Storage\CredentialVault::isFailClosedEnabled($tmpRoot) === true;
+
+            // 2. Context-bound AAD (kid + purpose)
+            $blobA = \Atelier\Kernel\Storage\CredentialVault::encryptJson($tmpRoot, ['tok' => 'secretA'], true, 'kms_token');
+            $decOk = \Atelier\Kernel\Storage\CredentialVault::decryptJson($tmpRoot, $blobA, 'kms_token');
+            $decWrongPurpose = \Atelier\Kernel\Storage\CredentialVault::decryptJson($tmpRoot, $blobA, 'siem_secret');
+            $decDefaultOnPurpose = \Atelier\Kernel\Storage\CredentialVault::decryptJson($tmpRoot, $blobA, 'default');
+
+            // Rotate key (k1 -> k2): k1 blob still decrypts with exact purpose, swapping kid label k1: -> k2: fails AAD
+            $rot = \Atelier\Kernel\Security\KmsConnector::rotateLocalMasterKey($tmpRoot);
+            $decAfterRot = \Atelier\Kernel\Storage\CredentialVault::decryptJson($tmpRoot, $blobA, 'kms_token');
+            $swappedKidBlob = preg_replace('/^v1:gcm:k1:/', 'v1:gcm:k2:', $blobA);
+            $decSwappedKid = is_string($swappedKidBlob)
+                ? \Atelier\Kernel\Storage\CredentialVault::decryptJson($tmpRoot, $swappedKidBlob, 'kms_token')
+                : ['unexpected'];
+
+            $aadOk = ($decOk['tok'] ?? '') === 'secretA'
+                && empty($decWrongPurpose)
+                && empty($decDefaultOnPurpose)
+                && !empty($rot['success']) && ($rot['active_kid'] ?? '') === 'k2'
+                && ($decAfterRot['tok'] ?? '') === 'secretA'
+                && empty($decSwappedKid);
+
+            // 3. Static invariants: flock, umask(0077), atomicWriteSecretFile / atomicWriteSecretJson & diagnostics wrapping mode
+            $vaultSrc = (string)@file_get_contents($this->baseDir . '/system/kernel/Storage/CredentialVault.php');
+            $kmsSrc = (string)@file_get_contents($this->baseDir . '/system/kernel/Security/KmsConnector.php');
+            $diag = \Atelier\Kernel\Security\KmsConnector::getCryptoDiagnostics($tmpRoot);
+            $invOk = strpos($vaultSrc, 'umask(0077)') !== false
+                && strpos($vaultSrc, 'flock($fp, LOCK_EX)') !== false
+                && strpos($vaultSrc, 'buildContextAad(') !== false
+                && strpos($kmsSrc, 'atomicWriteSecretJson(') !== false
+                && strpos($kmsSrc, 'flock($rotLockFp, LOCK_EX)') !== false
+                && ($diag['external_kms_wrapping_mode'] ?? '') === 'local_keyring';
+
+            $this->assert(
+                "SEC-2026-M13: fail_closed_crypto=true par défaut, CredentialVault (flock, umask 0077, AAD kid+purpose) & rotation atomique KmsConnector",
+                $failClosedDefOk && $aadOk && $invOk
+            );
+        } finally {
             if (is_dir($tmpRoot)) $this->rrmdir($tmpRoot);
         }
     }

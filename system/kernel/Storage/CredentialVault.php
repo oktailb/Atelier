@@ -16,21 +16,61 @@ use Atelier\Kernel\Config\ConfigStore;
 class CredentialVault {
 
     /**
-     * Loads or initializes the versioned local keyring.
-     * Returns ['active_kid' => 'k1', 'keys' => ['k1' => <32-byte raw bin>, ...], 'source' => 'env'|'keyring']
+     * Atomically writes a secret file with `umask(0077)` so there is NEVER a `0644` exposure window (SEC-2026-M13).
      */
-    public static function getKeyring(string $projectRoot): array {
-        // 1. Operator-supplied env key always takes precedence as active key (kept alongside keyring history for reads)
-        $storageDir = rtrim(str_replace('\\', '/', ConfigStore::getStorageDir($projectRoot)), '/');
-        if (!is_dir($storageDir)) {
-            @mkdir($storageDir, 0755, true);
+    private static function atomicWriteSecretFile(string $path, string $content): bool {
+        $tmp = $path . '.tmp.' . bin2hex(random_bytes(4));
+        $oldMask = @umask(0077);
+        try {
+            if (@file_put_contents($tmp, $content, LOCK_EX) === false) {
+                return false;
+            }
+            @chmod($tmp, 0600);
+            if (!@rename($tmp, $path)) {
+                @unlink($tmp);
+                return false;
+            }
+            @chmod($path, 0600);
+            return true;
+        } finally {
+            @umask($oldMask);
         }
+    }
 
+    /**
+     * Serializes keyring initialization and rotation across concurrent requests via exclusive flock (SEC-2026-M13).
+     *
+     * @template T
+     * @param callable(): T $fn
+     * @return T
+     */
+    private static function withKeyringLock(string $storageDir, callable $fn) {
+        $lockPath = $storageDir . '/.vault_keyring.lock';
+        $oldMask = @umask(0077);
+        $fp = @fopen($lockPath, 'c+');
+        @umask($oldMask);
+        if ($fp !== false) {
+            @chmod($lockPath, 0600);
+            @flock($fp, LOCK_EX);
+        }
+        try {
+            return $fn();
+        } finally {
+            if ($fp !== false) {
+                @flock($fp, LOCK_UN);
+                @fclose($fp);
+            }
+        }
+    }
+
+    /**
+     * Reads current keyring state from disk without modifying it.
+     *
+     * @return array{active_kid: string, keys: array<string, string>}
+     */
+    private static function readKeyringFromDisk(string $keyringFile): array {
         $keys = [];
         $activeKid = 'k1';
-        $keyringFile = $storageDir . '/.vault_keyring.json';
-        $legacyKeyFile = $storageDir . '/.vault_master.key';
-
         if (is_file($keyringFile)) {
             $decoded = @json_decode((string)@file_get_contents($keyringFile), true);
             if (is_array($decoded) && !empty($decoded['keys']) && is_array($decoded['keys'])) {
@@ -49,23 +89,32 @@ class CredentialVault {
                 }
             }
         }
+        return ['active_kid' => $activeKid, 'keys' => $keys];
+    }
 
-        // Sync / seed from legacy `.vault_master.key` if keyring is empty or legacy file differs
-        if (is_file($legacyKeyFile)) {
+    /**
+     * Loads or initializes the versioned local keyring (serialized via flock + umask 0077 — SEC-2026-M13).
+     * Returns ['active_kid' => 'k1', 'keys' => ['k1' => <32-byte raw bin>, ...], 'source' => 'env'|'keyring']
+     */
+    public static function getKeyring(string $projectRoot): array {
+        $storageDir = rtrim(str_replace('\\', '/', ConfigStore::getStorageDir($projectRoot)), '/');
+        if (!is_dir($storageDir)) {
+            @mkdir($storageDir, 0755, true);
+        }
+
+        $keyringFile = $storageDir . '/.vault_keyring.json';
+        $legacyKeyFile = $storageDir . '/.vault_master.key';
+
+        $disk = self::readKeyringFromDisk($keyringFile);
+        $keys = $disk['keys'];
+        $activeKid = $disk['active_kid'];
+
+        $needsInitOrSync = empty($keys);
+        if (!$needsInitOrSync && is_file($legacyKeyFile)) {
             $raw = trim((string)@file_get_contents($legacyKeyFile));
             $bin = @hex2bin($raw);
-            if ($bin !== false && strlen($bin) === 32) {
-                if (empty($keys)) {
-                    $keys['k1'] = $bin;
-                    $activeKid = 'k1';
-                } elseif (!in_array($bin, $keys, true)) {
-                    // External/manual replacement of `.vault_master.key`: register as next active kid
-                    $nextNum = self::nextKeyNumber(array_keys($keys));
-                    $newKid = 'k' . $nextNum;
-                    $keys[$newKid] = $bin;
-                    $activeKid = $newKid;
-                    self::persistKeyring($keyringFile, $activeKid, $keys);
-                }
+            if ($bin !== false && strlen($bin) === 32 && !in_array($bin, $keys, true)) {
+                $needsInitOrSync = true;
             }
         }
 
@@ -78,13 +127,42 @@ class CredentialVault {
             return ['active_kid' => 'env', 'keys' => $keys, 'source' => 'env'];
         }
 
-        if (empty($keys)) {
-            $newBin = random_bytes(32);
-            $keys['k1'] = $newBin;
-            $activeKid = 'k1';
-            @file_put_contents($legacyKeyFile, bin2hex($newBin) . "\n", LOCK_EX);
-            @chmod($legacyKeyFile, 0600);
-            self::persistKeyring($keyringFile, $activeKid, $keys);
+        if ($needsInitOrSync) {
+            $synced = self::withKeyringLock($storageDir, static function () use ($keyringFile, $legacyKeyFile): array {
+                $disk2 = self::readKeyringFromDisk($keyringFile);
+                $keys2 = $disk2['keys'];
+                $activeKid2 = $disk2['active_kid'];
+
+                if (is_file($legacyKeyFile)) {
+                    $raw = trim((string)@file_get_contents($legacyKeyFile));
+                    $bin = @hex2bin($raw);
+                    if ($bin !== false && strlen($bin) === 32) {
+                        if (empty($keys2)) {
+                            $keys2['k1'] = $bin;
+                            $activeKid2 = 'k1';
+                            self::persistKeyring($keyringFile, $activeKid2, $keys2);
+                        } elseif (!in_array($bin, $keys2, true)) {
+                            $nextNum = self::nextKeyNumber(array_keys($keys2));
+                            $newKid = 'k' . $nextNum;
+                            $keys2[$newKid] = $bin;
+                            $activeKid2 = $newKid;
+                            self::persistKeyring($keyringFile, $activeKid2, $keys2);
+                        }
+                    }
+                }
+
+                if (empty($keys2)) {
+                    $newBin = random_bytes(32);
+                    $keys2['k1'] = $newBin;
+                    $activeKid2 = 'k1';
+                    self::atomicWriteSecretFile($legacyKeyFile, bin2hex($newBin) . "\n");
+                    self::persistKeyring($keyringFile, $activeKid2, $keys2);
+                }
+
+                return ['active_kid' => $activeKid2, 'keys' => $keys2];
+            });
+            $keys = $synced['keys'];
+            $activeKid = $synced['active_kid'];
         }
 
         return ['active_kid' => $activeKid, 'keys' => $keys, 'source' => 'keyring'];
@@ -112,54 +190,50 @@ class CredentialVault {
             'updated_at' => gmdate('c'),
             'keys'       => $hexMap
         ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
-        $tmp = $path . '.tmp.' . bin2hex(random_bytes(4));
-        if (@file_put_contents($tmp, $payload, LOCK_EX) === false) {
-            return false;
-        }
-        @chmod($tmp, 0600);
-        if (!@rename($tmp, $path)) {
-            @unlink($tmp);
-            return false;
-        }
-        @chmod($path, 0600);
-        return true;
+        return self::atomicWriteSecretFile($path, $payload);
     }
 
     /**
-     * Atomically appends a new 256-bit master key to the keyring and sets it active,
+     * Atomically appends a new 256-bit master key to the keyring under exclusive flock and sets it active,
      * preserving all historical keys so audit chain signatures & previous dossiers remain verifiable.
      *
      * @return array{success:bool, kid?:string, previous_kid?:string, error?:string}
      */
     public static function appendRotatedMasterKey(string $projectRoot): array {
-        $kr = self::getKeyring($projectRoot);
-        if ($kr['source'] === 'env') {
+        $envKey = getenv('ATELIER_VAULT_KEY');
+        if (is_string($envKey) && trim($envKey) !== '') {
             return ['success' => false, 'error' => 'Master key is supplied via ATELIER_VAULT_KEY environment variable.'];
         }
         $storageDir = rtrim(str_replace('\\', '/', ConfigStore::getStorageDir($projectRoot)), '/');
+        if (!is_dir($storageDir)) {
+            @mkdir($storageDir, 0755, true);
+        }
         $keyringFile = $storageDir . '/.vault_keyring.json';
         $legacyKeyFile = $storageDir . '/.vault_master.key';
 
-        $prevKid = $kr['active_kid'];
-        $keys = $kr['keys'];
-        $newKid = 'k' . self::nextKeyNumber(array_keys($keys));
-        $newBin = random_bytes(32);
-        $keys[$newKid] = $newBin;
-
-        if (!self::persistKeyring($keyringFile, $newKid, $keys)) {
-            return ['success' => false, 'error' => 'Unable to persist rotated keyring.'];
-        }
-        // Keep `.vault_master.key` synchronized with the active key
-        $tmp = $legacyKeyFile . '.tmp.' . bin2hex(random_bytes(4));
-        if (@file_put_contents($tmp, bin2hex($newBin) . "\n", LOCK_EX) !== false) {
-            @chmod($tmp, 0600);
-            if (!@rename($tmp, $legacyKeyFile)) {
-                @unlink($tmp);
-            } else {
-                @chmod($legacyKeyFile, 0600);
+        return self::withKeyringLock($storageDir, static function () use ($keyringFile, $legacyKeyFile): array {
+            $disk = self::readKeyringFromDisk($keyringFile);
+            $keys = $disk['keys'];
+            $prevKid = $disk['active_kid'];
+            if (empty($keys)) {
+                if (is_file($legacyKeyFile)) {
+                    $bin = @hex2bin(trim((string)@file_get_contents($legacyKeyFile)));
+                    if ($bin !== false && strlen($bin) === 32) {
+                        $keys['k1'] = $bin;
+                        $prevKid = 'k1';
+                    }
+                }
             }
-        }
-        return ['success' => true, 'kid' => $newKid, 'previous_kid' => $prevKid];
+            $newKid = 'k' . self::nextKeyNumber(array_keys($keys));
+            $newBin = random_bytes(32);
+            $keys[$newKid] = $newBin;
+
+            if (!self::persistKeyring($keyringFile, $newKid, $keys)) {
+                return ['success' => false, 'error' => 'Unable to persist rotated keyring.'];
+            }
+            self::atomicWriteSecretFile($legacyKeyFile, bin2hex($newBin) . "\n");
+            return ['success' => true, 'kid' => $newKid, 'previous_kid' => $prevKid];
+        });
     }
 
     public static function getActiveKeyId(string $projectRoot): string {
@@ -186,7 +260,7 @@ class CredentialVault {
             $pol = \Atelier\Kernel\Security\HardeningService::getPolicy($projectRoot);
             return !empty($pol['fail_closed_crypto']);
         }
-        return false;
+        return true; // SEC-2026-M13: Fail-closed by default
     }
 
     /**
@@ -219,7 +293,12 @@ class CredentialVault {
         return $out;
     }
 
-    public static function encryptJson(string $projectRoot, array $payload, bool $forceFailClosed = false): string {
+    private static function buildContextAad(string $baseTag, string $kid, string $purpose): string {
+        $cleanPurpose = preg_replace('/[^a-zA-Z0-9._:-]/', '', trim($purpose)) ?: 'default';
+        return $baseTag . '|kid=' . $kid . '|purpose=' . $cleanPurpose;
+    }
+
+    public static function encryptJson(string $projectRoot, array $payload, bool $forceFailClosed = false, string $purpose = 'default'): string {
         $plaintext = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         if ($plaintext === false) {
             return '';
@@ -227,22 +306,24 @@ class CredentialVault {
         $kr = self::getKeyring($projectRoot);
         $activeKid = $kr['active_kid'];
         $key = $kr['keys'][$activeKid];
-        $kidTag = ($activeKid !== 'k1' && $activeKid !== 'env') ? ($activeKid . ':') : '';
+        $kidTag = $activeKid . ':';
 
-        // 1. Primary audited AEAD: OpenSSL AES-256-GCM
+        // 1. Primary audited AEAD: OpenSSL AES-256-GCM with kid + purpose context-bound AAD (SEC-2026-M13)
         if (function_exists('openssl_encrypt') && in_array('aes-256-gcm', openssl_get_cipher_methods(), true)) {
             $iv = random_bytes(12);
             $tag = '';
-            $ciphertext = openssl_encrypt($plaintext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, 'atelier-vault-v1');
+            $aad = self::buildContextAad('atelier-vault-v1', $activeKid, $purpose);
+            $ciphertext = openssl_encrypt($plaintext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, $aad);
             if ($ciphertext !== false && strlen($tag) === 16) {
                 return 'v1:gcm:' . $kidTag . base64_encode($iv . $tag . $ciphertext);
             }
         }
 
-        // 2. Secondary audited AEAD: libsodium XChaCha20-Poly1305 IETF
+        // 2. Secondary audited AEAD: libsodium XChaCha20-Poly1305 IETF with kid + purpose context-bound AAD
         if (function_exists('sodium_crypto_aead_xchacha20poly1305_ietf_encrypt')) {
             $nonce = random_bytes(defined('SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_NPUBBYTES') ? SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_NPUBBYTES : 24);
-            $ct = sodium_crypto_aead_xchacha20poly1305_ietf_encrypt($plaintext, 'atelier-vault-v3', $nonce, $key);
+            $aad = self::buildContextAad('atelier-vault-v3', $activeKid, $purpose);
+            $ct = sodium_crypto_aead_xchacha20poly1305_ietf_encrypt($plaintext, $aad, $nonce, $key);
             return 'v3:sodium:' . $kidTag . base64_encode($nonce . $ct);
         }
 
@@ -251,7 +332,7 @@ class CredentialVault {
             throw new \RuntimeException('Fail-closed crypto policy active: OpenSSL AES-256-GCM or libsodium XChaCha20-Poly1305 is required.');
         }
 
-        // Legacy pure-PHP authenticated fallback when fail-closed is disabled
+        // Legacy pure-PHP authenticated fallback when fail-closed is explicitly disabled
         $encKey = self::deriveSubKey($key, 'atelier-vault-v2-enc');
         $macKey = self::deriveSubKey($key, 'atelier-vault-v2-mac');
         $iv = random_bytes(16);
@@ -265,12 +346,18 @@ class CredentialVault {
         return 'v2:hmac:' . $kidTag . base64_encode($iv . $mac . $ciphertext);
     }
 
-    private static function decryptWithSingleKey(string $format, string $b64, string $key): ?array {
+    private static function decryptWithSingleKey(string $format, string $b64, string $key, string $kid = 'k1', string $purpose = 'default'): ?array {
+        $cleanPurpose = preg_replace('/[^a-zA-Z0-9._:-]/', '', trim($purpose)) ?: 'default';
         if ($format === 'v3:sodium:' && function_exists('sodium_crypto_aead_xchacha20poly1305_ietf_decrypt')) {
             $raw = base64_decode($b64, true);
             $nLen = defined('SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_NPUBBYTES') ? SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_NPUBBYTES : 24;
             if ($raw === false || strlen($raw) <= $nLen) return null;
-            $plain = @sodium_crypto_aead_xchacha20poly1305_ietf_decrypt(substr($raw, $nLen), 'atelier-vault-v3', substr($raw, 0, $nLen), $key);
+            $aad = self::buildContextAad('atelier-vault-v3', $kid, $cleanPurpose);
+            $plain = @sodium_crypto_aead_xchacha20poly1305_ietf_decrypt(substr($raw, $nLen), $aad, substr($raw, 0, $nLen), $key);
+            if ($plain === false && $cleanPurpose === 'default') {
+                // Legacy pre-M13 blob compatibility (uncontextualized AAD only for default purpose)
+                $plain = @sodium_crypto_aead_xchacha20poly1305_ietf_decrypt(substr($raw, $nLen), 'atelier-vault-v3', substr($raw, 0, $nLen), $key);
+            }
             if ($plain === false) return null;
             $decoded = @json_decode($plain, true);
             return is_array($decoded) ? $decoded : null;
@@ -279,7 +366,12 @@ class CredentialVault {
         if ($format === 'v1:gcm:' && function_exists('openssl_decrypt')) {
             $raw = base64_decode($b64, true);
             if ($raw === false || strlen($raw) < 28) return null;
-            $plain = @openssl_decrypt(substr($raw, 28), 'aes-256-gcm', $key, OPENSSL_RAW_DATA, substr($raw, 0, 12), substr($raw, 12, 16), 'atelier-vault-v1');
+            $aad = self::buildContextAad('atelier-vault-v1', $kid, $cleanPurpose);
+            $plain = @openssl_decrypt(substr($raw, 28), 'aes-256-gcm', $key, OPENSSL_RAW_DATA, substr($raw, 0, 12), substr($raw, 12, 16), $aad);
+            if ($plain === false && $cleanPurpose === 'default') {
+                // Legacy pre-M13 blob compatibility (uncontextualized AAD only for default purpose)
+                $plain = @openssl_decrypt(substr($raw, 28), 'aes-256-gcm', $key, OPENSSL_RAW_DATA, substr($raw, 0, 12), substr($raw, 12, 16), 'atelier-vault-v1');
+            }
             if ($plain === false) return null;
             $decoded = @json_decode($plain, true);
             return is_array($decoded) ? $decoded : null;
@@ -309,7 +401,7 @@ class CredentialVault {
         return null;
     }
 
-    public static function decryptJson(string $projectRoot, string $encoded): array {
+    public static function decryptJson(string $projectRoot, string $encoded, string $purpose = 'default'): array {
         if ($encoded === '') {
             return [];
         }
@@ -337,22 +429,22 @@ class CredentialVault {
         }
 
         $kr = self::getKeyring($projectRoot);
-        $tryKeys = [];
+        $tryEntries = [];
         if ($explicitKid !== null && isset($kr['keys'][$explicitKid])) {
-            $tryKeys[] = $kr['keys'][$explicitKid];
+            $tryEntries[$explicitKid] = $kr['keys'][$explicitKid];
         }
-        $activeKey = $kr['keys'][$kr['active_kid']];
-        if (!in_array($activeKey, $tryKeys, true)) {
-            $tryKeys[] = $activeKey;
-        }
-        foreach (array_reverse($kr['keys'], true) as $kBin) {
-            if (!in_array($kBin, $tryKeys, true)) {
-                $tryKeys[] = $kBin;
+        // For blobs without an explicit kid tag (legacy k1/env), try active then historical keys
+        if ($explicitKid === null) {
+            $tryEntries[$kr['active_kid']] = $kr['keys'][$kr['active_kid']];
+            foreach (array_reverse($kr['keys'], true) as $kId => $kBin) {
+                if (!isset($tryEntries[$kId])) {
+                    $tryEntries[$kId] = $kBin;
+                }
             }
         }
 
-        foreach ($tryKeys as $candidateKey) {
-            $res = self::decryptWithSingleKey($format, $rest, $candidateKey);
+        foreach ($tryEntries as $candKid => $candidateKey) {
+            $res = self::decryptWithSingleKey($format, $rest, $candidateKey, (string)$candKid, $purpose);
             if ($res !== null) {
                 return $res;
             }
