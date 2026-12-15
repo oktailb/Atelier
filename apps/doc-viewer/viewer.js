@@ -838,6 +838,47 @@
     cssPath: 'apps/doc-viewer/viewer.css',
     instances: new Map(),
 
+    /**
+     * SEC-2026-H16: Validates & sanitizes a file URL before interpolating into HTML attributes (`href`, `src`)
+     * or fetching. Rejects `javascript:`, `vbscript:`, `data:`, `file:`, protocol-relative `//`, and control chars.
+     */
+    sanitizeSafeFileUrl(rawUrl) {
+      const s = String(rawUrl == null ? '' : rawUrl).trim();
+      if (!s || /[\x00-\x1f\x7f]/.test(s)) return '';
+      if (s.startsWith('//')) return '';
+      // Relative path / query / fragment without scheme (e.g. `system/endpoints/thumb.php?...`, `uploads/doc.md`)
+      if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+        return s;
+      }
+      const lower = s.toLowerCase();
+      if (lower.startsWith('http://') || lower.startsWith('https://')) {
+        try {
+          const u = new URL(s);
+          if (u.protocol === 'http:' || u.protocol === 'https:') {
+            return u.href;
+          }
+        } catch (e) {
+          return '';
+        }
+        return '';
+      }
+      if (lower.startsWith('blob:')) {
+        try {
+          const origin = (typeof window !== 'undefined' && window.location && window.location.origin && window.location.origin !== 'null')
+            ? window.location.origin
+            : '';
+          if (origin && s.startsWith('blob:' + origin + '/')) {
+            return s;
+          }
+          if (!origin && /^blob:https?:\/\/[^/\s]+\/[a-zA-Z0-9-]+$/i.test(s)) {
+            return s;
+          }
+        } catch (e) {}
+        return '';
+      }
+      return '';
+    },
+
     async open(file, options = {}, ctx = null) {
       const effectiveCtx = (ctx && ctx.state) ? ctx : (
         (window.explorerApp && typeof window.explorerApp.getActiveInstance === 'function' && window.explorerApp.getActiveInstance())
@@ -887,18 +928,21 @@
 
         let bodyHtml = '';
 
-        const safeFileUrl = effectiveCtx.escapeHtml(file.file_url || '');
+        const validatedFileUrl = DocViewerPlugin.sanitizeSafeFileUrl(file.file_url || '');
+        const safeFileUrl = effectiveCtx.escapeHtml(validatedFileUrl || '#');
         const safeExtUpper = effectiveCtx.escapeHtml(ext.toUpperCase());
         if (ext === 'pdf') {
-          const pdfUrl = effectiveCtx.escapeHtml(file.file_url + (file.file_url.includes('?') ? '&' : '?') + 'v=' + (file.mtime || Date.now()));
+          const rawPdfHref = validatedFileUrl ? (validatedFileUrl + (validatedFileUrl.includes('?') ? '&' : '?') + 'v=' + (file.mtime || Date.now())) : '';
+          const pdfUrl = effectiveCtx.escapeHtml(rawPdfHref || 'about:blank');
+          const pdfLinkHref = effectiveCtx.escapeHtml(rawPdfHref || '#');
           bodyHtml = `
             <div class="webos-doc-container" style="width:100%;height:100%;display:flex;flex-direction:column;background:var(--window-bg, var(--bg-main, #1e293b));">
               <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 14px;background:var(--header-bg, var(--bg-card, rgba(0,0,0,0.3)));border-bottom:1px solid var(--border-color, rgba(255,255,255,0.1));">
                 <span style="font-size:0.85rem;font-weight:600;color:var(--text-main, #f8fafc);">📄 ${effectiveCtx.escapeHtml(file.name)} (${effectiveCtx.escapeHtml(file.size_formatted)})</span>
                 <div style="display:flex;gap:8px;">
                   <button type="button" id="docPdfInfoBtn-${cleanPathId}" class="app-menu-pill" style="font-size:0.75rem;padding:4px 10px;cursor:pointer;border:none;background:var(--bg-card, rgba(255,255,255,0.1));color:var(--text-main, #fff);border-radius:8px;" data-i18n-title="lightbox.metadata_btn" title="${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.metadata_btn'))}">ℹ️</button>
-                  <a href="${pdfUrl}" target="_blank" rel="noopener noreferrer" class="app-menu-pill" style="font-size:0.75rem;padding:4px 10px;text-decoration:none;color:var(--text-main, #fff);background:var(--bg-card, rgba(255,255,255,0.1));border-radius:8px;">↗ Nouvel onglet</a>
-                  ${canDownloadItem ? `<a href="${pdfUrl}" download="${effectiveCtx.escapeHtml(file.name)}" class="app-menu-pill" style="font-size:0.75rem;padding:4px 10px;text-decoration:none;color:#fff;background:var(--accent-primary, #6366f1);border-radius:8px;"><span data-i18n="lightbox.download">📥 Télécharger</span></a>` : ''}
+                  <a href="${pdfLinkHref}" target="_blank" rel="noopener noreferrer" class="app-menu-pill" style="font-size:0.75rem;padding:4px 10px;text-decoration:none;color:var(--text-main, #fff);background:var(--bg-card, rgba(255,255,255,0.1));border-radius:8px;">↗ Nouvel onglet</a>
+                  ${canDownloadItem ? `<a href="${pdfLinkHref}" download="${effectiveCtx.escapeHtml(file.name)}" class="app-menu-pill" style="font-size:0.75rem;padding:4px 10px;text-decoration:none;color:#fff;background:var(--accent-primary, #6366f1);border-radius:8px;"><span data-i18n="lightbox.download">📥 Télécharger</span></a>` : ''}
                 </div>
               </div>
               <iframe id="docPdfEmbed-${cleanPathId}" class="doc-pdf-iframe" src="${pdfUrl}" title="${effectiveCtx.escapeHtml(file.name)}" sandbox="allow-scripts allow-downloads" referrerpolicy="no-referrer" style="width:100%;height:100%;border:none;flex:1;"></iframe>
@@ -1459,12 +1503,13 @@
           onFocus: () => {
             if (window.MenuBarManager) {
               window.MenuBarManager.registerAppMenu('doc-viewer', (container) => {
+                const menuSafeUrl = effectiveCtx.escapeHtml(DocViewerPlugin.sanitizeSafeFileUrl(file.file_url || '') || '#');
                 container.innerHTML = `
                   <div class="app-menu-left">
                     <span class="app-menu-pill active" style="font-weight:600;">${isMd ? '📖' : '📄'} ${effectiveCtx.escapeHtml(file.name)}</span>
-                    <a href="${file.file_url}" target="_blank" class="app-menu-pill" style="text-decoration:none;">↗ ${effectiveCtx.escapeHtml(effectiveCtx.t('viewer.open_new_tab'))}</a>
+                    <a href="${menuSafeUrl}" target="_blank" rel="noopener noreferrer" class="app-menu-pill" style="text-decoration:none;">↗ ${effectiveCtx.escapeHtml(effectiveCtx.t('viewer.open_new_tab'))}</a>
                     ${canEdit ? `<button type="button" class="app-menu-pill" id="menuDocEditBtn" style="background:var(--accent-primary,#6366f1);color:#fff;">✏️ ${effectiveCtx.escapeHtml(effectiveCtx.t('doc_editor.edit_btn'))}</button>` : ''}
-                    ${canDownloadItem ? `<a href="${file.file_url}" download="${effectiveCtx.escapeHtml(file.name)}" class="app-menu-pill" style="text-decoration:none;">📥 ${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.download'))}</a>` : ''}
+                    ${canDownloadItem ? `<a href="${menuSafeUrl}" download="${effectiveCtx.escapeHtml(file.name)}" class="app-menu-pill" style="text-decoration:none;">📥 ${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.download'))}</a>` : ''}
                     <button type="button" class="app-menu-pill" id="menuDocInfoBtn">ℹ️ ${effectiveCtx.escapeHtml(effectiveCtx.t('lightbox.metadata_btn'))}</button>
                   </div>
                   <div class="app-menu-right">
@@ -1717,9 +1762,9 @@
         window.addEventListener('keydown', keyHandler);
 
         // Phase J Lot 1.5: Transparently decrypt E2EE PDFs in RAM for user spaces
-        if (ext === 'pdf' && window.sys && window.sys.e2ee && typeof window.sys.e2ee.resolveFileObjectUrl === 'function'
+        if (ext === 'pdf' && validatedFileUrl && window.sys && window.sys.e2ee && typeof window.sys.e2ee.resolveFileObjectUrl === 'function'
             && window.sys.e2ee.isUserSpacePath(file.path)) {
-          const pdfRawUrl = file.file_url + (file.file_url.includes('?') ? '&' : '?') + 'v=' + (file.mtime || Date.now());
+          const pdfRawUrl = validatedFileUrl + (validatedFileUrl.includes('?') ? '&' : '?') + 'v=' + (file.mtime || Date.now());
           window.sys.e2ee.resolveFileObjectUrl(pdfRawUrl, file.path, 'application/pdf').then((resolvedPdfUrl) => {
             if (!resolvedPdfUrl || resolvedPdfUrl === pdfRawUrl || !win.element) return;
             const ifr = win.element.querySelector('iframe.doc-pdf-iframe');
@@ -1733,7 +1778,10 @@
         // Load Text / Markdown / HTML / LaTeX Asynchronously
         if (isText) {
           try {
-            const fetchUrl = file.file_url + (file.file_url.includes('?') ? '&' : '?') + 't=' + Date.now();
+            if (!validatedFileUrl) {
+              throw new Error('Invalid or unsafe document URL.');
+            }
+            const fetchUrl = validatedFileUrl + (validatedFileUrl.includes('?') ? '&' : '?') + 't=' + Date.now();
             const text = (window.sys && window.sys.e2ee && typeof window.sys.e2ee.fetchDecryptedText === 'function' && window.sys.e2ee.isUserSpacePath(file.path))
               ? await window.sys.e2ee.fetchDecryptedText(fetchUrl, file.path)
               : await window.sys.api.getText(fetchUrl, { cache: 'no-store' });
@@ -1772,7 +1820,7 @@
       if (!effectiveCtx.el) return false;
       effectiveCtx.state.lightboxIndex = index;
       effectiveCtx.el.lightboxTitle.textContent = `Lecteur de Documents : ${file.name}`;
-      effectiveCtx.el.lightboxContent.innerHTML = `<div style="padding:2rem;text-align:center;">${file.name}</div>`;
+      effectiveCtx.el.lightboxContent.innerHTML = `<div style="padding:2rem;text-align:center;">${effectiveCtx.escapeHtml(file.name)}</div>`;
       effectiveCtx.el.lightbox.classList.add('open');
       return true;
     },
@@ -1793,8 +1841,10 @@
       if (inst.isPdf) {
         const embed = inst.getPdfEmbed();
         if (embed && !isNaN(pageNum) && pageNum > 0) {
+          const safeBase = DocViewerPlugin.sanitizeSafeFileUrl((inst.file && inst.file.file_url) || '');
+          if (!safeBase) return false;
           inst.currentPage = pageNum;
-          const baseUrl = inst.file.file_url.split('#')[0];
+          const baseUrl = safeBase.split('#')[0];
           embed.src = `${baseUrl}#page=${pageNum}`;
           return true;
         }

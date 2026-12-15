@@ -258,6 +258,7 @@
       this._mentionState = { open: false, startIdx: -1, query: '', items: [], activeIdx: 0, searchTimer: null };
       this.pendingApproval = null; // { id, toolName, risk, args, resolve }
       this._historyUpdatedAt = 0;
+      this._lastEncryptedE2eeBlob = null; // SEC-2026-H16: Client-side AES-256-GCM ciphertext envelope for E2EE Copilot history
       this._serverSyncTimer = null;
       this._bound = false;
       this._boundEvents = false;
@@ -311,6 +312,7 @@
           this.quotasData = null;
           this.quotasError = '';
           this._historyUpdatedAt = 0;
+          this._lastEncryptedE2eeBlob = null;
           this.configLoaded = false;
           this.loadConfig().then(async () => {
             this.loadSavedHistory();
@@ -318,6 +320,13 @@
             this.renderAll();
             this.updateTaskbarVisibility();
           });
+        });
+        // SEC-2026-H16: Evict E2EE-tainted conversations/notes from RAM on vault lock, restore encrypted blob on unlock
+        window.EventBus.on('e2ee:locked', () => {
+          this._evictTaintedE2eeFromRam();
+        });
+        window.EventBus.on('e2ee:unlocked', () => {
+          this._restoreEncryptedE2eeHistory();
         });
         window.EventBus.on('ai:config:changed', () => {
           this.quotasData = null;
@@ -565,6 +574,149 @@
       }
     }
 
+    /**
+     * SEC-2026-H16: Returns true if a conversation or memory note carries E2EE-sensitive content
+     * that must NEVER be persisted in plaintext to `localStorage` or server-decryptable storage.
+     */
+    _isHistoryItemSensitiveForE2ee(item, isConversation = true) {
+      if (!item || typeof item !== 'object') return false;
+      if (item.taintedByE2ee === true) return true;
+      if (!this._isE2eeActive()) return false;
+      if (isConversation) {
+        return this._isConversationTaintedByE2ee(item);
+      }
+      return this._textContainsE2eeReference(item.text || '');
+    }
+
+    _splitHistoryForPersistence() {
+      const plainConvs = [];
+      const taintedConvs = [];
+      for (const c of (this.conversations || [])) {
+        if (!c || typeof c !== 'object') continue;
+        if (this._isHistoryItemSensitiveForE2ee(c, true)) {
+          taintedConvs.push(Object.assign({}, c, { taintedByE2ee: true }));
+        } else {
+          plainConvs.push(c);
+        }
+      }
+      const plainNotes = [];
+      const taintedNotes = [];
+      for (const n of (this.memoryNotes || [])) {
+        if (!n || typeof n !== 'object') continue;
+        if (this._isHistoryItemSensitiveForE2ee(n, false)) {
+          taintedNotes.push(Object.assign({}, n, { taintedByE2ee: true }));
+        } else {
+          plainNotes.push(n);
+        }
+      }
+      const activeConv = this.getActiveConversation();
+      const activeIsTainted = Boolean(
+        this._activeThreadTaintedByE2ee
+        || (activeConv && this._isHistoryItemSensitiveForE2ee(activeConv, true))
+      );
+      return {
+        plainConvs: plainConvs.slice(0, MAX_CONVERSATIONS),
+        taintedConvs: taintedConvs.slice(0, MAX_CONVERSATIONS),
+        plainNotes: plainNotes.slice(0, MAX_MEMORY_NOTES),
+        taintedNotes: taintedNotes.slice(0, MAX_MEMORY_NOTES),
+        activeIsTainted,
+        plainActiveId: activeIsTainted ? null : this.activeConversationId,
+        plainMessages: activeIsTainted ? [] : this.messages.slice(-MAX_MESSAGES_PER_CONVERSATION)
+      };
+    }
+
+    _canEncryptE2eeHistory() {
+      const e2ee = window.sys && window.sys.e2ee;
+      return Boolean(
+        e2ee
+        && typeof e2ee.isUnlocked === 'function'
+        && e2ee.isUnlocked()
+        && typeof e2ee.encryptPrivateAppBlob === 'function'
+        && typeof e2ee.decryptPrivateAppBlob === 'function'
+      );
+    }
+
+    async _encryptTaintedHistoryPayload(taintedConvs, taintedNotes) {
+      if (!this._canEncryptE2eeHistory()) return null;
+      if ((!taintedConvs || taintedConvs.length === 0) && (!taintedNotes || taintedNotes.length === 0)) {
+        return null;
+      }
+      return window.sys.e2ee.encryptPrivateAppBlob('copilot_e2ee_history_v1', {
+        conversations: (taintedConvs || []).slice(0, MAX_CONVERSATIONS),
+        memory_notes: (taintedNotes || []).slice(0, MAX_MEMORY_NOTES),
+        updated_at: this._historyUpdatedAt || Date.now()
+      });
+    }
+
+    _evictTaintedE2eeFromRam() {
+      const beforeConvs = this.conversations.length;
+      const beforeNotes = this.memoryNotes.length;
+      const activeWasTainted = Boolean(
+        this._activeThreadTaintedByE2ee
+        || (this.getActiveConversation() && this._isHistoryItemSensitiveForE2ee(this.getActiveConversation(), true))
+      );
+      this.conversations = this.conversations.filter(c => c && !this._isHistoryItemSensitiveForE2ee(c, true));
+      this.memoryNotes = this.memoryNotes.filter(n => n && !this._isHistoryItemSensitiveForE2ee(n, false));
+      this.memorySuggestions = (this.memorySuggestions || []).filter(s => s && !s.taintedByE2ee);
+      if (activeWasTainted || (this.activeConversationId && !this.conversations.some(c => c.id === this.activeConversationId))) {
+        const next = this.conversations[0] || null;
+        this.activeConversationId = next ? next.id : null;
+        this.messages = next && Array.isArray(next.messages) ? next.messages.slice(-MAX_MESSAGES_PER_CONVERSATION) : [];
+        this._activeThreadTaintedByE2ee = false;
+      }
+      if (this.isOpen && (beforeConvs !== this.conversations.length || beforeNotes !== this.memoryNotes.length || activeWasTainted)) {
+        this._refreshHeaderMeta();
+        this.renderAll();
+      }
+    }
+
+    async _restoreEncryptedE2eeHistory() {
+      if (!this._canEncryptE2eeHistory()) return false;
+      const blob = this._lastEncryptedE2eeBlob || this._storageGet('e2ee_vault_blob', null);
+      if (!blob || typeof blob !== 'object') return false;
+      const dec = await window.sys.e2ee.decryptPrivateAppBlob('copilot_e2ee_history_v1', blob);
+      if (!dec || typeof dec !== 'object') return false;
+
+      const restoredConvs = Array.isArray(dec.conversations) ? dec.conversations : [];
+      const restoredNotes = Array.isArray(dec.memory_notes) ? dec.memory_notes : [];
+      const byConvId = new Map();
+      for (const c of this.conversations) {
+        if (c && c.id) byConvId.set(c.id, c);
+      }
+      for (const rc of restoredConvs) {
+        if (!rc || !rc.id) continue;
+        const tagged = Object.assign({}, rc, { taintedByE2ee: true });
+        const cur = byConvId.get(rc.id);
+        if (!cur || (Number(tagged.updatedAt) || 0) >= (Number(cur.updatedAt) || 0)) {
+          byConvId.set(rc.id, tagged);
+        }
+      }
+      this.conversations = Array.from(byConvId.values()).slice(0, MAX_CONVERSATIONS);
+      this._sortConversations();
+
+      const byNoteId = new Map();
+      for (const n of this.memoryNotes) {
+        if (n && n.id) byNoteId.set(n.id, n);
+      }
+      for (const rn of restoredNotes) {
+        if (!rn || !rn.id || !rn.text) continue;
+        byNoteId.set(rn.id, Object.assign({}, rn, { taintedByE2ee: true }));
+      }
+      this.memoryNotes = Array.from(byNoteId.values()).slice(0, MAX_MEMORY_NOTES);
+
+      if (!this.isRunning && !this.activeConversationId && this.conversations.length > 0) {
+        const first = this.conversations[0];
+        this.activeConversationId = first.id;
+        this.messages = Array.isArray(first.messages) ? first.messages.slice(-MAX_MESSAGES_PER_CONVERSATION) : [];
+        this._activeThreadTaintedByE2ee = this._isConversationTaintedByE2ee(first);
+      }
+      if (this.isOpen) {
+        this._refreshHeaderMeta();
+        this.renderAll();
+      }
+      return true;
+    }
+
     loadSavedHistory() {
       try {
         const savedPin = this._storageGet('pinned', true);
@@ -572,8 +724,12 @@
         const savedRecall = this._storageGet('remember_history', true);
         this.rememberHistory = savedRecall !== false;
         const savedMem = this._storageGet('memory_notes', []);
-        this.memoryNotes = Array.isArray(savedMem) ? savedMem.slice(0, MAX_MEMORY_NOTES) : [];
+        const rawNotes = Array.isArray(savedMem) ? savedMem.slice(0, MAX_MEMORY_NOTES) : [];
         this._historyUpdatedAt = Number(this._storageGet('history_updated_at', 0)) || 0;
+        const savedBlob = this._storageGet('e2ee_vault_blob', null);
+        if (savedBlob && typeof savedBlob === 'object') {
+          this._lastEncryptedE2eeBlob = savedBlob;
+        }
 
         let convs = this._storageGet('conversations', null);
         if (!Array.isArray(convs)) {
@@ -593,7 +749,40 @@
             });
           }
         }
-        this.conversations = convs.slice(0, MAX_CONVERSATIONS);
+
+        // SEC-2026-H16: Scrub any legacy plaintext E2EE-tainted entries out of localStorage; keep only clean items until vault unlock
+        const cleanConvs = [];
+        const legacyTaintedConvs = [];
+        for (const c of convs.slice(0, MAX_CONVERSATIONS)) {
+          if (!c || typeof c !== 'object') continue;
+          if (this._isHistoryItemSensitiveForE2ee(c, true)) {
+            legacyTaintedConvs.push(Object.assign({}, c, { taintedByE2ee: true }));
+          } else {
+            cleanConvs.push(c);
+          }
+        }
+        const cleanNotes = [];
+        const legacyTaintedNotes = [];
+        for (const n of rawNotes) {
+          if (!n || typeof n !== 'object') continue;
+          if (this._isHistoryItemSensitiveForE2ee(n, false)) {
+            legacyTaintedNotes.push(Object.assign({}, n, { taintedByE2ee: true }));
+          } else {
+            cleanNotes.push(n);
+          }
+        }
+
+        this.conversations = cleanConvs;
+        this.memoryNotes = cleanNotes;
+        if (legacyTaintedConvs.length > 0 || legacyTaintedNotes.length > 0) {
+          if (this._canEncryptE2eeHistory()) {
+            this.conversations = cleanConvs.concat(legacyTaintedConvs).slice(0, MAX_CONVERSATIONS);
+            this._sortConversations();
+            this.memoryNotes = cleanNotes.concat(legacyTaintedNotes).slice(0, MAX_MEMORY_NOTES);
+          }
+          // Immediately scrub plaintext tainted entries from localStorage (and encrypt if unlocked)
+          this._writeLocalHistory();
+        }
 
         const savedActiveId = this._storageGet('active_conversation_id', null);
         const activeConv = this.conversations.find(c => c.id === savedActiveId) || this.conversations[0] || null;
@@ -605,6 +794,10 @@
           this.activeConversationId = null;
           this.messages = [];
           this._activeThreadTaintedByE2ee = false;
+        }
+
+        if (this._lastEncryptedE2eeBlob && this._canEncryptE2eeHistory()) {
+          this._restoreEncryptedE2eeHistory();
         }
       } catch (e) {
         this.conversations = [];
@@ -628,15 +821,26 @@
         const remoteUpdated = Number(res.updated_at) || 0;
         const remoteConvs = Array.isArray(res.conversations) ? res.conversations.slice(0, MAX_CONVERSATIONS) : [];
         const remoteNotes = Array.isArray(res.memory_notes) ? res.memory_notes.slice(0, MAX_MEMORY_NOTES) : [];
+        const remoteBlob = (res.e2ee_encrypted_blob && typeof res.e2ee_encrypted_blob === 'object') ? res.e2ee_encrypted_blob : null;
         const localEmpty = this.conversations.length === 0 && this.memoryNotes.length === 0 && this.messages.length === 0;
 
         if (remoteUpdated > 0 && (remoteUpdated >= this._historyUpdatedAt || localEmpty)) {
-          this.conversations = remoteConvs;
+          // Preserve any RAM-only tainted conversations/notes already active in this session while replacing plain subset
+          const existingRamTaintedConvs = this.conversations.filter(c => c && this._isHistoryItemSensitiveForE2ee(c, true));
+          const existingRamTaintedNotes = this.memoryNotes.filter(n => n && this._isHistoryItemSensitiveForE2ee(n, false));
+          const cleanRemoteConvs = remoteConvs.filter(c => c && !this._isHistoryItemSensitiveForE2ee(c, true));
+          const cleanRemoteNotes = remoteNotes.filter(n => n && !this._isHistoryItemSensitiveForE2ee(n, false));
+
+          this.conversations = cleanRemoteConvs.concat(existingRamTaintedConvs).slice(0, MAX_CONVERSATIONS);
           this._sortConversations();
-          this.memoryNotes = remoteNotes;
+          this.memoryNotes = cleanRemoteNotes.concat(existingRamTaintedNotes).slice(0, MAX_MEMORY_NOTES);
           if (typeof res.remember_history === 'boolean') this.rememberHistory = res.remember_history;
           if (typeof res.pinned === 'boolean') this.isPinned = res.pinned;
           this._historyUpdatedAt = remoteUpdated;
+          if (remoteBlob) {
+            this._lastEncryptedE2eeBlob = remoteBlob;
+            this._storageSet('e2ee_vault_blob', remoteBlob);
+          }
 
           if (!this.isRunning) {
             const targetId = res.active_conversation_id || null;
@@ -650,6 +854,9 @@
               this.messages = [];
               this._activeThreadTaintedByE2ee = false;
             }
+          }
+          if (this._lastEncryptedE2eeBlob && this._canEncryptE2eeHistory()) {
+            await this._restoreEncryptedE2eeHistory();
           }
           this._writeLocalHistory();
           this._refreshHeaderMeta();
@@ -668,13 +875,31 @@
     }
 
     _writeLocalHistory() {
-      this._storageSet('conversations', this.conversations.slice(0, MAX_CONVERSATIONS));
-      this._storageSet('active_conversation_id', this.activeConversationId);
-      this._storageSet('messages', this.messages.slice(-MAX_MESSAGES_PER_CONVERSATION));
+      // SEC-2026-H16: Never persist E2EE-tainted prompts, tool traces, or memory notes in plaintext `localStorage`.
+      const split = this._splitHistoryForPersistence();
+      this._storageSet('conversations', split.plainConvs);
+      this._storageSet('active_conversation_id', split.plainActiveId);
+      this._storageSet('messages', split.plainMessages);
       this._storageSet('remember_history', this.rememberHistory);
-      this._storageSet('memory_notes', this.memoryNotes.slice(0, MAX_MEMORY_NOTES));
+      this._storageSet('memory_notes', split.plainNotes);
       this._storageSet('pinned', this.isPinned);
       this._storageSet('history_updated_at', this._historyUpdatedAt);
+
+      if (split.taintedConvs.length > 0 || split.taintedNotes.length > 0) {
+        if (this._canEncryptE2eeHistory()) {
+          this._encryptTaintedHistoryPayload(split.taintedConvs, split.taintedNotes).then((env) => {
+            if (env) {
+              this._lastEncryptedE2eeBlob = env;
+              this._storageSet('e2ee_vault_blob', env);
+            }
+          }).catch(() => {});
+        }
+        // When vault is locked or crypto unavailable: tainted items remain strictly RAM-only (zero plaintext write).
+      } else if (this._canEncryptE2eeHistory()) {
+        // Vault is unlocked and user explicitly has zero tainted conversations/notes -> clear stale encrypted blob
+        this._lastEncryptedE2eeBlob = null;
+        this._storageSet('e2ee_vault_blob', null);
+      }
     }
 
     _scheduleServerHistorySync(immediate = false) {
@@ -702,15 +927,39 @@
         return false;
       }
       try {
-        const res = await window.sys.api.post('ai_save_history', {
-          history: {
-            conversations: this.conversations.slice(0, MAX_CONVERSATIONS),
-            active_conversation_id: this.activeConversationId,
-            remember_history: this.rememberHistory,
-            memory_notes: this.memoryNotes.slice(0, MAX_MEMORY_NOTES),
-            pinned: this.isPinned,
-            updated_at: this._historyUpdatedAt || Date.now()
+        // SEC-2026-H16: Strip plaintext E2EE-tainted conversations & memory notes before syncing to server;
+        // send only client-encrypted Zero-Knowledge `e2ee_encrypted_blob` when vault is unlocked.
+        const split = this._splitHistoryForPersistence();
+        let e2eeBlobToSend = this._lastEncryptedE2eeBlob;
+        if (this._canEncryptE2eeHistory()) {
+          if (split.taintedConvs.length > 0 || split.taintedNotes.length > 0) {
+            const env = await this._encryptTaintedHistoryPayload(split.taintedConvs, split.taintedNotes);
+            if (env) {
+              this._lastEncryptedE2eeBlob = env;
+              this._storageSet('e2ee_vault_blob', env);
+              e2eeBlobToSend = env;
+            }
+          } else {
+            this._lastEncryptedE2eeBlob = null;
+            this._storageSet('e2ee_vault_blob', null);
+            e2eeBlobToSend = null;
           }
+        }
+
+        const historyPayload = {
+          conversations: split.plainConvs,
+          active_conversation_id: split.plainActiveId,
+          remember_history: this.rememberHistory,
+          memory_notes: split.plainNotes,
+          pinned: this.isPinned,
+          updated_at: this._historyUpdatedAt || Date.now()
+        };
+        if (e2eeBlobToSend !== null || this._canEncryptE2eeHistory()) {
+          historyPayload.e2ee_encrypted_blob = e2eeBlobToSend;
+        }
+
+        const res = await window.sys.api.post('ai_save_history', {
+          history: historyPayload
         });
         if (res && res.success && res.updated_at) {
           this._historyUpdatedAt = Number(res.updated_at) || this._historyUpdatedAt;

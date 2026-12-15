@@ -1974,10 +1974,10 @@
         }
       });
 
-      // 6. Lightweight Isolated Client JS Sandbox (Web Worker, 2s cap, zero DOM/network/server)
+      // 6. Lightweight Isolated Client JS Sandbox (CSP-hardened Dedicated Web Worker, 2s cap, zero DOM/navigation/network/storage)
       this.registerTool({
         name: 'js_sandbox_eval',
-        description: 'Evaluates a pure JavaScript expression or function body on optional JSON `data` inside an opaque-origin sandboxed iframe (2s timeout, zero same-origin DOM/cookie/network/worker/server access). Ideal for CSV/JSON parsing, math verification, and data aggregation.',
+        description: 'Evaluates a pure JavaScript expression or function body on optional JSON `data` inside a CSP-isolated Web Worker (`connect-src \'none\'`, 2s timeout, zero DOM/navigation/network/storage/server access). Ideal for CSV/JSON parsing, math verification, and data aggregation.',
         risk: 'read',
         parameters: {
           type: 'object',
@@ -1994,83 +1994,67 @@
           }
           const inputData = (args && args.data !== undefined) ? args.data : null;
 
-          if (typeof document === 'undefined' || !document.body || typeof window === 'undefined') {
-            return { success: false, error: 'Isolated sandbox iframe runtime unavailable in this environment.' };
+          if (typeof Worker !== 'function') {
+            return { success: false, error: 'Isolated Web Worker sandbox runtime unavailable in this environment.' };
           }
 
-          // Security (AUD-2026-16): Execute inside an opaque-origin (`sandbox="allow-scripts"`, NO `allow-same-origin`)
-          // iframe with strict `default-src 'none'; connect-src 'none'` CSP — zero access to Atelier cookies, DOM, APIs, or storage.
+          // Security (SEC-2026-H16): Execute inside a Dedicated Web Worker served by `system/endpoints/sandbox_worker.php`
+          // with browser-enforced HTTP CSP (`default-src 'none'; script-src 'unsafe-eval'; connect-src 'none'; worker-src 'none'; child-src 'none';`)
+          // and `credentials: 'omit'`. Unlike an iframe, WorkerGlobalScope has NO `window`/`document` and read-only `location`
+          // (blocking `window.location` exfiltration even under legacy/report_only parent CSP), and `worker.terminate()` preempts infinite loops.
           const callId = 'sbx_' + Math.random().toString(36).slice(2) + '_' + Date.now();
-          const sandboxDoc = [
-            '<!DOCTYPE html><html><head><meta charset="utf-8">',
-            '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\' \'unsafe-eval\'; connect-src \'none\';">',
-            '</head><body><script>',
-            "'use strict';",
-            "['fe'+'tch','XMLHttpRequest','WebSocket','EventSource','Worker','SharedWorker','importScripts','indexedDB','caches','BroadcastChannel'].forEach(function(k){ try { Object.defineProperty(window, k, { value: undefined, configurable: false }); } catch(e) {} });",
-            "window.addEventListener('message', function(ev) {",
-            "  var msg = ev.data;",
-            "  if (!msg || msg.callId !== " + JSON.stringify(callId) + ") return;",
-            "  try {",
-            "    var fn = new Function('data', msg.code);",
-            "    var out = fn(msg.data);",
-            "    var serialized = JSON.stringify(out);",
-            "    if (serialized && serialized.length > 20000) {",
-            "      parent.postMessage({ callId: msg.callId, success: true, result: serialized.slice(0, 20000), truncated: true }, '*');",
-            "    } else {",
-            "      parent.postMessage({ callId: msg.callId, success: true, result: out }, '*');",
-            "    }",
-            "  } catch (err) {",
-            "    parent.postMessage({ callId: msg.callId, success: false, error: err && err.message ? err.message : String(err) }, '*');",
-            "  }",
-            "});",
-            "parent.postMessage({ callId: " + JSON.stringify(callId) + ", ready: true }, '*');",
-            '</' + 'script></body></html>'
-          ].join('\n');
+          const workerUrl = 'system/endpoints/sandbox_worker.php';
 
           return new Promise((resolve) => {
-            let iframe = null;
+            let worker = null;
             let settled = false;
-            const onMsg = (ev) => {
-              if (!iframe || ev.source !== iframe.contentWindow || ev.origin !== 'null') return;
-              const d = ev.data;
-              if (!d || d.callId !== callId) return;
-              if (d.ready) {
-                try {
-                  iframe.contentWindow.postMessage({ callId, code, data: inputData }, '*');
-                } catch (err) {
-                  finish({ success: false, error: 'Unable to dispatch sandbox payload.' });
-                }
-                return;
-              }
-              finish({
-                success: Boolean(d.success),
-                result: d.result,
-                truncated: Boolean(d.truncated),
-                error: d.error
-              });
-            };
             const finish = (payload) => {
               if (settled) return;
               settled = true;
               clearTimeout(timer);
-              try { window.removeEventListener('message', onMsg); } catch (e) {}
-              try { if (iframe && iframe.parentNode) iframe.parentNode.removeChild(iframe); } catch (e) {}
-              iframe = null;
+              try {
+                if (worker) {
+                  worker.onmessage = null;
+                  worker.onerror = null;
+                  worker.onmessageerror = null;
+                  worker.terminate();
+                }
+              } catch (e) {}
+              worker = null;
               resolve(payload);
             };
             const timer = setTimeout(() => {
               finish({ success: false, error: 'Sandbox execution timed out (2000ms limit).' });
             }, 2000);
             try {
-              window.addEventListener('message', onMsg);
-              iframe = document.createElement('iframe');
-              iframe.setAttribute('sandbox', 'allow-scripts');
-              iframe.setAttribute('referrerpolicy', 'no-referrer');
-              iframe.style.cssText = 'display:none;width:0;height:0;border:0;position:absolute;left:-9999px;';
-              iframe.srcdoc = sandboxDoc;
-              document.body.appendChild(iframe);
+              worker = new Worker(workerUrl, { credentials: 'omit' });
+              worker.onmessage = (ev) => {
+                const d = ev && ev.data;
+                if (!d || typeof d !== 'object') return;
+                if (d.ready === true) {
+                  try {
+                    worker.postMessage({ callId, code, data: inputData });
+                  } catch (err) {
+                    finish({ success: false, error: 'Unable to dispatch sandbox payload.' });
+                  }
+                  return;
+                }
+                if (d.callId !== callId) return;
+                finish({
+                  success: Boolean(d.success),
+                  result: d.result,
+                  truncated: Boolean(d.truncated),
+                  error: d.error
+                });
+              };
+              worker.onerror = (err) => {
+                finish({ success: false, error: (err && err.message) ? String(err.message) : 'Sandbox worker execution error.' });
+              };
+              worker.onmessageerror = () => {
+                finish({ success: false, error: 'Sandbox result could not be deserialized.' });
+              };
             } catch (err) {
-              finish({ success: false, error: err && err.message ? err.message : 'Unable to start isolated sandbox iframe.' });
+              finish({ success: false, error: err && err.message ? err.message : 'Unable to start isolated sandbox Web Worker.' });
             }
           });
         }

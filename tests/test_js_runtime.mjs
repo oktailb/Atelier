@@ -6710,8 +6710,9 @@ try {
         const indexPhpSrcAud = fs.readFileSync(path.join(rootDir, 'index.php'), 'utf8');
 
         const jsSandboxOpaque = !atrSrcAud.includes('new Worker(blobUrl)')
-          && atrSrcAud.includes("iframe.setAttribute('sandbox', 'allow-scripts')")
-          && atrSrcAud.includes("ev.origin !== 'null'");
+          && atrSrcAud.includes("system/endpoints/sandbox_worker.php")
+          && atrSrcAud.includes("credentials: 'omit'")
+          && atrSrcAud.includes('worker.terminate()');
         const batchHitlHardened = atrSrcAud.includes('craft_execute_batch')
           && atrSrcAud.includes("targetAppId && activeAppId && targetAppId === activeAppId");
         const copilotE2eeCompaction = copilotSrcAud.includes('has_e2ee_context');
@@ -6722,7 +6723,7 @@ try {
           && usersPanelSrcAud.includes('ev.source !== popup')
           && deliveryJsSrc.includes('csrf_token')
           && deliveryJsSrc.includes("mime === 'application/pdf'")
-          && indexPhpSrcAud.includes('nonce="<?= htmlspecialchars($csp_nonce');
+          && indexPhpSrcAud.includes('nonce="<?= htmlspecialchars($atelier_csp_nonce');
 
         assert("Audit 2026 JS (AUD-2026-03/10/14/15/16/20/30/33): ATE2 chunk_count=0 rejeté, js_sandbox_eval iframe opaque, craft_execute_batch HITL/E2EE, IconHelper/Browser/Tribune/Users/Delivery/SW durcis",
           zeroChunkRejected && jsSandboxOpaque && batchHitlHardened && copilotE2eeCompaction && frontendHardeningOk,
@@ -7627,6 +7628,303 @@ try {
         assert("SEC-2026-H03 (UI Boîte de Dépôt Explorer): rendu aveugle isDropOnly, masquage modèles, zéro fallback t() & parité FR/EN/JA",
           h03UiOk && h03LocOk,
           `ui=${h03UiOk},loc=${h03LocOk}`
+        );
+      }
+
+      // SEC-2026-H16: Zero-Knowledge E2EE Copilot History (client AES-256-GCM / RAM-only), CSP Web Worker js_sandbox_eval, DocViewer file_url XSS & $atelier_csp_nonce
+      {
+        const h16MlKemSrc = fs.readFileSync(path.join(rootDir, 'system/userland/crypto/MlKem1024.js'), 'utf8');
+        const h16E2eeSrc = fs.readFileSync(path.join(rootDir, 'system/userland/services/E2eeCryptoService.js'), 'utf8');
+        const h16CopSrc = fs.readFileSync(path.join(rootDir, 'system/userland/services/AiCopilotService.js'), 'utf8');
+        const h16RegSrc = fs.readFileSync(path.join(rootDir, 'system/userland/services/AgentToolRegistry.js'), 'utf8');
+        const h16WorkerPhpSrc = fs.readFileSync(path.join(rootDir, 'system/endpoints/sandbox_worker.php'), 'utf8');
+        const h16DocSrc = fs.readFileSync(path.join(rootDir, 'apps/doc-viewer/viewer.js'), 'utf8');
+        const h16IndexSrc = fs.readFileSync(path.join(rootDir, 'index.php'), 'utf8');
+
+        // 1. E2EE Copilot History: NEVER plaintext in localStorage or ai_save_history; encrypted with vaultRootKey & evicted on e2ee:locked
+        const h16EvListeners = new Map();
+        const h16EventBus = {
+          on: (ev, fn) => {
+            if (!h16EvListeners.has(ev)) h16EvListeners.set(ev, []);
+            h16EvListeners.get(ev).push(fn);
+          },
+          emit: (ev, data) => {
+            (h16EvListeners.get(ev) || []).forEach((fn) => fn(data));
+          }
+        };
+        const h16LocalStore = new Map();
+        let h16SavedRemoteHistory = null;
+        let h16VaultBundle = null;
+        const h16Win = {
+          crypto: globalThis.crypto,
+          TextEncoder: globalThis.TextEncoder,
+          TextDecoder: globalThis.TextDecoder,
+          btoa: globalThis.btoa,
+          atob: globalThis.atob,
+          Blob: globalThis.Blob,
+          URL: { createObjectURL: () => 'blob:https://atelier.test/x', revokeObjectURL: () => {} },
+          EventBus: h16EventBus,
+          I18nEngine: { currentLocale: 'en', t: (k) => k },
+          ATELIER_CURRENT_USER: { id: 88, username: 'alice', home_dir: 'users/alice' },
+          ATELIER_USER_HOME: 'users/alice',
+          ATELIER_CRYPTO_POLICY: {
+            user_storage_mode: 'e2ee_encrypted',
+            active_suite_id: 'p384-mlkem1024-aes256gcm-sha384',
+            pbkdf2_iterations: 10000
+          },
+          addEventListener: () => {},
+          sys: {
+            storage: {
+              getAppData: (ns, k, def) => (h16LocalStore.has(ns + ':' + k) ? h16LocalStore.get(ns + ':' + k) : def),
+              setAppData: (ns, k, v) => { h16LocalStore.set(ns + ':' + k, JSON.parse(JSON.stringify(v))); return true; }
+            },
+            api: {
+              get: async (act) => {
+                if (act === 'ai_get_history') {
+                  return h16SavedRemoteHistory
+                    ? Object.assign({ success: true }, JSON.parse(JSON.stringify(h16SavedRemoteHistory)))
+                    : { success: true, conversations: [], memory_notes: [], updated_at: 0, e2ee_encrypted_blob: null };
+                }
+                if (act === 'crypto_get_vault_bundle') {
+                  return { success: true, initialized: Boolean(h16VaultBundle), bundle: h16VaultBundle, policy: h16Win.ATELIER_CRYPTO_POLICY };
+                }
+                return { success: true };
+              },
+              post: async (act, body) => {
+                if (act === 'crypto_register_vault' && body && body.vault) {
+                  h16VaultBundle = Object.assign({ owner_user_id: 88, home_dir: 'users/alice' }, body.vault);
+                  return { success: true, fingerprint: 'uid:88:fp_h16' };
+                }
+                if (act === 'ai_save_history' && body && body.history) {
+                  h16SavedRemoteHistory = JSON.parse(JSON.stringify(body.history));
+                  return { success: true, updated_at: Date.now() + 10 };
+                }
+                return { success: true };
+              }
+            }
+          }
+        };
+        const h16Doc = { readyState: 'loading', getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener: () => {} };
+        new Function('window', h16MlKemSrc)(h16Win);
+        new Function('window', 'document', 'URL', h16E2eeSrc)(h16Win, h16Doc, h16Win.URL);
+        await h16Win.sys.e2ee.initializeUserVault('H16VaultPass!2026', h16Win.AtelierE2ee.generateRecoveryKey(), true);
+
+        new Function('window', 'document', h16CopSrc)(h16Win, h16Doc);
+        const h16Cop = h16Win.sys.copilot;
+        h16Cop.canUse = true;
+        h16Cop.e2eeAiPolicy = { e2ee_active: true, ai_e2ee_mode: 'sovereign_only', block_third_party_cloud_ai: true };
+        h16Cop.init();
+
+        h16Cop.conversations = [
+          {
+            id: 'conv_pub_h16',
+            title: 'Public Chat',
+            createdAt: 1000,
+            updatedAt: 2000,
+            pinned: false,
+            taintedByE2ee: false,
+            messages: [{ role: 'user', content: 'PUBLIC_CHAT_SAFE_H16' }]
+          },
+          {
+            id: 'conv_e2ee_h16',
+            title: 'Vault Secrets',
+            createdAt: 1001,
+            updatedAt: 3000,
+            pinned: false,
+            taintedByE2ee: true,
+            messages: [{ role: 'user', content: 'SECRET_E2EE_PROMPT_999' }]
+          }
+        ];
+        h16Cop.activeConversationId = 'conv_e2ee_h16';
+        h16Cop.messages = h16Cop.conversations[1].messages.slice();
+        h16Cop._activeThreadTaintedByE2ee = true;
+        h16Cop.memoryNotes = [
+          { id: 'n_pub', text: 'Prefers dark theme', createdAt: 1000, taintedByE2ee: false },
+          { id: 'n_e2ee', text: 'Salary in users/alice/pay.pdf is 150k', createdAt: 1001, taintedByE2ee: true }
+        ];
+        h16Cop.persistHistory({ immediate: true });
+        await new Promise((r) => setTimeout(r, 30));
+
+        const lsPlainDump = JSON.stringify({
+          conversations: h16LocalStore.get('copilot:conversations'),
+          messages: h16LocalStore.get('copilot:messages'),
+          memory_notes: h16LocalStore.get('copilot:memory_notes'),
+          active_id: h16LocalStore.get('copilot:active_conversation_id')
+        });
+        const lsEncryptedBlob = h16LocalStore.get('copilot:e2ee_vault_blob');
+        const remotePlainDump = JSON.stringify({
+          conversations: h16SavedRemoteHistory && h16SavedRemoteHistory.conversations,
+          memory_notes: h16SavedRemoteHistory && h16SavedRemoteHistory.memory_notes,
+          active_id: h16SavedRemoteHistory && h16SavedRemoteHistory.active_conversation_id
+        });
+        const remoteEncryptedBlob = h16SavedRemoteHistory && h16SavedRemoteHistory.e2ee_encrypted_blob;
+
+        const h16NoPlainLeak = !lsPlainDump.includes('SECRET_E2EE_PROMPT_999')
+          && !lsPlainDump.includes('150k')
+          && lsPlainDump.includes('PUBLIC_CHAT_SAFE_H16')
+          && lsPlainDump.includes('Prefers dark theme')
+          && !remotePlainDump.includes('SECRET_E2EE_PROMPT_999')
+          && !remotePlainDump.includes('150k')
+          && remotePlainDump.includes('PUBLIC_CHAT_SAFE_H16')
+          && lsEncryptedBlob && lsEncryptedBlob.alg === 'AES-256-GCM' && lsEncryptedBlob.purpose === 'copilot_e2ee_history_v1'
+          && !JSON.stringify(lsEncryptedBlob).includes('SECRET_E2EE_PROMPT_999')
+          && remoteEncryptedBlob && remoteEncryptedBlob.alg === 'AES-256-GCM' && remoteEncryptedBlob.purpose === 'copilot_e2ee_history_v1';
+
+        // Lock vault -> MUST evict E2EE conversations & notes from RAM immediately
+        h16Win.sys.e2ee.lock();
+        const h16EvictedOnLock = !h16Cop.conversations.some((c) => c.id === 'conv_e2ee_h16')
+          && h16Cop.conversations.some((c) => c.id === 'conv_pub_h16')
+          && !h16Cop.memoryNotes.some((n) => n.id === 'n_e2ee')
+          && !JSON.stringify(h16Cop.messages).includes('SECRET_E2EE_PROMPT_999');
+
+        // Locked RAM-only guarantee: adding a tainted conv while locked NEVER writes plaintext to localStorage or server
+        h16Cop.conversations.push({
+          id: 'conv_ram_only_locked',
+          title: 'Locked E2EE',
+          createdAt: 4000,
+          updatedAt: 4000,
+          pinned: false,
+          taintedByE2ee: true,
+          messages: [{ role: 'user', content: 'LOCKED_RAM_ONLY_SECRET_777' }]
+        });
+        h16Cop.persistHistory({ immediate: true });
+        await new Promise((r) => setTimeout(r, 20));
+        const h16RamOnlyWhileLocked = !JSON.stringify(Array.from(h16LocalStore.entries())).includes('LOCKED_RAM_ONLY_SECRET_777')
+          && !JSON.stringify(h16SavedRemoteHistory).includes('LOCKED_RAM_ONLY_SECRET_777');
+
+        // Unlock vault -> transparently restores client-encrypted E2EE history via e2ee:unlocked
+        await h16Win.sys.e2ee.unlockWithPassphrase('H16VaultPass!2026', { initialized: true, bundle: h16VaultBundle, policy: h16Win.ATELIER_CRYPTO_POLICY });
+        await new Promise((r) => setTimeout(r, 30));
+        const h16RestoredOnUnlock = h16Cop.conversations.some((c) => c.id === 'conv_e2ee_h16' && c.taintedByE2ee === true && JSON.stringify(c.messages).includes('SECRET_E2EE_PROMPT_999'))
+          && h16Cop.memoryNotes.some((n) => n.id === 'n_e2ee' && n.taintedByE2ee === true && n.text.includes('150k'));
+        h16Win.sys.e2ee.lock();
+
+        // 2. js_sandbox_eval: Dedicated Web Worker served from sandbox_worker.php with connect-src 'none' & zero window/location exfil
+        const workerJsBody = h16WorkerPhpSrc.slice(h16WorkerPhpSrc.indexOf('?>') + 2);
+        const h16WorkerCspOk = h16WorkerPhpSrc.includes("default-src 'none'; script-src 'unsafe-eval'; connect-src 'none'; worker-src 'none'; child-src 'none';")
+          && h16WorkerPhpSrc.includes('Content-Type: application/javascript')
+          && h16WorkerPhpSrc.includes('X-Content-Type-Options: nosniff');
+        let h16WorkerTerminated = false;
+        let h16WorkerUrlUsed = '';
+        let h16WorkerOptsUsed = null;
+        class MockSandboxWorker {
+          constructor(url, opts) {
+            h16WorkerUrlUsed = url;
+            h16WorkerOptsUsed = opts;
+            this.onmessage = null;
+            this.onerror = null;
+            this._listeners = [];
+            const selfProxy = {
+              fetch: () => 'SHOULD_BE_STRIPPED',
+              XMLHttpRequest: function () {},
+              WebSocket: function () {},
+              indexedDB: {},
+              caches: {},
+              BroadcastChannel: function () {},
+              importScripts: () => {},
+              location: { href: 'https://atelier.test/system/endpoints/sandbox_worker.php' },
+              postMessage: (d) => {
+                setTimeout(() => { if (this.onmessage) this.onmessage({ data: d }); }, 0);
+              },
+              addEventListener: (ev, fn) => {
+                if (ev === 'message') this._listeners.push(fn);
+              }
+            };
+            const navProxy = { sendBeacon: () => {}, storage: {}, locks: {} };
+            new Function('self', 'navigator', workerJsBody)(selfProxy, navProxy);
+            this._selfProxy = selfProxy;
+          }
+          postMessage(d) {
+            this._listeners.forEach((fn) => fn({ data: d }));
+          }
+          terminate() {
+            h16WorkerTerminated = true;
+          }
+        }
+        const h16RegWin = {
+          Worker: MockSandboxWorker,
+          I18nEngine: { t: (k) => k },
+          sys: {}
+        };
+        new Function('window', 'Worker', h16RegSrc)(h16RegWin, MockSandboxWorker);
+        const h16SumRes = await h16RegWin.sys.agentTools.executeTool('js_sandbox_eval', {
+          code: 'return data.reduce((a, b) => a + b, 0);',
+          data: [10, 20, 12]
+        }, { autonomyLevel: 'assisted' });
+        const h16ExfilProbe = await h16RegWin.sys.agentTools.executeTool('js_sandbox_eval', {
+          code: 'return { f: typeof fetch, l: typeof location, s: typeof self, g: typeof globalThis, n: typeof navigator, i: typeof indexedDB };',
+          data: null
+        }, { autonomyLevel: 'assisted' });
+        const h16SandboxWorkerOk = h16WorkerCspOk
+          && h16WorkerUrlUsed === 'system/endpoints/sandbox_worker.php'
+          && h16WorkerOptsUsed && h16WorkerOptsUsed.credentials === 'omit'
+          && h16WorkerTerminated === true
+          && h16SumRes && h16SumRes.success === true && h16SumRes.result === 42
+          && h16ExfilProbe && h16ExfilProbe.success === true
+          && h16ExfilProbe.result.f === 'undefined'
+          && h16ExfilProbe.result.l === 'undefined'
+          && h16ExfilProbe.result.s === 'undefined'
+          && h16ExfilProbe.result.g === 'undefined'
+          && h16ExfilProbe.result.n === 'undefined'
+          && h16ExfilProbe.result.i === 'undefined';
+
+        // 3. DocViewer file_url XSS sanitization & MenuBar escaping
+        let h16MenuHtml = '';
+        const h16DocWin = {
+          location: { origin: 'https://atelier.test' },
+          innerWidth: 1200,
+          innerHeight: 800,
+          IS_ADMIN: false,
+          I18nEngine: { t: (k) => k },
+          WindowManager: {
+            createWindow: (opts) => {
+              if (opts && typeof opts.onFocus === 'function') opts.onFocus();
+              return { id: opts.id, element: null };
+            }
+          },
+          MenuBarManager: {
+            registerAppMenu: (_id, cb) => {
+              const box = { innerHTML: '', querySelector: () => null };
+              cb(box);
+              h16MenuHtml = box.innerHTML;
+            },
+            setActiveApp: () => {}
+          },
+          addEventListener: () => {},
+          sys: { api: { getText: async () => 'hello' } }
+        };
+        const h16DocDom = { getElementById: () => null, addEventListener: () => {} };
+        new Function('window', 'document', h16DocSrc)(h16DocWin, h16DocDom);
+        const sUrl = h16DocWin.DocViewerApp.sanitizeSafeFileUrl;
+        const h16UrlFilterOk = sUrl('javascript:alert(1)') === ''
+          && sUrl('JAVASCRIPT:alert(1)') === ''
+          && sUrl('vbscript:msgbox(1)') === ''
+          && sUrl('data:text/html,<script>alert(1)</script>') === ''
+          && sUrl('file:///etc/passwd') === ''
+          && sUrl('//evil.example/a.pdf') === ''
+          && sUrl('blob:https://evil.example/uuid') === ''
+          && sUrl('system/endpoints/thumb.php?file=a.pdf&raw=1') === 'system/endpoints/thumb.php?file=a.pdf&raw=1'
+          && sUrl('https://docs.example.org/file.pdf') === 'https://docs.example.org/file.pdf'
+          && sUrl('blob:https://atelier.test/1234-5678') === 'blob:https://atelier.test/1234-5678';
+        await h16DocWin.DocViewerApp.open({
+          path: 'public/test.txt',
+          name: 'test.txt',
+          extension: 'txt',
+          size_formatted: '10 B',
+          file_url: 'javascript:alert(1)" onmouseover="alert(2)'
+        });
+        const h16MenuEscapedOk = !h16MenuHtml.includes('javascript:')
+          && !h16MenuHtml.includes('onmouseover=')
+          && h16MenuHtml.includes('rel="noopener noreferrer"');
+
+        // 4. index.php $atelier_csp_nonce fix (zero undefined $csp_nonce)
+        const h16IndexNonceOk = !h16IndexSrc.includes('$csp_nonce')
+          && h16IndexSrc.includes('nonce="<?= htmlspecialchars($atelier_csp_nonce');
+
+        assert("SEC-2026-H16 (Historique Compagnon E2EE chiffré client/RAM-only, Web Worker js_sandbox_eval connect-src 'none', XSS file_url DocViewer & $atelier_csp_nonce)",
+          h16NoPlainLeak && h16EvictedOnLock && h16RamOnlyWhileLocked && h16RestoredOnUnlock
+          && h16SandboxWorkerOk && h16UrlFilterOk && h16MenuEscapedOk && h16IndexNonceOk,
+          `noPlain=${h16NoPlainLeak},evict=${h16EvictedOnLock},ramOnly=${h16RamOnlyWhileLocked},restore=${h16RestoredOnUnlock},worker=${h16SandboxWorkerOk},url=${h16UrlFilterOk},menu=${h16MenuEscapedOk},nonce=${h16IndexNonceOk}`
         );
       }
     }

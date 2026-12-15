@@ -723,7 +723,46 @@ class AiSettings {
             'remember_history'       => true,
             'memory_notes'           => [],
             'pinned'                 => true,
-            'updated_at'             => 0
+            'updated_at'             => 0,
+            'e2ee_encrypted_blob'    => null
+        ];
+    }
+
+    /**
+     * Validates an opaque client-side AES-256-GCM Zero-Knowledge history blob (SEC-2026-H16).
+     * The server NEVER decrypts this payload; it only enforces strict schema & size bounds.
+     *
+     * @param mixed $raw
+     * @return array<string, mixed>|null
+     */
+    private static function sanitizeEncryptedE2eeBlob($raw): ?array {
+        if (!is_array($raw)) {
+            return null;
+        }
+        if ((int)($raw['v'] ?? 0) !== 1) {
+            return null;
+        }
+        if ((string)($raw['alg'] ?? '') !== 'AES-256-GCM') {
+            return null;
+        }
+        $purpose = preg_replace('/[^a-zA-Z0-9_.-]/', '', (string)($raw['purpose'] ?? ''));
+        if ($purpose !== 'copilot_e2ee_history_v1') {
+            return null;
+        }
+        $iv = trim((string)($raw['iv_b64'] ?? ''));
+        $ct = trim((string)($raw['ct_b64'] ?? ''));
+        if ($iv === '' || strlen($iv) > 64 || !preg_match('/^[A-Za-z0-9+\/=_-]+$/', $iv)) {
+            return null;
+        }
+        if ($ct === '' || strlen($ct) > self::MAX_COPILOT_HISTORY_BYTES || !preg_match('/^[A-Za-z0-9+\/=_-]+$/', $ct)) {
+            return null;
+        }
+        return [
+            'v'       => 1,
+            'alg'     => 'AES-256-GCM',
+            'purpose' => $purpose,
+            'iv_b64'  => $iv,
+            'ct_b64'  => $ct
         ];
     }
 
@@ -752,7 +791,8 @@ class AiSettings {
             'remember_history'       => array_key_exists('remember_history', $dec) ? (bool)$dec['remember_history'] : true,
             'memory_notes'           => is_array($dec['memory_notes'] ?? null) ? array_values($dec['memory_notes']) : [],
             'pinned'                 => array_key_exists('pinned', $dec) ? (bool)$dec['pinned'] : true,
-            'updated_at'             => max(0, (int)($dec['updated_at'] ?? 0))
+            'updated_at'             => max(0, (int)($dec['updated_at'] ?? 0)),
+            'e2ee_encrypted_blob'    => self::sanitizeEncryptedE2eeBlob($dec['e2ee_encrypted_blob'] ?? null)
         ];
     }
 
@@ -761,13 +801,18 @@ class AiSettings {
         if ($actorScope === null || $actorScope === '') {
             return ['success' => false, 'status' => 403, 'error' => 'Authentication required.'];
         }
+        $e2eeActive = \Atelier\Kernel\Security\CryptoPolicyService::isUserE2eeEnabled($projectRoot);
 
-        // Sanitize memory notes
+        // Sanitize memory notes (SEC-2026-H16: under active E2EE, never store plaintext tainted notes server-side)
         $cleanNotes = [];
         $seenNoteTexts = [];
         if (is_array($input['memory_notes'] ?? null)) {
             foreach ($input['memory_notes'] as $rawNote) {
                 if (!is_array($rawNote)) continue;
+                $isNoteTainted = !empty($rawNote['taintedByE2ee']);
+                if ($e2eeActive && $isNoteTainted) {
+                    continue;
+                }
                 $text = trim((string)preg_replace('/\s+/u', ' ', (string)($rawNote['text'] ?? '')));
                 $text = mb_substr($text, 0, 280);
                 if ($text === '') continue;
@@ -780,18 +825,21 @@ class AiSettings {
                     'id'            => mb_substr($id, 0, 64),
                     'text'          => $text,
                     'createdAt'     => max(0, (int)($rawNote['createdAt'] ?? (time() * 1000))),
-                    'taintedByE2ee' => !empty($rawNote['taintedByE2ee'])
+                    'taintedByE2ee' => $isNoteTainted
                 ];
                 if (count($cleanNotes) >= self::MAX_COPILOT_MEMORY_NOTES) break;
             }
         }
 
-        // Sanitize conversations
+        // Sanitize conversations (SEC-2026-H16: under active E2EE, strip plaintext tainted conversations; they belong in `e2ee_encrypted_blob`)
         $cleanConvs = [];
         $seenConvIds = [];
         if (is_array($input['conversations'] ?? null)) {
             foreach ($input['conversations'] as $rawConv) {
                 if (!is_array($rawConv)) continue;
+                if ($e2eeActive && !empty($rawConv['taintedByE2ee'])) {
+                    continue;
+                }
                 $cid = preg_replace('/[^a-zA-Z0-9_-]/', '', (string)($rawConv['id'] ?? ''));
                 if ($cid === '') $cid = 'conv_' . bin2hex(random_bytes(5));
                 $cid = mb_substr($cid, 0, 64);
@@ -883,13 +931,18 @@ class AiSettings {
         $clientUpdatedAt = isset($input['updated_at']) ? max(0, (int)$input['updated_at']) : 0;
         $updatedAt = max($nowMs, $clientUpdatedAt);
 
+        $e2eeBlob = array_key_exists('e2ee_encrypted_blob', $input)
+            ? self::sanitizeEncryptedE2eeBlob($input['e2ee_encrypted_blob'])
+            : (self::loadUserCopilotHistory($projectRoot, $actorScope)['e2ee_encrypted_blob'] ?? null);
+
         $payload = [
             'conversations'          => $cleanConvs,
             'active_conversation_id' => $activeId,
             'remember_history'       => array_key_exists('remember_history', $input) ? (bool)$input['remember_history'] : true,
             'memory_notes'           => $cleanNotes,
             'pinned'                 => array_key_exists('pinned', $input) ? (bool)$input['pinned'] : true,
-            'updated_at'             => $updatedAt
+            'updated_at'             => $updatedAt,
+            'e2ee_encrypted_blob'    => $e2eeBlob
         ];
 
         // Enforce total payload size cap by trimming oldest conversations if needed

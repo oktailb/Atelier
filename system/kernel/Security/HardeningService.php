@@ -41,7 +41,7 @@ class HardeningService {
 
     public static function getDefaultPolicy(): array {
         return [
-            'csp_mode'                      => 'legacy',   // 'legacy' | 'report_only' | 'enforce'
+            'csp_mode'                      => 'report_only', // SEC-2026-H16: 'report_only' default emits strict nonce CSP-Report-Only alongside compatibility CSP ('legacy' | 'report_only' | 'enforce')
             'external_apps_origin'          => '',         // Optional dedicated SOP origin e.g. https://apps.atelier.example
             'webauthn_policy'               => 'optional', // 'optional' | 'required_admins' | 'required_all'
             'webauthn_require_attestation'  => false,
@@ -71,7 +71,7 @@ class HardeningService {
         $decoded = @json_decode((string)@file_get_contents($path), true);
         if (!is_array($decoded)) return $defaults;
         $m = array_merge($defaults, $decoded);
-        if (!in_array((string)$m['csp_mode'], self::CSP_MODES, true)) $m['csp_mode'] = 'legacy';
+        if (!in_array((string)$m['csp_mode'], self::CSP_MODES, true)) $m['csp_mode'] = 'report_only';
         if (!in_array((string)$m['webauthn_policy'], self::WEBAUTHN_POLICIES, true)) $m['webauthn_policy'] = 'optional';
         if (!in_array((string)$m['kms_provider'], KmsConnector::PROVIDERS, true)) $m['kms_provider'] = 'local_file';
         if (!in_array((string)$m['siem_format'], self::SIEM_FORMATS, true)) $m['siem_format'] = 'cef';

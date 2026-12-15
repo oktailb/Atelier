@@ -150,6 +150,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026H13JsonStoreDriverFailClosedAndSetupLock();
         $this->testSec2026H14OidcJwksVerificationAndMfaEnforcement();
         $this->testSec2026H15SecretOriginPurgeAuditCheckpointAndVaultAtomicRotation();
+        $this->testSec2026H16E2eeHistoryWorkerCspAndNonce();
 
         $_SESSION = $saved_session;
 
@@ -11935,6 +11936,116 @@ PHP;
             $_SESSION = $savedSess;
             \Atelier\Kernel\Data\AtelierStore::resetCache();
             if (is_dir($tmpBase)) $this->recursive_rmdir($tmpBase);
+        }
+    }
+
+    /**
+     * SEC-2026-H16:
+     *   1. AiSettings strips plaintext `taintedByE2ee` Copilot conversations & memory notes when E2EE is active,
+     *      while persisting client-encrypted Zero-Knowledge `e2ee_encrypted_blob` opaquely.
+     *   2. `system/endpoints/sandbox_worker.php` serves the isolated JS sandbox Web Worker with strict CSP
+     *      (`default-src 'none'; script-src 'unsafe-eval'; connect-src 'none'; worker-src 'none'; child-src 'none';`).
+     *   3. `index.php` uses `$atelier_csp_nonce` (zero undefined `$csp_nonce`), and `HardeningService` defaults to
+     *      `csp_mode = 'report_only'` emitting strict per-request nonce CSP-Report-Only + `object-src 'none'`.
+     */
+    private function testSec2026H16E2eeHistoryWorkerCspAndNonce(): void {
+        echo "\n🧪 [SEC-2026-H16] Historique Compagnon E2EE Zero-Knowledge, Worker CSP sandbox, XSS file_url & CSP/nonce...\n";
+
+        $tmpRoot = sys_get_temp_dir() . '/atelier_h16_' . bin2hex(random_bytes(4));
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpRoot . '/storage/media', 0755, true);
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            // 1. Enable E2EE mode and verify AiSettings strips plaintext tainted conversations & notes while storing opaque client blob
+            \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($tmpRoot, $tmpRoot . '/storage/media', [
+                'user_storage_mode' => \Atelier\Kernel\Security\CryptoPolicyService::MODE_E2EE_ENCRYPTED
+            ]);
+            $validOpaqueBlob = [
+                'v'       => 1,
+                'alg'     => 'AES-256-GCM',
+                'purpose' => 'copilot_e2ee_history_v1',
+                'iv_b64'  => base64_encode(random_bytes(12)),
+                'ct_b64'  => base64_encode('opaque-client-ciphertext-payload')
+            ];
+            $saveRes = \Atelier\Kernel\AI\AiSettings::saveUserCopilotHistory($tmpRoot, [
+                'conversations' => [
+                    [
+                        'id'            => 'conv_pub_ok',
+                        'title'         => 'Public Chat',
+                        'taintedByE2ee' => false,
+                        'messages'      => [['role' => 'user', 'content' => 'PUBLIC_SAFE_CONTENT']]
+                    ],
+                    [
+                        'id'            => 'conv_e2ee_leak',
+                        'title'         => 'Secret E2EE Chat',
+                        'taintedByE2ee' => true,
+                        'messages'      => [['role' => 'user', 'content' => 'PLAINTEXT_E2EE_MUST_NOT_PERSIST']]
+                    ]
+                ],
+                'memory_notes' => [
+                    ['id' => 'mem_pub', 'text' => 'Public note OK', 'taintedByE2ee' => false],
+                    ['id' => 'mem_e2ee', 'text' => 'PLAINTEXT_E2EE_NOTE_MUST_STRIP', 'taintedByE2ee' => true]
+                ],
+                'active_conversation_id' => 'conv_e2ee_leak',
+                'e2ee_encrypted_blob'    => $validOpaqueBlob
+            ], 'user_alice');
+
+            $loaded = \Atelier\Kernel\AI\AiSettings::loadUserCopilotHistory($tmpRoot, 'user_alice');
+            $loadedJson = json_encode($loaded) ?: '';
+            $e2eeStripOk = !empty($saveRes['success'])
+                && strpos($loadedJson, 'PLAINTEXT_E2EE_MUST_NOT_PERSIST') === false
+                && strpos($loadedJson, 'PLAINTEXT_E2EE_NOTE_MUST_STRIP') === false
+                && strpos($loadedJson, 'PUBLIC_SAFE_CONTENT') !== false
+                && strpos($loadedJson, 'Public note OK') !== false
+                && array_key_exists('active_conversation_id', $loaded) && $loaded['active_conversation_id'] === null
+                && is_array($loaded['e2ee_encrypted_blob'] ?? null)
+                && ($loaded['e2ee_encrypted_blob']['ct_b64'] ?? '') === $validOpaqueBlob['ct_b64'];
+
+            // Malformed opaque blob rejected to null
+            \Atelier\Kernel\AI\AiSettings::saveUserCopilotHistory($tmpRoot, [
+                'conversations'       => [],
+                'memory_notes'        => [],
+                'e2ee_encrypted_blob' => ['v' => 1, 'alg' => 'NONE', 'purpose' => 'wrong', 'iv_b64' => 'x', 'ct_b64' => 'y']
+            ], 'user_bob');
+            $loadedBob = \Atelier\Kernel\AI\AiSettings::loadUserCopilotHistory($tmpRoot, 'user_bob');
+            $badBlobNullOk = array_key_exists('e2ee_encrypted_blob', $loadedBob) && $loadedBob['e2ee_encrypted_blob'] === null;
+
+            // 2. Dedicated sandbox_worker.php exists and enforces connect-src 'none' CSP
+            $workerPath = $this->base_dir . '/system/endpoints/sandbox_worker.php';
+            $workerSrc = is_file($workerPath) ? (string)@file_get_contents($workerPath) : '';
+            $workerOk = $workerSrc !== ''
+                && strpos($workerSrc, "Content-Type: application/javascript") !== false
+                && strpos($workerSrc, "default-src 'none'; script-src 'unsafe-eval'; connect-src 'none'; worker-src 'none'; child-src 'none';") !== false
+                && strpos($workerSrc, 'X-Content-Type-Options: nosniff') !== false;
+
+            // 3. index.php fixes undefined $csp_nonce -> $atelier_csp_nonce
+            $indexSrc = (string)@file_get_contents($this->base_dir . '/index.php');
+            $indexNonceOk = strpos($indexSrc, '$csp_nonce') === false
+                && strpos($indexSrc, 'nonce="<?= htmlspecialchars($atelier_csp_nonce') !== false;
+
+            // 4. HardeningService defaults to report_only emitting strict per-request nonce Report-Only + object-src 'none'
+            $defPol = \Atelier\Kernel\Security\HardeningService::getDefaultPolicy();
+            $defHdrs = \Atelier\Kernel\Security\HardeningService::buildCspHeaders($tmpRoot, 'h16NonceTest');
+            $hdrMap = [];
+            foreach ($defHdrs as $h) {
+                $hdrMap[$h['name']] = $h['value'];
+            }
+            $roVal = (string)($hdrMap['Content-Security-Policy-Report-Only'] ?? '');
+            $cspVal = (string)($hdrMap['Content-Security-Policy'] ?? '');
+            $defaultCspOk = ($defPol['csp_mode'] ?? '') === 'report_only'
+                && strpos($cspVal, "object-src 'none';") !== false
+                && strpos($roVal, "'nonce-h16NonceTest'") !== false
+                && strpos($roVal, "object-src 'none';") !== false
+                && preg_match('/script-src[^;]*unsafe-inline/', $roVal) !== 1;
+
+            $this->assert(
+                "SEC-2026-H16: AiSettings purge l'historique E2EE en clair (blob opaque conservé), sandbox_worker.php CSP connect-src 'none', index.php \$atelier_csp_nonce & CSP report_only par défaut",
+                $e2eeStripOk && $badBlobNullOk && $workerOk && $indexNonceOk && $defaultCspOk
+            );
+        } finally {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
         }
     }
 }

@@ -2061,6 +2061,78 @@
     }
 
     // -------------------------------------------------------------------------
+    // SEC-2026-H16: Zero-Knowledge Client-Encrypted App Blobs (e.g. Compagnon E2EE History)
+    // Encrypted strictly in browser RAM with a key derived from `vaultRootKey` (server NEVER sees plaintext).
+    // -------------------------------------------------------------------------
+
+    async encryptPrivateAppBlob(purpose, payloadObj) {
+      if (!this.isUnlocked() || !this.#session || !(this.#session.vaultRootKey instanceof Uint8Array)) {
+        return null;
+      }
+      const cleanPurpose = String(purpose || '').trim().replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 64);
+      if (!cleanPurpose) return null;
+      const scope = this._resolveCurrentUserId() || this._resolveEffectiveHomeDir() || 'self';
+      const blobKey = await hkdfDeriveBytes(
+        this.#session.vaultRootKey,
+        utf8Encode('atelier-zk-app-blob-v1'),
+        `zk-blob|${scope}|${cleanPurpose}`,
+        'SHA-384',
+        32
+      );
+      let plainBytes = null;
+      try {
+        plainBytes = utf8Encode(JSON.stringify(payloadObj));
+        const aad = utf8Encode(`zk-blob-v1|${scope}|${cleanPurpose}`);
+        const enc = await aesGcmEncrypt(blobKey, plainBytes, aad);
+        return {
+          v: 1,
+          alg: 'AES-256-GCM',
+          purpose: cleanPurpose,
+          iv_b64: toBase64(enc.iv),
+          ct_b64: toBase64(enc.ct)
+        };
+      } catch (e) {
+        return null;
+      } finally {
+        zeroize(blobKey);
+        if (plainBytes) zeroize(plainBytes);
+      }
+    }
+
+    async decryptPrivateAppBlob(purpose, envelope) {
+      if (!this.isUnlocked() || !this.#session || !(this.#session.vaultRootKey instanceof Uint8Array)) {
+        return null;
+      }
+      const cleanPurpose = String(purpose || '').trim().replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 64);
+      if (!cleanPurpose || !envelope || typeof envelope !== 'object') return null;
+      if (Number(envelope.v) !== 1 || envelope.alg !== 'AES-256-GCM' || envelope.purpose !== cleanPurpose) {
+        return null;
+      }
+      if (typeof envelope.iv_b64 !== 'string' || typeof envelope.ct_b64 !== 'string' || !envelope.iv_b64 || !envelope.ct_b64) {
+        return null;
+      }
+      const scope = this._resolveCurrentUserId() || this._resolveEffectiveHomeDir() || 'self';
+      const blobKey = await hkdfDeriveBytes(
+        this.#session.vaultRootKey,
+        utf8Encode('atelier-zk-app-blob-v1'),
+        `zk-blob|${scope}|${cleanPurpose}`,
+        'SHA-384',
+        32
+      );
+      let plainBytes = null;
+      try {
+        const aad = utf8Encode(`zk-blob-v1|${scope}|${cleanPurpose}`);
+        plainBytes = await aesGcmDecrypt(blobKey, fromBase64(envelope.iv_b64), fromBase64(envelope.ct_b64), aad);
+        return JSON.parse(utf8Decode(plainBytes));
+      } catch (e) {
+        return null;
+      } finally {
+        zeroize(blobKey);
+        if (plainBytes) zeroize(plainBytes);
+      }
+    }
+
+    // -------------------------------------------------------------------------
     // Encrypted Local Search Index in IndexedDB (Phase J, Lot 2)
     // Index payload is AES-256-GCM encrypted with a key derived from `homeFolderKey`.
     // -------------------------------------------------------------------------
