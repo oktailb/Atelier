@@ -175,6 +175,14 @@ class TotpManager {
     }
 
     /**
+     * SEC-2026-H01: Canonical Single Source of Truth for checking whether a raw DB user row
+     * has an active, confirmed TOTP 2FA enrollment (never rely on a non-existent `totp_enabled` DB column).
+     */
+    public static function isActiveForUser(array $userRow): bool {
+        return !empty($userRow['totp_secret']) && !empty($userRow['totp_confirmed_at']);
+    }
+
+    /**
      * Begins 2FA enrollment for a user.
      * Stores the unconfirmed secret in session pending state ONLY — NEVER overwrites or disables
      * an already-confirmed TOTP enrollment (SEC-AUD-07). Re-enrolling when 2FA is already active
@@ -193,7 +201,7 @@ class TotpManager {
         }
 
         // Prevent passwordless 2FA bypass/reset when 2FA is already confirmed on this account
-        $alreadyConfirmed = !empty($user['totp_secret']) && !empty($user['totp_confirmed_at']);
+        $alreadyConfirmed = self::isActiveForUser($user);
         if ($alreadyConfirmed) {
             if ($currentPassword === null || $currentPassword === '' || !password_verify($currentPassword, (string)($user['password_hash'] ?? ''))) {
                 return ['success' => false, 'status' => 401, 'error' => 'Current password is required to reconfigure active 2FA.'];
@@ -292,7 +300,7 @@ class TotpManager {
      * Verifies a login 2FA code (either 6-digit TOTP or single-use recovery code).
      */
     public static function verifyUserLoginCode(string $projectRoot, array $rawUser, string $code): array {
-        if (empty($rawUser['totp_secret']) || empty($rawUser['totp_confirmed_at'])) {
+        if (!self::isActiveForUser($rawUser)) {
             return ['ok' => false, 'error' => '2FA is not enabled on this account.'];
         }
 
@@ -387,7 +395,7 @@ class TotpManager {
     public static function regenerateRecoveryCodes(string $projectRoot, int $userId, string $password): array {
         $store = AtelierStore::forRoot($projectRoot);
         $user = $store->selectOne('users', ['id' => $userId]);
-        if (!$user || empty($user['totp_secret']) || empty($user['totp_confirmed_at'])) {
+        if (!$user || !self::isActiveForUser($user)) {
             return ['success' => false, 'status' => 400, 'error' => '2FA is not active on this account.'];
         }
         if (!password_verify($password, (string)$user['password_hash'])) {

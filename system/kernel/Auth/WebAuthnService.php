@@ -446,12 +446,30 @@ class WebAuthnService {
 
         // AUD-J-10: Never enumerate all instance credentials when username is empty (use discoverable passkeys)
         $allowCreds = [];
+        $matchedOwnerId = null;
         $cleanUser = strtolower(trim($username));
         if ($cleanUser !== '') {
             $all = self::listAllRawCredentials($root);
             foreach ($all as $item) {
                 if (strtolower((string)($item['meta']['username'] ?? '')) === $cleanUser) {
                     $allowCreds[] = ['type' => 'public-key', 'id' => (string)$item['meta']['credential_id']];
+                    $oid = (int)($item['row']['owner_user_id'] ?? 0);
+                    if ($oid > 0) {
+                        $matchedOwnerId = $oid;
+                    }
+                }
+            }
+            // SEC-2026-H01: Request UV upfront when the targeted passkey user has active or mandatory TOTP 2FA
+            if (!$uvRequired && !empty($allowCreds)) {
+                $targetUser = $matchedOwnerId !== null
+                    ? UserManager::findById($root, $matchedOwnerId)
+                    : UserManager::findByUsername($root, $cleanUser);
+                if ($targetUser) {
+                    $authCfg = AuthSettings::load($root);
+                    if (TotpManager::isActiveForUser($targetUser)
+                        || AuthSettings::isTotpRequiredForRole((string)($targetUser['role'] ?? 'user'), $authCfg)) {
+                        $uvRequired = true;
+                    }
                 }
             }
         }
@@ -557,7 +575,28 @@ class WebAuthnService {
             return ['success' => false, 'status' => 400, 'error' => 'Passkey cryptographic signature verification failed.'];
         }
 
-        // Update signCount & last_used_at
+        // SEC-2026-H01 (regression of AUD-2026-22): Validate target account status and 2FA/UV policy
+        // against the real DB schema (`totp_secret` + `totp_confirmed_at`) BEFORE mutating `sign_count`.
+        $ownerId = (int)$row['owner_user_id'];
+        $uRow = null;
+        if ($ownerId !== CryptoPolicyService::LEGACY_ADMIN_USER_ID) {
+            $uRow = UserManager::findById($root, $ownerId);
+            if (!$uRow || empty($uRow['is_active'])) {
+                return ['success' => false, 'status' => 403, 'error' => 'Account disabled or not found.'];
+            }
+            $authCfg = AuthSettings::load($root);
+            $hasConfirmed2fa = TotpManager::isActiveForUser($uRow);
+            $totpPolicyRequired = AuthSettings::isTotpRequiredForRole((string)($uRow['role'] ?? 'user'), $authCfg);
+            if (($hasConfirmed2fa || $totpPolicyRequired) && ($authFlags & 0x04) === 0) {
+                AuditLogger::log($root, 'webauthn_uv_required_2fa', (string)($uRow['username'] ?? ''), 'blocked', [
+                    'has_confirmed_2fa'    => $hasConfirmed2fa,
+                    'totp_policy_required' => $totpPolicyRequired
+                ]);
+                return ['success' => false, 'status' => 403, 'error' => 'User verification (UV) is required for passwordless Passkey login on 2FA-enabled accounts.'];
+            }
+        }
+
+        // Update signCount & last_used_at only after all policy & account checks have passed
         $now = time();
         $meta['sign_count'] = max($prevCount, $newSignCount);
         $meta['last_used_at'] = $now;
@@ -567,7 +606,6 @@ class WebAuthnService {
         ], ['id' => (int)$row['id']]);
 
         // Establish authenticated session
-        $ownerId = (int)$row['owner_user_id'];
         $authedUser = null;
         if ($ownerId === CryptoPolicyService::LEGACY_ADMIN_USER_ID) {
             // AUD-J-02: Prevent session fixation and register legacy admin session on WebAuthn login
@@ -582,14 +620,6 @@ class WebAuthnService {
             $_SESSION['is_admin'] = true;
             SessionRegistry::registerCurrentSession($root, null, 'admin');
         } else {
-            $uRow = UserManager::findById($root, $ownerId);
-            if (!$uRow || empty($uRow['is_active'])) {
-                return ['success' => false, 'status' => 403, 'error' => 'Account disabled or not found.'];
-            }
-            // Security (AUD-2026-22): A non-UV presence-only key MUST NOT bypass TOTP on 2FA-enabled accounts
-            if (!empty($uRow['totp_enabled']) && ($authFlags & 0x04) === 0) {
-                return ['success' => false, 'status' => 403, 'error' => 'User verification (UV) is required for passwordless Passkey login on 2FA-enabled accounts.'];
-            }
             $authedUser = UserManager::sanitizeUserForOutput($uRow);
             AuthManager::loginUserSession($authedUser, $root);
         }

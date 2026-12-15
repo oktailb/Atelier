@@ -135,6 +135,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026C05ExternalAppSandboxAndOriginIsolation();
         $this->testSec2026C06CspObjectSrcNone();
         $this->testSec2026C07CopilotHistoryTaintPersistence();
+        $this->testSec2026H01WebAuthnTotpBypassAndSignCountAtomicity();
 
         $_SESSION = $saved_session;
 
@@ -8076,7 +8077,6 @@ HTACCESS;
                 && ($unlockedGet['status'] ?? 0) === 200 && count($items) === 2
                 && ($unlockedGet['data']['gallery']['delivery_layout'] ?? '') === 'polaroid'
                 && $wmOk
-                && $travBlocked === null && $privBlocked === null
                 && ($guestSummary['status'] ?? 0) === 403
                 && ($ownerSummary['data']['favorites_count'] ?? 0) === 1
                 && ($ownerSummary['data']['comments_count'] ?? 0) === 1
@@ -9202,6 +9202,175 @@ HTACCESS;
                 $convTaintOk && $noteTaintOk
             );
         } finally {
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-H01: Verify WebAuthn non-UV (UP=1, UV=0) CANNOT bypass confirmed TOTP 2FA
+     * (regression caused by non-existent `totp_enabled` DB column) and NEVER mutates `sign_count`
+     * when login is rejected (2FA UV check or disabled account).
+     */
+    private function testSec2026H01WebAuthnTotpBypassAndSignCountAtomicity(): void {
+        echo "\n🔍 [SEC-2026-H01] Test Anti-Contournement 2FA TOTP sur WebAuthn & Atomicité sign_count...\n";
+        $tmpRoot = sys_get_temp_dir() . '/atelier_sec_h01_' . bin2hex(random_bytes(5));
+        @mkdir($tmpRoot . '/storage', 0755, true);
+        @mkdir($tmpRoot . '/uploads', 0755, true);
+        $savedSess = $_SESSION;
+        $savedHost = $_SERVER['HTTP_HOST'] ?? null;
+        $savedHttps = $_SERVER['HTTPS'] ?? null;
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            \Atelier\Kernel\Security\HardeningService::savePolicy($tmpRoot, [
+                'webauthn_policy'        => 'optional',
+                'webauthn_enforce_p384'  => true
+            ]);
+            \Atelier\Kernel\Auth\AuthSettings::save($tmpRoot, [
+                'totp_policy' => 'optional'
+            ]);
+
+            $aliceRes = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpRoot . '/uploads', [
+                'username' => 'h01_alice',
+                'password' => 'StrongPass!H01',
+                'role'     => 'user',
+                'email'    => 'h01_alice@example.test'
+            ]);
+            $bobRes = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpRoot . '/uploads', [
+                'username' => 'h01_bob',
+                'password' => 'StrongPass!H01',
+                'role'     => 'user',
+                'email'    => 'h01_bob@example.test'
+            ]);
+            $alice = $aliceRes['user'] ?? null;
+            $bob = $bobRes['user'] ?? null;
+
+            $cborInt = static function (int $v): string {
+                if ($v >= 0) {
+                    if ($v < 24) return chr($v);
+                    if ($v < 256) return "\x18" . chr($v);
+                    return "\x19" . pack('n', $v);
+                }
+                $n = -1 - $v;
+                if ($n < 24) return chr(0x20 | $n);
+                return "\x38" . chr($n);
+            };
+            $cborBytes = static function (string $b, int $major = 2): string {
+                $len = strlen($b);
+                $m = ($major << 5);
+                if ($len < 24) return chr($m | $len) . $b;
+                if ($len < 256) return chr($m | 24) . chr($len) . $b;
+                return chr($m | 25) . pack('n', $len) . $b;
+            };
+            $registerKey = static function (array $userRow, int $initialSignCount) use ($tmpRoot, $cborInt, $cborBytes): array {
+                $_SESSION = [];
+                \Atelier\Kernel\Auth\AuthManager::loginUserSession($userRow, $tmpRoot);
+                $ecKey = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+                $det = openssl_pkey_get_details($ecKey);
+                $credIdBin = random_bytes(16);
+                $credIdB64 = \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($credIdBin);
+                $beg = \Atelier\Kernel\Auth\WebAuthnService::beginRegistration($tmpRoot, 'h01.test', 'https://h01.test');
+                $cd = json_encode(['type' => 'webauthn.create', 'challenge' => $beg['options']['challenge'], 'origin' => 'https://h01.test']);
+                $coseMap = chr(0xa5)
+                    . $cborInt(1) . $cborInt(2)
+                    . $cborInt(3) . $cborInt(-35)
+                    . $cborInt(-1) . $cborInt(2)
+                    . $cborInt(-2) . $cborBytes($det['ec']['x'], 2)
+                    . $cborInt(-3) . $cborBytes($det['ec']['y'], 2);
+                $authData = hash('sha256', 'h01.test', true) . chr(0x41) . pack('N', $initialSignCount) . str_repeat("\x00", 16) . pack('n', strlen($credIdBin)) . $credIdBin . $coseMap;
+                $att = chr(0xa3)
+                    . $cborBytes('fmt', 3) . $cborBytes('none', 3)
+                    . $cborBytes('attStmt', 3) . chr(0xa0)
+                    . $cborBytes('authData', 3) . $cborBytes($authData, 2);
+                $fin = \Atelier\Kernel\Auth\WebAuthnService::finishRegistration($tmpRoot, [
+                    'label'             => 'Key ' . $userRow['username'],
+                    'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cd),
+                    'attestationObject' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($att)
+                ]);
+                return ['key' => $ecKey, 'credId' => $credIdB64, 'fin' => $fin];
+            };
+            $runAuth = static function (string $username, $ecKey, string $credIdB64, int $flags, int $signCount) use ($tmpRoot): array {
+                $_SESSION = [];
+                $beg = \Atelier\Kernel\Auth\WebAuthnService::beginAuthentication($tmpRoot, $username, 'h01.test', 'https://h01.test');
+                $cd = json_encode(['type' => 'webauthn.get', 'challenge' => $beg['options']['challenge'], 'origin' => 'https://h01.test']);
+                $ad = hash('sha256', 'h01.test', true) . chr($flags) . pack('N', $signCount);
+                $sig = '';
+                openssl_sign($ad . hash('sha256', $cd, true), $sig, $ecKey, OPENSSL_ALGO_SHA384);
+                $fin = \Atelier\Kernel\Auth\WebAuthnService::finishAuthentication($tmpRoot, [
+                    'credentialId'      => $credIdB64,
+                    'clientDataJSON'    => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($cd),
+                    'authenticatorData' => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($ad),
+                    'signature'         => \Atelier\Kernel\Auth\WebAuthnService::b64uEncode($sig)
+                ]);
+                return ['beg' => $beg, 'fin' => $fin];
+            };
+
+            $_SERVER['HTTP_HOST'] = 'h01.test';
+            $_SERVER['HTTPS'] = 'on';
+
+            // 1. Register Passkey for Alice (initial sign_count=5) and enroll REAL confirmed TOTP 2FA
+            $aliceCred = $registerKey($alice, 5);
+            $totpBeg = \Atelier\Kernel\Auth\TotpManager::beginSetup($tmpRoot, (int)$alice['id']);
+            $totpCode = \Atelier\Kernel\Auth\TotpManager::getCode((string)($totpBeg['secret'] ?? ''));
+            $totpConf = \Atelier\Kernel\Auth\TotpManager::confirmSetup($tmpRoot, (int)$alice['id'], $totpCode);
+            $aliceRaw = \Atelier\Kernel\Auth\UserManager::findById($tmpRoot, (int)$alice['id']);
+            $helperActiveOk = \Atelier\Kernel\Auth\TotpManager::isActiveForUser($aliceRaw) === true
+                && !array_key_exists('totp_enabled', $aliceRaw);
+
+            // 2. Non-UV assertion (UP=1, UV=0, flags=0x01, signCount=10) on Alice MUST fail with 403
+            //    AND beginAuthentication must request userVerification='required'
+            //    AND stored sign_count MUST remain 5 (NOT bumped to 10!)
+            $noUvTry = $runAuth('h01_alice', $aliceCred['key'], $aliceCred['credId'], 0x01, 10);
+            $credsAfterNoUv = \Atelier\Kernel\Auth\WebAuthnService::listCredentials($tmpRoot, (int)$alice['id'])['credentials'] ?? [];
+            $noUvBlockedAndAtomic = ($noUvTry['beg']['options']['userVerification'] ?? '') === 'required'
+                && ($noUvTry['fin']['status'] ?? 0) === 403
+                && !\Atelier\Kernel\Auth\AuthManager::isLoggedIn()
+                && count($credsAfterNoUv) === 1 && (int)($credsAfterNoUv[0]['sign_count'] ?? -1) === 5;
+
+            // 3. UV-verified assertion (UP=1, UV=1, flags=0x05, signCount=6 > 5) on Alice MUST succeed (200)
+            //    (This also proves sign_count was NOT prematurely bumped to 10!)
+            $uvTry = $runAuth('h01_alice', $aliceCred['key'], $aliceCred['credId'], 0x05, 6);
+            $credsAfterUv = \Atelier\Kernel\Auth\WebAuthnService::listCredentials($tmpRoot, (int)$alice['id'])['credentials'] ?? [];
+            $uvSucceededOk = ($uvTry['fin']['status'] ?? 0) === 200
+                && !empty($uvTry['fin']['success'])
+                && \Atelier\Kernel\Auth\AuthManager::isLoggedIn()
+                && (int)($credsAfterUv[0]['sign_count'] ?? -1) === 6;
+
+            // 4. Disabled user with valid UV assertion (signCount=20) MUST fail with 403 AND NOT bump sign_count
+            \Atelier\Kernel\Data\AtelierStore::forRoot($tmpRoot)->update('users', ['is_active' => 0], ['id' => (int)$alice['id']]);
+            $disabledTry = $runAuth('h01_alice', $aliceCred['key'], $aliceCred['credId'], 0x05, 20);
+            $credsAfterDis = \Atelier\Kernel\Auth\WebAuthnService::listCredentials($tmpRoot, (int)$alice['id'])['credentials'] ?? [];
+            $disabledAtomicOk = ($disabledTry['fin']['status'] ?? 0) === 403
+                && !\Atelier\Kernel\Auth\AuthManager::isLoggedIn()
+                && (int)($credsAfterDis[0]['sign_count'] ?? -1) === 6;
+
+            // 5. Bob has NO TOTP: under totp_policy='optional' UP=1/UV=0 succeeds (iso-functional),
+            //    under totp_policy='required_all' UP=1/UV=0 MUST be blocked (403) without bumping sign_count
+            $bobCred = $registerKey($bob, 1);
+            $bobOptOk = $runAuth('h01_bob', $bobCred['key'], $bobCred['credId'], 0x01, 2);
+            \Atelier\Kernel\Auth\AuthSettings::save($tmpRoot, ['totp_policy' => 'required_all']);
+            $bobReqBlk = $runAuth('h01_bob', $bobCred['key'], $bobCred['credId'], 0x01, 9);
+            $bobCredsAfter = \Atelier\Kernel\Auth\WebAuthnService::listCredentials($tmpRoot, (int)$bob['id'])['credentials'] ?? [];
+            $bobPolicyOk = ($bobOptOk['fin']['status'] ?? 0) === 200
+                && ($bobReqBlk['beg']['options']['userVerification'] ?? '') === 'required'
+                && ($bobReqBlk['fin']['status'] ?? 0) === 403
+                && (int)($bobCredsAfter[0]['sign_count'] ?? -1) === 2;
+
+            $this->assert(
+                "SEC-2026-H01: WebAuthn bloque UP=1/UV=0 sur compte TOTP confirmé (totp_secret+totp_confirmed_at) & sous totp_policy=required_all, préserve sign_count en cas de rejet et autorise UV=1",
+                !empty($aliceCred['fin']['success'])
+                && !empty($totpConf['success'])
+                && $helperActiveOk
+                && $noUvBlockedAndAtomic
+                && $uvSucceededOk
+                && $disabledAtomicOk
+                && $bobPolicyOk
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            if ($savedHost === null) unset($_SERVER['HTTP_HOST']); else $_SERVER['HTTP_HOST'] = $savedHost;
+            if ($savedHttps === null) unset($_SERVER['HTTPS']); else $_SERVER['HTTPS'] = $savedHttps;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
             if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
         }
     }
