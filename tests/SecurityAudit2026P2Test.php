@@ -42,6 +42,7 @@ class SecurityAudit2026P2Suite {
         $this->testSec2026L01PathSymlinkAndNonCanonicalIpv4();
         $this->testSec2026L02TrustedProxyHeaderGating();
         $this->testSec2026L03ActivePathAndOidcEmailVerified();
+        $this->testSec2026L04TotpLockDisableAndUserPurge();
     }
 
     /**
@@ -727,6 +728,93 @@ class SecurityAudit2026P2Suite {
             );
         } finally {
             $_SESSION = $savedSess;
+        }
+    }
+
+    /**
+     * SEC-2026-L04:
+     *   1. `TotpManager::verifyUserLoginCode()` acquires exclusive `flock` and re-reads DB row so stale snapshots
+     *      cannot replay a consumed recovery code or TOTP step.
+     *   2. `TotpManager::disable()` requires a valid 2FA/recovery code (returns 401 when missing/wrong, 200 when valid).
+     *   3. `UserManager::deleteUser()` also purges `vault_keys`, `user_sessions`, and `acl_rules`.
+     *   4. `UserManager::authenticateDetailed()` executes dummy `password_verify()` on unknown usernames.
+     */
+    public function testSec2026L04TotpLockDisableAndUserPurge(): void {
+        echo "\n🧪 [SEC-2026-L04] TotpManager (flock + code 2FA pour disable) & UserManager (purge vault/sessions/ACL + timing)...\n";
+
+        $savedSess = $_SESSION;
+        $tmpRoot = sys_get_temp_dir() . '/atelier_l04_' . bin2hex(random_bytes(4));
+        $tmpMedia = $tmpRoot . '/storage/media';
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpMedia, 0755, true);
+        @mkdir($tmpRoot . '/storage/users', 0755, true);
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            $u = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'l04_usr', 'password' => 'UserPassL04!@#', 'role' => 'user', 'email' => 'l04@e.test'
+            ]);
+            $uid = (int)$u['user']['id'];
+
+            // Enable 2FA
+            $beg = \Atelier\Kernel\Auth\TotpManager::beginSetup($tmpRoot, $uid);
+            $sec = (string)$beg['secret'];
+            $conf = \Atelier\Kernel\Auth\TotpManager::confirmSetup($tmpRoot, $uid, \Atelier\Kernel\Auth\TotpManager::getCode($sec));
+            $rec0 = (string)($conf['recovery_codes'][0] ?? '');
+            $rec1 = (string)($conf['recovery_codes'][1] ?? '');
+
+            // Snapshot BEFORE consuming rec0 -> second call with stale snapshot MUST fail because fresh row is re-read under flock
+            $staleRow = \Atelier\Kernel\Auth\UserManager::findById($tmpRoot, $uid);
+            $rUse1 = \Atelier\Kernel\Auth\TotpManager::verifyUserLoginCode($tmpRoot, $staleRow, $rec0);
+            $rUse2Stale = \Atelier\Kernel\Auth\TotpManager::verifyUserLoginCode($tmpRoot, $staleRow, $rec0);
+
+            // Disable 2FA without code -> 401; with bad code -> 401; with valid recovery code -> 200
+            $disNoCode = \Atelier\Kernel\Auth\TotpManager::disable($tmpRoot, $uid, 'UserPassL04!@#', false, null);
+            $disBadCode = \Atelier\Kernel\Auth\TotpManager::disable($tmpRoot, $uid, 'UserPassL04!@#', false, '000000');
+            $disOk = \Atelier\Kernel\Auth\TotpManager::disable($tmpRoot, $uid, 'UserPassL04!@#', false, $rec1);
+            $totpOk = !empty($rUse1['ok']) && empty($rUse2Stale['ok'])
+                && ($disNoCode['status'] ?? 0) === 401
+                && ($disBadCode['status'] ?? 0) === 401
+                && !empty($disOk['success']);
+
+            // Seed vault_keys, user_sessions, acl_rules -> deleteUser MUST purge all three
+            $store = \Atelier\Kernel\Data\AtelierStore::forRoot($tmpRoot);
+            $now = time();
+            $store->insert('vault_keys', [
+                'owner_user_id' => $uid, 'key_fingerprint' => 'fp_l04_' . $uid,
+                'algorithm' => 'AES-256-GCM', 'wrapped_key' => 'cipher', 'kdf_params_json' => '{}', 'created_at' => $now
+            ]);
+            $store->insert('user_sessions', [
+                'session_token_hash' => hash('sha256', 'sess_l04'), 'user_id' => $uid,
+                'username' => 'l04_usr', 'ip_address' => '127.0.0.1', 'user_agent' => 'test',
+                'created_at' => $now, 'last_seen_at' => $now
+            ]);
+            $store->insert('acl_rules', [
+                'path' => 'docs', 'subject_type' => 'user', 'subject_id' => $uid,
+                'permission' => 'write', 'inherit' => 1, 'created_at' => $now
+            ]);
+
+            \Atelier\Kernel\Auth\UserManager::deleteUser($tmpRoot, $uid);
+            $purgeOk = $store->count('vault_keys', ['owner_user_id' => $uid]) === 0
+                && $store->count('user_sessions', ['user_id' => $uid]) === 0
+                && $store->count('acl_rules', ['subject_type' => 'user', 'subject_id' => $uid]) === 0;
+
+            // Timing oracle guard: unknown user returns invalid_credentials and source calls password_verify with dummy hash
+            $unkAuth = \Atelier\Kernel\Auth\UserManager::authenticateDetailed($tmpRoot, 'nonexistent_l04_user', 'anything');
+            $umSrc = (string)@file_get_contents($this->baseDir . '/system/kernel/Auth/UserManager.php');
+            $totpSrc = (string)@file_get_contents($this->baseDir . '/system/kernel/Auth/TotpManager.php');
+            $timingAndLockOk = empty($unkAuth['ok']) && ($unkAuth['reason'] ?? '') === 'invalid_credentials'
+                && strpos($umSrc, 'DUMMY_ARGON2ID_HASH') !== false
+                && strpos($totpSrc, 'flock($fp, LOCK_EX)') !== false;
+
+            $this->assert(
+                "SEC-2026-L04: TotpManager (flock + anti-rejeu snapshot + 2FA requis pour disable) & UserManager (purge vault_keys/user_sessions/acl_rules + dummy password_verify)",
+                $totpOk && $purgeOk && $timingAndLockOk
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->rrmdir($tmpRoot);
         }
     }
 }

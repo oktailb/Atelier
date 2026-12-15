@@ -16,6 +16,9 @@ class UserManager {
 
     public const VALID_ROLES = ['superadmin', 'admin', 'user', 'guest'];
     public const DEFAULT_HOME_SUBDIRS = ['Documents', 'Music', 'Pictures', 'Videos'];
+    // SEC-2026-L04: Constant-cost dummy hashes used when username does not exist to mitigate timing enumeration
+    private const DUMMY_ARGON2ID_HASH = '$argon2id$v=19$m=65536,t=4,p=1$c29tZXNhbHRzb21lc2FsdA$RdescudvJCsgt3ub+b+dWRWJTmaaJObG';
+    private const DUMMY_BCRYPT_HASH   = '$2y$10$usesomesillystringfore7hnbRJHxXVLeakoG8K30oukPsA.ztMG';
 
     public static function hashPassword(string $password): string {
         $algo = defined('PASSWORD_ARGON2ID') ? PASSWORD_ARGON2ID : PASSWORD_DEFAULT;
@@ -687,7 +690,7 @@ class UserManager {
             return ['success' => false, 'status' => 404, 'error' => 'User not found.'];
         }
 
-        // Clean up memberships, shares, links & tokens owned/targeting this user
+        // Clean up memberships, shares, links, tokens, vault keys, sessions & ACLs owned/targeting this user (SEC-2026-L04)
         $store->delete('group_members', ['user_id' => $userId]);
         $store->delete('user_shares', ['owner_user_id' => $userId]);
         $store->delete('user_shares', ['target_type' => 'user', 'target_id' => $userId]);
@@ -696,6 +699,9 @@ class UserManager {
         $store->delete('external_mounts', ['owner_user_id' => $userId]);
         $store->delete('external_mounts', ['target_type' => 'user', 'target_id' => $userId]);
         $store->delete('app_passwords', ['user_id' => $userId]);
+        $store->delete('vault_keys', ['owner_user_id' => $userId]);
+        $store->delete('user_sessions', ['user_id' => $userId]);
+        $store->delete('acl_rules', ['subject_type' => 'user', 'subject_id' => $userId]);
         $store->delete('users', ['id' => $userId]);
 
         AuditLogger::log($projectRoot, 'user_delete', (string)$existing['home_dir'], 'ok', ['username' => $existing['username']]);
@@ -713,6 +719,11 @@ class UserManager {
             $user = self::findByEmail($projectRoot, $rawId);
         }
         if (!$user) {
+            // SEC-2026-L04: Perform dummy password_verify to equalize timing with existing-user bad-password checks
+            $dummyHash = defined('PASSWORD_ARGON2ID') ? self::DUMMY_ARGON2ID_HASH : self::DUMMY_BCRYPT_HASH;
+            if (password_verify($password, $dummyHash)) {
+                return ['ok' => false, 'reason' => 'invalid_credentials'];
+            }
             return ['ok' => false, 'reason' => 'invalid_credentials'];
         }
         if (!password_verify($password, (string)$user['password_hash'])) {

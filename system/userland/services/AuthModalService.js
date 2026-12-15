@@ -1231,7 +1231,9 @@
       if (!window.sys || !window.sys.api) return;
       const pwd = window.prompt(t('auth_modal.totp_disable_prompt'));
       if (!pwd) return;
-      const res = await window.sys.api.post('disable_2fa', { password: pwd });
+      const totpCode = window.prompt(t('auth_modal.totp_challenge_desc'));
+      if (!totpCode) return;
+      const res = await window.sys.api.post('disable_2fa', { password: pwd, code: totpCode.trim() });
       if (res && res.success) {
         if (res.user) window.ATELIER_CURRENT_USER = res.user;
         if (window.sys && window.sys.shares) await window.sys.shares.refreshIdentity();

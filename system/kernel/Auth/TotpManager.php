@@ -10,6 +10,7 @@
 
 namespace Atelier\Kernel\Auth;
 
+use Atelier\Kernel\Config\ConfigStore;
 use Atelier\Kernel\Data\AtelierStore;
 
 class TotpManager {
@@ -297,62 +298,101 @@ class TotpManager {
     }
 
     /**
-     * Verifies a login 2FA code (either 6-digit TOTP or single-use recovery code).
+     * SEC-2026-L04: Serializes per-user TOTP/recovery code checks under an exclusive file lock
+     * to prevent concurrent replay of a valid 6-digit TOTP step or single-use recovery code.
+     *
+     * @return array
      */
-    public static function verifyUserLoginCode(string $projectRoot, array $rawUser, string $code): array {
-        if (!self::isActiveForUser($rawUser)) {
-            return ['ok' => false, 'error' => '2FA is not enabled on this account.'];
+    private static function withUserTotpLock(string $projectRoot, int $userId, callable $fn): array {
+        $storageDir = ConfigStore::getStorageDir($projectRoot);
+        if (!is_dir($storageDir)) {
+            @mkdir($storageDir, 0755, true);
         }
-
-        $plainSecret = self::decryptSecret($projectRoot, (string)$rawUser['totp_secret']);
-        if ($plainSecret === '') {
-            return ['ok' => false, 'error' => 'Unable to verify 2FA secret.'];
+        $lockPath = $storageDir . '/.totp_u' . max(0, $userId) . '.lock';
+        $oldMask = @umask(0077);
+        $fp = @fopen($lockPath, 'c+b');
+        @umask($oldMask);
+        if ($fp === false) {
+            return $fn();
         }
-
-        $store = AtelierStore::forRoot($projectRoot);
-        $userId = (int)$rawUser['id'];
-        $lastStep = isset($rawUser['totp_last_step']) ? (int)$rawUser['totp_last_step'] : null;
-
-        // 1. Try 6-digit TOTP first
-        $matchedStep = self::verifyCode($plainSecret, $code, $lastStep, 1);
-        if ($matchedStep !== null) {
-            $store->update('users', [
-                'totp_last_step' => $matchedStep,
-                'last_login_at'  => time()
-            ], ['id' => $userId]);
-            return ['ok' => true, 'used_recovery' => false];
+        @chmod($lockPath, 0600);
+        if (!@flock($fp, LOCK_EX)) {
+            @fclose($fp);
+            return ['ok' => false, 'error' => 'Unable to acquire 2FA verification lock.'];
         }
-
-        // 2. Try single-use backup recovery code (`XXXX-XXXX` or `XXXXXXXX`)
-        $normRecovery = strtoupper(preg_replace('/[^A-Z0-9]/i', '', trim($code)));
-        if (strlen($normRecovery) === 8 && !empty($rawUser['totp_recovery_codes_json'])) {
-            $hashes = @json_decode((string)$rawUser['totp_recovery_codes_json'], true);
-            if (is_array($hashes)) {
-                foreach ($hashes as $idx => $h) {
-                    if (is_string($h) && password_verify($normRecovery, $h)) {
-                        unset($hashes[$idx]);
-                        $remaining = array_values($hashes);
-                        $store->update('users', [
-                            'totp_recovery_codes_json' => json_encode($remaining),
-                            'last_login_at'            => time()
-                        ], ['id' => $userId]);
-                        AuditLogger::log($projectRoot, 'totp_recovery_used', (string)$rawUser['home_dir'], 'ok', [
-                            'username'  => $rawUser['username'],
-                            'remaining' => count($remaining)
-                        ]);
-                        return ['ok' => true, 'used_recovery' => true, 'remaining_recovery_codes' => count($remaining)];
-                    }
-                }
-            }
+        try {
+            return $fn();
+        } finally {
+            @flock($fp, LOCK_UN);
+            @fclose($fp);
         }
-
-        return ['ok' => false, 'error' => 'Invalid 2FA or recovery code.'];
     }
 
     /**
-     * Disables 2FA on a user account (requires password confirmation unless forced by admin).
+     * Verifies a login 2FA code (either 6-digit TOTP or single-use recovery code).
      */
-    public static function disable(string $projectRoot, int $userId, ?string $password = null, bool $adminBypass = false): array {
+    public static function verifyUserLoginCode(string $projectRoot, array $rawUser, string $code): array {
+        $userId = (int)($rawUser['id'] ?? 0);
+        if ($userId <= 0 || !self::isActiveForUser($rawUser)) {
+            return ['ok' => false, 'error' => '2FA is not enabled on this account.'];
+        }
+
+        return self::withUserTotpLock($projectRoot, $userId, static function () use ($projectRoot, $userId, $rawUser, $code): array {
+            $store = AtelierStore::forRoot($projectRoot);
+            // Re-read authoritative row under LOCK_EX so concurrent requests observe updated totp_last_step / recovery hashes
+            $freshUser = $store->selectOne('users', ['id' => $userId]) ?: $rawUser;
+            if (!self::isActiveForUser($freshUser)) {
+                return ['ok' => false, 'error' => '2FA is not enabled on this account.'];
+            }
+
+            $plainSecret = self::decryptSecret($projectRoot, (string)$freshUser['totp_secret']);
+            if ($plainSecret === '') {
+                return ['ok' => false, 'error' => 'Unable to verify 2FA secret.'];
+            }
+
+            $lastStep = isset($freshUser['totp_last_step']) ? (int)$freshUser['totp_last_step'] : null;
+
+            // 1. Try 6-digit TOTP first
+            $matchedStep = self::verifyCode($plainSecret, $code, $lastStep, 1);
+            if ($matchedStep !== null) {
+                $store->update('users', [
+                    'totp_last_step' => $matchedStep,
+                    'last_login_at'  => time()
+                ], ['id' => $userId]);
+                return ['ok' => true, 'used_recovery' => false];
+            }
+
+            // 2. Try single-use backup recovery code (`XXXX-XXXX` or `XXXXXXXX`)
+            $normRecovery = strtoupper((string)preg_replace('/[^A-Z0-9]/i', '', trim($code)));
+            if (strlen($normRecovery) === 8 && !empty($freshUser['totp_recovery_codes_json'])) {
+                $hashes = @json_decode((string)$freshUser['totp_recovery_codes_json'], true);
+                if (is_array($hashes)) {
+                    foreach ($hashes as $idx => $h) {
+                        if (is_string($h) && password_verify($normRecovery, $h)) {
+                            unset($hashes[$idx]);
+                            $remaining = array_values($hashes);
+                            $store->update('users', [
+                                'totp_recovery_codes_json' => json_encode($remaining),
+                                'last_login_at'            => time()
+                            ], ['id' => $userId]);
+                            AuditLogger::log($projectRoot, 'totp_recovery_used', (string)$freshUser['home_dir'], 'ok', [
+                                'username'  => $freshUser['username'],
+                                'remaining' => count($remaining)
+                            ]);
+                            return ['ok' => true, 'used_recovery' => true, 'remaining_recovery_codes' => count($remaining)];
+                        }
+                    }
+                }
+            }
+
+            return ['ok' => false, 'error' => 'Invalid 2FA or recovery code.'];
+        });
+    }
+
+    /**
+     * Disables 2FA on a user account (requires password AND valid 2FA/recovery code unless forced by admin — SEC-2026-L04).
+     */
+    public static function disable(string $projectRoot, int $userId, ?string $password = null, bool $adminBypass = false, ?string $totpCode = null): array {
         $store = AtelierStore::forRoot($projectRoot);
         $user = $store->selectOne('users', ['id' => $userId]);
         if (!$user) {
@@ -366,6 +406,16 @@ class TotpManager {
             }
             if ($password === null || !password_verify($password, (string)$user['password_hash'])) {
                 return ['success' => false, 'status' => 401, 'error' => 'Invalid current password.'];
+            }
+            if (self::isActiveForUser($user)) {
+                $codeTrim = trim((string)($totpCode ?? ''));
+                if ($codeTrim === '') {
+                    return ['success' => false, 'status' => 401, 'error' => 'A valid 2FA or recovery code is required to disable 2FA.'];
+                }
+                $chk = self::verifyUserLoginCode($projectRoot, $user, $codeTrim);
+                if (empty($chk['ok'])) {
+                    return ['success' => false, 'status' => 401, 'error' => (string)($chk['error'] ?? 'Invalid 2FA or recovery code.')];
+                }
             }
         }
 

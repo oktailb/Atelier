@@ -494,7 +494,8 @@ class AuthActions {
                 return ['status' => 429, 'data' => ['success' => false, 'error' => __t('api.err_rate_limit')]];
             }
             $pwd = isset($in['password']) ? (string)$in['password'] : null;
-            $res = TotpManager::disable($project_root, $targetId, $pwd, $adminBypass);
+            $totpCode = isset($in['code']) ? (string)$in['code'] : (isset($in['totp_code']) ? (string)$in['totp_code'] : null);
+            $res = TotpManager::disable($project_root, $targetId, $pwd, $adminBypass, $totpCode);
             if (!empty($res['success']) && $cur && (int)$cur['id'] === $targetId && !empty($res['user'])) {
                 $_SESSION['atelier_user'] = $res['user'];
                 RateLimiter::reset($rlKey);
