@@ -89,13 +89,14 @@ class PackageManagerService {
                 }
                 $name = trim((string)($src['name'] ?? $id));
                 if ($name === '') $name = $id;
-                $pubKey = trim((string)($src['public_key'] ?? ''));
+                $pubKey = str_replace("\r\n", "\n", trim((string)($src['public_key'] ?? '')));
                 $cleanSources[] = [
                     'id'         => substr($id, 0, 48),
                     'name'       => substr($name, 0, 80),
                     'url'        => substr($url, 0, 512),
                     'enabled'    => array_key_exists('enabled', $src) ? (bool)$src['enabled'] : true,
-                    'public_key' => substr($pubKey, 0, 256)
+                    // SEC-2026-H11: Allow up to 2048 bytes so full PEM SPKI P-384/P-521 keys (267+ bytes) are never truncated
+                    'public_key' => substr($pubKey, 0, 2048)
                 ];
                 if (count($cleanSources) >= 20) break;
             }
@@ -110,7 +111,7 @@ class PackageManagerService {
     }
 
     public static function savePolicy(string $projectRoot, array $input): array {
-        if (!AuthManager::isAdminLoggedIn()) {
+        if (!AuthManager::isSuperAdminLoggedIn()) {
             return ['success' => false, 'status' => 403, 'error' => __t('api.err_admin_required')];
         }
         $root = rtrim(str_replace('\\', '/', $projectRoot), '/');
@@ -339,6 +340,12 @@ class PackageManagerService {
             if ($keyType !== OPENSSL_KEYTYPE_EC || $bits < 384) {
                 return ['verified' => false, 'status' => 'weak_key_rejected', 'reason' => 'ECDSA catalog public key must be >= 384 bits (P-384 or P-521).'];
             }
+            if ($sigAlg === 'ecdsa-p521-sha512' && $bits < 521) {
+                return ['verified' => false, 'status' => 'alg_key_mismatch', 'reason' => 'Catalog declares ecdsa-p521-sha512 but pinned public key is smaller than 521 bits.'];
+            }
+            if ($sigAlg === 'ecdsa-p384-sha384' && $bits !== 384) {
+                return ['verified' => false, 'status' => 'alg_key_mismatch', 'reason' => 'Catalog declares ecdsa-p384-sha384 but pinned public key is not P-384.'];
+            }
             $sigBin = @base64_decode($sigEncoded, true);
             if (!is_string($sigBin) || strlen($sigBin) < 64) {
                 return ['verified' => false, 'status' => 'malformed_key_or_sig', 'reason' => 'Invalid base64 DER ECDSA signature encoding.'];
@@ -428,7 +435,7 @@ class PackageManagerService {
      * Enforces strict asset whitelist (CSS/JSON/images/fonts only; zero PHP/JS/HTML/symlinks).
      */
     public static function installThemeFromArchive(string $projectRoot, string $archivePath, string $archiveName = 'theme.zip', array $meta = []): array {
-        if (!AuthManager::isAdminLoggedIn()) {
+        if (!AuthManager::isSuperAdminLoggedIn()) {
             return ['success' => false, 'status' => 403, 'error' => __t('api.err_admin_required')];
         }
         if (!is_file($archivePath) || !is_readable($archivePath)) {
@@ -622,7 +629,7 @@ class PackageManagerService {
     }
 
     public static function uninstallTheme(string $projectRoot, string $slug): array {
-        if (!AuthManager::isAdminLoggedIn()) {
+        if (!AuthManager::isSuperAdminLoggedIn()) {
             return ['success' => false, 'status' => 403, 'error' => __t('api.err_admin_required')];
         }
         $clean = preg_replace('/[^a-zA-Z0-9_-]+/', '', trim($slug));
@@ -674,7 +681,7 @@ class PackageManagerService {
                 'source'           => $sourceMeta,
                 'signature_status' => $sigCheck,
                 'packages'         => [],
-                'error'            => 'Catalog Ed25519 signature verification failed: ' . $sigCheck['reason']
+                'error'            => 'Catalog signature verification failed: ' . $sigCheck['reason']
             ];
         }
 
@@ -736,6 +743,7 @@ class PackageManagerService {
                 'source_id'        => (string)($sourceMeta['id'] ?? 'catalog'),
                 'source_name'      => (string)($sourceMeta['name'] ?? 'Catalog'),
                 'signature_status' => $sigCheck['status'],
+                'requires'         => $reqs,
                 'prerequisites'    => $pre,
                 'installed'        => ($installedVer !== null),
                 'installed_version'=> $installedVer,
@@ -752,7 +760,7 @@ class PackageManagerService {
     }
 
     public static function fetchCatalogPackages(string $projectRoot): array {
-        if (!AuthManager::isAdminLoggedIn()) {
+        if (!AuthManager::isSuperAdminLoggedIn()) {
             return ['success' => false, 'status' => 403, 'error' => __t('api.err_admin_required')];
         }
         $root = rtrim(str_replace('\\', '/', $projectRoot), '/');
@@ -815,7 +823,7 @@ class PackageManagerService {
      * Unified overview combining Core status, External Apps, Community Themes, Policy, and Pending Updates Queue.
      */
     public static function getOverview(string $projectRoot): array {
-        if (!AuthManager::isAdminLoggedIn()) {
+        if (!AuthManager::isSuperAdminLoggedIn()) {
             return ['success' => false, 'status' => 403, 'error' => __t('api.err_admin_required')];
         }
         $root = rtrim(str_replace('\\', '/', $projectRoot), '/');
@@ -874,24 +882,116 @@ class PackageManagerService {
     }
 
     /**
-     * Downloads and installs a catalog package with mandatory SHA-256 verification and prerequisite checks.
+     * Downloads and installs a catalog package strictly from a server-verified catalog manifest
+     * (SEC-2026-H11): accepts ONLY `(source_id, package_id, version)` from the caller, re-fetches
+     * and cryptographically verifies the configured catalog source server-side, and never trusts
+     * client-supplied `download_url`, `sha256`, `kind`, or `requires`.
      */
     public static function installPackageFromCatalogSpec(string $projectRoot, array $pkgSpec, array $opts = []): array {
-        if (!AuthManager::isAdminLoggedIn()) {
+        if (!AuthManager::isSuperAdminLoggedIn()) {
             return ['success' => false, 'status' => 403, 'error' => __t('api.err_admin_required')];
         }
         $root = rtrim(str_replace('\\', '/', $projectRoot), '/');
         $policy = self::getPolicy($root);
 
-        $dlUrl = trim((string)($pkgSpec['download_url'] ?? ''));
-        $kind = strtolower(trim((string)($pkgSpec['kind'] ?? 'app')));
-        $sha256 = strtolower(trim((string)($pkgSpec['sha256'] ?? '')));
-        $reqs = is_array($pkgSpec['requires'] ?? null) ? $pkgSpec['requires'] : [];
+        $sourceId = trim((string)($pkgSpec['source_id'] ?? ''));
+        $rawPkgId = trim((string)($pkgSpec['package_id'] ?? ($pkgSpec['id'] ?? '')));
+        $packageId = strtolower((string)preg_replace('/[^a-zA-Z0-9_-]+/', '-', $rawPkgId));
+        $requestedVersion = ltrim(trim((string)($pkgSpec['version'] ?? '')), 'vV');
+
+        if ($sourceId === '' || $packageId === '') {
+            return ['success' => false, 'status' => 400, 'error' => 'Catalog source_id and package_id are required.'];
+        }
+
+        // Locate the configured, enabled catalog source strictly from server-side policy
+        $matchedSource = null;
+        foreach (($policy['catalog_sources'] ?? []) as $src) {
+            if (!is_array($src) || empty($src['enabled'])) {
+                continue;
+            }
+            if ((string)($src['id'] ?? '') === $sourceId) {
+                $matchedSource = $src;
+                break;
+            }
+        }
+        if ($matchedSource === null) {
+            return ['success' => false, 'status' => 404, 'error' => 'Configured catalog source not found or disabled.'];
+        }
+
+        $sourceUrl = trim((string)($matchedSource['url'] ?? ''));
+        if ($sourceUrl === '' || !preg_match('#^https://#i', $sourceUrl)) {
+            return ['success' => false, 'status' => 400, 'error' => 'Catalog source URL must use HTTPS.'];
+        }
+
+        // Fetch catalog manifest server-side (optional callable hook reserved for internal PHP unit tests only)
+        $catalogFetcher = (isset($opts['_catalog_fetcher']) && is_callable($opts['_catalog_fetcher']))
+            ? $opts['_catalog_fetcher']
+            : null;
+        if ($catalogFetcher !== null) {
+            $decoded = $catalogFetcher($sourceUrl, $matchedSource);
+            if (!is_array($decoded)) {
+                return ['success' => false, 'status' => 502, 'error' => 'Failed to load catalog manifest from source.'];
+            }
+        } else {
+            if (!UrlValidator::isSafePublicUrl($sourceUrl)) {
+                return ['success' => false, 'status' => 403, 'error' => 'Catalog source URL blocked by SSRF security policy.'];
+            }
+            $fetch = UrlValidator::safeCurlFetch($sourceUrl, [
+                'method'           => 'GET',
+                'headers'          => ['Accept: application/json'],
+                'connect_timeout'  => 6,
+                'timeout'          => 15,
+                'follow_redirects' => false,
+                'user_agent'       => 'Atelier-WebOS/1.0',
+                'max_bytes'        => 2 * 1024 * 1024
+            ]);
+            if (empty($fetch['success']) || (int)($fetch['status_code'] ?? 0) !== 200) {
+                return ['success' => false, 'status' => 502, 'error' => 'Failed to fetch catalog manifest: ' . (string)($fetch['error'] ?? ('HTTP ' . (int)($fetch['status_code'] ?? 0)))];
+            }
+            $decoded = @json_decode((string)$fetch['body'], true);
+            if (!is_array($decoded)) {
+                return ['success' => false, 'status' => 502, 'error' => 'Invalid catalog manifest JSON from source.'];
+            }
+        }
+
+        // Re-verify catalog cryptographic signature & release channel server-side before trusting any entry
+        $eval = self::evaluateCatalogManifest($decoded, $matchedSource, $root, $policy);
+        if (empty($eval['success'])) {
+            AuditLogger::log($root, 'package_catalog_sig_rejected', $sourceId, 'blocked', [
+                'package_id' => $packageId,
+                'status'     => (string)($eval['signature_status']['status'] ?? 'invalid')
+            ]);
+            return ['success' => false, 'status' => 403, 'error' => (string)($eval['error'] ?? 'Catalog manifest verification failed.')];
+        }
+
+        // Resolve the target package strictly from the server-verified catalog entries
+        $verifiedPkg = null;
+        foreach (($eval['packages'] ?? []) as $entry) {
+            if (!is_array($entry)) continue;
+            if ((string)($entry['id'] ?? '') !== $packageId) continue;
+            if ($requestedVersion !== '' && ltrim((string)($entry['version'] ?? ''), 'vV') !== $requestedVersion) {
+                continue;
+            }
+            $verifiedPkg = $entry;
+            break;
+        }
+        if ($verifiedPkg === null) {
+            return ['success' => false, 'status' => 404, 'error' => 'Requested package or version not found in verified catalog manifest.'];
+        }
+
+        $dlUrl = trim((string)($verifiedPkg['download_url'] ?? ''));
+        $kind = strtolower(trim((string)($verifiedPkg['kind'] ?? 'app')));
+        $sha256 = strtolower(trim((string)($verifiedPkg['sha256'] ?? '')));
+        $reqs = is_array($verifiedPkg['requires'] ?? null) ? $verifiedPkg['requires'] : [];
 
         if ($dlUrl === '' || !preg_match('#^https://#i', $dlUrl)) {
-            return ['success' => false, 'status' => 400, 'error' => 'A valid HTTPS package download_url is required.'];
+            return ['success' => false, 'status' => 400, 'error' => 'A valid HTTPS package download_url is required in catalog manifest.'];
         }
-        if (UrlValidator::resolveAndValidateUrl($dlUrl) === null) {
+
+        $archiveFetcher = (isset($opts['_archive_fetcher']) && is_callable($opts['_archive_fetcher']))
+            ? $opts['_archive_fetcher']
+            : null;
+        if ($archiveFetcher === null && UrlValidator::resolveAndValidateUrl($dlUrl) === null) {
             return ['success' => false, 'status' => 403, 'error' => 'Package download URL blocked by SSRF security policy.'];
         }
         if (!empty($policy['require_sha256']) && !preg_match('/^[a-f0-9]{64}$/', $sha256)) {
@@ -909,16 +1009,25 @@ class PackageManagerService {
         }
 
         $tmpFile = ConfigStore::getStorageDir($root) . '/.pkg_dl_' . bin2hex(random_bytes(6)) . '.tmp';
-        $dlRes = self::downloadVerifiedFile($dlUrl, $tmpFile, 300 * 1048576);
-        if (empty($dlRes['success'])) {
-            @unlink($tmpFile);
-            return $dlRes;
+        if ($archiveFetcher !== null) {
+            $dlRes = $archiveFetcher($dlUrl, $tmpFile);
+            if (!is_array($dlRes) || empty($dlRes['success']) || !is_file($tmpFile)) {
+                @unlink($tmpFile);
+                return is_array($dlRes) ? $dlRes : ['success' => false, 'status' => 502, 'error' => 'Archive download failed.'];
+            }
+        } else {
+            $dlRes = self::downloadVerifiedFile($dlUrl, $tmpFile, 300 * 1048576);
+            if (empty($dlRes['success'])) {
+                @unlink($tmpFile);
+                return $dlRes;
+            }
         }
 
         if ($sha256 !== '' && !self::verifyFileSha256($tmpFile, $sha256)) {
             @unlink($tmpFile);
-            AuditLogger::log($root, 'package_sha256_mismatch', (string)($pkgSpec['id'] ?? basename($dlUrl)), 'blocked', [
-                'expected' => substr($sha256, 0, 16)
+            AuditLogger::log($root, 'package_sha256_mismatch', $packageId, 'blocked', [
+                'source_id' => $sourceId,
+                'expected'  => substr($sha256, 0, 16)
             ]);
             return ['success' => false, 'status' => 400, 'error' => 'Integrity check failed: downloaded archive SHA-256 checksum does not match catalog manifest.'];
         }
@@ -927,17 +1036,17 @@ class PackageManagerService {
         try {
             if ($kind === 'theme') {
                 return self::installThemeFromArchive($root, $tmpFile, $archiveName, [
-                    'slug'        => (string)($pkgSpec['id'] ?? ''),
-                    'name'        => (string)($pkgSpec['name'] ?? ''),
-                    'version'     => (string)($pkgSpec['version'] ?? ''),
-                    'author'      => (string)($pkgSpec['author'] ?? ''),
-                    'description' => (string)($pkgSpec['description'] ?? ''),
+                    'slug'        => (string)($verifiedPkg['id'] ?? ''),
+                    'name'        => (string)($verifiedPkg['name'] ?? ''),
+                    'version'     => (string)($verifiedPkg['version'] ?? ''),
+                    'author'      => (string)($verifiedPkg['author'] ?? ''),
+                    'description' => (string)($verifiedPkg['description'] ?? ''),
                     'source_url'  => $dlUrl
                 ]);
             }
             return ExternalAppManager::installFromArchiveFile($root, $tmpFile, $archiveName, [
                 'source_url'          => $dlUrl,
-                'github_repo'         => (string)($pkgSpec['github_repo'] ?? ''),
+                'github_repo'         => (string)($verifiedPkg['github_repo'] ?? ''),
                 'size_confirm_token'  => trim((string)($opts['size_confirm_token'] ?? '')),
                 'strip_confirm_token' => trim((string)($opts['strip_confirm_token'] ?? '')),
                 'strip_forbidden'     => !empty($opts['strip_forbidden'])
@@ -951,7 +1060,7 @@ class PackageManagerService {
      * Executes queued updates for external apps sequentially and reports per-package results.
      */
     public static function applyBatchUpdates(string $projectRoot, array $appIds = [], array $opts = []): array {
-        if (!AuthManager::isAdminLoggedIn()) {
+        if (!AuthManager::isSuperAdminLoggedIn()) {
             return ['success' => false, 'status' => 403, 'error' => __t('api.err_admin_required')];
         }
         $root = rtrim(str_replace('\\', '/', $projectRoot), '/');
@@ -1003,6 +1112,9 @@ class PackageManagerService {
         }
         $currentUrl = $url;
         for ($hop = 0; $hop < 6; $hop++) {
+            if (!preg_match('#^https://#i', $currentUrl)) {
+                return ['success' => false, 'status' => 400, 'error' => 'Package download URL and redirects must use HTTPS.'];
+            }
             $validated = UrlValidator::resolveAndValidateUrl($currentUrl);
             if ($validated === null) {
                 return ['success' => false, 'status' => 403, 'error' => 'Download URL or redirect target blocked by SSRF policy.'];
@@ -1061,6 +1173,10 @@ class PackageManagerService {
                 if ($nextUrl === null) {
                     @unlink($destPath);
                     return ['success' => false, 'status' => 403, 'error' => 'Invalid or unsafe package redirect URL.'];
+                }
+                if (!preg_match('#^https://#i', $nextUrl)) {
+                    @unlink($destPath);
+                    return ['success' => false, 'status' => 400, 'error' => 'Redirect downgrade to non-HTTPS URL blocked.'];
                 }
                 $currentUrl = $nextUrl;
                 continue;

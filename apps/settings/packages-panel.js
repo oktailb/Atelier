@@ -27,18 +27,18 @@
     return (settingsApp && settingsApp.api) || (window.sys && window.sys.api) || null;
   }
 
-  function isAdminUser() {
-    if (window.IS_ADMIN) return true;
+  function isSuperAdminUser() {
     const u = window.ATELIER_CURRENT_USER;
-    if (!u || !u.role) return false;
-    const r = String(u.role).toLowerCase();
-    return r === 'admin' || r === 'superadmin';
+    if (u && u.role) {
+      return String(u.role).toLowerCase() === 'superadmin';
+    }
+    return Boolean(window.IS_ADMIN);
   }
 
   async function render(container, settingsApp) {
     if (!container) return;
 
-    if (!isAdminUser()) {
+    if (!isSuperAdminUser()) {
       container.innerHTML = `
         <div class="settings-section-card" style="padding:24px;text-align:center;">
           <div style="font-size:2rem;margin-bottom:8px;">🔒</div>
@@ -156,10 +156,10 @@
             <button type="button" id="pkgRefreshCatalogBtn" class="webos-btn">🔄 ${esc(t('pkg.refresh_catalog_btn'))}</button>
           </div>
 
-          <form id="pkgAddSourceForm" style="display:grid;grid-template-columns:1fr 2fr 1.5fr auto;gap:8px;margin-bottom:12px;">
+          <form id="pkgAddSourceForm" style="display:grid;grid-template-columns:1fr 2fr 1.5fr auto;gap:8px;margin-bottom:12px;align-items:start;">
             <input type="text" id="pkgSrcName" class="webos-input" placeholder="${esc(t('pkg.source_name_ph'))}" required />
             <input type="url" id="pkgSrcUrl" class="webos-input" placeholder="${esc(t('pkg.source_url_ph'))}" required />
-            <input type="text" id="pkgSrcKey" class="webos-input" placeholder="${esc(t('pkg.source_key_ph'))}" />
+            <textarea id="pkgSrcKey" rows="1" class="webos-input" style="resize:vertical;min-height:36px;font-family:monospace;font-size:0.78rem;" placeholder="${esc(t('pkg.source_key_ph'))}"></textarea>
             <button type="submit" class="webos-btn webos-btn-primary">+ ${esc(t('pkg.add_source_btn'))}</button>
           </form>
 
@@ -302,12 +302,17 @@
           if (!pkg) return;
           btn.disabled = true;
           setStatus('⏳ ' + t('pkg.installing'), false);
-          let r = await api.post('pkg_install_from_catalog', { package: pkg });
+          const pkgRef = {
+            source_id: String(pkg.source_id || ''),
+            package_id: String(pkg.id || ''),
+            version: String(pkg.version || '')
+          };
+          let r = await api.post('pkg_install_from_catalog', pkgRef);
           if (r && r.requires_strip_confirmation && r.strip_confirm_token) {
             const sample = (r.blocked_files || []).slice(0, 8).join(', ');
             const ok = window.confirm(t('ext_apps.strip_forbidden_confirm_msg', { count: r.blocked_count || 1, files: sample }));
             if (ok) {
-              r = await api.post('pkg_install_from_catalog', { package: pkg, strip_confirm_token: r.strip_confirm_token });
+              r = await api.post('pkg_install_from_catalog', { ...pkgRef, strip_confirm_token: r.strip_confirm_token });
             }
           }
           if (r && r.success) {

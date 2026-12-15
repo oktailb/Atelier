@@ -115,7 +115,7 @@ class ExternalAppManager {
     }
 
     public static function savePolicy(string $projectRoot, array $input): array {
-        if (!AuthManager::isAdminLoggedIn()) {
+        if (!AuthManager::isSuperAdminLoggedIn()) {
             return ['success' => false, 'status' => 403, 'error' => __t('api.err_admin_required')];
         }
         $root = rtrim(str_replace('\\', '/', $projectRoot), '/');
@@ -259,7 +259,7 @@ class ExternalAppManager {
      * admin overrides, disk size, and any pending upstream updates.
      */
     public static function listExternalApps(string $projectRoot): array {
-        if (!AuthManager::isAdminLoggedIn()) {
+        if (!AuthManager::isSuperAdminLoggedIn()) {
             return ['success' => false, 'status' => 403, 'error' => __t('api.err_admin_required')];
         }
 
@@ -476,7 +476,7 @@ class ExternalAppManager {
      * `.tar.bz2`/`.tbz2`, `.7z`) with identical security audit & anti-Zip-Bomb enforcement (admin-only).
      */
     public static function installFromArchiveFile(string $projectRoot, string $zipFilePath, string $archiveName = 'app.zip', array $meta = []): array {
-        if (!AuthManager::isAdminLoggedIn()) {
+        if (!AuthManager::isSuperAdminLoggedIn()) {
             return ['success' => false, 'status' => 403, 'error' => __t('api.err_admin_required')];
         }
         if (!is_file($zipFilePath) || !is_readable($zipFilePath)) {
@@ -778,24 +778,41 @@ class ExternalAppManager {
 
     /**
      * Downloads a supported archive bundle (`.zip`, `.tar`, `.tar.gz`, `.tar.bz2`, `.7z`)
-     * from a validated public HTTPS/HTTP URL (anti-SSRF) and installs it (admin-only).
+     * from a validated public HTTPS URL (anti-SSRF, HTTPS-only, optional/mandatory SHA-256)
+     * and installs it (SuperAdmin-only, SEC-2026-H11).
      */
     public static function installFromUrl(string $projectRoot, string $url, array $meta = []): array {
-        if (!AuthManager::isAdminLoggedIn()) {
+        if (!AuthManager::isSuperAdminLoggedIn()) {
             return ['success' => false, 'status' => 403, 'error' => __t('api.err_admin_required')];
         }
         $cleanUrl = trim($url);
         if ($cleanUrl === '' || !preg_match('#^https?://#i', $cleanUrl)) {
-            return ['success' => false, 'status' => 400, 'error' => 'A valid http:// or https:// archive URL is required.'];
+            return ['success' => false, 'status' => 400, 'error' => 'A valid https:// archive URL is required.'];
         }
-        if (UrlValidator::resolveAndValidateUrl($cleanUrl) === null) {
+        $downloadFetcher = (isset($meta['_download_fetcher']) && is_callable($meta['_download_fetcher']))
+            ? $meta['_download_fetcher']
+            : null;
+        if ($downloadFetcher === null && UrlValidator::resolveAndValidateUrl($cleanUrl) === null) {
             return ['success' => false, 'status' => 403, 'error' => 'Download URL blocked by SSRF security policy.'];
         }
-        if (!function_exists('curl_init')) {
-            return ['success' => false, 'status' => 500, 'error' => 'PHP cURL extension is required for direct URL downloads.'];
+        // SEC-2026-H11: Strictly forbid plaintext http:// downloads (HTTPS-only)
+        if (!preg_match('#^https://#i', $cleanUrl)) {
+            return ['success' => false, 'status' => 400, 'error' => 'HTTPS is strictly required for package and application downloads (http:// is forbidden).'];
         }
 
         $root = rtrim(str_replace('\\', '/', $projectRoot), '/');
+        $expectedSha = strtolower(trim((string)($meta['expected_sha256'] ?? ($meta['sha256'] ?? ''))));
+        if ($expectedSha !== '' && !preg_match('/^[a-f0-9]{64}$/', $expectedSha)) {
+            return ['success' => false, 'status' => 400, 'error' => 'Invalid expected_sha256 checksum format (64 hex chars required).'];
+        }
+        if (!empty($meta['require_sha256']) && $expectedSha === '') {
+            return ['success' => false, 'status' => 400, 'error' => 'Archive rejected: SHA-256 checksum is mandatory under current integrity policy.'];
+        }
+
+        if ($downloadFetcher === null && !function_exists('curl_init')) {
+            return ['success' => false, 'status' => 500, 'error' => 'PHP cURL extension is required for direct URL downloads.'];
+        }
+
         $policy = self::getPolicy($root);
         $maxZipBytes = (int)$policy['max_zip_mb'] * 1048576;
         $tmpZip = ConfigStore::getStorageDir($root) . '/.app_dl_' . bin2hex(random_bytes(6)) . '.tmp';
@@ -803,78 +820,96 @@ class ExternalAppManager {
         $currentUrl = $cleanUrl;
         $downloaded = false;
         $httpErr = '';
-        for ($hop = 0; $hop < 6; $hop++) {
-            $validated = UrlValidator::resolveAndValidateUrl($currentUrl);
-            if ($validated === null) {
-                @unlink($tmpZip);
-                return ['success' => false, 'status' => 403, 'error' => 'Redirect target blocked by SSRF policy.'];
-            }
-            $fp = @fopen($tmpZip, 'wb');
-            if (!$fp) {
-                return ['success' => false, 'status' => 500, 'error' => 'Unable to open temporary download file.'];
-            }
-            $locationHeader = '';
-            $downloadedBytes = 0;
-            $sizeLimitExceeded = false;
-            $ch = curl_init($currentUrl);
-            curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
-            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 15);
-            curl_setopt($ch, CURLOPT_TIMEOUT, 180);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
-            curl_setopt($ch, CURLOPT_USERAGENT, 'Atelier-WebOS/1.0');
-            if (defined('CURLPROTO_HTTP') && defined('CURLPROTO_HTTPS')) {
-                curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
-            }
-            // Pin hostname -> validated public IP to defeat DNS-rebinding TOCTOU
-            $host = (string)$validated['host'];
-            $port = (int)$validated['port'];
-            $pinnedIp = (string)$validated['ips'][0];
-            if (!filter_var($host, FILTER_VALIDATE_IP) && defined('CURLOPT_RESOLVE')) {
-                $resolveIp = (strpos($pinnedIp, ':') !== false) ? "[{$pinnedIp}]" : $pinnedIp;
-                curl_setopt($ch, CURLOPT_RESOLVE, ["{$host}:{$port}:{$resolveIp}"]);
-            }
-            curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($ch, $line) use (&$locationHeader) {
-                if (stripos($line, 'Location:') === 0) {
-                    $locationHeader = trim(substr($line, 9));
-                }
-                return strlen($line);
-            });
-            curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $chunk) use ($fp, &$downloadedBytes, &$sizeLimitExceeded, $maxZipBytes) {
-                $len = strlen($chunk);
-                $downloadedBytes += $len;
-                if ($downloadedBytes > $maxZipBytes) {
-                    $sizeLimitExceeded = true;
-                    return 0;
-                }
-                return (int)fwrite($fp, $chunk);
-            });
-            $ok = curl_exec($ch);
-            $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            $cerr = (string)curl_error($ch);
-            curl_close($ch);
-            fclose($fp);
-
-            if ($sizeLimitExceeded) {
-                @unlink($tmpZip);
-                return ['success' => false, 'status' => 413, 'error' => "Remote archive exceeds configured {$policy['max_zip_mb']} MB safety cap."];
-            }
-
-            if ($code >= 300 && $code < 400 && $locationHeader !== '') {
-                $nextUrl = UrlValidator::resolveRedirectUrl($currentUrl, $locationHeader);
-                if ($nextUrl === null) {
-                    @unlink($tmpZip);
-                    return ['success' => false, 'status' => 403, 'error' => 'Invalid redirect URL.'];
-                }
-                $currentUrl = $nextUrl;
-                continue;
-            }
-            if ($ok && $code >= 200 && $code < 300 && is_file($tmpZip) && filesize($tmpZip) > 0) {
+        if ($downloadFetcher !== null) {
+            $dlOut = $downloadFetcher($cleanUrl, $tmpZip);
+            if (is_array($dlOut) && !empty($dlOut['success']) && is_file($tmpZip) && filesize($tmpZip) > 0) {
                 $downloaded = true;
             } else {
-                $httpErr = $cerr !== '' ? $cerr : "HTTP {$code}";
+                $httpErr = is_array($dlOut) ? (string)($dlOut['error'] ?? 'mock download failed') : 'mock download failed';
             }
-            break;
+        } else {
+            for ($hop = 0; $hop < 6; $hop++) {
+                if (!preg_match('#^https://#i', $currentUrl)) {
+                    @unlink($tmpZip);
+                    return ['success' => false, 'status' => 400, 'error' => 'Redirect downgrade to non-HTTPS URL blocked.'];
+                }
+                $validated = UrlValidator::resolveAndValidateUrl($currentUrl);
+                if ($validated === null) {
+                    @unlink($tmpZip);
+                    return ['success' => false, 'status' => 403, 'error' => 'Redirect target blocked by SSRF policy.'];
+                }
+                $fp = @fopen($tmpZip, 'wb');
+                if (!$fp) {
+                    return ['success' => false, 'status' => 500, 'error' => 'Unable to open temporary download file.'];
+                }
+                $locationHeader = '';
+                $downloadedBytes = 0;
+                $sizeLimitExceeded = false;
+                $ch = curl_init($currentUrl);
+                curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
+                curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 15);
+                curl_setopt($ch, CURLOPT_TIMEOUT, 180);
+                curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+                curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
+                curl_setopt($ch, CURLOPT_USERAGENT, 'Atelier-WebOS/1.0');
+                // SEC-2026-H11: Restrict cURL strictly to HTTPS
+                if (defined('CURLPROTO_HTTPS')) {
+                    curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+                }
+                // Pin hostname -> validated public IP to defeat DNS-rebinding TOCTOU
+                $host = (string)$validated['host'];
+                $port = (int)$validated['port'];
+                $pinnedIp = (string)$validated['ips'][0];
+                if (!filter_var($host, FILTER_VALIDATE_IP) && defined('CURLOPT_RESOLVE')) {
+                    $resolveIp = (strpos($pinnedIp, ':') !== false) ? "[{$pinnedIp}]" : $pinnedIp;
+                    curl_setopt($ch, CURLOPT_RESOLVE, ["{$host}:{$port}:{$resolveIp}"]);
+                }
+                curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($ch, $line) use (&$locationHeader) {
+                    if (stripos($line, 'Location:') === 0) {
+                        $locationHeader = trim(substr($line, 9));
+                    }
+                    return strlen($line);
+                });
+                curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $chunk) use ($fp, &$downloadedBytes, &$sizeLimitExceeded, $maxZipBytes) {
+                    $len = strlen($chunk);
+                    $downloadedBytes += $len;
+                    if ($downloadedBytes > $maxZipBytes) {
+                        $sizeLimitExceeded = true;
+                        return 0;
+                    }
+                    return (int)fwrite($fp, $chunk);
+                });
+                $ok = curl_exec($ch);
+                $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                $cerr = (string)curl_error($ch);
+                curl_close($ch);
+                fclose($fp);
+
+                if ($sizeLimitExceeded) {
+                    @unlink($tmpZip);
+                    return ['success' => false, 'status' => 413, 'error' => "Remote archive exceeds configured {$policy['max_zip_mb']} MB safety cap."];
+                }
+
+                if ($code >= 300 && $code < 400 && $locationHeader !== '') {
+                    $nextUrl = UrlValidator::resolveRedirectUrl($currentUrl, $locationHeader);
+                    if ($nextUrl === null) {
+                        @unlink($tmpZip);
+                        return ['success' => false, 'status' => 403, 'error' => 'Invalid redirect URL.'];
+                    }
+                    if (!preg_match('#^https://#i', $nextUrl)) {
+                        @unlink($tmpZip);
+                        return ['success' => false, 'status' => 400, 'error' => 'Redirect downgrade to non-HTTPS URL blocked.'];
+                    }
+                    $currentUrl = $nextUrl;
+                    continue;
+                }
+                if ($ok && $code >= 200 && $code < 300 && is_file($tmpZip) && filesize($tmpZip) > 0) {
+                    $downloaded = true;
+                } else {
+                    $httpErr = $cerr !== '' ? $cerr : "HTTP {$code}";
+                }
+                break;
+            }
         }
 
         if (!$downloaded) {
@@ -882,11 +917,21 @@ class ExternalAppManager {
             return ['success' => false, 'status' => 502, 'error' => 'Failed to download archive: ' . ($httpErr ?: 'unknown error')];
         }
 
+        // SEC-2026-H11: Enforce SHA-256 verification whenever pinned/supplied
+        if ($expectedSha !== '' && !PackageManagerService::verifyFileSha256($tmpZip, $expectedSha)) {
+            @unlink($tmpZip);
+            AuditLogger::log($root, 'ext_app_sha256_mismatch', basename($cleanUrl), 'blocked', [
+                'expected' => substr($expectedSha, 0, 16)
+            ]);
+            return ['success' => false, 'status' => 400, 'error' => 'Integrity check failed: downloaded archive SHA-256 checksum does not match expected hash.'];
+        }
+
         $urlPath = (string)(parse_url($currentUrl, PHP_URL_PATH) ?: '');
         $archiveName = basename($urlPath) ?: 'external-app.zip';
 
         $meta['source_url'] = $cleanUrl;
-        if (empty($meta['github_repo']) && preg_match('#^https?://github\.com/([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)/#i', $cleanUrl, $gm)) {
+        unset($meta['_download_fetcher']);
+        if (empty($meta['github_repo']) && preg_match('#^https://github\.com/([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)/#i', $cleanUrl, $gm)) {
             $meta['github_repo'] = $gm[1];
         }
 
@@ -897,10 +942,10 @@ class ExternalAppManager {
 
     /**
      * Checks GitHub Releases API for newer versions of installed external apps.
-     * NEVER auto-installs: stores detected updates as `pending_update` awaiting admin approval.
+     * NEVER auto-installs: stores detected updates as `pending_update` awaiting SuperAdmin approval.
      */
     public static function checkUpdates(string $projectRoot, ?string $onlyAppId = null, ?callable $httpFetcher = null): array {
-        if (!AuthManager::isAdminLoggedIn()) {
+        if (!AuthManager::isSuperAdminLoggedIn()) {
             return ['success' => false, 'status' => 403, 'error' => __t('api.err_admin_required')];
         }
 
@@ -948,12 +993,23 @@ class ExternalAppManager {
             $entry['last_checked_at'] = $now;
 
             if ($latestVer !== '' && version_compare($latestVer, $installedVer, '>')) {
+                $assetSha256 = '';
+                if (is_array($asset)) {
+                    $rawDigest = trim((string)($asset['digest'] ?? ($asset['sha256'] ?? '')));
+                    if (stripos($rawDigest, 'sha256:') === 0) {
+                        $rawDigest = trim(substr($rawDigest, 7));
+                    }
+                    if (preg_match('/^[a-f0-9]{64}$/i', $rawDigest)) {
+                        $assetSha256 = strtolower($rawDigest);
+                    }
+                }
                 $pending = [
                     'version'      => $latestVer,
                     'tag_name'     => (string)$release['tag_name'],
                     'download_url' => $asset ? (string)$asset['browser_download_url'] : '',
                     'asset_name'   => $asset ? (string)$asset['name'] : '',
                     'asset_size'   => $asset ? (int)($asset['size'] ?? 0) : 0,
+                    'sha256'       => $assetSha256,
                     'notes_url'    => (string)($release['html_url'] ?? "https://github.com/{$repo}/releases/latest"),
                     'published_at' => (string)($release['published_at'] ?? ''),
                     'checked_at'   => $now
@@ -980,10 +1036,11 @@ class ExternalAppManager {
     }
 
     /**
-     * Explicit administrator validation & installation of a pending upstream update.
+     * Explicit SuperAdmin validation & installation of a pending upstream update
+     * with HTTPS-only and SHA-256 integrity enforcement (SEC-2026-H11).
      */
     public static function approveUpdate(string $projectRoot, string $appId, array $opts = []): array {
-        if (!AuthManager::isAdminLoggedIn()) {
+        if (!AuthManager::isSuperAdminLoggedIn()) {
             return ['success' => false, 'status' => 403, 'error' => __t('api.err_admin_required')];
         }
         $cleanId = trim($appId);
@@ -993,17 +1050,44 @@ class ExternalAppManager {
         if (!$pending || empty($pending['download_url'])) {
             return ['success' => false, 'status' => 404, 'error' => 'No downloadable pending update found for this application.'];
         }
-        return self::installFromUrl($projectRoot, (string)$pending['download_url'], [
+        $dlUrl = trim((string)$pending['download_url']);
+        if (!preg_match('#^https://#i', $dlUrl)) {
+            return ['success' => false, 'status' => 400, 'error' => 'Pending update download URL must use HTTPS.'];
+        }
+
+        $pkgPolicy = PackageManagerService::getPolicy($projectRoot);
+        $requireSha = !empty($pkgPolicy['require_sha256']);
+        $pinnedSha = strtolower(trim((string)($pending['sha256'] ?? '')));
+        $optSha = strtolower(trim((string)($opts['expected_sha256'] ?? '')));
+        if ($pinnedSha !== '' && $optSha !== '' && !hash_equals($pinnedSha, $optSha)) {
+            return ['success' => false, 'status' => 400, 'error' => 'Provided SHA-256 checksum conflicts with the release manifest digest.'];
+        }
+        $expectedSha = ($pinnedSha !== '') ? $pinnedSha : $optSha;
+        if ($requireSha && !preg_match('/^[a-f0-9]{64}$/', $expectedSha)) {
+            return [
+                'success' => false,
+                'status'  => 400,
+                'error'   => 'Update rejected: pending release has no verified SHA-256 checksum while require_sha256 policy is active.'
+            ];
+        }
+
+        $installMeta = [
             'github_repo'         => (string)($entry['github_repo'] ?? ''),
             'asset_pattern'       => (string)($entry['asset_pattern'] ?? ''),
+            'expected_sha256'     => $expectedSha,
+            'require_sha256'      => $requireSha,
             'size_confirm_token'  => trim((string)($opts['size_confirm_token'] ?? '')),
             'strip_confirm_token' => trim((string)($opts['strip_confirm_token'] ?? '')),
             'strip_forbidden'     => !empty($opts['strip_forbidden'])
-        ]);
+        ];
+        if (isset($opts['_download_fetcher']) && is_callable($opts['_download_fetcher'])) {
+            $installMeta['_download_fetcher'] = $opts['_download_fetcher'];
+        }
+        return self::installFromUrl($projectRoot, $dlUrl, $installMeta);
     }
 
     public static function dismissUpdate(string $projectRoot, string $appId): array {
-        if (!AuthManager::isAdminLoggedIn()) {
+        if (!AuthManager::isSuperAdminLoggedIn()) {
             return ['success' => false, 'status' => 403, 'error' => __t('api.err_admin_required')];
         }
         $cleanId = trim($appId);
@@ -1019,7 +1103,7 @@ class ExternalAppManager {
      * Saves admin overrides (`config/external_apps.json`) and optional upstream update repo metadata.
      */
     public static function saveOverride(string $projectRoot, string $appId, array $input): array {
-        if (!AuthManager::isAdminLoggedIn()) {
+        if (!AuthManager::isSuperAdminLoggedIn()) {
             return ['success' => false, 'status' => 403, 'error' => __t('api.err_admin_required')];
         }
         $cleanId = preg_replace('/[^a-zA-Z0-9_-]+/', '', trim($appId));
@@ -1101,7 +1185,7 @@ class ExternalAppManager {
      * Uninstalls a standalone external web app (strictly blocks native Atelier core apps).
      */
     public static function uninstallApp(string $projectRoot, string $appId): array {
-        if (!AuthManager::isAdminLoggedIn()) {
+        if (!AuthManager::isSuperAdminLoggedIn()) {
             return ['success' => false, 'status' => 403, 'error' => __t('api.err_admin_required')];
         }
         $cleanId = trim($appId);

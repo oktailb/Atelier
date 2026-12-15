@@ -379,6 +379,7 @@ class SystemActions {
             $meta = [
                 'github_repo'         => trim((string)($raw_body['github_repo'] ?? $_POST['github_repo'] ?? '')),
                 'asset_pattern'       => trim((string)($raw_body['asset_pattern'] ?? $_POST['asset_pattern'] ?? '')),
+                'expected_sha256'     => trim((string)($raw_body['expected_sha256'] ?? $_POST['expected_sha256'] ?? '')),
                 'size_confirm_token'  => trim((string)($raw_body['size_confirm_token'] ?? $_POST['size_confirm_token'] ?? '')),
                 'strip_confirm_token' => trim((string)($raw_body['strip_confirm_token'] ?? $_POST['strip_confirm_token'] ?? '')),
                 'strip_forbidden'     => !empty($raw_body['strip_forbidden']) || !empty($_POST['strip_forbidden']),
@@ -405,6 +406,7 @@ class SystemActions {
             $confirmToken = trim((string)($raw_body['size_confirm_token'] ?? $_POST['size_confirm_token'] ?? ''));
             $stripToken = trim((string)($raw_body['strip_confirm_token'] ?? $_POST['strip_confirm_token'] ?? ''));
             $res = \Atelier\Kernel\ExternalAppManager::approveUpdate($project_root, $appId, [
+                'expected_sha256'     => trim((string)($raw_body['expected_sha256'] ?? $_POST['expected_sha256'] ?? '')),
                 'size_confirm_token'  => $confirmToken,
                 'strip_confirm_token' => $stripToken,
                 'strip_forbidden'     => !empty($raw_body['strip_forbidden']) || !empty($_POST['strip_forbidden'])
@@ -504,9 +506,9 @@ class SystemActions {
             return ['status' => (int)($res['status'] ?? (!empty($res['success']) ? 200 : 400)), 'data' => $res];
         }
 
-        // Phase I (Lot 2): Unified Package Manager (Admin Only)
+        // Phase I (Lot 2): Unified Package Manager (SuperAdmin Only — SEC-2026-H11)
         if ($action === 'pkg_get_overview') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $res = \Atelier\Kernel\PackageManagerService::getOverview($project_root);
@@ -514,7 +516,7 @@ class SystemActions {
         }
 
         if ($action === 'pkg_list_catalog') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $res = \Atelier\Kernel\PackageManagerService::fetchCatalogPackages($project_root);
@@ -522,7 +524,7 @@ class SystemActions {
         }
 
         if ($action === 'pkg_save_policy') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $input = is_array($raw_body['policy'] ?? null) ? $raw_body['policy'] : $raw_body;
@@ -531,11 +533,17 @@ class SystemActions {
         }
 
         if ($action === 'pkg_install_from_catalog') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
-            $pkg = is_array($raw_body['package'] ?? null) ? $raw_body['package'] : $raw_body;
-            $res = \Atelier\Kernel\PackageManagerService::installPackageFromCatalogSpec($project_root, $pkg, [
+            // SEC-2026-H11: Accept ONLY (source_id, package_id, version); never forward client-supplied download_url/sha256
+            $pkgIn = is_array($raw_body['package'] ?? null) ? $raw_body['package'] : [];
+            $catalogRef = [
+                'source_id'  => trim((string)($raw_body['source_id'] ?? ($pkgIn['source_id'] ?? ''))),
+                'package_id' => trim((string)($raw_body['package_id'] ?? ($pkgIn['package_id'] ?? ($pkgIn['id'] ?? ($raw_body['id'] ?? ''))))),
+                'version'    => trim((string)($raw_body['version'] ?? ($pkgIn['version'] ?? '')))
+            ];
+            $res = \Atelier\Kernel\PackageManagerService::installPackageFromCatalogSpec($project_root, $catalogRef, [
                 'size_confirm_token'  => trim((string)($raw_body['size_confirm_token'] ?? '')),
                 'strip_confirm_token' => trim((string)($raw_body['strip_confirm_token'] ?? '')),
                 'strip_forbidden'     => !empty($raw_body['strip_forbidden'])
@@ -544,7 +552,7 @@ class SystemActions {
         }
 
         if ($action === 'pkg_install_theme_archive') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $file = $_FILES['archive'] ?? $_FILES['file'] ?? null;
@@ -560,7 +568,7 @@ class SystemActions {
         }
 
         if ($action === 'pkg_uninstall_theme') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $slug = trim((string)($raw_body['theme_id'] ?? $_POST['theme_id'] ?? ''));
@@ -569,7 +577,7 @@ class SystemActions {
         }
 
         if ($action === 'pkg_batch_update') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $ids = is_array($raw_body['app_ids'] ?? null) ? $raw_body['app_ids'] : [];

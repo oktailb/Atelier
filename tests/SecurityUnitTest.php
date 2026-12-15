@@ -145,6 +145,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026H08CloudImporterPrivateDotDirAndSha256Oracle();
         $this->testSec2026H09DeliveryGalleryImplicitPrivateSubfolderIsolation();
         $this->testSec2026H10SvgSanitizerFailClosedAndBypassClosures();
+        $this->testSec2026H11CatalogSignatureBypassPemP521AndHttpsOnly();
 
         $_SESSION = $saved_session;
 
@@ -2793,6 +2794,7 @@ HTACCESS;
         $ht_blocked = false;
         $ht_benign_stripped_ok = false;
         if (class_exists('\ZipArchive')) {
+            \Atelier\Kernel\Auth\AuthManager::logoutSession();
             $_SESSION['is_admin'] = true;
             $_SESSION['atelier_admin_logged'] = true;
             $za2 = new \ZipArchive();
@@ -2890,6 +2892,7 @@ HTACCESS;
             $userPolBlocked = \Atelier\Kernel\Actions\SystemActions::handle('save_external_apps_policy', [], [
                 'base_dir' => $p1_root, 'project_root' => $p1_root, 'raw_body' => ['policy' => ['max_zip_mb' => 999]]
             ]);
+            \Atelier\Kernel\Auth\AuthManager::logoutSession();
             $_SESSION['is_admin'] = true;
             $_SESSION['atelier_admin_logged'] = true;
             $this->assert("ExternalAppManager Politique ZIP configurable: CSRF, 403 non-admin, persistance, clamping soft<=hard & reset",
@@ -10938,6 +10941,294 @@ SVG;
                 && $fileActionsOk
                 && $automationOk
                 && $endpointsOk
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-H11: Server-side catalog signature re-verification in `pkg_install_from_catalog`,
+     * 2048-byte PEM P-521 key preservation, HTTPS-only `installFromUrl()`, SHA-256 enforcement in
+     * `approveUpdate()`, and SuperAdmin-only RBAC across all `pkg_*` actions.
+     */
+    private function testSec2026H11CatalogSignatureBypassPemP521AndHttpsOnly(): void {
+        echo "\n🧪 [SEC-2026-H11] Signature catalogue serveur, PEM P-521 (2048o), HTTPS-only, SHA-256 approveUpdate & SuperAdmin...\n";
+
+        $savedSess = $_SESSION;
+        $tmpRoot = sys_get_temp_dir() . '/atelier_h11_' . bin2hex(random_bytes(4));
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpRoot . '/storage', 0755, true);
+        @mkdir($tmpRoot . '/apps/external', 0755, true);
+        @mkdir($tmpRoot . '/themes', 0755, true);
+
+        try {
+            // 1. P-521 PEM key (~267 bytes) MUST NOT be truncated by sanitizePolicy() & must verify ecdsa-p521-sha512
+            $p521Ok = false;
+            $p521Priv = null;
+            $p521PubPem = '';
+            if (function_exists('openssl_pkey_new')) {
+                $p521Priv = @openssl_pkey_new([
+                    'private_key_type' => OPENSSL_KEYTYPE_EC,
+                    'curve_name'       => 'secp521r1'
+                ]);
+                if ($p521Priv !== false) {
+                    $det = @openssl_pkey_get_details($p521Priv);
+                    $p521PubPem = is_array($det) ? trim((string)($det['key'] ?? '')) : '';
+                }
+            }
+            if ($p521Priv && $p521PubPem !== '') {
+                $sanPol = \Atelier\Kernel\PackageManagerService::sanitizePolicy([
+                    'release_channel'   => 'stable',
+                    'require_sha256'    => true,
+                    'require_signature' => true,
+                    'catalog_sources'   => [[
+                        'id'         => 'official-p521',
+                        'name'       => 'Official P-521',
+                        'url'        => 'https://example.com/catalog.json',
+                        'enabled'    => true,
+                        'public_key' => $p521PubPem
+                    ]]
+                ]);
+                $storedKey = (string)($sanPol['catalog_sources'][0]['public_key'] ?? '');
+                $catSample = [
+                    'version'  => '1.0',
+                    'sig_alg'  => 'ecdsa-p521-sha512',
+                    'packages' => [[
+                        'id'           => 'theme-p521',
+                        'kind'         => 'theme',
+                        'name'         => 'Theme P521',
+                        'version'      => '1.0.0',
+                        'download_url' => 'https://example.com/theme-p521.zip',
+                        'sha256'       => str_repeat('a', 64)
+                    ]]
+                ];
+                $canon = \Atelier\Kernel\PackageManagerService::canonicalizeCatalogPayload($catSample);
+                $sigRaw = '';
+                @openssl_sign($canon, $sigRaw, $p521Priv, OPENSSL_ALGO_SHA512);
+                $catSample['signature'] = base64_encode($sigRaw);
+
+                $verGood = \Atelier\Kernel\PackageManagerService::verifyCatalogSignature($catSample, $storedKey);
+                $catMismatch = $catSample;
+                $catMismatch['sig_alg'] = 'ecdsa-p384-sha384';
+                $verMismatch = \Atelier\Kernel\PackageManagerService::verifyCatalogSignature($catMismatch, $storedKey);
+
+                $p521Ok = strlen($p521PubPem) > 256
+                    && $storedKey === $p521PubPem
+                    && !empty($verGood['verified']) && ($verGood['alg'] ?? '') === 'ecdsa-p521-sha512'
+                    && empty($verMismatch['verified']) && ($verMismatch['status'] ?? '') === 'alg_key_mismatch';
+            }
+
+            // 2. RBAC: regular multi-user `admin` MUST be blocked (403) on ALL 7 `pkg_*` actions & installFromUrl/approveUpdate
+            $_SESSION = [
+                'is_admin'             => true,
+                'atelier_admin_logged' => true,
+                'atelier_user'         => ['id' => 77, 'username' => 'reg_admin', 'role' => 'admin']
+            ];
+            $sysCtx = ['base_dir' => $tmpRoot, 'project_root' => $tmpRoot, 'raw_body' => []];
+            $regAdminBlocked = true;
+            foreach (['pkg_get_overview', 'pkg_list_catalog', 'pkg_save_policy', 'pkg_install_from_catalog', 'pkg_install_theme_archive', 'pkg_uninstall_theme', 'pkg_batch_update'] as $act) {
+                $r = \Atelier\Kernel\Actions\SystemActions::handle($act, [], $sysCtx);
+                if (($r['status'] ?? 0) !== 403) {
+                    $regAdminBlocked = false;
+                }
+            }
+            $regAdminBlocked = $regAdminBlocked
+                && (\Atelier\Kernel\ExternalAppManager::installFromUrl($tmpRoot, 'https://example.com/a.zip')['status'] ?? 0) === 403
+                && (\Atelier\Kernel\ExternalAppManager::approveUpdate($tmpRoot, 'any')['status'] ?? 0) === 403;
+
+            // 3. Switch to SuperAdmin: test server-side catalog verification & client download_url/sha256 bypass closure
+            $_SESSION = [
+                'is_admin'             => true,
+                'atelier_admin_logged' => true,
+                'atelier_user'         => ['id' => 1, 'username' => 'root_sa', 'role' => 'superadmin']
+            ];
+
+            // Build a valid community theme archive to test end-to-end signed catalog install
+            $themeZip = $tmpRoot . '/storage/signed_theme.zip';
+            $zt = new \ZipArchive();
+            $zt->open($themeZip, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+            $zt->addFromString('p521theme/theme.css', ':root { --accent-primary: #38bdf8; }');
+            $zt->addFromString('p521theme/theme.json', json_encode(['id' => 'p521theme', 'name' => 'P521 Theme', 'version' => '2.0.0']));
+            $zt->close();
+            $goodThemeSha = strtolower((string)hash_file('sha256', $themeZip));
+
+            // Write policy directly with pinned P-521 public key (avoids external DNS in test)
+            file_put_contents($tmpRoot . '/storage/package_policy.json', json_encode([
+                'release_channel'   => 'stable',
+                'require_sha256'    => true,
+                'require_signature' => true,
+                'catalog_sources'   => [[
+                    'id'         => 'official-p521',
+                    'name'       => 'Official P-521',
+                    'url'        => 'https://catalog.example.test/manifest.json',
+                    'enabled'    => true,
+                    'public_key' => $p521PubPem
+                ]]
+            ]));
+
+            // 3a. Forged client-only download_url/sha256 without source_id MUST fail (400)
+            $forgedNoSrc = \Atelier\Kernel\Actions\SystemActions::handle('pkg_install_from_catalog', [], [
+                'base_dir'     => $tmpRoot,
+                'project_root' => $tmpRoot,
+                'raw_body'     => [
+                    'package' => [
+                        'download_url' => 'https://attacker.example/evil.zip',
+                        'sha256'       => $goodThemeSha
+                    ]
+                ]
+            ]);
+
+            // Build signed manifest pointing to official URL + real SHA-256
+            $signedManifest = [
+                'version'  => '1.0',
+                'sig_alg'  => 'ecdsa-p521-sha512',
+                'packages' => [[
+                    'id'           => 'p521theme',
+                    'kind'         => 'theme',
+                    'name'         => 'P521 Theme',
+                    'version'      => '2.0.0',
+                    'download_url' => 'https://downloads.example.test/p521theme-2.0.0.zip',
+                    'sha256'       => $goodThemeSha
+                ]]
+            ];
+            $canonM = \Atelier\Kernel\PackageManagerService::canonicalizeCatalogPayload($signedManifest);
+            $sigM = '';
+            @openssl_sign($canonM, $sigM, $p521Priv, OPENSSL_ALGO_SHA512);
+            $signedManifest['signature'] = base64_encode($sigM);
+
+            // 3b. Tampered manifest signature MUST be rejected (403)
+            $tamperedManifest = $signedManifest;
+            $tamperedManifest['packages'][0]['download_url'] = 'https://evil.example.test/backdoor.zip';
+            $resTampered = \Atelier\Kernel\PackageManagerService::installPackageFromCatalogSpec($tmpRoot, [
+                'source_id'  => 'official-p521',
+                'package_id' => 'p521theme',
+                'version'    => '2.0.0'
+            ], [
+                '_catalog_fetcher' => static fn(): array => $tamperedManifest
+            ]);
+
+            // 3c. Client passes forged attacker download_url + sha256 -> server IGNORES them, downloads signed URL & verifies signed SHA-256
+            $fetchedDlUrls = [];
+            $resMismatchSha = \Atelier\Kernel\PackageManagerService::installPackageFromCatalogSpec($tmpRoot, [
+                'source_id'    => 'official-p521',
+                'package_id'   => 'p521theme',
+                'version'      => '2.0.0',
+                'download_url' => 'https://attacker.example.test/pwn.zip',
+                'sha256'       => hash('sha256', 'tampered-bytes')
+            ], [
+                '_catalog_fetcher' => static fn(): array => $signedManifest,
+                '_archive_fetcher' => static function (string $u, string $dest) use (&$fetchedDlUrls): array {
+                    $fetchedDlUrls[] = $u;
+                    file_put_contents($dest, 'tampered-bytes');
+                    return ['success' => true, 'bytes' => 14];
+                }
+            ]);
+
+            $resSignedOk = \Atelier\Kernel\PackageManagerService::installPackageFromCatalogSpec($tmpRoot, [
+                'source_id'    => 'official-p521',
+                'package_id'   => 'p521theme',
+                'version'      => '2.0.0',
+                'download_url' => 'https://attacker.example.test/pwn.zip',
+                'sha256'       => str_repeat('0', 64)
+            ], [
+                '_catalog_fetcher' => static fn(): array => $signedManifest,
+                '_archive_fetcher' => static function (string $u, string $dest) use ($themeZip, &$fetchedDlUrls): array {
+                    $fetchedDlUrls[] = $u;
+                    copy($themeZip, $dest);
+                    return ['success' => true, 'bytes' => (int)filesize($dest)];
+                }
+            ]);
+
+            $catalogBypassClosedOk = ($forgedNoSrc['status'] ?? 0) === 400
+                && ($resTampered['status'] ?? 0) === 403
+                && ($resMismatchSha['status'] ?? 0) === 400
+                && ($resSignedOk['status'] ?? 0) === 200
+                && is_file($tmpRoot . '/themes/p521theme/theme.css')
+                && count($fetchedDlUrls) === 2
+                && $fetchedDlUrls[0] === 'https://downloads.example.test/p521theme-2.0.0.zip'
+                && $fetchedDlUrls[1] === 'https://downloads.example.test/p521theme-2.0.0.zip';
+
+            // 4. ExternalAppManager::installFromUrl() MUST reject plaintext http:// (400) while blocking loopback SSRF (403)
+            $httpPublicRes = \Atelier\Kernel\ExternalAppManager::installFromUrl($tmpRoot, 'http://1.1.1.1/app.zip');
+            $httpLoopbackRes = \Atelier\Kernel\ExternalAppManager::installFromUrl($tmpRoot, 'http://127.0.0.1/app.zip');
+            $extMgrSrc = (string)@file_get_contents($this->base_dir . '/system/kernel/ExternalAppManager.php');
+            $httpsOnlyOk = ($httpPublicRes['status'] ?? 0) === 400
+                && ($httpLoopbackRes['status'] ?? 0) === 403
+                && strpos($extMgrSrc, 'CURLPROTO_HTTP | CURLPROTO_HTTPS') === false
+                && strpos($extMgrSrc, 'CURLOPT_PROTOCOLS, CURLPROTO_HTTPS') !== false;
+
+            // 5. ExternalAppManager::approveUpdate() MUST enforce SHA-256 under require_sha256=true
+            $appV1Zip = $tmpRoot . '/storage/demo-h11-1.0.0.zip';
+            $z1 = new \ZipArchive();
+            $z1->open($appV1Zip, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+            $z1->addFromString('demo-h11/index.html', '<!doctype html><title>Demo H11 v1</title>');
+            $z1->close();
+            $insV1 = \Atelier\Kernel\ExternalAppManager::installFromArchiveFile($tmpRoot, $appV1Zip, 'demo-h11-1.0.0.zip', [
+                'github_repo' => 'gallustech/demo-h11'
+            ]);
+            $appId = (string)($insV1['app']['id'] ?? 'demo-h11');
+
+            $appV2Zip = $tmpRoot . '/storage/demo-h11-2.0.0.zip';
+            $z2 = new \ZipArchive();
+            $z2->open($appV2Zip, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+            $z2->addFromString('demo-h11/index.html', '<!doctype html><title>Demo H11 v2</title>');
+            $z2->close();
+            $v2Sha = strtolower((string)hash_file('sha256', $appV2Zip));
+
+            // 5a. Release without digest -> approveUpdate() blocked (400) because require_sha256=true
+            \Atelier\Kernel\ExternalAppManager::checkUpdates($tmpRoot, $appId, static fn(): array => [
+                'tag_name' => 'v2.0.0',
+                'html_url' => 'https://github.com/gallustech/demo-h11/releases/tag/v2.0.0',
+                'assets'   => [[
+                    'name'                 => 'demo-h11-2.0.0.zip',
+                    'size'                 => (int)filesize($appV2Zip),
+                    'browser_download_url' => 'https://github.com/gallustech/demo-h11/releases/download/v2.0.0/demo-h11-2.0.0.zip'
+                ]]
+            ]);
+            $approveNoSha = \Atelier\Kernel\ExternalAppManager::approveUpdate($tmpRoot, $appId);
+
+            // 5b. Release WITH GitHub asset digest -> rejects tampered bytes (400), rejects conflicting override (400), accepts exact match (200)
+            \Atelier\Kernel\ExternalAppManager::checkUpdates($tmpRoot, $appId, static fn(): array => [
+                'tag_name' => 'v2.0.0',
+                'html_url' => 'https://github.com/gallustech/demo-h11/releases/tag/v2.0.0',
+                'assets'   => [[
+                    'name'                 => 'demo-h11-2.0.0.zip',
+                    'size'                 => (int)filesize($appV2Zip),
+                    'digest'               => 'sha256:' . $v2Sha,
+                    'browser_download_url' => 'https://github.com/gallustech/demo-h11/releases/download/v2.0.0/demo-h11-2.0.0.zip'
+                ]]
+            ]);
+            $approveConflict = \Atelier\Kernel\ExternalAppManager::approveUpdate($tmpRoot, $appId, [
+                'expected_sha256' => str_repeat('f', 64)
+            ]);
+            $approveBadBytes = \Atelier\Kernel\ExternalAppManager::approveUpdate($tmpRoot, $appId, [
+                '_download_fetcher' => static function (string $u, string $dest): array {
+                    file_put_contents($dest, 'corrupted-zip-data');
+                    return ['success' => true];
+                }
+            ]);
+            $approveGoodBytes = \Atelier\Kernel\ExternalAppManager::approveUpdate($tmpRoot, $appId, [
+                '_download_fetcher' => static function (string $u, string $dest) use ($appV2Zip): array {
+                    copy($appV2Zip, $dest);
+                    return ['success' => true];
+                }
+            ]);
+
+            $approveShaOk = ($approveNoSha['status'] ?? 0) === 400
+                && ($approveConflict['status'] ?? 0) === 400
+                && ($approveBadBytes['status'] ?? 0) === 400
+                && ($approveGoodBytes['status'] ?? 0) === 200;
+
+            $this->assert(
+                "SEC-2026-H11: pkg_install_from_catalog vérifie le manifeste signé côté serveur (ignore download_url/sha256 client), PEM P-521 (2048o), HTTPS-only, SHA-256 approveUpdate & SuperAdmin",
+                $p521Ok
+                && $regAdminBlocked
+                && $catalogBypassClosedOk
+                && $httpsOnlyOk
+                && $approveShaOk
             );
         } finally {
             $_SESSION = $savedSess;
