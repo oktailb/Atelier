@@ -897,9 +897,10 @@
     }
 
     const shareKey = randBytes(32);
+    const payloadBytes = utf8Encode(JSON.stringify({ v: 1, scope, items }));
     try {
       const aad = utf8Encode(`atelier-e2ee-share-v1|${scope}`);
-      const enc = await aesGcmEncrypt(shareKey, utf8Encode(JSON.stringify({ v: 1, scope, items })), aad);
+      const enc = await aesGcmEncrypt(shareKey, payloadBytes, aad);
       return {
         shareKeyB64Url: toBase64Url(shareKey),
         keyringBlob: {
@@ -912,6 +913,7 @@
         totalCount: Array.isArray(headerEntries) ? headerEntries.length : 0
       };
     } finally {
+      zeroize(payloadBytes);
       zeroize(shareKey);
     }
   }
@@ -928,16 +930,18 @@
       zeroize(shareKey);
       throw new Error('Invalid Zero-Knowledge share key length.');
     }
+    let raw = null;
     try {
       const scope = String(keyringBlob.scope || '');
       const aad = utf8Encode(`atelier-e2ee-share-v1|${scope}`);
-      const raw = await aesGcmDecrypt(shareKey, fromBase64(keyringBlob.iv_b64), fromBase64(keyringBlob.ct_b64), aad);
+      raw = await aesGcmDecrypt(shareKey, fromBase64(keyringBlob.iv_b64), fromBase64(keyringBlob.ct_b64), aad);
       const parsed = JSON.parse(utf8Decode(raw));
       if (!parsed || typeof parsed !== 'object' || typeof parsed.items !== 'object') {
         throw new Error('Corrupted E2EE share keyring payload.');
       }
       return parsed;
     } finally {
+      if (raw instanceof Uint8Array) zeroize(raw);
       zeroize(shareKey);
     }
   }

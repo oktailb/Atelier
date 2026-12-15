@@ -7926,6 +7926,59 @@ try {
           && h16SandboxWorkerOk && h16UrlFilterOk && h16MenuEscapedOk && h16IndexNonceOk,
           `noPlain=${h16NoPlainLeak},evict=${h16EvictedOnLock},ramOnly=${h16RamOnlyWhileLocked},restore=${h16RestoredOnUnlock},worker=${h16SandboxWorkerOk},url=${h16UrlFilterOk},menu=${h16MenuEscapedOk},nonce=${h16IndexNonceOk}`
         );
+
+        // =========================================================================
+        // SEC-2026-M09: #k= Share Link Hardening (Zip Slip, history.replaceState, MIME trim, keyring raw zeroize)
+        // =========================================================================
+        const m09DelivSrc = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'delivery', 'delivery-gallery.js'), 'utf8');
+        const m09E2eeSrc = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'services', 'E2eeCryptoService.js'), 'utf8');
+        let m09ReplacedUrl = null;
+        const m09Win = {
+          location: {
+            pathname: '/s/abcdef123456',
+            search: '?layout=mosaic',
+            hash: '#k=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd&view=grid'
+          },
+          history: {
+            replaceState: (_s, _t, nextUrl) => { m09ReplacedUrl = nextUrl; }
+          },
+          addEventListener: () => {},
+          ATELIER_DELIVERY_BOOT: {}
+        };
+        const m09Doc = { readyState: 'complete', getElementById: () => null, addEventListener: () => {} };
+        new Function('window', 'document', m09DelivSrc)(m09Win, m09Doc);
+        const m09Sec = m09Win.AtelierDeliverySecurity;
+
+        const m09Key = m09Sec.extractHashKey();
+        const m09HashStripOk = m09Key === 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd'
+          && m09ReplacedUrl === '/s/abcdef123456?layout=mosaic#view=grid';
+
+        const m09ZipSlipOk = m09Sec.sanitizeZipEntryName('../../etc/passwd') === 'etc/passwd'
+          && m09Sec.sanitizeZipEntryName('..\\..\\Windows\\System32\\cmd.exe') === 'Windows/System32/cmd.exe'
+          && m09Sec.sanitizeZipEntryName('C:\\evil\\..\\run.txt') === 'evil/run.txt'
+          && m09Sec.sanitizeZipEntryName('/.htaccess') === 'file.bin'
+          && m09Sec.sanitizeZipEntryName('album/photo 01.jpg') === 'album/photo 01.jpg';
+
+        const m09ZipBlob = m09Sec.buildStoreZip([
+          { name: '../../../evil.txt', bytes: new Uint8Array([65, 66, 67]) }
+        ]);
+        const m09ZipText = Buffer.from(await m09ZipBlob.arrayBuffer()).toString('latin1');
+        const m09ZipNoDotDot = !m09ZipText.includes('..') && m09ZipText.includes('evil.txt');
+
+        const m09MimeOk = m09Sec.sanitizeDeliveryBlobMime('  text/html ; charset=utf-8 ') === 'application/octet-stream'
+          && m09Sec.sanitizeDeliveryBlobMime('  image/svg+xml ') === 'application/octet-stream'
+          && m09Sec.sanitizeDeliveryBlobMime('  application/xhtml+xml ') === 'application/octet-stream'
+          && m09Sec.sanitizeDeliveryBlobMime('  multipart/related ') === 'application/octet-stream'
+          && m09Sec.sanitizeDeliveryBlobMime('  IMAGE/JPEG ; charset=binary ') === 'image/jpeg'
+          && m09Sec.sanitizeDeliveryBlobMime('  application/pdf ') === 'application/pdf';
+
+        const m09ZeroizeOk = m09E2eeSrc.includes('if (raw instanceof Uint8Array) zeroize(raw);')
+          && m09E2eeSrc.includes('zeroize(payloadBytes);');
+
+        assert("SEC-2026-M09 (Zip Slip client buildStoreZip, purge #k= via history.replaceState, MIME trim/allowlist & zeroize keyring raw)",
+          m09HashStripOk && m09ZipSlipOk && m09ZipNoDotDot && m09MimeOk && m09ZeroizeOk,
+          `hash=${m09HashStripOk}(${m09ReplacedUrl}),zipSlip=${m09ZipSlipOk},noDotDot=${m09ZipNoDotDot},mime=${m09MimeOk},zero=${m09ZeroizeOk}`
+        );
       }
     }
   }

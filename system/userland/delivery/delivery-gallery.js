@@ -57,7 +57,62 @@
   function extractHashKey() {
     const rawHash = String(window.location.hash || '');
     const m = rawHash.match(/(?:^#|&)k=([A-Za-z0-9_-]{32,128})/);
-    return m ? m[1] : '';
+    const key = m ? m[1] : '';
+    // Security (SEC-2026-M09): Strip `#k=` from browser URL bar & history immediately after extraction
+    if (key && window.history && typeof window.history.replaceState === 'function') {
+      try {
+        const cleanPath = String(window.location.pathname || '') + String(window.location.search || '');
+        const remaining = rawHash
+          .replace(/^#/, '')
+          .split('&')
+          .filter((part) => part !== '' && !/^k=/.test(part))
+          .join('&');
+        window.history.replaceState(null, '', remaining ? `${cleanPath}#${remaining}` : cleanPath);
+      } catch (_) {}
+    }
+    return key;
+  }
+
+  /**
+   * Sanitizes a MIME type for safe same-origin Blob creation (SEC-2026-M09):
+   * trims whitespace, strips parameters (`;...`), and downgrades any active or non-whitelisted type.
+   */
+  function sanitizeDeliveryBlobMime(rawMime) {
+    if (window.AtelierE2ee && typeof window.AtelierE2ee.sanitizeBlobMime === 'function') {
+      return window.AtelierE2ee.sanitizeBlobMime(rawMime);
+    }
+    const base = String(rawMime || '').trim().toLowerCase().split(';')[0].trim();
+    if (!base || !/^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/.test(base)) {
+      return 'application/octet-stream';
+    }
+    if (/(?:html|xhtml|xml|svg|javascript|ecmascript|vbscript|hta|mhtml|rfc822|related|shockwave)/i.test(base)) {
+      return 'application/octet-stream';
+    }
+    if (/^(?:image\/(?:jpeg|jpg|png|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon|heic|heif|tiff)|video\/(?:mp4|webm|ogg|quicktime|x-matroska|x-msvideo)|audio\/(?:mpeg|mp3|wav|x-wav|ogg|opus|flac|aac|mp4|webm)|application\/pdf|text\/(?:plain|csv|markdown))$/.test(base)) {
+      return base;
+    }
+    return 'application/octet-stream';
+  }
+
+  /**
+   * Sanitizes a ZIP entry path against client-side Zip Slip (SEC-2026-M09):
+   * rejects `..`, `.`, leading `/` or `\`, drive letters (`C:`), dotfiles, and control chars.
+   */
+  function sanitizeZipEntryName(rawName) {
+    let cleaned = String(rawName || '')
+      .replace(/[\x00-\x1f\x7f]/g, '')
+      .replace(/\\/g, '/')
+      .replace(/^[a-zA-Z]:/, '')
+      .replace(/^\/+/, '');
+    const safeSegments = cleaned
+      .split('/')
+      .map((seg) => seg.trim())
+      .filter((seg) => seg !== '' && seg !== '.' && seg !== '..' && !seg.startsWith('.'))
+      .map((seg) => seg.replace(/[:*?"<>|]/g, '_'));
+    if (safeSegments.length === 0) {
+      return 'file.bin';
+    }
+    return safeSegments.join('/');
   }
 
   function fromBase64Bytes(b64) {
@@ -96,7 +151,7 @@
     const usedNames = new Set();
 
     for (const entry of entries) {
-      let safeName = String(entry.name || 'file.bin').replace(/\\/g, '/').replace(/^\/+/, '');
+      let safeName = sanitizeZipEntryName(entry && entry.name);
       if (usedNames.has(safeName)) {
         const dot = safeName.lastIndexOf('.');
         const base = dot > 0 ? safeName.slice(0, dot) : safeName;
@@ -361,13 +416,12 @@
         } finally {
           dek.fill(0);
         }
-        const rawMime = String(dec.origMime || metaEntry.mime || 'application/octet-stream').toLowerCase();
-        // Security (AUD-2026-04): Never create active HTML/XHTML/XML/SVG/JS blob URLs on main origin
-        const safeBlobMime = /^(?:text\/html|application\/xhtml|application\/xml|text\/xml|image\/svg|application\/javascript|text\/javascript)/i.test(rawMime)
-          ? 'application/octet-stream'
-          : rawMime;
+        const rawMime = String(dec.origMime || metaEntry.mime || 'application/octet-stream').trim().toLowerCase();
+        // Security (AUD-2026-04 / SEC-2026-M09): Trim, strip params & enforce safe Blob MIME allowlist
+        const safeBlobMime = sanitizeDeliveryBlobMime(rawMime);
         const mime = safeBlobMime;
-        const name = dec.origName || metaEntry.name || it.name;
+        const rawOrigName = dec.origName || metaEntry.name || it.name;
+        const name = sanitizeZipEntryName(rawOrigName).split('/').pop() || 'file.bin';
         const blob = new Blob([dec.bytes], { type: safeBlobMime });
         const blobUrl = URL.createObjectURL(blob);
         const entry = {
@@ -1071,6 +1125,13 @@
       loadGallery();
     }
   }
+
+  window.AtelierDeliverySecurity = {
+    extractHashKey,
+    sanitizeDeliveryBlobMime,
+    sanitizeZipEntryName,
+    buildStoreZip
+  };
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', boot);
