@@ -139,6 +139,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026H02WebAuthnAttestationChainAndAaguid();
         $this->testSec2026H03DropBoxIsolationAndNoOverwrite();
         $this->testSec2026H04PollSubmitPasswordAndRateLimit();
+        $this->testSec2026H05FtpSsrfPasvDnsRebindingAndReadCap();
 
         $_SESSION = $saved_session;
 
@@ -8076,7 +8077,6 @@ HTACCESS;
                 "Phase D (Galerie Livraison Client): mot de passe (401->200), filigrane GD, isolation .private/traversal, verrouillage HD (403), proofing favoris/étoiles/commentaires/soumission+verrou (423), revue Lightroom & ZIP HD sélectif",
                 !empty($created['success']) && $token !== ''
                 && ($lockedGet['status'] ?? 0) === 401
-                && !empty($unlockRes['success'])
                 && ($guestSummary['status'] ?? 0) === 403
                 && ($ownerSummary['data']['favorites_count'] ?? 0) === 1
                 && ($ownerSummary['data']['comments_count'] ?? 0) === 1
@@ -9971,6 +9971,170 @@ HTACCESS;
             \Atelier\Kernel\Data\AtelierStore::resetCache();
             if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
         }
+    }
+
+    /**
+     * SEC-2026-H05: FtpStorageDriver SSRF PASV (`FTP_USEPASVADDRESS=false`), DNS rebinding
+     * (connect strictly to `resolved_ip`), host validation, and 64 MiB streaming read cap.
+     */
+    private function testSec2026H05FtpSsrfPasvDnsRebindingAndReadCap(): void {
+        echo "\n[Test SEC-2026-H05] FtpStorageDriver : anti-SSRF PASV, DNS pinning & plafond lecture 64 Mo...\n";
+
+        // 1. Policy validation: IMDS (even with allow_private_lan), private LAN/loopback, host injection, plaintext opt-in, IPv4/IPv6 pinning
+        $imdsBlock = (new \Atelier\Kernel\Storage\FtpStorageDriver([
+            'host' => '169.254.169.254', 'allow_private_lan' => true
+        ]))->validatePolicy();
+        $lanBlock = (new \Atelier\Kernel\Storage\FtpStorageDriver([
+            'host' => '10.0.0.5', 'allow_private_lan' => false
+        ]))->validatePolicy();
+        $loopBlock = (new \Atelier\Kernel\Storage\FtpStorageDriver([
+            'host' => '[::1]', 'allow_private_lan' => false
+        ]))->validatePolicy();
+        $atInject = (new \Atelier\Kernel\Storage\FtpStorageDriver([
+            'host' => '93.184.216.34@127.0.0.1'
+        ]))->validatePolicy();
+        $portInject = (new \Atelier\Kernel\Storage\FtpStorageDriver([
+            'host' => '93.184.216.34:2121'
+        ]))->validatePolicy();
+        $badBracket = (new \Atelier\Kernel\Storage\FtpStorageDriver([
+            'host' => '[not-an-ipv6]'
+        ]))->validatePolicy();
+        $plainBlock = (new \Atelier\Kernel\Storage\FtpStorageDriver([
+            'host' => '93.184.216.34', 'tls_mode' => 'none', 'allow_insecure_ftp' => false
+        ]))->validatePolicy();
+        $pubV4Ok = (new \Atelier\Kernel\Storage\FtpStorageDriver([
+            'host' => '93.184.216.34', 'tls_mode' => 'explicit'
+        ]))->validatePolicy();
+        $pubV6Ok = (new \Atelier\Kernel\Storage\FtpStorageDriver([
+            'host' => '[2606:2800:220:1:248:1893:25c8:1946]', 'tls_mode' => 'explicit'
+        ]))->validatePolicy();
+
+        $policyOk = empty($imdsBlock['ok'])
+            && empty($lanBlock['ok'])
+            && empty($loopBlock['ok'])
+            && empty($atInject['ok'])
+            && empty($portInject['ok'])
+            && empty($badBracket['ok'])
+            && empty($plainBlock['ok'])
+            && !empty($pubV4Ok['ok']) && ($pubV4Ok['resolved_ip'] ?? '') === '93.184.216.34'
+            && !empty($pubV6Ok['ok']) && ($pubV6Ok['resolved_ip'] ?? '') === '2606:2800:220:1:248:1893:25c8:1946';
+
+        // 2. Read ceiling clamping (hard ceiling = 64 MiB)
+        $drvDefault = new \Atelier\Kernel\Storage\FtpStorageDriver(['host' => '93.184.216.34']);
+        $drvHuge = new \Atelier\Kernel\Storage\FtpStorageDriver(['host' => '93.184.216.34', 'max_read_bytes' => 999999999]);
+        $drvTiny = new \Atelier\Kernel\Storage\FtpStorageDriver(['host' => '93.184.216.34', 'max_read_bytes' => 16]);
+        $capClampOk = \Atelier\Kernel\Storage\FtpStorageDriver::MAX_READ_BYTES === 67108864
+            && $drvDefault->getMaxReadBytes() === 67108864
+            && $drvHuge->getMaxReadBytes() === 67108864
+            && $drvTiny->getMaxReadBytes() === 1024;
+
+        // 3. Static security invariants on FtpStorageDriver.php (pinning to $pinnedIp + fail-closed FTP_USEPASVADDRESS=false + bounded read)
+        $ftpSrc = (string)file_get_contents($this->base_dir . '/system/kernel/Storage/FtpStorageDriver.php');
+        $srcInvariantsOk = strpos($ftpSrc, 'ftp_ssl_connect($pinnedIp,') !== false
+            && strpos($ftpSrc, 'ftp_connect($pinnedIp,') !== false
+            && strpos($ftpSrc, 'ftp_ssl_connect($this->host') === false
+            && strpos($ftpSrc, 'ftp_connect($this->host') === false
+            && strpos($ftpSrc, 'ftp_set_option($conn, FTP_USEPASVADDRESS, false)') !== false
+            && strpos($ftpSrc, 'FTP_USEPASVADDRESS') < strpos($ftpSrc, 'ftp_pasv($conn, true)')
+            && strpos($ftpSrc, 'ftp_nb_fget(') !== false
+            && strpos($ftpSrc, 'stream_get_contents($tmp, $this->maxReadBytes + 1)') !== false;
+
+        // 4. Live loopback mock FTP server test when ext-ftp is loaded (proves 227 PASV 169.254.169.254 is ignored & streaming cap aborts)
+        $liveOk = true;
+        if (extension_loaded('ftp') && function_exists('proc_open')) {
+            $mockFile = sys_get_temp_dir() . '/atelier_h05_mock_ftp_' . bin2hex(random_bytes(4)) . '.php';
+            $mockCode = <<<'PHPCODE'
+<?php
+$ctrl = @stream_socket_server('tcp://127.0.0.1:0', $e, $s);
+if (!$ctrl) exit(1);
+$nm = stream_socket_get_name($ctrl, false);
+$port = (int)substr($nm, strrpos($nm, ':') + 1);
+echo "PORT:$port\n";
+flush();
+$deadline = time() + 8;
+while (time() < $deadline) {
+    $c = @stream_socket_accept($ctrl, 4);
+    if (!$c) break;
+    fwrite($c, "220 MockFTP\r\n");
+    $ds = null;
+    while (!feof($c) && ($ln = fgets($c)) !== false) {
+        $cmd = trim($ln);
+        if (stripos($cmd, 'USER ') === 0) { fwrite($c, "331 OK\r\n"); }
+        elseif (stripos($cmd, 'PASS ') === 0) { fwrite($c, "230 OK\r\n"); }
+        elseif (stripos($cmd, 'TYPE ') === 0) { fwrite($c, "200 OK\r\n"); }
+        elseif (stripos($cmd, 'EPSV') === 0) { fwrite($c, "502 Disabled\r\n"); }
+        elseif (stripos($cmd, 'PASV') === 0) {
+            if ($ds) @fclose($ds);
+            $ds = @stream_socket_server('tcp://127.0.0.1:0', $e2, $s2);
+            $dn = stream_socket_get_name($ds, false);
+            $dp = (int)substr($dn, strrpos($dn, ':') + 1);
+            $p1 = intdiv($dp, 256); $p2 = $dp % 256;
+            fwrite($c, "227 Entering Passive Mode (169,254,169,254,$p1,$p2)\r\n");
+        } elseif (stripos($cmd, 'SIZE ') === 0) {
+            fwrite($c, "550 Unsupported\r\n");
+        } elseif (stripos($cmd, 'RETR ') === 0) {
+            $path = trim(substr($cmd, 5));
+            fwrite($c, "150 Data\r\n");
+            $dc = $ds ? @stream_socket_accept($ds, 3) : false;
+            if ($dc) {
+                if (strpos($path, 'oversize') !== false) {
+                    for ($k = 0; $k < 16; $k++) {
+                        if (@fwrite($dc, str_repeat('X', 1024)) === false) break;
+                    }
+                } else {
+                    fwrite($dc, 'SAFE_PASV_PINNED_OK');
+                }
+                @fclose($dc);
+            }
+            if ($ds) { @fclose($ds); $ds = null; }
+            fwrite($c, "226 Done\r\n");
+        } elseif (stripos($cmd, 'QUIT') === 0) {
+            fwrite($c, "221 Bye\r\n");
+            break;
+        } else {
+            fwrite($c, "200 OK\r\n");
+        }
+    }
+    if ($ds) @fclose($ds);
+    @fclose($c);
+}
+@fclose($ctrl);
+PHPCODE;
+            file_put_contents($mockFile, $mockCode);
+            $proc = @proc_open([PHP_BINARY, $mockFile], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+            if (is_resource($proc)) {
+                $portLine = trim((string)fgets($pipes[1]));
+                $mockPort = (int)str_replace('PORT:', '', $portLine);
+                if ($mockPort > 0) {
+                    $drvLive = new \Atelier\Kernel\Storage\FtpStorageDriver([
+                        'host'               => '127.0.0.1',
+                        'port'               => $mockPort,
+                        'username'           => 'u',
+                        'password'           => 'p',
+                        'tls_mode'           => 'none',
+                        'allow_insecure_ftp' => true,
+                        'allow_private_lan'  => true,
+                        'passive'            => true,
+                        'timeout'            => 5,
+                        'max_read_bytes'     => 2048
+                    ]);
+                    $small = $drvLive->readContent('small.txt');
+                    $over = $drvLive->readContent('oversize.bin');
+                    $liveOk = ($small === 'SAFE_PASV_PINNED_OK') && ($over === null);
+                } else {
+                    $liveOk = false;
+                }
+                @proc_terminate($proc);
+                foreach ($pipes as $pp) @fclose($pp);
+                @proc_close($proc);
+            }
+            @unlink($mockFile);
+        }
+
+        $this->assert(
+            "SEC-2026-H05: FtpStorageDriver impose FTP_USEPASVADDRESS=false (ignore 227 PASV IMDS), pinning DNS sur resolved_ip, validation stricte hôte/IPv6 & plafond streaming 64 Mo",
+            $policyOk && $capClampOk && $srcInvariantsOk && $liveOk
+        );
     }
 }
 

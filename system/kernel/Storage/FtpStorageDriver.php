@@ -12,6 +12,12 @@ use Atelier\Kernel\Security\UrlValidator;
 
 class FtpStorageDriver implements StorageDriverInterface {
 
+    /** Hard ceiling for in-memory file reads (`readContent`), preventing OOM / disk exhaustion (SEC-2026-H05). */
+    public const MAX_READ_BYTES = 67108864; // 64 MiB
+
+    /** Maximum recursive directory deletion depth (prevents symlink loops). */
+    private const MAX_DELETE_DEPTH = 20;
+
     /** @var string */
     private $host;
     /** @var int */
@@ -32,6 +38,8 @@ class FtpStorageDriver implements StorageDriverInterface {
     private $passive;
     /** @var int */
     private $timeout;
+    /** @var int */
+    private $maxReadBytes;
 
     public function __construct(array $config) {
         $this->host = trim((string)($config['host'] ?? ''));
@@ -47,6 +55,14 @@ class FtpStorageDriver implements StorageDriverInterface {
         $this->allowPrivateLan = !empty($config['allow_private_lan']);
         $this->passive = !array_key_exists('passive', $config) || !empty($config['passive']);
         $this->timeout = max(5, min(60, (int)($config['timeout'] ?? 15)));
+        $cfgMax = isset($config['max_read_bytes']) ? (int)$config['max_read_bytes'] : self::MAX_READ_BYTES;
+        $this->maxReadBytes = ($cfgMax > 0)
+            ? max(1024, min(self::MAX_READ_BYTES, $cfgMax))
+            : self::MAX_READ_BYTES;
+    }
+
+    public function getMaxReadBytes(): int {
+        return $this->maxReadBytes;
     }
 
     public function getDriverName(): string {
@@ -75,12 +91,32 @@ class FtpStorageDriver implements StorageDriverInterface {
 
     /**
      * Validates host & security policy before opening a network socket (unit-testable).
+     * Resolves and pins a single validated IP address (`resolved_ip`) so `connect()` never
+     * re-resolves DNS (anti-DNS-rebinding, SEC-2026-H05).
      *
      * @return array{ok: bool, error: string, resolved_ip?: string}
      */
     public function validatePolicy(): array {
-        if ($this->host === '' || preg_match('/[\r\n\s\/]/', $this->host)) {
+        $rawHost = $this->host;
+        if ($rawHost === '') {
             return ['ok' => false, 'error' => 'Valid FTP hostname is required.'];
+        }
+        $cleanHost = $rawHost;
+        if (strpos($rawHost, '[') !== false || strpos($rawHost, ']') !== false) {
+            if (substr($rawHost, 0, 1) !== '[' || substr($rawHost, -1) !== ']') {
+                return ['ok' => false, 'error' => 'Valid FTP hostname is required.'];
+            }
+            $inner = substr($rawHost, 1, -1);
+            if (filter_var($inner, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false) {
+                return ['ok' => false, 'error' => 'Valid FTP IPv6 literal is required.'];
+            }
+            $cleanHost = $inner;
+        }
+        if ($cleanHost === '' || preg_match('/[\x00-\x20\x7f\/\\\\@?#]/', $cleanHost)) {
+            return ['ok' => false, 'error' => 'Valid FTP hostname is required.'];
+        }
+        if (strpos($cleanHost, ':') !== false && filter_var($cleanHost, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false) {
+            return ['ok' => false, 'error' => 'Valid FTP hostname is required (do not embed port in host).'];
         }
         if ($this->tlsMode === 'none' && !$this->allowInsecureFtp) {
             return [
@@ -88,12 +124,17 @@ class FtpStorageDriver implements StorageDriverInterface {
                 'error' => 'Plain unencrypted FTP is blocked by default. Use Explicit FTPS (TLS) or enable admin opt-in.'
             ];
         }
-        $checkUrl = 'https://' . $this->host . ':' . $this->port . '/';
+        $urlHost = (strpos($cleanHost, ':') !== false) ? ('[' . $cleanHost . ']') : $cleanHost;
+        $checkUrl = 'https://' . $urlHost . ':' . $this->port . '/';
         $val = UrlValidator::validateExternalUrl($checkUrl, $this->allowPrivateLan);
         if (empty($val['ok'])) {
             return ['ok' => false, 'error' => 'SSRF protection blocked FTP host: ' . (string)($val['error'] ?? 'invalid host')];
         }
-        return ['ok' => true, 'error' => '', 'resolved_ip' => (string)($val['resolved_ip'] ?? '')];
+        $resolvedIp = trim((string)($val['resolved_ip'] ?? ''));
+        if ($resolvedIp === '' || filter_var($resolvedIp, FILTER_VALIDATE_IP) === false) {
+            return ['ok' => false, 'error' => 'SSRF protection: unable to resolve a valid pinned IP for FTP host.'];
+        }
+        return ['ok' => true, 'error' => '', 'resolved_ip' => $resolvedIp];
     }
 
     /**
@@ -144,7 +185,8 @@ class FtpStorageDriver implements StorageDriverInterface {
     }
 
     /**
-     * Opens an authenticated FTPS/FTP connection or returns [null, errorMessage].
+     * Opens an authenticated FTPS/FTP connection pinned to the validated IP address
+     * with `FTP_USEPASVADDRESS = false` enforced fail-closed (SEC-2026-H05).
      *
      * @return array{0: mixed, 1: string}
      */
@@ -153,20 +195,25 @@ class FtpStorageDriver implements StorageDriverInterface {
         if (empty($pol['ok'])) {
             return [null, (string)$pol['error']];
         }
+        $pinnedIp = trim((string)($pol['resolved_ip'] ?? ''));
+        if ($pinnedIp === '' || filter_var($pinnedIp, FILTER_VALIDATE_IP) === false) {
+            return [null, 'SSRF protection: failed to resolve a valid pinned IP address for FTP host.'];
+        }
         if (!extension_loaded('ftp')) {
             return [null, 'PHP extension ext-ftp is not installed on this server.'];
         }
 
+        // Connect strictly to the pinned IP (prevents DNS rebinding TOCTOU between validation and connect)
         if ($this->tlsMode === 'explicit') {
             if (!function_exists('ftp_ssl_connect')) {
                 return [null, 'FTPS (ftp_ssl_connect) requires PHP ext-ftp compiled with OpenSSL support.'];
             }
-            $conn = @ftp_ssl_connect($this->host, $this->port, $this->timeout);
+            $conn = @ftp_ssl_connect($pinnedIp, $this->port, $this->timeout);
         } else {
             if (!function_exists('ftp_connect')) {
                 return [null, 'PHP extension ext-ftp is not available.'];
             }
-            $conn = @ftp_connect($this->host, $this->port, $this->timeout);
+            $conn = @ftp_connect($pinnedIp, $this->port, $this->timeout);
         }
 
         if ($conn === false) {
@@ -178,8 +225,19 @@ class FtpStorageDriver implements StorageDriverInterface {
             return [null, 'FTP(S) authentication failed for user ' . $this->username . '.'];
         }
 
+        // SEC-2026-H05: Force PHP ext-ftp to ignore any IPv4 address injected by a remote server in `227 PASV`
+        // and always open passive data sockets strictly to the control channel peer IP (fail-closed).
+        @ftp_set_option($conn, FTP_USEPASVADDRESS, false);
+        if (@ftp_get_option($conn, FTP_USEPASVADDRESS) !== false) {
+            @ftp_close($conn);
+            return [null, 'SSRF protection: unable to lock FTP passive data channel to control peer IP (FTP_USEPASVADDRESS=false).'];
+        }
+
         if ($this->passive) {
-            @ftp_pasv($conn, true);
+            if (!@ftp_pasv($conn, true)) {
+                @ftp_close($conn);
+                return [null, 'Unable to enable FTP passive mode.'];
+            }
         }
         return [$conn, ''];
     }
@@ -304,23 +362,58 @@ class FtpStorageDriver implements StorageDriverInterface {
     }
 
     public function readContent(string $relPath): ?string {
+        $rel = $this->normalizeRel($relPath);
+        if ($rel === '') {
+            return null;
+        }
         [$conn, $err] = $this->connect();
         if (!$conn) {
             return null;
         }
-        $tmp = @fopen('php://temp', 'r+b');
+        $tmp = @fopen('php://temp/maxmemory:2097152', 'r+b');
         if (!$tmp) {
             $this->disconnect($conn);
             return null;
         }
         try {
-            $remote = $this->buildRemotePath($relPath);
-            if (!@ftp_fget($conn, $tmp, $remote, FTP_BINARY)) {
+            $remote = $this->buildRemotePath($rel);
+
+            // Fast pre-check via FTP SIZE (still enforced mid-stream below against lying servers)
+            $remoteSize = @ftp_size($conn, $remote);
+            if ($remoteSize > $this->maxReadBytes) {
                 return null;
             }
+
+            // SEC-2026-H05: Stream transfer in chunks via ftp_nb_fget and abort immediately if bytes exceed maxReadBytes
+            if (function_exists('ftp_nb_fget') && function_exists('ftp_nb_continue')) {
+                $ret = @ftp_nb_fget($conn, $tmp, $remote, FTP_BINARY);
+                while ($ret === FTP_MOREDATA) {
+                    $written = @ftell($tmp);
+                    if ($written === false || $written > $this->maxReadBytes) {
+                        return null;
+                    }
+                    $ret = @ftp_nb_continue($conn);
+                }
+                if ($ret !== FTP_FINISHED) {
+                    return null;
+                }
+            } else {
+                if (!@ftp_fget($conn, $tmp, $remote, FTP_BINARY)) {
+                    return null;
+                }
+            }
+
+            $st = @fstat($tmp);
+            if (is_array($st) && isset($st['size']) && (int)$st['size'] > $this->maxReadBytes) {
+                return null;
+            }
+
             rewind($tmp);
-            $data = stream_get_contents($tmp);
-            return is_string($data) ? $data : null;
+            $data = stream_get_contents($tmp, $this->maxReadBytes + 1);
+            if (!is_string($data) || strlen($data) > $this->maxReadBytes) {
+                return null;
+            }
+            return $data;
         } finally {
             fclose($tmp);
             $this->disconnect($conn);
@@ -383,7 +476,10 @@ class FtpStorageDriver implements StorageDriverInterface {
     /**
      * @param mixed $conn
      */
-    private function deleteDirRecursive($conn, string $remoteDir): bool {
+    private function deleteDirRecursive($conn, string $remoteDir, int $depth = 0): bool {
+        if ($depth > self::MAX_DELETE_DEPTH) {
+            return false;
+        }
         $entries = @ftp_nlist($conn, $remoteDir);
         if (is_array($entries)) {
             foreach ($entries as $entry) {
@@ -391,7 +487,7 @@ class FtpStorageDriver implements StorageDriverInterface {
                 if ($base === '.' || $base === '..' || $base === '') continue;
                 $child = rtrim($remoteDir, '/') . '/' . $base;
                 if (!@ftp_delete($conn, $child)) {
-                    $this->deleteDirRecursive($conn, $child);
+                    $this->deleteDirRecursive($conn, $child, $depth + 1);
                 }
             }
         }
