@@ -7,13 +7,20 @@ services:
     image: ${ATELIER_IMAGE:-ghcr.io/oktailb/atelier:latest}
     container_name: atelier-cloud
     restart: unless-stopped
+    user: "82:82"
+    read_only: true
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777
+      - /run:rw,noexec,nosuid,nodev,uid=82,gid=82,mode=0755,size=32m
     ports:
-      - "127.0.0.1:${ATELIER_PORT:-8080}:80"
+      - "127.0.0.1:${ATELIER_PORT:-8080}:8080"
     volumes:
       - atelier_storage:/var/www/html/storage
-      - atelier_config:/var/www/html/config
+      - atelier_config:/var/www/html/config:ro
       - atelier_external_apps:/var/www/html/apps/external
     environment:
       TZ: "${TZ:-Europe/Paris}"
@@ -23,7 +30,7 @@ services:
     #   - "traefik.http.routers.atelier.rule=Host(`cloud.example.com`)"
     #   - "traefik.http.routers.atelier.entrypoints=websecure"
     #   - "traefik.http.routers.atelier.tls.certresolver=letsencrypt"
-    #   - "traefik.http.services.atelier.loadbalancer.server.port=80"
+    #   - "traefik.http.services.atelier.loadbalancer.server.port=8080"
 
 volumes:
   atelier_storage:

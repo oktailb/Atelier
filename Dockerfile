@@ -47,20 +47,31 @@ ARG ATELIER_BUILD_IMAGE=ghcr.io/oktailb/atelier
 
 WORKDIR /var/www/html
 
-COPY . /var/www/html
+COPY --chown=root:root . /var/www/html
+COPY docker/nginx-main.conf /etc/nginx/nginx.conf
 COPY docker/nginx.conf /etc/nginx/http.d/default.conf
 COPY docker/php.ini /usr/local/etc/php/conf.d/99-atelier.ini
+COPY docker/php-fpm-pool.conf /usr/local/etc/php-fpm.d/zzz-atelier-security.conf
 COPY docker/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 
+# SEC-2026-H12: Disable TCP 0.0.0.0:9000 FastCGI listener, keep config/ strictly read-only root:root, and run non-root (www-data)
 RUN php -r 'file_put_contents("/var/www/html/BUILD_INFO.json", json_encode(["sha"=>$argv[1],"ref"=>$argv[2],"built_at"=>$argv[3],"image"=>$argv[4]], JSON_UNESCAPED_SLASHES) . "\n");' \
       "$ATELIER_BUILD_SHA" "$ATELIER_BUILD_REF" "$ATELIER_BUILD_DATE" "$ATELIER_BUILD_IMAGE" \
-    && mkdir -p /var/www/html/storage/media /var/www/html/storage/users /var/www/html/storage/backups /var/www/html/storage/session /var/www/html/storage/.thumbnails /run/nginx \
-    && chown -R www-data:www-data /var/www/html/storage /var/www/html/config \
-    && chmod 0640 /var/www/html/BUILD_INFO.json
+    && sed -i '/^listen[[:space:]]*=/d' /usr/local/etc/php-fpm.d/zz-docker.conf /usr/local/etc/php-fpm.d/www.conf \
+    && mkdir -p /var/www/html/storage/media /var/www/html/storage/users /var/www/html/storage/backups /var/www/html/storage/session /var/www/html/storage/.thumbnails /var/www/html/apps/external /run \
+    && chown -R root:root /var/www/html \
+    && chmod -R a-w /var/www/html/config \
+    && chown -R www-data:www-data /var/www/html/storage /var/www/html/apps/external /run \
+    && chown root:www-data /var/www/html/BUILD_INFO.json \
+    && chmod 0640 /var/www/html/BUILD_INFO.json \
+    && php-fpm -t \
+    && nginx -t
 
-EXPOSE 80
+USER www-data
+
+EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget -qO- http://127.0.0.1/api.php?action=get_locales > /dev/null || exit 1
+  CMD wget -qO- http://127.0.0.1:8080/api.php?action=get_locales > /dev/null || exit 1
 
 CMD ["/usr/bin/supervisord", "-c", "/etc/supervisor/conf.d/supervisord.conf"]

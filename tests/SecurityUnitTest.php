@@ -146,6 +146,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026H09DeliveryGalleryImplicitPrivateSubfolderIsolation();
         $this->testSec2026H10SvgSanitizerFailClosedAndBypassClosures();
         $this->testSec2026H11CatalogSignatureBypassPemP521AndHttpsOnly();
+        $this->testSec2026H12DockerFpmSocketNonRootReadOnlyHardening();
 
         $_SESSION = $saved_session;
 
@@ -11235,6 +11236,60 @@ SVG;
             \Atelier\Kernel\Data\AtelierStore::resetCache();
             if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
         }
+    }
+
+    /**
+     * SEC-2026-H12: Hardened Docker runtime — PHP-FPM bound to Unix socket (0660, no TCP 0.0.0.0:9000),
+     * non-root `USER www-data`, `cap_drop: [ALL]`, `read_only: true` + `tmpfs`, and read-only `config/` (`root:root`).
+     */
+    private function testSec2026H12DockerFpmSocketNonRootReadOnlyHardening(): void {
+        echo "\n🧪 [SEC-2026-H12] Durcissement Docker (PHP-FPM socket Unix 0660, non-root, read_only, cap_drop ALL & config/ RO)...\n";
+
+        $dockerfile = (string)@file_get_contents($this->base_dir . '/Dockerfile');
+        $compose = (string)@file_get_contents($this->base_dir . '/docker-compose.yml');
+        $fpmPool = (string)@file_get_contents($this->base_dir . '/docker/php-fpm-pool.conf');
+        $nginxMain = (string)@file_get_contents($this->base_dir . '/docker/nginx-main.conf');
+        $nginxSite = (string)@file_get_contents($this->base_dir . '/docker/nginx.conf');
+        $supervisor = (string)@file_get_contents($this->base_dir . '/docker/supervisord.conf');
+
+        // 1. PHP-FPM pool binds strictly to Unix socket 0660 (never TCP 0.0.0.0:9000), zz-docker.conf stripped
+        $fpmOk = strpos($fpmPool, 'listen = /run/php-fpm.sock') !== false
+            && strpos($fpmPool, 'listen.mode = 0660') !== false
+            && preg_match('/^\s*listen\s*=.*9000/m', $fpmPool) !== 1
+            && strpos($dockerfile, 'docker/php-fpm-pool.conf /usr/local/etc/php-fpm.d/zzz-atelier-security.conf') !== false
+            && strpos($dockerfile, '/usr/local/etc/php-fpm.d/zz-docker.conf') !== false
+            && strpos($nginxSite, 'fastcgi_pass unix:/run/php-fpm.sock;') !== false
+            && strpos($nginxSite, '127.0.0.1:9000') === false;
+
+        // 2. Non-root runtime (USER www-data + unprivileged port 8080 + supervisord without user=root + nginx-main without user directive)
+        $nonRootOk = preg_match('/^\s*USER\s+www-data\s*$/m', $dockerfile) === 1
+            && strpos($dockerfile, 'EXPOSE 8080') !== false
+            && strpos($nginxSite, 'listen 8080 default_server;') !== false
+            && strpos($nginxMain, 'pid /run/nginx.pid;') !== false
+            && preg_match('/^\s*user\s+/m', $nginxMain) !== 1
+            && strpos($supervisor, 'user=root') === false
+            && strpos($supervisor, 'user=www-data') !== false
+            && strpos($supervisor, 'pidfile=/run/supervisord.pid') !== false;
+
+        // 3. config/ strictly read-only root:root in image AND mounted :ro in docker-compose.yml
+        $configRoOk = strpos($dockerfile, 'chown -R root:root /var/www/html') !== false
+            && strpos($dockerfile, 'chmod -R a-w /var/www/html/config') !== false
+            && strpos($dockerfile, 'chown -R www-data:www-data /var/www/html/storage /var/www/html/config') === false
+            && strpos($compose, 'atelier_config:/var/www/html/config:ro') !== false;
+
+        // 4. docker-compose.yml: read_only, cap_drop ALL, no-new-privileges, user 82:82, hardened tmpfs & localhost binding
+        $composeOk = strpos($compose, 'read_only: true') !== false
+            && preg_match('/cap_drop:\s*\r?\n\s*-\s*ALL\b/', $compose) === 1
+            && strpos($compose, 'no-new-privileges:true') !== false
+            && strpos($compose, 'user: "82:82"') !== false
+            && strpos($compose, '/tmp:rw,noexec,nosuid,nodev') !== false
+            && strpos($compose, '/run:rw,noexec,nosuid,nodev') !== false
+            && strpos($compose, '127.0.0.1:${ATELIER_PORT:-8080}:8080') !== false;
+
+        $this->assert(
+            "SEC-2026-H12: Docker durci (PHP-FPM unix:/run/php-fpm.sock 0660 sans port 9000, USER www-data:8080, cap_drop ALL, read_only + tmpfs noexec & config/ root:root :ro)",
+            $fpmOk && $nonRootOk && $configRoOk && $composeOk
+        );
     }
 }
 
