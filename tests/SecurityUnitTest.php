@@ -154,6 +154,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026M01UndefinedMethodFixes();
         $this->testSec2026M02CalendarMomE2eeQuotaAndAutomationRateLimit();
         $this->testSec2026M03ExtRbacOverridesAndNoResharePersistence();
+        $this->testSec2026M04FullSessionWipeOnLogout();
 
         $_SESSION = $saved_session;
 
@@ -12413,6 +12414,48 @@ PHP;
             $_POST = $savedPost;
             \Atelier\Kernel\Data\AtelierStore::resetCache();
             if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-M04: `AuthManager::logoutSession()` must wipe the entire `$_SESSION` array
+     * (purging `atelier_gpicker_token`, OAuth `client_secret`, `atelier_unlocked_polls`,
+     * `atelier_webauthn_*`, `tribune_*`, etc.) and rotate `csrf_token`.
+     */
+    private function testSec2026M04FullSessionWipeOnLogout(): void {
+        echo "\n🧪 [SEC-2026-M04] Nettoyage complet de session au logout (gpicker, OAuth secrets, polls & rotation CSRF)...\n";
+        $savedSess = $_SESSION;
+        try {
+            $_SESSION = [
+                'csrf_token'               => 'old_csrf_token_before_logout_1234567890abcdef',
+                'atelier_user'             => ['id' => 1, 'username' => 'alice', 'role' => 'user'],
+                'atelier_admin_logged'     => true,
+                'is_admin'                 => true,
+                'atelier_gpicker_token'    => ['access_token' => 'ya29.secret_gpicker', 'expires_at' => time() + 3600],
+                'atelier_oauth_gdrive'     => ['client_secret' => 'GOCSPX-secret-oauth-val', 'state' => 'st1'],
+                'atelier_unlocked_polls'   => ['poll_tok_secret' => time()],
+                'atelier_unlocked_folders' => ['users/alice/private' => true],
+                'unlocked_dirs'            => ['/tmp/secret'],
+                'atelier_unlocked_shares'  => ['share_tok_1' => time()],
+                'tribune_csrf_board1'      => 'tcsrf',
+                'tribune_oauth_state_b1'   => 'tstate',
+                'custom_app_secret_key'    => 'must_be_wiped'
+            ];
+
+            \Atelier\Kernel\Auth\AuthManager::logoutSession();
+
+            $keysAfter = array_keys($_SESSION);
+            $onlyFreshCsrf = ($keysAfter === ['csrf_token'])
+                && is_string($_SESSION['csrf_token'] ?? null)
+                && strlen((string)$_SESSION['csrf_token']) >= 32
+                && $_SESSION['csrf_token'] !== 'old_csrf_token_before_logout_1234567890abcdef';
+
+            $this->assert(
+                "SEC-2026-M04: AuthManager::logoutSession() réinitialise totalement \$_SESSION (purge gpicker, OAuth client_secret, polls, dossiers/partages) et régénère csrf_token",
+                $onlyFreshCsrf
+            );
+        } finally {
+            $_SESSION = $savedSess;
         }
     }
 }

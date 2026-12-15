@@ -145,36 +145,19 @@ class AuthManager {
     }
 
     /**
-     * Clears both legacy admin, multi-user session state, and any unlocked private folders/share links.
+     * SEC-2026-M04: Fully wipes all PHP session state (auth, unlocked folders/shares/polls, OAuth secrets,
+     * Google Picker tokens, WebAuthn challenges, Tribune states, etc.), rotates the CSRF token, and
+     * regenerates the session ID to eliminate cross-user leakage on shared browsers.
      */
     public static function logoutSession(?string $projectRoot = null): void {
         self::ensureSessionStarted();
         if ($projectRoot !== null && $projectRoot !== '') {
             SessionRegistry::markCurrentRevoked($projectRoot);
         }
-        unset(
-            $_SESSION['atelier_admin_logged'],
-            $_SESSION['is_admin'],
-            $_SESSION['atelier_user'],
-            $_SESSION['atelier_2fa_pending'],
-            $_SESSION['atelier_totp_pending'],
-            $_SESSION['atelier_session_token'],
-            $_SESSION['atelier_session_touched_at'],
-            $_SESSION['atelier_oidc_state'],
-            $_SESSION['atelier_unlocked_folders'],
-            $_SESSION['unlocked_dirs'],
-            $_SESSION['atelier_unlocked_shares']
-        );
-        foreach (array_keys($_SESSION) as $sessKey) {
-            if (is_string($sessKey) && (strpos($sessKey, 'tribune_csrf_') === 0 || strpos($sessKey, 'tribune_oauth_state_') === 0)) {
-                unset($_SESSION[$sessKey]);
-            }
-        }
-        if (PHP_SAPI !== 'cli') {
-            \Atelier\Kernel\Security\CsrfManager::regenerateToken();
-            if (session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
-                @session_regenerate_id(true);
-            }
+        $_SESSION = [];
+        \Atelier\Kernel\Security\CsrfManager::regenerateToken();
+        if (PHP_SAPI !== 'cli' && session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
+            @session_regenerate_id(true);
         }
     }
 
