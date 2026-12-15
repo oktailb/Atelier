@@ -201,6 +201,7 @@ class GooglePickerService {
     /**
      * Downloads selected Google Photos Picker items directly into an Atelier VFS folder.
      *
+     * @param array<string, mixed> $options
      * @param callable|null $progressCb Optional callback `function(int $percent): void`
      */
     public static function importSelectedItems(
@@ -210,7 +211,8 @@ class GooglePickerService {
         string $accessToken,
         array $items,
         array $mediaTypes = [],
-        ?callable $progressCb = null
+        ?callable $progressCb = null,
+        array $options = []
     ): array {
         if ($accessToken === '') {
             return ['success' => false, 'status' => 401, 'error' => 'Missing Google Photos Picker access token.'];
@@ -218,6 +220,14 @@ class GooglePickerService {
         if (empty($items)) {
             return ['success' => false, 'status' => 400, 'error' => 'No selected items to import.'];
         }
+
+        $enforceAcl = !array_key_exists('enforce_acl', $options) || !empty($options['enforce_acl']);
+        $actorIsAdmin = array_key_exists('actor_is_admin', $options)
+            ? !empty($options['actor_is_admin'])
+            : \Atelier\Kernel\Auth\AuthManager::isAdminLoggedIn();
+        $actorUserId = (isset($options['actor_user_id']) && $options['actor_user_id'] !== null && (int)$options['actor_user_id'] > 0)
+            ? (int)$options['actor_user_id']
+            : null;
 
         $targetRel = trim(str_replace('\\', '/', $targetRelDir), '/');
         if ($targetRel !== '' && (strpos($targetRel, '..') !== false || strpos($targetRel, "\0") !== false)) {
@@ -243,13 +253,21 @@ class GooglePickerService {
         }
         $realMedia = rtrim(str_replace('\\', '/', $realMedia), '/');
 
-        // AUD-2026-32: Route users/... targets via PathValidator::resolveVirtualTarget()
-        $vt = PathValidator::resolveVirtualTarget($targetRel, $mediaDir);
-        if ($vt === null) {
-            return ['success' => false, 'status' => 403, 'error' => 'Target directory escapes media root.'];
+        // SEC-2026-H08: Reject dot-directories (.templates/.private/.password) and enforce DotfileManager ACLs BEFORE mkdir()
+        $targetCheck = \Atelier\Kernel\FS\ArchiveImportService::validateImportTargetDir(
+            $projectRoot,
+            $mediaDir,
+            $targetRel,
+            $enforceAcl,
+            $actorIsAdmin,
+            $actorUserId
+        );
+        if (empty($targetCheck['ok'])) {
+            return ['success' => false, 'status' => (int)$targetCheck['status'], 'error' => (string)$targetCheck['error']];
         }
-        $realSandbox = $vt['sandbox'];
-        $destAbs = $vt['abs'];
+        $targetRel = (string)$targetCheck['target_rel'];
+        $realSandbox = (string)$targetCheck['sandbox'];
+        $destAbs = (string)$targetCheck['dest_abs'];
         if (!is_dir($destAbs) && !@mkdir($destAbs, 0755, true)) {
             return ['success' => false, 'status' => 500, 'error' => 'Unable to create target import directory.'];
         }

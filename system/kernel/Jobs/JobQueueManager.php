@@ -437,9 +437,12 @@ class JobQueueManager {
                     $archiveAbs,
                     $targetRel,
                     [
-                        'format'      => (string)($payload['format'] ?? 'auto'),
-                        'deduplicate' => !array_key_exists('deduplicate', $payload) || !empty($payload['deduplicate']),
-                        'media_types' => $mediaTypes
+                        'format'         => (string)($payload['format'] ?? 'auto'),
+                        'deduplicate'    => !array_key_exists('deduplicate', $payload) || !empty($payload['deduplicate']),
+                        'media_types'    => $mediaTypes,
+                        'enforce_acl'    => true,
+                        'actor_is_admin' => $ownerIsAdmin,
+                        'actor_user_id'  => $ownerUserId
                     ],
                     static function (int $pct) use ($store, $jobId): void {
                         $store->update('background_jobs', ['progress' => max(5, min(99, $pct))], ['id' => $jobId]);
@@ -468,7 +471,12 @@ class JobQueueManager {
                     $mediaTypes,
                     static function (int $pct) use ($store, $jobId): void {
                         $store->update('background_jobs', ['progress' => max(5, min(99, $pct))], ['id' => $jobId]);
-                    }
+                    },
+                    [
+                        'enforce_acl'    => true,
+                        'actor_is_admin' => $ownerIsAdmin,
+                        'actor_user_id'  => $ownerUserId
+                    ]
                 );
                 if (empty($gpRes['success'])) {
                     throw new \RuntimeException((string)($gpRes['error'] ?? 'Google Photos Picker import failed.'));

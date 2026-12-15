@@ -142,6 +142,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026H05FtpSsrfPasvDnsRebindingAndReadCap();
         $this->testSec2026H06SftpDnsRebindingOracleAndReadCap();
         $this->testSec2026H07FfmpegFfprobeProtocolWhitelistAndImageMagick();
+        $this->testSec2026H08CloudImporterPrivateDotDirAndSha256Oracle();
 
         $_SESSION = $saved_session;
 
@@ -8075,9 +8076,6 @@ HTACCESS;
                     $za->close();
                 }
                 @unlink($zipOkRes['zip_path']);
-            }
-
-            $this->assert(
                 "Phase D (Galerie Livraison Client): mot de passe (401->200), filigrane GD, isolation .private/traversal, verrouillage HD (403), proofing favoris/étoiles/commentaires/soumission+verrou (423), revue Lightroom & ZIP HD sélectif",
                 !empty($created['success']) && $token !== ''
                 && ($guestSummary['status'] ?? 0) === 403
@@ -10446,6 +10444,200 @@ PHPCODE;
             $this->assert(
                 "SEC-2026-H07: FFmpeg/FFprobe verrouillés sur -protocol_whitelist file + magic bytes vidéo (HLS/concat/ATE2/txt rejetés), video_preview durci (400/failed) & ImageMagick borné par codeur explicite + -limit",
                 $videoGuardOk && $ffmpegCmdsOk && $jobGuardOk && $imOk && $sitesOk
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            $_POST = $savedPost;
+            $_GET = $savedGet;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-H08: Cloud importers (`start_cloud_archive_import`, `gpicker_import_selection`,
+     * `ArchiveImportService`, `GooglePickerService`) must reject dot-directories (`.templates`,
+     * `.private`, `.password`), enforce `DotfileManager::isDirAccessible()` on the nearest existing
+     * ancestor, block ZIP extraction into restricted subfolders, and exclude restricted trees from
+     * SHA-256 deduplication (closing the file-existence oracle).
+     */
+    private function testSec2026H08CloudImporterPrivateDotDirAndSha256Oracle(): void {
+        echo "\n[Test SEC-2026-H08] Importateurs Cloud : blocage .private/.password/dot-dirs & fermeture oracle SHA-256...\n";
+
+        $tmpRoot = sys_get_temp_dir() . '/atelier_sec_h08_' . bin2hex(random_bytes(5));
+        @mkdir($tmpRoot . '/storage/users', 0777, true);
+        @mkdir($tmpRoot . '/config', 0777, true);
+        @mkdir($tmpRoot . '/vault_priv', 0777, true);
+        @mkdir($tmpRoot . '/vault_pwd', 0777, true);
+        @mkdir($tmpRoot . '/private', 0777, true);
+        @mkdir($tmpRoot . '/.templates', 0777, true);
+        @mkdir($tmpRoot . '/public_album', 0777, true);
+
+        $savedSess = $_SESSION;
+        $savedPost = $_POST;
+        $savedGet = $_GET;
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            $_POST = [];
+            $_GET = [];
+
+            file_put_contents($tmpRoot . '/vault_priv/.private', '');
+            file_put_contents($tmpRoot . '/vault_priv/secret_doc.jpg', 'SUPER_SECRET_BYTES_12345');
+            file_put_contents($tmpRoot . '/vault_pwd/.password', password_hash('LockPwd2026!', PASSWORD_BCRYPT));
+            file_put_contents($tmpRoot . '/vault_pwd/pwd_doc.jpg', 'PWD_SECRET_BYTES_67890');
+            file_put_contents($tmpRoot . '/private/implicit_priv.jpg', 'IMPLICIT_PRIVATE_BYTES');
+            file_put_contents($tmpRoot . '/.templates/tpl_secret.txt', 'TPL_SECRET_BYTES');
+            file_put_contents($tmpRoot . '/public_album/visible.jpg', 'VISIBLE_PUBLIC_BYTES');
+
+            // Create regular user Bob and grant can_upload on public gallery
+            \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpRoot, [
+                'username' => 'h08_bob',
+                'password' => 'BobImport!2026#H08',
+                'role'     => 'user',
+                'email'    => 'h08_bob@example.test'
+            ]);
+            $bob = \Atelier\Kernel\Auth\UserManager::findByUsername($tmpRoot, 'h08_bob');
+            $bobId = (int)$bob['id'];
+            \Atelier\Kernel\FS\PermissionsManager::savePermissions($tmpRoot, ['can_upload' => true]);
+
+            // Build probe ZIP archive
+            $zipPath = $tmpRoot . '/probe.zip';
+            $za = new \ZipArchive();
+            $za->open($zipPath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+            $za->addFromString('probe_priv.jpg', 'SUPER_SECRET_BYTES_12345');
+            $za->addFromString('probe_pwd.jpg', 'PWD_SECRET_BYTES_67890');
+            $za->addFromString('probe_impl.jpg', 'IMPLICIT_PRIVATE_BYTES');
+            $za->addFromString('probe_vis.jpg', 'VISIBLE_PUBLIC_BYTES');
+            $za->addFromString('vault_priv/sneaky_inject.jpg', 'INJECTED_PRIV');
+            $za->addFromString('vault_pwd/sub/sneaky_pwd.jpg', 'INJECTED_PWD');
+            $za->addFromString('private/sneaky_implicit.jpg', 'INJECTED_IMPL');
+            $za->close();
+
+            \Atelier\Kernel\Auth\AuthManager::logoutSession();
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($bob);
+            $ctx = [
+                'base_dir'     => $tmpRoot,
+                'project_root' => $tmpRoot,
+                'media_types'  => ['image' => ['jpg', 'png'], 'document' => ['txt']]
+            ];
+
+            // 1. Dot-directories rejected (400) on Archive & Google Picker
+            $dotTplRej = \Atelier\Kernel\Actions\StorageActions::handle('start_cloud_archive_import', [], array_merge($ctx, [
+                'raw_body' => ['archive_path' => 'probe.zip', 'target_dir' => '.templates', 'run_now' => true]
+            ]));
+            $dotSubRej = \Atelier\Kernel\Actions\StorageActions::handle('start_cloud_archive_import', [], array_merge($ctx, [
+                'raw_body' => ['archive_path' => 'probe.zip', 'target_dir' => 'public_album/.hidden', 'run_now' => true]
+            ]));
+            $gpDotRej = \Atelier\Kernel\Storage\GooglePickerService::importSelectedItems(
+                $tmpRoot, $tmpRoot, '.templates', 'fake_tok', [['id' => '1', 'baseUrl' => 'https://lh3.googleusercontent.com/x']]
+            );
+
+            // 2. .private / .password / private/ targets & non-existing children rejected (403) BEFORE mkdir()
+            $privDirRej = \Atelier\Kernel\Actions\StorageActions::handle('start_cloud_archive_import', [], array_merge($ctx, [
+                'raw_body' => ['archive_path' => 'probe.zip', 'target_dir' => 'vault_priv', 'run_now' => true]
+            ]));
+            $privChildRej = \Atelier\Kernel\Actions\StorageActions::handle('start_cloud_archive_import', [], array_merge($ctx, [
+                'raw_body' => ['archive_path' => 'probe.zip', 'target_dir' => 'vault_priv/new_sub', 'run_now' => true]
+            ]));
+            $pwdChildRej = \Atelier\Kernel\Actions\StorageActions::handle('start_cloud_archive_import', [], array_merge($ctx, [
+                'raw_body' => ['archive_path' => 'probe.zip', 'target_dir' => 'vault_pwd/new_sub', 'run_now' => true]
+            ]));
+            $implPrivRej = \Atelier\Kernel\Actions\StorageActions::handle('start_cloud_archive_import', [], array_merge($ctx, [
+                'raw_body' => ['archive_path' => 'probe.zip', 'target_dir' => 'public_album/private', 'run_now' => true]
+            ]));
+            $gpPrivRej = \Atelier\Kernel\Storage\GooglePickerService::importSelectedItems(
+                $tmpRoot, $tmpRoot, 'vault_priv/gp_sub', 'fake_tok', [['id' => '1', 'baseUrl' => 'https://lh3.googleusercontent.com/x']]
+            );
+            $noMkdirLeak = !is_dir($tmpRoot . '/vault_priv/new_sub')
+                && !is_dir($tmpRoot . '/vault_pwd/new_sub')
+                && !is_dir($tmpRoot . '/public_album/private')
+                && !is_dir($tmpRoot . '/vault_priv/gp_sub');
+
+            // 3. SHA-256 deduplication oracle CLOSED + nested ZIP entries targeting restricted subdirs BLOCKED
+            $rootImport = \Atelier\Kernel\Actions\StorageActions::handle('start_cloud_archive_import', [], array_merge($ctx, [
+                'raw_body' => ['archive_path' => 'probe.zip', 'target_dir' => 'public_album', 'deduplicate' => true, 'run_now' => true]
+            ]));
+            // Now import into public root ("") where vault_priv, vault_pwd, private, .templates & public_album live as siblings!
+            $zipRootPath = $tmpRoot . '/probe_root.zip';
+            $za2 = new \ZipArchive();
+            $za2->open($zipRootPath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+            $za2->addFromString('probe_priv.jpg', 'SUPER_SECRET_BYTES_12345');
+            $za2->addFromString('probe_pwd.jpg', 'PWD_SECRET_BYTES_67890');
+            $za2->addFromString('probe_impl.jpg', 'IMPLICIT_PRIVATE_BYTES');
+            $za2->addFromString('probe_vis.jpg', 'VISIBLE_PUBLIC_BYTES');
+            $za2->addFromString('vault_priv/sneaky_inject.jpg', 'INJECTED_PRIV');
+            $za2->addFromString('vault_pwd/sub/sneaky_pwd.jpg', 'INJECTED_PWD');
+            $za2->addFromString('private/sneaky_implicit.jpg', 'INJECTED_IMPL');
+            $za2->close();
+
+            $oracleTest = \Atelier\Kernel\FS\ArchiveImportService::importArchive($tmpRoot, $tmpRoot, $zipRootPath, '', [
+                'deduplicate'    => true,
+                'media_types'    => ['image' => ['jpg', 'png']],
+                'enforce_acl'    => true,
+                'actor_is_admin' => false
+            ]);
+            // Note: probe_vis.jpg matches public_album/visible.jpg (+ probe_priv/pwd/impl were ALREADY imported into public_album above!)
+            // Better: run oracle test BEFORE importing into public_album? No, probe_priv was imported into public_album ONLY if we didn't clean public_album!
+            // Wait: let's isolate oracleTest cleanly by using a fresh secret payload that was NOT in probe.zip!
+            file_put_contents($tmpRoot . '/vault_priv/only_in_private.jpg', 'ONLY_IN_PRIVATE_99999');
+            file_put_contents($tmpRoot . '/vault_pwd/only_in_pwd.jpg', 'ONLY_IN_PWD_88888');
+            file_put_contents($tmpRoot . '/private/only_in_impl.jpg', 'ONLY_IN_IMPL_77777');
+            $zipOracle = $tmpRoot . '/oracle_clean.zip';
+            $za3 = new \ZipArchive();
+            $za3->open($zipOracle, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+            $za3->addFromString('o1.jpg', 'ONLY_IN_PRIVATE_99999');
+            $za3->addFromString('o2.jpg', 'ONLY_IN_PWD_88888');
+            $za3->addFromString('o3.jpg', 'ONLY_IN_IMPL_77777');
+            $za3->addFromString('o_vis.jpg', 'VISIBLE_PUBLIC_BYTES');
+            $za3->addFromString('vault_priv/blocked1.jpg', 'NO_WRITE_1');
+            $za3->addFromString('vault_pwd/deep/blocked2.jpg', 'NO_WRITE_2');
+            $za3->addFromString('private/blocked3.jpg', 'NO_WRITE_3');
+            $za3->close();
+
+            $oracleClean = \Atelier\Kernel\FS\ArchiveImportService::importArchive($tmpRoot, $tmpRoot, $zipOracle, '', [
+                'deduplicate'    => true,
+                'media_types'    => ['image' => ['jpg', 'png']],
+                'enforce_acl'    => true,
+                'actor_is_admin' => false
+            ]);
+            $oracleClosedOk = ($oracleClean['status'] ?? 0) === 200
+                && (int)($oracleClean['duplicates'] ?? -1) === 1 // ONLY o_vis.jpg matched public_album/visible.jpg!
+                && (int)($oracleClean['imported_count'] ?? -1) === 3 // o1, o2, o3 NOT revealed as duplicates!
+                && !file_exists($tmpRoot . '/vault_priv/blocked1.jpg')
+                && !file_exists($tmpRoot . '/vault_pwd/deep/blocked2.jpg')
+                && !is_dir($tmpRoot . '/vault_pwd/deep')
+                && !file_exists($tmpRoot . '/private/blocked3.jpg');
+
+            // 4. Headless CLI worker isolation (no HTTP session, actor_user_id = Bob)
+            \Atelier\Kernel\Auth\AuthManager::logoutSession();
+            $workerPrivRej = \Atelier\Kernel\FS\ArchiveImportService::importArchive($tmpRoot, $tmpRoot, $zipOracle, 'vault_priv/worker_sub', [
+                'enforce_acl'    => true,
+                'actor_is_admin' => false,
+                'actor_user_id'  => $bobId
+            ]);
+            $workerDotRej = \Atelier\Kernel\FS\ArchiveImportService::importArchive($tmpRoot, $tmpRoot, $zipOracle, '.templates', [
+                'enforce_acl'    => true,
+                'actor_is_admin' => false,
+                'actor_user_id'  => $bobId
+            ]);
+
+            $this->assert(
+                "SEC-2026-H08: Importateurs Cloud bloquent dot-dirs (400), .private/.password/private/ & enfants (403 sans mkdir), écriture ZIP vers sous-dossiers privés, oracle SHA-256 (duplicates=1 public seul) & isolation worker",
+                ($dotTplRej['status'] ?? 0) === 400
+                && ($dotSubRej['status'] ?? 0) === 400
+                && ($gpDotRej['status'] ?? 0) === 400
+                && ($privDirRej['status'] ?? 0) === 403
+                && ($privChildRej['status'] ?? 0) === 403
+                && ($pwdChildRej['status'] ?? 0) === 403
+                && ($implPrivRej['status'] ?? 0) === 403
+                && ($gpPrivRej['status'] ?? 0) === 403
+                && $noMkdirLeak
+                && ($rootImport['status'] ?? 0) === 200
+                && ($oracleTest['status'] ?? 0) === 200
+                && $oracleClosedOk
+                && ($workerPrivRej['status'] ?? 0) === 403
+                && ($workerDotRej['status'] ?? 0) === 400
             );
         } finally {
             $_SESSION = $savedSess;

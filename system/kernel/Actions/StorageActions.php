@@ -606,6 +606,11 @@ class StorageActions {
                     || \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($targetDir, $base_dir))) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_save_denied')]];
             }
+            // SEC-2026-H08: Reject dot-directories (.templates/.private/.password) and enforce DotfileManager ACLs on existing ancestor
+            $impTargetCheck = \Atelier\Kernel\FS\ArchiveImportService::validateImportTargetDir($project_root, $base_dir, $targetDir, true, $isAdmin, null);
+            if (empty($impTargetCheck['ok'])) {
+                return ['status' => (int)$impTargetCheck['status'], 'data' => ['success' => false, 'error' => (string)$impTargetCheck['error']]];
+            }
 
             // Early E2EE guard before enqueuing
             if (strcasecmp($targetDir, 'users') === 0 || stripos($targetDir, 'users/') === 0) {
@@ -635,9 +640,11 @@ class StorageActions {
             }
 
             $res = \Atelier\Kernel\FS\ArchiveImportService::importArchive($project_root, $base_dir, $archiveAbs, $targetDir, [
-                'format'      => $format,
-                'deduplicate' => $deduplicate,
-                'media_types' => $media_types
+                'format'         => $format,
+                'deduplicate'    => $deduplicate,
+                'media_types'    => $media_types,
+                'enforce_acl'    => true,
+                'actor_is_admin' => $isAdmin
             ]);
             return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
         }
@@ -844,6 +851,11 @@ class StorageActions {
                     || \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($targetDir, $base_dir))) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_save_denied')]];
             }
+            // SEC-2026-H08: Reject dot-directories (.templates/.private/.password) and enforce DotfileManager ACLs on existing ancestor
+            $gpTargetCheck = \Atelier\Kernel\FS\ArchiveImportService::validateImportTargetDir($project_root, $base_dir, $targetDir, true, $isAdmin, null);
+            if (empty($gpTargetCheck['ok'])) {
+                return ['status' => (int)$gpTargetCheck['status'], 'data' => ['success' => false, 'error' => (string)$gpTargetCheck['error']]];
+            }
 
             if (strcasecmp($targetDir, 'users') === 0 || stripos($targetDir, 'users/') === 0) {
                 $cryptoPol = \Atelier\Kernel\Security\CryptoPolicyService::getPolicy($project_root);
@@ -873,7 +885,12 @@ class StorageActions {
                 $targetDir,
                 $accessToken,
                 $items,
-                $media_types
+                $media_types,
+                null,
+                [
+                    'enforce_acl'    => true,
+                    'actor_is_admin' => $isAdmin
+                ]
             );
             return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
         }

@@ -17,6 +17,9 @@
 namespace Atelier\Kernel\FS;
 
 use Atelier\Kernel\Auth\AuditLogger;
+use Atelier\Kernel\Auth\AuthManager;
+use Atelier\Kernel\Auth\ShareManager;
+use Atelier\Kernel\Auth\UserManager;
 use Atelier\Kernel\Media\FormatRegistry;
 use Atelier\Kernel\Security\CryptoPolicyService;
 use Atelier\Kernel\Security\PathValidator;
@@ -271,6 +274,130 @@ class ArchiveImportService {
     }
 
     /**
+     * Validates a cloud-importer destination directory (`target_dir`) against:
+     *   - Control characters, drive letters, `..`, dot-directories (`.private`, `.password`, `.templates`, `.thumbnails`), `__MACOSX`
+     *   - Symlinks along the existing path prefix
+     *   - `DotfileManager::isDirAccessible()` on the nearest existing ancestor (and `private/` naming rule)
+     *   - Headless worker isolation when `$actorUserId` is supplied without an HTTP session
+     *
+     * @return array{ok: bool, status: int, error: string, target_rel?: string, sandbox?: string, dest_abs?: string}
+     */
+    public static function validateImportTargetDir(
+        string $projectRoot,
+        string $mediaDir,
+        string $targetRelDir,
+        bool $enforceAcl = true,
+        bool $actorIsAdmin = false,
+        ?int $actorUserId = null
+    ): array {
+        $targetRel = trim(str_replace('\\', '/', $targetRelDir), '/');
+        if ($targetRel !== '') {
+            if (preg_match('/[\x00-\x1f\x7f]/', $targetRel) || preg_match('/^[a-zA-Z]:/', $targetRel)) {
+                return ['ok' => false, 'status' => 400, 'error' => 'Invalid target directory.'];
+            }
+            foreach (explode('/', $targetRel) as $seg) {
+                if ($seg === '' || $seg === '.' || $seg === '..' || $seg[0] === '.' || strcasecmp($seg, '__MACOSX') === 0) {
+                    return ['ok' => false, 'status' => 400, 'error' => 'Invalid target directory: hidden dot-directories and traversal segments are forbidden.'];
+                }
+            }
+        }
+
+        $vt = PathValidator::resolveVirtualTarget($targetRel, $mediaDir);
+        if ($vt === null) {
+            return ['ok' => false, 'status' => 403, 'error' => 'Target directory escapes media root.'];
+        }
+        $realSandbox = rtrim(str_replace('\\', '/', (string)$vt['sandbox']), '/');
+        $destAbs = rtrim(str_replace('\\', '/', (string)$vt['abs']), '/');
+        $isUsersNs = !empty($vt['is_users']);
+
+        // Walk existing prefix from sandbox root to detect symlinks & find nearest existing ancestor
+        $subRel = ($destAbs === $realSandbox) ? '' : ltrim(substr($destAbs, strlen($realSandbox)), '/');
+        $cur = $realSandbox;
+        $nearestExisting = $realSandbox;
+        $existingChain = [$realSandbox];
+        $nonExistingSegs = [];
+
+        if ($subRel !== '') {
+            foreach (explode('/', $subRel) as $seg) {
+                if ($seg === '') continue;
+                $cur .= '/' . $seg;
+                if (is_link($cur)) {
+                    return ['ok' => false, 'status' => 403, 'error' => 'Target directory cannot traverse a symbolic link.'];
+                }
+                if (file_exists($cur)) {
+                    if (!is_dir($cur)) {
+                        return ['ok' => false, 'status' => 400, 'error' => 'Target path conflicts with an existing file.'];
+                    }
+                    $realCur = realpath($cur);
+                    if (!$realCur) {
+                        return ['ok' => false, 'status' => 403, 'error' => 'Target directory escapes media root.'];
+                    }
+                    $realCurNorm = rtrim(str_replace('\\', '/', $realCur), '/');
+                    if ($realCurNorm !== $realSandbox && strpos($realCurNorm, $realSandbox . '/') !== 0) {
+                        return ['ok' => false, 'status' => 403, 'error' => 'Target directory escapes media root.'];
+                    }
+                    $nearestExisting = $realCurNorm;
+                    $existingChain[] = $realCurNorm;
+                } else {
+                    $nonExistingSegs[] = $seg;
+                }
+            }
+        }
+
+        if ($enforceAcl && !$actorIsAdmin) {
+            if ($actorUserId === null) {
+                // Interactive HTTP / direct-call mode: evaluate live DotfileManager + ShareManager ACLs
+                if (!AuthManager::isAdminLoggedIn()) {
+                    if (!DotfileManager::isDirAccessible($nearestExisting, $mediaDir)) {
+                        return ['ok' => false, 'status' => 403, 'error' => 'Access denied: target folder is private or password-protected.'];
+                    }
+                    if ($isUsersNs && !ShareManager::canWritePath($targetRel, $mediaDir)) {
+                        return ['ok' => false, 'status' => 403, 'error' => 'Access denied on user space target directory.'];
+                    }
+                    foreach ($nonExistingSegs as $nSeg) {
+                        if (strcasecmp($nSeg, 'private') === 0 && !ShareManager::canWritePath($targetRel, $mediaDir)) {
+                            return ['ok' => false, 'status' => 403, 'error' => 'Access denied: cannot import into a restricted private folder.'];
+                        }
+                    }
+                }
+            } else {
+                // Headless background worker mode (no HTTP session): verify home ownership or unlocked public space
+                if ($isUsersNs) {
+                    $ownerUser = UserManager::findById($projectRoot, $actorUserId);
+                    $homeRel = (is_array($ownerUser) && !empty($ownerUser['home_dir']))
+                        ? ShareManager::normalizeRelPath((string)$ownerUser['home_dir'])
+                        : '';
+                    if ($homeRel === '' || !ShareManager::isPathWithin($targetRel, $homeRel)) {
+                        return ['ok' => false, 'status' => 403, 'error' => 'Access denied on user space target directory.'];
+                    }
+                } else {
+                    foreach ($existingChain as $stepDir) {
+                        if (file_exists($stepDir . '/.private')
+                            || file_exists($stepDir . '/.password')
+                            || ($stepDir !== $realSandbox && strcasecmp(basename($stepDir), 'private') === 0)) {
+                            return ['ok' => false, 'status' => 403, 'error' => 'Access denied: target folder is private or password-protected.'];
+                        }
+                    }
+                    foreach ($nonExistingSegs as $nSeg) {
+                        if (strcasecmp($nSeg, 'private') === 0) {
+                            return ['ok' => false, 'status' => 403, 'error' => 'Access denied: cannot import into a restricted private folder.'];
+                        }
+                    }
+                }
+            }
+        }
+
+        return [
+            'ok'         => true,
+            'status'     => 200,
+            'error'      => '',
+            'target_rel' => $targetRel,
+            'sandbox'    => $realSandbox,
+            'dest_abs'   => $destAbs
+        ];
+    }
+
+    /**
      * Imports a cloud export ZIP archive located inside the VFS into `$targetRelDir`.
      *
      * @param callable|null $progressCb Optional callback `function(int $percent): void`
@@ -289,6 +416,14 @@ class ArchiveImportService {
         if (!is_file($archiveAbsPath)) {
             return ['success' => false, 'status' => 404, 'error' => 'Source archive file not found.'];
         }
+
+        $enforceAcl = !array_key_exists('enforce_acl', $options) || !empty($options['enforce_acl']);
+        $actorIsAdmin = array_key_exists('actor_is_admin', $options)
+            ? !empty($options['actor_is_admin'])
+            : AuthManager::isAdminLoggedIn();
+        $actorUserId = (isset($options['actor_user_id']) && $options['actor_user_id'] !== null && (int)$options['actor_user_id'] > 0)
+            ? (int)$options['actor_user_id']
+            : null;
 
         $targetRel = trim(str_replace('\\', '/', $targetRelDir), '/');
         if ($targetRel !== '' && (strpos($targetRel, '..') !== false || strpos($targetRel, "\0") !== false)) {
@@ -315,13 +450,14 @@ class ArchiveImportService {
         }
         $realMedia = rtrim(str_replace('\\', '/', $realMedia), '/');
 
-        // AUD-2026-32: Route users/... targets via PathValidator::resolveVirtualTarget()
-        $vt = PathValidator::resolveVirtualTarget($targetRel, $mediaDir);
-        if ($vt === null) {
-            return ['success' => false, 'status' => 403, 'error' => 'Target directory escapes media root.'];
+        // SEC-2026-H08: Reject dot-directories (.templates/.private/.password) and enforce DotfileManager ACLs BEFORE mkdir()
+        $targetCheck = self::validateImportTargetDir($projectRoot, $mediaDir, $targetRel, $enforceAcl, $actorIsAdmin, $actorUserId);
+        if (empty($targetCheck['ok'])) {
+            return ['success' => false, 'status' => (int)$targetCheck['status'], 'error' => (string)$targetCheck['error']];
         }
-        $realSandbox = $vt['sandbox'];
-        $destAbs = $vt['abs'];
+        $targetRel = (string)$targetCheck['target_rel'];
+        $realSandbox = (string)$targetCheck['sandbox'];
+        $destAbs = (string)$targetCheck['dest_abs'];
         if (!is_dir($destAbs) && !@mkdir($destAbs, 0755, true)) {
             return ['success' => false, 'status' => 500, 'error' => 'Unable to create target import directory.'];
         }
@@ -332,6 +468,18 @@ class ArchiveImportService {
         $realDest = rtrim(str_replace('\\', '/', $realDest), '/');
         if ($realDest !== $realSandbox && strpos($realDest, $realSandbox . '/') !== 0) {
             return ['success' => false, 'status' => 403, 'error' => 'Target directory escapes media root.'];
+        }
+
+        // Resolve actor home abs path for headless worker ACL filtering
+        $ownerHomeAbs = '';
+        if ($actorUserId !== null && !$actorIsAdmin) {
+            $ownerUser = UserManager::findById($projectRoot, $actorUserId);
+            if (is_array($ownerUser) && !empty($ownerUser['home_dir'])) {
+                $hVt = PathValidator::resolveVirtualTarget((string)$ownerUser['home_dir'], $mediaDir);
+                if ($hVt !== null) {
+                    $ownerHomeAbs = rtrim(str_replace('\\', '/', (string)$hVt['abs']), '/');
+                }
+            }
         }
 
         $zip = new \ZipArchive();
@@ -407,10 +555,11 @@ class ArchiveImportService {
             }
         }
 
-        // Pre-hash existing files in target directory for deduplication
+        // Pre-hash existing accessible files in target directory for deduplication
+        // SEC-2026-H08: Strictly exclude .private/.password/private/dot-dirs to prevent SHA-256 existence oracle!
         $seenHashes = [];
         if ($deduplicate) {
-            $seenHashes = self::collectExistingHashes($realDest);
+            $seenHashes = self::collectExistingHashes($realDest, $mediaDir, $enforceAcl, $actorIsAdmin, $actorUserId, $ownerHomeAbs);
         }
 
         $imported = [];
@@ -559,6 +708,46 @@ class ArchiveImportService {
 
                 $outAbs = $realDest . '/' . $outRel;
                 $outParent = dirname($outAbs);
+                // SEC-2026-H08: Ensure ZIP entry subpaths cannot write into existing .private/.password/private/dot-dirs or symlinks
+                $subDirRel = trim(str_replace('\\', '/', dirname($outRel)), '/.');
+                if ($subDirRel !== '') {
+                    $subBlocked = false;
+                    $walkAbs = $realDest;
+                    foreach (explode('/', $subDirRel) as $subSeg) {
+                        if ($subSeg === '' || $subSeg === '.' || $subSeg === '..' || $subSeg[0] === '.') {
+                            $subBlocked = true;
+                            break;
+                        }
+                        $walkAbs .= '/' . $subSeg;
+                        if (is_link($walkAbs)) {
+                            $subBlocked = true;
+                            break;
+                        }
+                        if ($enforceAcl && !$actorIsAdmin) {
+                            if (is_dir($walkAbs)) {
+                                $inOwnHome = ($ownerHomeAbs !== '' && ($walkAbs === $ownerHomeAbs || strpos($walkAbs, $ownerHomeAbs . '/') === 0));
+                                $dirAllowed = ($actorUserId === null)
+                                    ? DotfileManager::isDirAccessible($walkAbs, $mediaDir)
+                                    : ($inOwnHome || (!file_exists($walkAbs . '/.private') && !file_exists($walkAbs . '/.password') && strcasecmp($subSeg, 'private') !== 0));
+                                if (!$dirAllowed) {
+                                    $subBlocked = true;
+                                    break;
+                                }
+                            } elseif (strcasecmp($subSeg, 'private') === 0) {
+                                $inOwnHome = ($ownerHomeAbs !== '' && ($walkAbs === $ownerHomeAbs || strpos($walkAbs, $ownerHomeAbs . '/') === 0));
+                                if (!$inOwnHome && !($actorUserId === null && ShareManager::canWritePath($targetRel, $mediaDir))) {
+                                    $subBlocked = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if ($subBlocked) {
+                        @unlink($tmpFile);
+                        $skipped[] = ['entry' => $normName, 'reason' => 'private_target_blocked'];
+                        continue;
+                    }
+                }
                 if (!is_dir($outParent) && !@mkdir($outParent, 0755, true)) {
                     @unlink($tmpFile);
                     $skipped[] = ['entry' => $normName, 'reason' => 'mkdir_failed'];
@@ -736,16 +925,49 @@ class ArchiveImportService {
     }
 
     /**
+     * Collects SHA-256 hashes of accessible existing files under $dirAbs for deduplication.
+     * SEC-2026-H08: Prunes symlinks, hidden dot-directories (`.templates`, `.thumbnails`, `.private`, etc.),
+     * and restricted `.private`/`.password`/`private/` subtrees so non-admins cannot use the `duplicates`
+     * counter as a SHA-256 file existence oracle.
+     *
      * @return array<string, bool>
      */
-    private static function collectExistingHashes(string $dirAbs): array {
+    private static function collectExistingHashes(
+        string $dirAbs,
+        string $mediaDir = '',
+        bool $enforceAcl = true,
+        bool $actorIsAdmin = false,
+        ?int $actorUserId = null,
+        string $ownerHomeAbs = ''
+    ): array {
         $hashes = [];
         if (!is_dir($dirAbs)) return $hashes;
         try {
-            $it = new \RecursiveIteratorIterator(
-                new \RecursiveDirectoryIterator($dirAbs, \FilesystemIterator::SKIP_DOTS),
-                \RecursiveIteratorIterator::LEAVES_ONLY
+            $dirIter = new \RecursiveDirectoryIterator($dirAbs, \FilesystemIterator::SKIP_DOTS);
+            $filter = new \RecursiveCallbackFilterIterator(
+                $dirIter,
+                static function (\SplFileInfo $current) use ($mediaDir, $enforceAcl, $actorIsAdmin, $actorUserId, $ownerHomeAbs): bool {
+                    if ($current->isLink()) {
+                        return false;
+                    }
+                    $bn = $current->getFilename();
+                    if ($bn === '' || $bn[0] === '.') {
+                        return false;
+                    }
+                    if ($current->isDir() && $enforceAcl && !$actorIsAdmin) {
+                        $p = rtrim(str_replace('\\', '/', $current->getPathname()), '/');
+                        if ($actorUserId === null && $mediaDir !== '') {
+                            return DotfileManager::isDirAccessible($p, $mediaDir);
+                        }
+                        $inOwnHome = ($ownerHomeAbs !== '' && ($p === $ownerHomeAbs || strpos($p, $ownerHomeAbs . '/') === 0));
+                        if (!$inOwnHome && (file_exists($p . '/.private') || file_exists($p . '/.password') || strcasecmp($bn, 'private') === 0 || strcasecmp($bn, 'users') === 0)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
             );
+            $it = new \RecursiveIteratorIterator($filter, \RecursiveIteratorIterator::LEAVES_ONLY);
             $count = 0;
             foreach ($it as $fi) {
                 if ($count >= 5000) break;
