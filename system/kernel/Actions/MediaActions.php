@@ -23,7 +23,9 @@ class MediaActions {
             if ($file_full === null || !is_file($file_full)) {
                 return ['status' => 404, 'data' => ['success' => false, 'error' => 'Fichier introuvable']];
             }
-            if (!AuthManager::isDirAccessible(dirname($file_full), $base_dir)) {
+            $parent_rel = PathValidator::getRelativePath(dirname($file_full), $base_dir);
+            if (!AuthManager::isDirAccessible(dirname($file_full), $base_dir)
+                || (!AuthManager::isAdminLoggedIn() && \Atelier\Kernel\Auth\ShareManager::isDropOnlyPath($parent_rel, $base_dir))) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied', [], null, $base_dir)]];
             }
             header('Location: thumb.php?file=' . rawurlencode($file_param) . '&raw=1', true, 302);
@@ -39,7 +41,9 @@ class MediaActions {
                     'error'   => 'Fichier introuvable ou accès refusé.'
                 ]];
             }
-            if (!AuthManager::isDirAccessible(dirname($file_full), $base_dir)) {
+            $meta_parent_rel = PathValidator::getRelativePath(dirname($file_full), $base_dir);
+            if (!AuthManager::isDirAccessible(dirname($file_full), $base_dir)
+                || (!AuthManager::isAdminLoggedIn() && \Atelier\Kernel\Auth\ShareManager::isDropOnlyPath($meta_parent_rel, $base_dir))) {
                 return ['status' => 403, 'data' => [
                     'success' => false,
                     'error'   => __t('api.err_access_denied', [], null, $base_dir)

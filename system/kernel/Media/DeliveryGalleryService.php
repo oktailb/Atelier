@@ -44,6 +44,10 @@ class DeliveryGalleryService {
         if (!empty($link['expires_at']) && (int)$link['expires_at'] < time()) {
             return ['ok' => false, 'status' => 410, 'error' => 'This delivery gallery link has expired.'];
         }
+        // SEC-2026-H03: File-drop links are strictly blind upload-only and must never open as delivery galleries
+        if (strtolower((string)($link['mode'] ?? '')) === 'drop') {
+            return ['ok' => false, 'status' => 403, 'error' => 'File-drop links cannot be opened as delivery galleries.'];
+        }
         return ['ok' => true, 'status' => 200, 'link' => $link];
     }
 

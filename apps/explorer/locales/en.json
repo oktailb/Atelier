@@ -212,5 +212,8 @@
   "explorer.err_folder_not_found_title": "Folder not found",
   "explorer.err_folder_not_found_desc": "This folder does not exist or has been moved.",
   "explorer.err_folder_load_title": "Unable to open folder",
-  "explorer.err_back_to_root": "Back to public gallery"
+  "explorer.err_back_to_root": "Back to public gallery",
+  "explorer.drop_box_title": "Secure File Drop (Upload Only)",
+  "explorer.drop_box_desc": "Drag and drop files here or click below. Existing files in this folder remain hidden and protected against overwrite.",
+  "explorer.drop_box_action": "Upload files…"
 }

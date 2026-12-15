@@ -212,5 +212,8 @@
   "explorer.err_folder_not_found_title": "Dossier introuvable",
   "explorer.err_folder_not_found_desc": "Ce dossier n'existe pas ou a été déplacé.",
   "explorer.err_folder_load_title": "Impossible d'ouvrir ce dossier",
-  "explorer.err_back_to_root": "Retour à la galerie publique"
+  "explorer.err_back_to_root": "Retour à la galerie publique",
+  "explorer.drop_box_title": "Boîte de dépôt sécurisée (écriture seule)",
+  "explorer.drop_box_desc": "Glissez-déposez vos fichiers ici ou cliquez ci-dessous. Le contenu existant de ce dossier reste masqué et protégé contre l'écrasement.",
+  "explorer.drop_box_action": "Déposer des fichiers…"
 }

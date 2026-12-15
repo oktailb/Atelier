@@ -20,6 +20,19 @@ class ShareManager {
         'admin' => 4
     ];
 
+    /**
+     * Checks whether two relative paths refer to the exact same path
+     * (case-insensitive on Windows/macOS to prevent NTFS/APFS case-bypass tricks).
+     */
+    public static function pathsEqual(string $pathA, string $pathB): bool {
+        $a = self::normalizeRelPath($pathA);
+        $b = self::normalizeRelPath($pathB);
+        if (PHP_OS_FAMILY === 'Windows' || PHP_OS_FAMILY === 'Darwin') {
+            return strtolower($a) === strtolower($b);
+        }
+        return $a === $b;
+    }
+
     public const CLASSIFICATIONS = ['public', 'internal', 'confidential', 'secret'];
 
     /**
@@ -61,20 +74,61 @@ class ShareManager {
     }
 
     /**
-     * Resolves the highest permission level ('none'|'read'|'write'|'admin') granted to the
-     * current logged-in user (or active share-link session) on $relPath.
+     * Resolves the effective capability lattice on $relPath for the current user (or unlocked share-link session).
+     * SEC-2026-H03: `drop` (blind file-drop upload-only) and `read` (read-only) are orthogonal capabilities:
+     *   - `drop` grants `can_upload` ONLY (NEVER `can_read`, `can_overwrite`, `can_write`, or `can_manage`).
+     *   - Combining `read` + `drop` grants both `can_read` and `can_upload`, while keeping `can_overwrite = false`.
+     *   - Unlocked `mode='drop'` share links apply strictly to their exact `target_path` (never arbitrary subpaths).
+     *
+     * @return array{
+     *   can_read: bool,
+     *   can_upload: bool,
+     *   can_overwrite: bool,
+     *   can_write: bool,
+     *   can_manage: bool,
+     *   is_drop_only: bool,
+     *   level: string
+     * }
      */
-    public static function resolveEffectivePathPermission(string $relPath, string $baseDir): string {
+    public static function resolveEffectiveCapabilities(string $relPath, string $baseDir): array {
         if (AuthManager::isAdminLoggedIn()) {
-            return 'admin';
+            return [
+                'can_read'      => true,
+                'can_upload'    => true,
+                'can_overwrite' => true,
+                'can_write'     => true,
+                'can_manage'    => true,
+                'is_drop_only'  => false,
+                'level'         => 'admin'
+            ];
         }
 
         $rel = self::normalizeRelPath($relPath);
         $projectRoot = ConfigStore::resolveRoot($baseDir);
-        $best = 'none';
-        $promote = function (string $perm) use (&$best) {
-            if ((self::PERMISSION_LEVELS[$perm] ?? 0) > (self::PERMISSION_LEVELS[$best] ?? 0)) {
-                $best = $perm;
+
+        $canRead = false;
+        $canUpload = false;
+        $canOverwrite = false;
+        $canWrite = false;
+        $canManage = false;
+
+        $grant = function (string $perm) use (&$canRead, &$canUpload, &$canOverwrite, &$canWrite, &$canManage): void {
+            $p = strtolower(trim($perm));
+            if ($p === 'admin') {
+                $canRead = true;
+                $canUpload = true;
+                $canOverwrite = true;
+                $canWrite = true;
+                $canManage = true;
+            } elseif ($p === 'write') {
+                $canRead = true;
+                $canUpload = true;
+                $canOverwrite = true;
+                $canWrite = true;
+            } elseif ($p === 'read') {
+                $canRead = true;
+            } elseif ($p === 'drop') {
+                $canUpload = true;
             }
         };
 
@@ -85,7 +139,15 @@ class ShareManager {
             // 1. Personal home directory ownership (full read/write/admin on own space)
             $homeDir = self::normalizeRelPath((string)($user['home_dir'] ?? ('users/' . $user['username'])));
             if ($homeDir !== '' && self::isPathWithin($rel, $homeDir)) {
-                return 'admin';
+                return [
+                    'can_read'      => true,
+                    'can_upload'    => true,
+                    'can_overwrite' => true,
+                    'can_write'     => true,
+                    'can_manage'    => true,
+                    'is_drop_only'  => false,
+                    'level'         => 'admin'
+                ];
             }
 
             // 2. Direct & group user_shares (folder mounts)
@@ -103,7 +165,7 @@ class ShareManager {
                     ($s['target_type'] === 'group' && in_array((int)$s['target_id'], $groupIds, true));
 
                 if ($matchesTarget && self::isPathWithin($rel, (string)$s['source_path'])) {
-                    $promote((string)($s['permission'] ?? 'read'));
+                    $grant((string)($s['permission'] ?? 'read'));
                 }
             }
 
@@ -113,14 +175,14 @@ class ShareManager {
                 $rulePath = self::normalizeRelPath((string)$rule['path']);
                 $matchesPath = !empty($rule['inherit'])
                     ? self::isPathWithin($rel, $rulePath)
-                    : ($rel === $rulePath);
+                    : self::pathsEqual($rel, $rulePath);
                 if (!$matchesPath) continue;
 
                 $matchesSubject =
                     ($rule['subject_type'] === 'user' && (int)$rule['subject_id'] === $userId) ||
                     ($rule['subject_type'] === 'group' && in_array((int)$rule['subject_id'], $groupIds, true));
                 if ($matchesSubject) {
-                    $promote((string)($rule['permission'] ?? 'none'));
+                    $grant((string)($rule['permission'] ?? 'none'));
                 }
             }
         }
@@ -134,35 +196,114 @@ class ShareManager {
                 $link = $store->selectOne('share_links', ['token' => (string)$token]);
                 if (!$link || !empty($link['revoked_at'])) continue;
                 if (!empty($link['expires_at']) && (int)$link['expires_at'] < $now) continue;
-                if (self::isPathWithin($rel, (string)$link['target_path'])) {
-                    // File-drop links grant upload-only ('drop'), NEVER delete/move ('write')
-                    $linkPerm = ($link['mode'] === 'drop') ? 'drop' : 'read';
-                    $promote($linkPerm);
+                $linkTarget = self::normalizeRelPath((string)($link['target_path'] ?? ''));
+                if ($linkTarget === '') continue;
+                $linkMode = strtolower((string)($link['mode'] ?? 'read'));
+                if ($linkMode === 'drop') {
+                    // File-drop links grant upload-only ('drop') strictly on their exact target directory
+                    if (self::pathsEqual($rel, $linkTarget)) {
+                        $grant('drop');
+                    }
+                } elseif (self::isPathWithin($rel, $linkTarget)) {
+                    $grant('read');
                 }
             }
         }
 
-        return $best;
+        if ($canManage) {
+            $level = 'admin';
+        } elseif ($canWrite) {
+            $level = 'write';
+        } elseif ($canRead) {
+            $level = 'read';
+        } elseif ($canUpload) {
+            $level = 'drop';
+        } else {
+            $level = 'none';
+        }
+
+        return [
+            'can_read'      => $canRead,
+            'can_upload'    => $canUpload,
+            'can_overwrite' => $canOverwrite,
+            'can_write'     => $canWrite,
+            'can_manage'    => $canManage,
+            'is_drop_only'  => ($canUpload && !$canRead && !$canWrite && !$canManage),
+            'level'         => $level
+        ];
+    }
+
+    /**
+     * Resolves the highest permission level ('none'|'read'|'drop'|'write'|'admin') granted to the
+     * current logged-in user (or active share-link session) on $relPath.
+     */
+    public static function resolveEffectivePathPermission(string $relPath, string $baseDir): string {
+        return self::resolveEffectiveCapabilities($relPath, $baseDir)['level'];
     }
 
     public static function canReadPath(string $relPath, string $baseDir): bool {
-        $perm = self::resolveEffectivePathPermission($relPath, $baseDir);
-        return (self::PERMISSION_LEVELS[$perm] ?? 0) >= self::PERMISSION_LEVELS['read'];
+        return self::resolveEffectiveCapabilities($relPath, $baseDir)['can_read'];
     }
 
     public static function canUploadPath(string $relPath, string $baseDir): bool {
-        $perm = self::resolveEffectivePathPermission($relPath, $baseDir);
-        return (self::PERMISSION_LEVELS[$perm] ?? 0) >= self::PERMISSION_LEVELS['drop'];
+        return self::resolveEffectiveCapabilities($relPath, $baseDir)['can_upload'];
+    }
+
+    public static function canOverwritePath(string $relPath, string $baseDir): bool {
+        return self::resolveEffectiveCapabilities($relPath, $baseDir)['can_overwrite'];
     }
 
     public static function canWritePath(string $relPath, string $baseDir): bool {
-        $perm = self::resolveEffectivePathPermission($relPath, $baseDir);
-        return (self::PERMISSION_LEVELS[$perm] ?? 0) >= self::PERMISSION_LEVELS['write'];
+        return self::resolveEffectiveCapabilities($relPath, $baseDir)['can_write'];
     }
 
     public static function canManagePath(string $relPath, string $baseDir): bool {
-        $perm = self::resolveEffectivePathPermission($relPath, $baseDir);
-        return (self::PERMISSION_LEVELS[$perm] ?? 0) >= self::PERMISSION_LEVELS['admin'];
+        return self::resolveEffectiveCapabilities($relPath, $baseDir)['can_manage'];
+    }
+
+    /**
+     * Returns true when the current actor holds ONLY blind file-drop (`mode='drop'`) access on $relPath
+     * (can upload, but cannot read/list/download/overwrite/delete/move).
+     */
+    public static function isDropOnlyPath(string $relPath, string $baseDir): bool {
+        return self::resolveEffectiveCapabilities($relPath, $baseDir)['is_drop_only'];
+    }
+
+    /**
+     * Returns true when upload access on $relPath comes from a non-overwriting grant (`drop`, or `read` + `drop` without `write`/`admin`).
+     */
+    public static function isUploadOnlyWithoutOverwrite(string $relPath, string $baseDir): bool {
+        $caps = self::resolveEffectiveCapabilities($relPath, $baseDir);
+        return $caps['can_upload'] && !$caps['can_overwrite'];
+    }
+
+    /**
+     * Returns the normalized target_path of a valid, unlocked `mode='drop'` share link matching $relPath exactly, or null.
+     */
+    public static function getMatchingUnlockedDropLinkTarget(string $relPath, string $baseDir): ?string {
+        $rel = self::normalizeRelPath($relPath);
+        if ($rel === '') {
+            return null;
+        }
+        AuthManager::ensureSessionStarted();
+        $unlockedLinks = $_SESSION['atelier_unlocked_shares'] ?? [];
+        if (!is_array($unlockedLinks) || empty($unlockedLinks)) {
+            return null;
+        }
+        $projectRoot = ConfigStore::resolveRoot($baseDir);
+        $store = AtelierStore::forRoot($projectRoot);
+        $now = time();
+        foreach ($unlockedLinks as $token => $grantedAt) {
+            $link = $store->selectOne('share_links', ['token' => (string)$token]);
+            if (!$link || !empty($link['revoked_at'])) continue;
+            if (!empty($link['expires_at']) && (int)$link['expires_at'] < $now) continue;
+            if (strtolower((string)($link['mode'] ?? '')) !== 'drop') continue;
+            $target = self::normalizeRelPath((string)($link['target_path'] ?? ''));
+            if ($target !== '' && self::pathsEqual($rel, $target)) {
+                return $target;
+            }
+        }
+        return null;
     }
 
     // -------------------------------------------------------------------------
@@ -258,13 +399,14 @@ class ShareManager {
             $src = self::normalizeRelPath((string)$s['source_path']);
             if ($src === '') continue;
 
-            // Keep highest permission if shared both directly and via a group
+            // Keep highest permission if shared both directly and via a group (never let 'drop' override 'read')
             if (isset($seenPaths[$src])) {
                 $existingIdx = $seenPaths[$src];
-                $curLvl = self::PERMISSION_LEVELS[$volumes[$existingIdx]['permission']] ?? 0;
-                $newLvl = self::PERMISSION_LEVELS[$s['permission']] ?? 0;
-                if ($newLvl > $curLvl) {
-                    $volumes[$existingIdx]['permission'] = (string)$s['permission'];
+                $curPerm = (string)$volumes[$existingIdx]['permission'];
+                $newPerm = (string)($s['permission'] ?? 'read');
+                $rank = ['none' => 0, 'drop' => 1, 'read' => 2, 'write' => 3, 'admin' => 4];
+                if (($rank[$newPerm] ?? 0) > ($rank[$curPerm] ?? 0)) {
+                    $volumes[$existingIdx]['permission'] = $newPerm;
                 }
                 continue;
             }
@@ -488,6 +630,9 @@ class ShareManager {
         if (!in_array($mode, ['read', 'drop', 'gallery'], true)) {
             $mode = 'read';
         }
+        if ($mode === 'drop' && !is_dir($abs)) {
+            return ['success' => false, 'status' => 400, 'error' => 'File-drop share links require a directory target.'];
+        }
         $password = (string)($input['password'] ?? '');
         $passwordHash = ($password !== '') ? UserManager::hashPassword($password) : null;
         $expiresAt = !empty($input['expires_at']) ? (int)$input['expires_at'] : null;
@@ -550,6 +695,15 @@ class ShareManager {
             $mode = 'gallery';
         }
 
+        $allowZip = isset($input['allow_zip']) ? (!empty($input['allow_zip']) ? 1 : 0) : 1;
+        if ($mode === 'drop') {
+            // SEC-2026-H03: File-drop links are strictly blind upload-only (never ZIP/HD download or proofing)
+            $allowZip = 0;
+            $allowHdDownload = 0;
+            $allowProofing = 0;
+            $wmText = null;
+        }
+
         $store = AtelierStore::forRoot($projectRoot);
         $id = $store->insert('share_links', [
             'token'              => $token,
@@ -561,7 +715,7 @@ class ShareManager {
             'expires_at'         => $expiresAt,
             'max_downloads'      => $maxDownloads,
             'download_count'     => 0,
-            'allow_zip'          => isset($input['allow_zip']) ? (!empty($input['allow_zip']) ? 1 : 0) : 1,
+            'allow_zip'          => $allowZip,
             'watermark_text'     => $wmText,
             'delivery_layout'    => $deliveryLayout,
             'allow_proofing'     => $allowProofing,

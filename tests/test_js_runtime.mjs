@@ -7609,6 +7609,26 @@ try {
           `ui=${h02UiOk},loc=${h02LocOk}`
         );
       }
+
+      // SEC-2026-H03: Explorer blind drop-box UI (`is_drop_only`) + hides newFromTemplateBtn + FR/EN/JA locale parity
+      {
+        const expSrcH03 = fs.readFileSync(path.join(rootDir, 'apps/explorer/explorer.js'), 'utf8');
+        const h03UiOk = expSrcH03.includes('this.state.isDropOnly = !!json.is_drop_only;')
+          && expSrcH03.includes("this.t('explorer.drop_box_title')")
+          && expSrcH03.includes("this.t('explorer.drop_box_desc')")
+          && expSrcH03.includes("this.t('explorer.drop_box_action')")
+          && expSrcH03.includes('!active.state.isDropOnly')
+          && !/\bthis\.t\([^)]*\)\s*\|\|\s*['"`]/.test(expSrcH03);
+        const h03LocKeys = ['explorer.drop_box_title', 'explorer.drop_box_desc', 'explorer.drop_box_action'];
+        const h03LocOk = ['fr', 'en', 'ja'].every((lang) => {
+          const loc = JSON.parse(fs.readFileSync(path.join(rootDir, `apps/explorer/locales/${lang}.json`), 'utf8'));
+          return h03LocKeys.every((k) => typeof loc[k] === 'string' && loc[k].length > 0);
+        });
+        assert("SEC-2026-H03 (UI Boîte de Dépôt Explorer): rendu aveugle isDropOnly, masquage modèles, zéro fallback t() & parité FR/EN/JA",
+          h03UiOk && h03LocOk,
+          `ui=${h03UiOk},loc=${h03LocOk}`
+        );
+      }
     }
   }
 } catch (e) {

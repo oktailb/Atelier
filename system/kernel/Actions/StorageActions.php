@@ -566,8 +566,9 @@ class StorageActions {
                 return ['status' => 400, 'data' => ['success' => false, 'error' => 'Invalid target directory.']];
             }
             if (!$isAdmin
-                && !\Atelier\Kernel\Auth\ShareManager::canWritePath($targetDir, $base_dir)
-                && !PermissionsManager::hasPermission('can_upload', $base_dir, $targetDir)) {
+                && ((!\Atelier\Kernel\Auth\ShareManager::canWritePath($targetDir, $base_dir)
+                        && !PermissionsManager::hasPermission('can_upload', $base_dir, $targetDir))
+                    || \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($targetDir, $base_dir))) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_save_denied')]];
             }
 
@@ -803,8 +804,9 @@ class StorageActions {
                 return ['status' => 400, 'data' => ['success' => false, 'error' => 'Invalid target directory.']];
             }
             if (!$isAdmin
-                && !\Atelier\Kernel\Auth\ShareManager::canWritePath($targetDir, $base_dir)
-                && !PermissionsManager::hasPermission('can_upload', $base_dir, $targetDir)) {
+                && ((!\Atelier\Kernel\Auth\ShareManager::canWritePath($targetDir, $base_dir)
+                        && !PermissionsManager::hasPermission('can_upload', $base_dir, $targetDir))
+                    || \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($targetDir, $base_dir))) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_save_denied')]];
             }
 
@@ -946,7 +948,11 @@ class StorageActions {
                 return ['status' => 404, 'data' => ['success' => false, 'error' => __t('api.err_file_not_found')]];
             }
             $rel = PathValidator::getRelativePath($abs, $base_dir);
-            if (!PermissionsManager::hasPermission('can_upload', $base_dir, $rel) && !AuthManager::isAdminLoggedIn()) {
+            $relParent = PathValidator::getRelativePath(dirname($abs), $base_dir);
+            if (!AuthManager::isAdminLoggedIn()
+                && (!PermissionsManager::hasPermission('can_upload', $base_dir, $rel)
+                    || \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($rel, $base_dir)
+                    || \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($relParent, $base_dir))) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_save_denied')]];
             }
             if (!DotfileManager::isDirAccessible(dirname($abs), $base_dir)) {
@@ -1058,7 +1064,11 @@ class StorageActions {
             $rel = $targetParam === '' ? '' : PathValidator::getRelativePath($abs, $base_dir);
             $checkDir = is_dir($abs) ? $abs : dirname($abs);
             if (!AuthManager::isAdminLoggedIn()) {
-                if (!DotfileManager::isDirAccessible($checkDir, $base_dir) || (!\Atelier\Kernel\Auth\ShareManager::canWritePath($rel, $base_dir) && !PermissionsManager::hasPermission('can_upload', $base_dir, $rel))) {
+                $checkDirRel = PathValidator::getRelativePath($checkDir, $base_dir);
+                if (!DotfileManager::isDirAccessible($checkDir, $base_dir)
+                    || \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($rel, $base_dir)
+                    || \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($checkDirRel, $base_dir)
+                    || (!\Atelier\Kernel\Auth\ShareManager::canWritePath($rel, $base_dir) && !PermissionsManager::hasPermission('can_upload', $base_dir, $rel))) {
                     return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_save_denied')]];
                 }
             }
@@ -1081,7 +1091,10 @@ class StorageActions {
                     ? realpath($base_dir)
                     : (PathValidator::sanitizePath($rel, $base_dir, false) ?: PathValidator::sanitizeFile($rel, $base_dir));
                 $checkDir = $targetCheckAbs ? (is_dir($targetCheckAbs) ? $targetCheckAbs : dirname($targetCheckAbs)) : null;
+                $checkDirRel = $checkDir ? PathValidator::getRelativePath($checkDir, $base_dir) : '';
                 if (!$checkDir || !DotfileManager::isDirAccessible($checkDir, $base_dir)
+                    || \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($rel, $base_dir)
+                    || \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($checkDirRel, $base_dir)
                     || (!\Atelier\Kernel\Auth\ShareManager::canWritePath($rel, $base_dir) && !PermissionsManager::hasPermission('can_upload', $base_dir, $rel))) {
                     return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_save_denied')]];
                 }
@@ -1155,11 +1168,13 @@ class StorageActions {
         }
 
         if ($action === 'create_from_template') {
-            if (!AuthManager::isLoggedIn() && !PermissionsManager::hasPermission('can_upload', $base_dir, trim((string)($in['dir'] ?? ''), '/'))) {
+            $dir = trim((string)($in['dir'] ?? ''), '/');
+            if (!AuthManager::isAdminLoggedIn()
+                && ((!AuthManager::isLoggedIn() && !PermissionsManager::hasPermission('can_upload', $base_dir, $dir))
+                    || \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($dir, $base_dir))) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_save_denied')]];
             }
             $tplId = trim((string)($in['template_id'] ?? ''));
-            $dir = trim((string)($in['dir'] ?? ''), '/');
             $filename = trim((string)($in['filename'] ?? $in['name'] ?? ''));
             $locale = trim((string)($in['locale'] ?? ($_COOKIE['atelier_lang'] ?? 'fr')));
             $res = DocumentTemplateManager::createFromTemplate($project_root, $base_dir, $tplId, $dir, $filename, $locale, $media_types);
@@ -1203,7 +1218,11 @@ class StorageActions {
             if (!DotfileManager::isDirAccessible(dirname($abs), $base_dir) || ($isUsersNs && !AuthManager::isAdminLoggedIn() && !\Atelier\Kernel\Auth\ShareManager::canReadPath($rel, $base_dir))) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
             }
-            if (!AuthManager::isAdminLoggedIn() && !PermissionsManager::hasPermission('can_upload', $base_dir, $rel) && !\Atelier\Kernel\Auth\ShareManager::canWritePath($rel, $base_dir)) {
+            $relParentLock = PathValidator::getRelativePath(dirname($abs), $base_dir);
+            if (!AuthManager::isAdminLoggedIn()
+                && ((!PermissionsManager::hasPermission('can_upload', $base_dir, $rel) && !\Atelier\Kernel\Auth\ShareManager::canWritePath($rel, $base_dir))
+                    || \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($rel, $base_dir)
+                    || \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($relParentLock, $base_dir))) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_save_denied')]];
             }
             $res = FileLockManager::acquireLock($project_root, $rel, $appId, $force);

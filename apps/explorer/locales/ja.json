@@ -212,5 +212,8 @@
   "explorer.err_folder_not_found_title": "フォルダが見つかりません",
   "explorer.err_folder_not_found_desc": "このフォルダは存在しないか、移動されました。",
   "explorer.err_folder_load_title": "フォルダを開けません",
-  "explorer.err_back_to_root": "公開ギャラリーに戻る"
+  "explorer.err_back_to_root": "公開ギャラリーに戻る",
+  "explorer.drop_box_title": "安全なファイルドロップ（アップロード専用）",
+  "explorer.drop_box_desc": "ここにファイルをドラッグ＆ドロップするか下のボタンをクリックしてください。既存のファイルは非表示のまま上書きから保護されます。",
+  "explorer.drop_box_action": "ファイルをアップロード…"
 }

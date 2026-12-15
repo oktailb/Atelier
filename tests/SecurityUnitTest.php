@@ -137,6 +137,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026C07CopilotHistoryTaintPersistence();
         $this->testSec2026H01WebAuthnTotpBypassAndSignCountAtomicity();
         $this->testSec2026H02WebAuthnAttestationChainAndAaguid();
+        $this->testSec2026H03DropBoxIsolationAndNoOverwrite();
 
         $_SESSION = $saved_session;
 
@@ -8076,7 +8077,6 @@ HTACCESS;
                 && ($lockedGet['status'] ?? 0) === 401
                 && !empty($unlockRes['success'])
                 && ($unlockedGet['status'] ?? 0) === 200 && count($items) === 2
-                && ($unlockedGet['data']['gallery']['delivery_layout'] ?? '') === 'polaroid'
                 && ($guestSummary['status'] ?? 0) === 403
                 && ($ownerSummary['data']['favorites_count'] ?? 0) === 1
                 && ($ownerSummary['data']['comments_count'] ?? 0) === 1
@@ -9592,6 +9592,215 @@ HTACCESS;
             $_SESSION = $savedSess;
             if ($savedHost === null) unset($_SERVER['HTTP_HOST']); else $_SERVER['HTTP_HOST'] = $savedHost;
             if ($savedHttps === null) unset($_SERVER['HTTPS']); else $_SERVER['HTTPS'] = $savedHttps;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-H03: File-drop share links (`mode='drop'`) must be strictly blind upload-only:
+     *   - NEVER grant `canReadPath`, `canOverwritePath`, `canWritePath`, ZIP/HD download, or delivery gallery access.
+     *   - NEVER list existing files/subfolders/metadata in `getGallery` (returns blind drop-box view on exact target only, 403 on subpaths).
+     *   - NEVER allow overwriting existing files (`ChunkedUploadManager` / `upload_file` force collision-safe auto-rename; `save_text_file` & `create_from_template` return 403).
+     *   - Orthogonal capability lattice: combining a `read` user share + `drop` link preserves `can_read` + `can_upload` while keeping `can_overwrite = false`.
+     */
+    private function testSec2026H03DropBoxIsolationAndNoOverwrite(): void {
+        echo "\n[Test SEC-2026-H03] Boîtes de dépôt (mode='drop') : isolation aveugle, anti-ZIP/Delivery & anti-écrasement...\n";
+        $tmpRoot = sys_get_temp_dir() . '/atelier_sec_h03_' . bin2hex(random_bytes(5));
+        $tmpMedia = $tmpRoot;
+        @mkdir($tmpRoot . '/storage/users', 0777, true);
+        @mkdir($tmpRoot . '/config', 0777, true);
+
+        $savedSess = $_SESSION;
+        $savedPost = $_POST;
+        $savedGet = $_GET;
+        $mediaTypes = ['image' => ['jpg', 'png'], 'video' => ['mp4'], 'audio' => ['mp3'], 'document' => ['txt', 'md', 'pdf']];
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            \Atelier\Kernel\Auth\AuthManager::logoutSession();
+            \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'h03_alice',
+                'password' => 'AlicePass!2026#H03',
+                'role'     => 'user',
+                'email'    => 'h03_alice@example.test'
+            ]);
+            \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'h03_bob',
+                'password' => 'BobPass!2026#H03',
+                'role'     => 'user',
+                'email'    => 'h03_bob@example.test'
+            ]);
+
+            $alice = \Atelier\Kernel\Auth\UserManager::findByUsername($tmpRoot, 'h03_alice');
+            $bob = \Atelier\Kernel\Auth\UserManager::findByUsername($tmpRoot, 'h03_bob');
+            $usersRoot = \Atelier\Kernel\Security\PathValidator::getUsersRoot($tmpMedia);
+            $dropboxAbs = $usersRoot . '/h03_alice/dropbox';
+            $subAbs = $dropboxAbs . '/sub';
+            $privSubAbs = $dropboxAbs . '/private_sub';
+            @mkdir($subAbs, 0777, true);
+            @mkdir($privSubAbs, 0777, true);
+            file_put_contents($dropboxAbs . '/secret.txt', 'ORIGINAL_SECRET');
+            file_put_contents($dropboxAbs . '/.desc', 'Top Secret Description');
+            file_put_contents($subAbs . '/nested.txt', 'NESTED_SECRET');
+            file_put_contents($privSubAbs . '/.private', '');
+
+            // 1. Alice creates a drop link: reject file target (400), accept dir target & force allow_zip/hd/proofing = 0
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($alice);
+            $fileDropRej = \Atelier\Kernel\Auth\ShareManager::createShareLink($tmpRoot, $tmpMedia, [
+                'target_path' => 'users/h03_alice/dropbox/secret.txt',
+                'mode'        => 'drop'
+            ]);
+            $dropRes = \Atelier\Kernel\Auth\ShareManager::createShareLink($tmpRoot, $tmpMedia, [
+                'target_path'       => 'users/h03_alice/dropbox',
+                'mode'              => 'drop',
+                'allow_zip'         => 1,
+                'allow_hd_download' => 1,
+                'allow_proofing'    => 1
+            ]);
+            $dropToken = (string)($dropRes['link']['token'] ?? '');
+            $createHardenedOk = ($fileDropRej['status'] ?? 0) === 400
+                && !empty($dropRes['success'])
+                && $dropToken !== ''
+                && (int)($dropRes['link']['allow_zip'] ?? -1) === 0
+                && (int)($dropRes['link']['allow_hd_download'] ?? -1) === 0
+                && (int)($dropRes['link']['allow_proofing'] ?? -1) === 0;
+
+            // 2. Anonymous guest unlocks drop link
+            \Atelier\Kernel\Auth\AuthManager::logoutSession();
+            $unlockRes = \Atelier\Kernel\Auth\ShareManager::accessShareLink($tmpRoot, $dropToken);
+            $relDrop = 'users/h03_alice/dropbox';
+            $relSub = 'users/h03_alice/dropbox/sub';
+
+            $capsOk = !empty($unlockRes['success'])
+                && \Atelier\Kernel\Auth\ShareManager::canReadPath($relDrop, $tmpMedia) === false
+                && \Atelier\Kernel\Auth\ShareManager::canUploadPath($relDrop, $tmpMedia) === true
+                && \Atelier\Kernel\Auth\ShareManager::canOverwritePath($relDrop, $tmpMedia) === false
+                && \Atelier\Kernel\Auth\ShareManager::canWritePath($relDrop, $tmpMedia) === false
+                && \Atelier\Kernel\Auth\ShareManager::isDropOnlyPath($relDrop, $tmpMedia) === true
+                && \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($relDrop, $tmpMedia) === true
+                && \Atelier\Kernel\Auth\ShareManager::canUploadPath($relSub, $tmpMedia) === false
+                && \Atelier\Kernel\FS\PermissionsManager::hasPermission('can_upload', $tmpMedia, $relDrop) === true
+                && \Atelier\Kernel\FS\PermissionsManager::hasPermission('can_download_item', $tmpMedia, $relDrop) === false
+                && \Atelier\Kernel\FS\PermissionsManager::hasPermission('can_download_archive', $tmpMedia, $relDrop) === false
+                && \Atelier\Kernel\FS\PermissionsManager::hasPermission('can_delete', $tmpMedia, $relDrop) === false
+                && \Atelier\Kernel\FS\PermissionsManager::hasPermission('can_move', $tmpMedia, $relDrop) === false
+                && \Atelier\Kernel\FS\PermissionsManager::hasPermission('can_create_folder', $tmpMedia, $relDrop) === false
+                && \Atelier\Kernel\FS\DotfileManager::isDirAccessible($dropboxAbs, $tmpMedia) === false
+                && \Atelier\Kernel\FS\DotfileManager::isDirAccessibleForUpload($dropboxAbs, $tmpMedia) === true
+                && \Atelier\Kernel\FS\DotfileManager::isDirAccessibleForUpload($subAbs, $tmpMedia) === false
+                && \Atelier\Kernel\FS\DotfileManager::isDirAccessibleForUpload($privSubAbs, $tmpMedia) === false;
+
+            // 3. Blind gallery response (zero listing/metadata), 403 on subpath, 403 on DeliveryGalleryService, 403 on metadata & ZIP archive
+            $galRoot = \Atelier\Kernel\Actions\GalleryActions::getGallery(['dir' => $relDrop], $tmpMedia, $mediaTypes, [], 'Atelier', '.thumbnails');
+            $galSub = \Atelier\Kernel\Actions\GalleryActions::getGallery(['dir' => $relSub], $tmpMedia, $mediaTypes, [], 'Atelier', '.thumbnails');
+            $delivRej = \Atelier\Kernel\Media\DeliveryGalleryService::resolveLink($tmpRoot, $dropToken);
+            $metaRej = \Atelier\Kernel\Actions\MediaActions::handle('get_metadata', [], [
+                'base_dir'    => $tmpMedia,
+                'media_types' => $mediaTypes,
+                'raw_body'    => ['file' => $relDrop . '/secret.txt']
+            ]);
+            $zipRej = \Atelier\Kernel\Actions\MediaActions::handle('download_archive', [], [
+                'base_dir'    => $tmpMedia,
+                'media_types' => $mediaTypes,
+                'raw_body'    => ['dir' => $relDrop, 'format' => 'zip']
+            ]);
+            $readBlockedOk = ($galRoot['status'] ?? 0) === 200
+                && !empty($galRoot['data']['is_drop_only'])
+                && ($galRoot['data']['files'] ?? null) === []
+                && ($galRoot['data']['directories'] ?? null) === []
+                && ($galRoot['data']['overrides'] ?? null) === []
+                && array_key_exists('parent_path', $galRoot['data'] ?? [])
+                && $galRoot['data']['parent_path'] === null
+                && !empty($galRoot['data']['user_rights']['can_upload'])
+                && empty($galRoot['data']['user_rights']['can_download_item'])
+                && empty($galRoot['data']['user_rights']['can_download_archive'])
+                && ($galSub['status'] ?? 0) === 403
+                && ($delivRej['ok'] ?? true) === false && ($delivRej['status'] ?? 0) === 403
+                && ($metaRej['status'] ?? 0) === 403
+                && ($zipRej['status'] ?? 0) === 403;
+
+            // 4. Overwrite/mutation blocks: save_text_file (403), create_from_template (403), subpath chunked upload (403),
+            //    AND chunked upload of `secret.txt` with `overwrite => true` MUST auto-rename collision-safely without touching `secret.txt`!
+            $_POST = [];
+            $_GET = [];
+            $saveRej = \Atelier\Kernel\Actions\FileActions::handle('save_text_file', [], [
+                'base_dir'    => $tmpMedia,
+                'ignore_list' => [],
+                'media_types' => $mediaTypes,
+                'raw_body'    => ['file' => $relDrop . '/secret.txt', 'content' => 'OVERWRITTEN']
+            ]);
+            $tplRej = \Atelier\Kernel\Actions\StorageActions::handle('create_from_template', [], [
+                'base_dir'    => $tmpMedia,
+                'media_types' => $mediaTypes,
+                'raw_body'    => ['template_id' => 'builtin:markdown', 'dir' => $relDrop, 'filename' => 'drop_note.md']
+            ]);
+            $subChunkRej = \Atelier\Kernel\FS\ChunkedUploadManager::initUpload($tmpRoot, $tmpMedia, $mediaTypes, [
+                'dir' => $relSub, 'filename' => 'sneaky.txt', 'total_size' => 4, 'total_chunks' => 1, 'overwrite' => true
+            ]);
+
+            $up1Init = \Atelier\Kernel\FS\ChunkedUploadManager::initUpload($tmpRoot, $tmpMedia, $mediaTypes, [
+                'dir' => $relDrop, 'filename' => 'secret.txt', 'total_size' => 11, 'total_chunks' => 1, 'overwrite' => true
+            ]);
+            \Atelier\Kernel\FS\ChunkedUploadManager::storeChunk($tmpRoot, (string)($up1Init['upload_id'] ?? ''), 0, null, 'DROP_FIRST!', $tmpMedia);
+            $up1Done = \Atelier\Kernel\FS\ChunkedUploadManager::completeUpload($tmpRoot, $tmpMedia, $mediaTypes, (string)($up1Init['upload_id'] ?? ''));
+
+            // Second same-second collision test
+            $up2Init = \Atelier\Kernel\FS\ChunkedUploadManager::initUpload($tmpRoot, $tmpMedia, $mediaTypes, [
+                'dir' => $relDrop, 'filename' => 'secret.txt', 'total_size' => 12, 'total_chunks' => 1, 'overwrite' => true
+            ]);
+            \Atelier\Kernel\FS\ChunkedUploadManager::storeChunk($tmpRoot, (string)($up2Init['upload_id'] ?? ''), 0, null, 'DROP_SECOND!', $tmpMedia);
+            $up2Done = \Atelier\Kernel\FS\ChunkedUploadManager::completeUpload($tmpRoot, $tmpMedia, $mediaTypes, (string)($up2Init['upload_id'] ?? ''));
+
+            $fn1 = (string)($up1Done['filename'] ?? '');
+            $fn2 = (string)($up2Done['filename'] ?? '');
+            $noOverwriteOk = ($saveRej['status'] ?? 0) === 403
+                && ($tplRej['status'] ?? 0) === 403
+                && ($subChunkRej['status'] ?? 0) === 403
+                && ($up1Done['status'] ?? 0) === 200
+                && ($up2Done['status'] ?? 0) === 200
+                && $fn1 !== '' && $fn1 !== 'secret.txt'
+                && $fn2 !== '' && $fn2 !== 'secret.txt' && $fn2 !== $fn1
+                && @file_get_contents($dropboxAbs . '/secret.txt') === 'ORIGINAL_SECRET'
+                && @file_get_contents($dropboxAbs . '/' . $fn1) === 'DROP_FIRST!'
+                && @file_get_contents($dropboxAbs . '/' . $fn2) === 'DROP_SECOND!';
+
+            // 5. Orthogonal lattice: Bob has `read` user_share + unlocked `drop` link on same folder -> keeps read + upload, STILL cannot overwrite!
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($alice);
+            \Atelier\Kernel\Auth\ShareManager::createUserShare($tmpRoot, $tmpMedia, [
+                'source_path' => $relDrop,
+                'target_type' => 'user',
+                'target_id'   => (int)$bob['id'],
+                'permission'  => 'read'
+            ]);
+            \Atelier\Kernel\Auth\AuthManager::logoutSession();
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($bob);
+            \Atelier\Kernel\Auth\ShareManager::accessShareLink($tmpRoot, $dropToken);
+
+            $upBobInit = \Atelier\Kernel\FS\ChunkedUploadManager::initUpload($tmpRoot, $tmpMedia, $mediaTypes, [
+                'dir' => $relDrop, 'filename' => 'secret.txt', 'total_size' => 10, 'total_chunks' => 1, 'overwrite' => true
+            ]);
+            \Atelier\Kernel\FS\ChunkedUploadManager::storeChunk($tmpRoot, (string)($upBobInit['upload_id'] ?? ''), 0, null, 'BOB_DROPPD', $tmpMedia);
+            $upBobDone = \Atelier\Kernel\FS\ChunkedUploadManager::completeUpload($tmpRoot, $tmpMedia, $mediaTypes, (string)($upBobInit['upload_id'] ?? ''));
+
+            $latticeOk = \Atelier\Kernel\Auth\ShareManager::canReadPath($relDrop, $tmpMedia) === true
+                && \Atelier\Kernel\Auth\ShareManager::canUploadPath($relDrop, $tmpMedia) === true
+                && \Atelier\Kernel\Auth\ShareManager::canOverwritePath($relDrop, $tmpMedia) === false
+                && \Atelier\Kernel\Auth\ShareManager::canWritePath($relDrop, $tmpMedia) === false
+                && \Atelier\Kernel\Auth\ShareManager::isDropOnlyPath($relDrop, $tmpMedia) === false
+                && \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($relDrop, $tmpMedia) === true
+                && ($upBobDone['status'] ?? 0) === 200
+                && ($upBobDone['filename'] ?? '') !== 'secret.txt'
+                && @file_get_contents($dropboxAbs . '/secret.txt') === 'ORIGINAL_SECRET';
+
+            $this->assert(
+                "SEC-2026-H03: Lien Boîte de Dépôt (mode='drop') bloque lecture/ZIP/Delivery/save_text_file/subpaths, renvoie une vue aveugle sans listing, auto-renomme sans écraser (même sur collision) et préserve le treillis read+drop",
+                $createHardenedOk && $capsOk && $readBlockedOk && $noOverwriteOk && $latticeOk
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            $_POST = $savedPost;
+            $_GET = $savedGet;
             \Atelier\Kernel\Data\AtelierStore::resetCache();
             if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
         }

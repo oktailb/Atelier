@@ -221,9 +221,11 @@ class DocumentTemplateManager {
         }
         $relDir = ($cleanDir === '') ? '' : PathValidator::getRelativePath($absTargetDir, $mediaDir);
 
-        // Enforce write permissions
+        // Enforce write permissions (SEC-2026-H03: never allow template creation inside a drop-only link)
         if (!AuthManager::isAdminLoggedIn()) {
-            if (!DotfileManager::isDirAccessible($absTargetDir, $mediaDir) || !PermissionsManager::hasPermission('can_upload', $mediaDir, $relDir)) {
+            if (!DotfileManager::isDirAccessible($absTargetDir, $mediaDir)
+                || !PermissionsManager::hasPermission('can_upload', $mediaDir, $relDir)
+                || \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($relDir, $mediaDir)) {
                 return ['success' => false, 'status' => 403, 'error' => 'Write permission denied.'];
             }
         }

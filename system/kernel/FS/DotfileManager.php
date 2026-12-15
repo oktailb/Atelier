@@ -221,6 +221,28 @@ class DotfileManager {
         return !empty($effective['is_accessible']);
     }
 
+    /**
+     * Checks whether $dir_path may receive uploaded files from the current actor.
+     * Grants access either when the directory is readable (`isDirAccessible`) OR when the session
+     * holds a valid, unlocked `mode='drop'` share link targeting this exact directory (SEC-2026-H03).
+     * Never opens read/list/download access or arbitrary child subpaths beneath the drop root.
+     */
+    public static function isDirAccessibleForUpload(string $dir_path, string $base_dir): bool {
+        if (self::isDirAccessible($dir_path, $base_dir)) {
+            return true;
+        }
+        $real_dir = realpath($dir_path);
+        if (!$real_dir || !is_dir($real_dir)) {
+            return false;
+        }
+        $rel = PathValidator::getRelativePath($real_dir, $base_dir);
+        if ($rel === '') {
+            return false;
+        }
+        $dropTarget = \Atelier\Kernel\Auth\ShareManager::getMatchingUnlockedDropLinkTarget($rel, $base_dir);
+        return $dropTarget !== null && \Atelier\Kernel\Auth\ShareManager::pathsEqual($rel, $dropTarget);
+    }
+
     public static function loadComments(string $dir_path): array {
         $comments = [];
         $comment_file = $dir_path . '/.comment';

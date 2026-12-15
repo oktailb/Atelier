@@ -283,7 +283,7 @@ class FileActions {
             if ($target_dir === null || !is_dir($target_dir)) {
                 return ['status' => 404, 'data' => ['success' => false, 'error' => 'Dossier cible introuvable ou accès refusé.']];
             }
-            if (!DotfileManager::isDirAccessible($target_dir, $base_dir)) {
+            if (!DotfileManager::isDirAccessibleForUpload($target_dir, $base_dir)) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
             }
 
@@ -298,6 +298,11 @@ class FileActions {
             }
 
             $overwrite = isset($_POST['overwrite']) && ($_POST['overwrite'] === '1' || $_POST['overwrite'] === 'true');
+            // SEC-2026-H03: File-drop (upload-only without write) links must NEVER overwrite existing files
+            $rel_target_for_drop = PathValidator::getRelativePath($target_dir, $base_dir);
+            if ($overwrite && !AuthManager::isAdminLoggedIn() && \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($rel_target_for_drop, $base_dir)) {
+                $overwrite = false;
+            }
 
             // Dynamically resolved from core baseline + active native & external/WASM apps (always filtered by immutable security blacklist)
             $allowed_exts = FormatRegistry::getAllowedUploadExtensions($project_root, $media_types);
@@ -369,15 +374,18 @@ class FileActions {
                 $target_file_name = $safe_filename;
                 $dest_path = $target_dir . '/' . $target_file_name;
 
-                if (file_exists($dest_path) && !$overwrite) {
+                if ((file_exists($dest_path) || is_link($dest_path)) && !$overwrite) {
                     $info = pathinfo($safe_filename);
                     $base_name = $info['filename'];
                     $counter = 1;
-                    while (file_exists($target_dir . '/' . $target_file_name)) {
+                    while (file_exists($target_dir . '/' . $target_file_name) || is_link($target_dir . '/' . $target_file_name)) {
                         $target_file_name = $base_name . '_' . $counter . ($ext !== '' ? '.' . $ext : '');
                         $counter++;
                     }
                     $dest_path = $target_dir . '/' . $target_file_name;
+                } elseif (is_link($dest_path)) {
+                    $errors[] = "Sécurité : Impossible d'écraser un lien symbolique '{$raw_name}'.";
+                    continue;
                 }
 
                 $isIncomingE2ee = false;
@@ -818,7 +826,9 @@ class FileActions {
                 return ['status' => 404, 'data' => ['success' => false, 'error' => __t('api.err_source_or_dest_invalid')]];
             }
             $target_dir_rel = PathValidator::getRelativePath($target_dir_full, $base_dir);
-            if (!PermissionsManager::hasPermission('can_upload', $base_dir, $target_dir_rel) && !AuthManager::isAdminLoggedIn()) {
+            if (!AuthManager::isAdminLoggedIn()
+                && (!PermissionsManager::hasPermission('can_upload', $base_dir, $target_dir_rel)
+                    || \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($target_dir_rel, $base_dir))) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_permission_denied')]];
             }
             $src_check_dir = is_dir($source_full) ? $source_full : dirname($source_full);
@@ -1021,7 +1031,11 @@ class FileActions {
                 return ['status' => 404, 'data' => ['success' => false, 'error' => __t('api.err_invalid_path')]];
             }
             $target_rel = PathValidator::getRelativePath($target_file, $base_dir);
-            if (!AuthManager::isAdminLoggedIn() && !PermissionsManager::hasPermission('can_upload', $base_dir, $target_rel)) {
+            $target_parent_rel = PathValidator::getRelativePath(dirname($target_file), $base_dir);
+            if (!AuthManager::isAdminLoggedIn()
+                && (!PermissionsManager::hasPermission('can_upload', $base_dir, $target_rel)
+                    || \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($target_rel, $base_dir)
+                    || \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($target_parent_rel, $base_dir))) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             if (!DotfileManager::isDirAccessible(dirname($target_file), $base_dir)) {
@@ -1147,6 +1161,12 @@ class FileActions {
             }
             if (!DotfileManager::isDirAccessible(dirname($file_full), $base_dir)) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $rel_save_parent = PathValidator::getRelativePath(dirname($file_full), $base_dir);
+            if (!AuthManager::isAdminLoggedIn()
+                && (\Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite((string)$file_param, $base_dir)
+                    || \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($rel_save_parent, $base_dir))) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_save_denied')]];
             }
 
             $filename = basename($file_full);

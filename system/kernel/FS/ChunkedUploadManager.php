@@ -125,8 +125,13 @@ class ChunkedUploadManager {
             if (!$targetDir || !is_dir($targetDir)) {
                 return ['success' => false, 'status' => 404, 'error' => 'Target directory not found.'];
             }
-            if (!DotfileManager::isDirAccessible($targetDir, $mediaDir)) {
+            if (!DotfileManager::isDirAccessibleForUpload($targetDir, $mediaDir)) {
                 return ['success' => false, 'status' => 403, 'error' => 'Access denied on target directory.'];
+            }
+            // SEC-2026-H03: File-drop (upload-only without write) links must NEVER overwrite existing files
+            $relTargetDir = PathValidator::getRelativePath($targetDir, $mediaDir);
+            if ($overwrite && !AuthManager::isAdminLoggedIn() && \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($relTargetDir, $mediaDir)) {
+                $overwrite = false;
             }
             // Enforce disk quota for the target home owner (or uploader when outside `users/<owner>`), SEC-AUD-23
             $quotaOwner = self::resolveQuotaOwner($projectRoot, $dirParam);
@@ -338,7 +343,7 @@ class ChunkedUploadManager {
             self::rrmdir($sess['dir']);
             return ['success' => false, 'status' => 404, 'error' => 'Target directory not found.'];
         }
-        if (!DotfileManager::isDirAccessible($targetDir, $mediaDir)) {
+        if (!DotfileManager::isDirAccessibleForUpload($targetDir, $mediaDir)) {
             self::rrmdir($sess['dir']);
             return ['success' => false, 'status' => 403, 'error' => 'Access denied on target directory.'];
         }
@@ -351,19 +356,34 @@ class ChunkedUploadManager {
             }
         }
 
+        // Re-verify overwrite capability at completion time (anti-TOCTOU, SEC-2026-H03)
+        $relTargetDir = PathValidator::getRelativePath($targetDir, $mediaDir);
+        $allowOverwrite = !empty($meta['overwrite']);
+        if ($allowOverwrite && !AuthManager::isAdminLoggedIn() && \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($relTargetDir, $mediaDir)) {
+            $allowOverwrite = false;
+        }
+
         $destAbs = $targetDir . '/' . $filename;
         if (is_link($destAbs)) {
             self::rrmdir($sess['dir']);
             return ['success' => false, 'status' => 403, 'error' => 'Cannot overwrite symbolic link destination.'];
         }
         if (file_exists($destAbs)) {
-            if (!empty($meta['overwrite'])) {
+            if ($allowOverwrite) {
                 $relExisting = PathValidator::getRelativePath($destAbs, $mediaDir);
                 TrashAndVersioningManager::snapshotBeforeOverwrite($projectRoot, $destAbs, $relExisting);
             } else {
                 $stem = pathinfo($filename, PATHINFO_FILENAME);
-                $filename = $ext !== '' ? "{$stem}_" . time() . ".{$ext}" : "{$filename}_" . time();
-                $destAbs = $targetDir . '/' . $filename;
+                $suffixTs = time();
+                $counter = 0;
+                do {
+                    $tag = $counter === 0 ? (string)$suffixTs : ($suffixTs . '_' . $counter);
+                    $candidateName = $ext !== '' ? "{$stem}_{$tag}.{$ext}" : "{$filename}_{$tag}";
+                    $candidateAbs = $targetDir . '/' . $candidateName;
+                    $counter++;
+                } while (file_exists($candidateAbs) || is_link($candidateAbs));
+                $filename = $candidateName;
+                $destAbs = $candidateAbs;
             }
         }
 

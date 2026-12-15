@@ -480,6 +480,7 @@
           this.state.files = [];
           this.state.filteredFiles = [];
           this.state.isSearchActive = false;
+          this.state.isDropOnly = false;
           if (this.el.searchResultsBanner) this.el.searchResultsBanner.style.display = 'none';
           this.applyFolderOverrides({});
           this.renderFolders([]);
@@ -537,6 +538,7 @@
         this.state.isAdmin = !!json.is_admin;
         this.state.adminEnabled = !!json.admin_enabled;
         this.state.userRights = json.user_rights || {};
+        this.state.isDropOnly = !!json.is_drop_only;
         if (json.csrf_token) {
           this.state.csrfToken = json.csrf_token;
           window.CSRF_TOKEN = json.csrf_token;
@@ -952,6 +954,25 @@
           `;
           const btn = this.el.emptyState.querySelector('button');
           if (btn) btn.onclick = () => this.setFilterCategory('all');
+          return;
+        }
+        if (this.state.isDropOnly) {
+          this.el.emptyState.style.display = 'block';
+          this.el.emptyState.innerHTML = `
+            <div class="empty-state-icon">📥</div>
+            <h3>${this.escapeHtml(this.t('explorer.drop_box_title'))}</h3>
+            <p>${this.escapeHtml(this.t('explorer.drop_box_desc'))}</p>
+            <button type="button" class="pill-btn active" style="margin-top: 1rem;">
+              📤 ${this.escapeHtml(this.t('explorer.drop_box_action'))}
+            </button>
+          `;
+          const dropBtn = this.el.emptyState.querySelector('button');
+          if (dropBtn) {
+            dropBtn.onclick = () => {
+              const upInput = document.getElementById('uploadFileInput');
+              if (upInput) upInput.click();
+            };
+          }
           return;
         }
         if (this.state.directories.length === 0) {
@@ -2576,7 +2597,7 @@
             <button id="createFolderBtn" class="btn-toggle" title="${this.escapeHtml(this.t('nav.create_folder'))}" style="${(activeState.isAdmin || (activeState.userRights && activeState.userRights.can_create_folder)) ? 'display:inline-flex;' : 'display:none;'}">
               <span>📁+</span>
             </button>
-            <button id="newFromTemplateBtn" class="btn-toggle" title="${this.escapeHtml(this.t('explorer.nav_new_from_template'))}" style="${(activeState.isAdmin || (activeState.userRights && activeState.userRights.can_upload)) ? 'display:inline-flex;' : 'display:none;'}">
+            <button id="newFromTemplateBtn" class="btn-toggle" title="${this.escapeHtml(this.t('explorer.nav_new_from_template'))}" style="${(!activeState.isDropOnly && (activeState.isAdmin || (activeState.userRights && activeState.userRights.can_upload))) ? 'display:inline-flex;' : 'display:none;'}">
               <span>✨</span>
             </button>
             <button id="uploadMediaBtn" class="btn-toggle" title="${this.escapeHtml(this.t('nav.upload_media'))}" style="${(activeState.isAdmin || (activeState.userRights && activeState.userRights.can_upload)) ? 'display:inline-flex;' : 'display:none;'}">
@@ -2774,7 +2795,7 @@
       const tplBtn = document.getElementById('newFromTemplateBtn');
       const upBtn = document.getElementById('uploadMediaBtn');
       if (createBtn) createBtn.style.display = canCreate ? 'inline-flex' : 'none';
-      if (tplBtn) tplBtn.style.display = canUpload ? 'inline-flex' : 'none';
+      if (tplBtn) tplBtn.style.display = (canUpload && !active.state.isDropOnly) ? 'inline-flex' : 'none';
       if (upBtn) upBtn.style.display = canUpload ? 'inline-flex' : 'none';
 
       this.updateArchiveMenuUI();

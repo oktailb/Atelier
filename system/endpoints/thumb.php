@@ -581,6 +581,15 @@ if (!is_dir_accessible(dirname($file_path), $real_base_dir)) {
     exit;
 }
 
+// SEC-2026-H03: File-drop links never allow reading thumbnails, inline previews, or raw downloads
+$rel_parent_for_drop = \Atelier\Kernel\Security\PathValidator::getRelativePath(dirname($file_path), $real_base_dir);
+if (!\Atelier\Kernel\Auth\AuthManager::isAdminLoggedIn()
+    && \Atelier\Kernel\Auth\ShareManager::isDropOnlyPath($rel_parent_for_drop, $real_base_dir)) {
+    http_response_code(403);
+    echo "403 Forbidden: Access denied.";
+    exit;
+}
+
 // Determine whether the file lives inside a .private, .password, or shared private subtree
 // so proxies/CDNs never publicly cache restricted media or thumbnails (SEC-10 / SEC-AUD-13)
 $effective_access = \Atelier\Kernel\FS\DotfileManager::getEffectiveAccessInfo(dirname($file_path), $real_base_dir);

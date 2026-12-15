@@ -82,6 +82,60 @@ class GalleryActions {
             ];
         }
 
+        $current_relative = PathValidator::getRelativePath($target_dir, $base_dir);
+
+        // SEC-2026-H03: Strict blind drop-box isolation for unlocked `mode='drop'` share links.
+        // Never scan the directory, never touch disk cache or dotfiles, never disclose existing files,
+        // subfolders, item counts, metadata, or parent paths.
+        if (!AuthManager::isAdminLoggedIn() && \Atelier\Kernel\Auth\ShareManager::isDropOnlyPath($current_relative, $base_dir)) {
+            if (!DotfileManager::isDirAccessibleForUpload($target_dir, $base_dir)) {
+                return [
+                    'status' => 403,
+                    'data'   => [
+                        'success' => false,
+                        'code'    => 'private_access',
+                        'error'   => __t('api.err_private_access', [], null, $base_dir)
+                    ]
+                ];
+            }
+            $dropLabel = basename($current_relative) ?: $gallery_title;
+            return [
+                'status' => 200,
+                'data'   => [
+                    'success'            => true,
+                    'is_drop_only'       => true,
+                    'csrf_token'         => SecurityManager::getCsrfToken(),
+                    'title'              => $dropLabel,
+                    'current_path'       => $current_relative,
+                    'parent_path'        => null,
+                    'breadcrumbs'        => [
+                        ['name' => $dropLabel, 'path' => $current_relative]
+                    ],
+                    'overrides'          => [],
+                    'directories'        => [],
+                    'files'              => [],
+                    'is_admin'           => false,
+                    'admin_enabled'      => !empty(AuthManager::getPasswordHash('', $base_dir)),
+                    'user_permissions'   => PermissionsManager::resolveEffectivePermissions($base_dir),
+                    'user_rights'        => [
+                        'is_admin'             => false,
+                        'can_upload'           => true,
+                        'can_delete'           => false,
+                        'can_move'             => false,
+                        'can_comment'          => false,
+                        'can_create_folder'    => false,
+                        'can_download_archive' => false,
+                        'can_download_item'    => false
+                    ],
+                    'available_archives' => [],
+                    'stats'              => [
+                        'directory_count' => 0,
+                        'file_count'      => 0
+                    ]
+                ]
+            ];
+        }
+
         $access_info = DotfileManager::getEffectiveAccessInfo($target_dir, $base_dir);
         if ($access_info['is_private'] && empty($access_info['is_accessible']) && !AuthManager::isAdminLoggedIn()) {
             return [
@@ -101,7 +155,7 @@ class GalleryActions {
                     'success'      => true,
                     'is_locked'    => true,
                     'access_mode'  => 'password',
-                    'current_path' => $access_info['blocking_rel_path'] ?? PathValidator::getRelativePath($target_dir, $base_dir),
+                    'current_path' => $access_info['blocking_rel_path'] ?? $current_relative,
                     'message'      => __t('api.msg_password_required', [], null, $base_dir)
                 ]
             ];
@@ -109,7 +163,6 @@ class GalleryActions {
 
         $folder_overrides = DotfileManager::getFolderOverrides($target_dir, $base_dir);
         $comments         = DotfileManager::loadDirComments($target_dir);
-        $current_relative = PathValidator::getRelativePath($target_dir, $base_dir);
 
         // Build breadcrumbs
         $breadcrumbs = [['name' => $gallery_title, 'path' => '']];
@@ -533,7 +586,9 @@ class GalleryActions {
             ];
         }
 
-        if (!AuthManager::isDirAccessible(dirname($file_path), $base_dir)) {
+        $metaParentRel = PathValidator::getRelativePath(dirname($file_path), $base_dir);
+        if (!AuthManager::isDirAccessible(dirname($file_path), $base_dir)
+            || (!AuthManager::isAdminLoggedIn() && \Atelier\Kernel\Auth\ShareManager::isDropOnlyPath($metaParentRel, $base_dir))) {
             return [
                 'status' => 403,
                 'data'   => ['success' => false, 'error' => __t('api.err_access_denied', [], null, $base_dir)]
@@ -575,7 +630,9 @@ class GalleryActions {
                 return false;
             }
             if ($current->isDir()) {
-                return DotfileManager::isDirAccessible($current->getPathname(), $base_dir);
+                $subRel = PathValidator::getRelativePath($current->getPathname(), $base_dir);
+                return DotfileManager::isDirAccessible($current->getPathname(), $base_dir)
+                    && (AuthManager::isAdminLoggedIn() || !\Atelier\Kernel\Auth\ShareManager::isDropOnlyPath($subRel, $base_dir));
             }
             return true;
         });
@@ -623,7 +680,9 @@ class GalleryActions {
             ];
         }
 
-        if (!DotfileManager::isDirAccessible(dirname($file_path), $base_dir)) {
+        $streamParentRel = PathValidator::getRelativePath(dirname($file_path), $base_dir);
+        if (!DotfileManager::isDirAccessible(dirname($file_path), $base_dir)
+            || (!AuthManager::isAdminLoggedIn() && \Atelier\Kernel\Auth\ShareManager::isDropOnlyPath($streamParentRel, $base_dir))) {
             return [
                 'status' => 403,
                 'data'   => ['success' => false, 'error' => __t('api.err_access_denied', [], null, $base_dir)]
