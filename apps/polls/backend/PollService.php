@@ -698,6 +698,25 @@ class PollService {
     }
 
     /**
+     * Looks up a raw poll DB row by secret share token or internal ID.
+     *
+     * @return array<string, mixed>|null
+     */
+    public static function findPollRow(string $projectRoot, string $tokenOrId): ?array {
+        $clean = trim($tokenOrId);
+        if ($clean === '') {
+            return null;
+        }
+        $store = AtelierStore::forRoot($projectRoot);
+        $row = $store->selectOne('polls', ['token' => $clean]);
+        if (is_array($row)) {
+            return $row;
+        }
+        $byId = $store->selectOne('polls', ['id' => $clean]);
+        return is_array($byId) ? $byId : null;
+    }
+
+    /**
      * Validates and persists a response to a poll/date-poll/form (from `/f/<token>` or WebOS).
      *
      * @param array<string, mixed> $input
@@ -706,11 +725,25 @@ class PollService {
     public static function submitResponse(string $projectRoot, string $tokenOrId, array $input, bool $isPublic = true): array {
         $store = AtelierStore::forRoot($projectRoot);
         $clean = trim($tokenOrId);
-        $row = $store->selectOne('polls', ['token' => $clean]) ?: $store->selectOne('polls', ['id' => $clean]);
-        if (!$row) {
+        if ($clean === '') {
             return ['success' => false, 'status' => 404, 'error' => 'Poll or form not found.'];
         }
-        if ($isPublic && !self::isPublicPollUnlocked($row)) {
+        $rowByToken = $store->selectOne('polls', ['token' => $clean]);
+        $row = is_array($rowByToken) ? $rowByToken : $store->selectOne('polls', ['id' => $clean]);
+        if (!is_array($row)) {
+            return ['success' => false, 'status' => 404, 'error' => 'Poll or form not found.'];
+        }
+
+        // SEC-2026-H04: Never honor $isPublic = false unless the authenticated actor actually manages this poll
+        $actorId = self::getCurrentActorId();
+        $canManage = ($actorId !== null && self::canManagePoll($row, $actorId));
+        $effectivePublic = $isPublic || !$canManage;
+
+        // Non-managers must know the secret share token (never accept bare internal poll_id)
+        if ($effectivePublic && !is_array($rowByToken)) {
+            return ['success' => false, 'status' => 404, 'error' => 'Poll or form not found.'];
+        }
+        if ($effectivePublic && !self::isPublicPollUnlocked($row)) {
             return ['success' => false, 'status' => 401, 'requires_password' => true, 'error' => 'Password required.'];
         }
         if ((string)($row['status'] ?? 'open') === 'closed') {
@@ -840,7 +873,6 @@ class PollService {
 
         $now = time();
         $respId = 'resp_' . bin2hex(random_bytes(8));
-        $actorId = self::getCurrentActorId();
         $ipHash = substr(hash('sha256', RateLimiter::getClientIp() . '|' . $poll['id']), 0, 24);
 
         $store->insert('poll_responses', [

@@ -9,6 +9,7 @@ namespace Atelier\Apps\Polls\Backend;
 require_once __DIR__ . '/PollService.php';
 
 use Atelier\Kernel\Config\ConfigStore;
+use Atelier\Kernel\Security\RateLimiter;
 
 class PollActions {
 
@@ -67,7 +68,59 @@ class PollActions {
 
         if ($action === 'polls_submit_response') {
             $tokOrId = trim((string)($in['token'] ?? ($in['poll_id'] ?? ($in['id'] ?? ''))));
-            $res = PollService::submitResponse($project_root, $tokOrId, $in, false);
+            $row = PollService::findPollRow($project_root, $tokOrId);
+            if ($row === null) {
+                $probeKey = 'poll_sub_probe_' . $actorId;
+                if (!RateLimiter::check($probeKey, 30, 600)) {
+                    return ['status' => 429, 'data' => ['success' => false, 'error' => 'Too many requests. Please try again later.']];
+                }
+                RateLimiter::increment($probeKey);
+                return ['status' => 404, 'data' => ['success' => false, 'error' => 'Poll or form not found.']];
+            }
+
+            // SEC-2026-H04: Only the poll owner or admin may bypass public password & rate-limit gates
+            $isManager = PollService::canManagePoll($row, $actorId);
+            if (!$isManager) {
+                $pollToken = (string)($row['token'] ?? '');
+                // Non-managers must present the secret share token (never bare internal poll_id)
+                if ($pollToken === '' || !hash_equals($pollToken, $tokOrId)) {
+                    $probeKey = 'poll_sub_probe_' . $actorId;
+                    if (!RateLimiter::check($probeKey, 30, 600)) {
+                        return ['status' => 429, 'data' => ['success' => false, 'error' => 'Too many requests. Please try again later.']];
+                    }
+                    RateLimiter::increment($probeKey);
+                    return ['status' => 404, 'data' => ['success' => false, 'error' => 'Poll or form not found.']];
+                }
+
+                // Enforce password verification + anti-bruteforce rate limit if poll is locked
+                if (!PollService::isPublicPollUnlocked($row)) {
+                    $suppliedPwd = (string)($in['password'] ?? ($in['poll_password'] ?? ''));
+                    if ($suppliedPwd === '') {
+                        return ['status' => 401, 'data' => ['success' => false, 'requires_password' => true, 'error' => 'Password required.']];
+                    }
+                    $rlPwdIp = 'poll_pwd_' . md5(RateLimiter::getClientIp() . '|' . $pollToken);
+                    $rlPwdActor = 'poll_pwd_actor_' . $actorId . '_' . md5($pollToken);
+                    if (!RateLimiter::check($rlPwdIp, 10, 600) || !RateLimiter::check($rlPwdActor, 10, 600)) {
+                        return ['status' => 429, 'data' => ['success' => false, 'error' => 'Too many password attempts. Please try again later.']];
+                    }
+                    RateLimiter::increment($rlPwdIp);
+                    RateLimiter::increment($rlPwdActor);
+                    if (!PollService::unlockPublicPoll($row, $suppliedPwd)) {
+                        return ['status' => 401, 'data' => ['success' => false, 'requires_password' => true, 'error' => 'Invalid password.']];
+                    }
+                }
+
+                // Enforce submission rate limit (shared IP bucket with /f/<token> + per-actor bucket)
+                $rlSubIp = 'poll_sub_' . md5(RateLimiter::getClientIp() . '|' . $pollToken);
+                $rlSubActor = 'poll_sub_actor_' . $actorId . '_' . md5($pollToken);
+                if (!RateLimiter::check($rlSubIp, 12, 600) || !RateLimiter::check($rlSubActor, 12, 600)) {
+                    return ['status' => 429, 'data' => ['success' => false, 'error' => 'Too many responses submitted recently. Please try again later.']];
+                }
+                RateLimiter::increment($rlSubIp);
+                RateLimiter::increment($rlSubActor);
+            }
+
+            $res = PollService::submitResponse($project_root, $isManager ? $tokOrId : (string)$row['token'], $in, !$isManager);
             return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
         }
 

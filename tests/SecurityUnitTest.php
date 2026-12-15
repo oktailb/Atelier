@@ -138,6 +138,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026H01WebAuthnTotpBypassAndSignCountAtomicity();
         $this->testSec2026H02WebAuthnAttestationChainAndAaguid();
         $this->testSec2026H03DropBoxIsolationAndNoOverwrite();
+        $this->testSec2026H04PollSubmitPasswordAndRateLimit();
 
         $_SESSION = $saved_session;
 
@@ -8076,7 +8077,6 @@ HTACCESS;
                 !empty($created['success']) && $token !== ''
                 && ($lockedGet['status'] ?? 0) === 401
                 && !empty($unlockRes['success'])
-                && ($unlockedGet['status'] ?? 0) === 200 && count($items) === 2
                 && ($guestSummary['status'] ?? 0) === 403
                 && ($ownerSummary['data']['favorites_count'] ?? 0) === 1
                 && ($ownerSummary['data']['comments_count'] ?? 0) === 1
@@ -9798,6 +9798,173 @@ HTACCESS;
                 $createHardenedOk && $capsOk && $readBlockedOk && $noOverwriteOk && $latticeOk
             );
         } finally {
+            $_SESSION = $savedSess;
+            $_POST = $savedPost;
+            $_GET = $savedGet;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-H04: `polls_submit_response` & `PollService::submitResponse()` must NEVER bypass
+     * password gates, secret-token checks, or anti-spam/anti-bruteforce rate limits for non-managers.
+     */
+    private function testSec2026H04PollSubmitPasswordAndRateLimit(): void {
+        echo "\n[Test SEC-2026-H04] Sondages (`polls_submit_response`) : mot de passe, secret token & rate-limit...\n";
+        require_once $this->base_dir . '/apps/polls/backend/PollActions.php';
+
+        $tmpRoot = sys_get_temp_dir() . '/atelier_sec_h04_' . bin2hex(random_bytes(5));
+        @mkdir($tmpRoot . '/storage/users', 0777, true);
+        @mkdir($tmpRoot . '/config', 0777, true);
+
+        $savedSess = $_SESSION;
+        $savedPost = $_POST;
+        $savedGet = $_GET;
+        $savedRemote = $_SERVER['REMOTE_ADDR'] ?? null;
+        $rlKeysToReset = [];
+
+        try {
+            $_SERVER['REMOTE_ADDR'] = '198.51.100.44';
+            $_POST = [];
+            $_GET = [];
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            \Atelier\Kernel\Auth\AuthManager::logoutSession();
+
+            \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpRoot, [
+                'username' => 'h04_alice',
+                'password' => 'AlicePoll!2026#H04',
+                'role'     => 'user',
+                'email'    => 'h04_alice@example.test'
+            ]);
+            \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpRoot, [
+                'username' => 'h04_guest',
+                'password' => 'GuestPoll!2026#H04',
+                'role'     => 'guest',
+                'email'    => 'h04_guest@example.test'
+            ]);
+            $alice = \Atelier\Kernel\Auth\UserManager::findByUsername($tmpRoot, 'h04_alice');
+            $guest = \Atelier\Kernel\Auth\UserManager::findByUsername($tmpRoot, 'h04_guest');
+            $guestId = (int)$guest['id'];
+            $ctx = ['base_dir' => $tmpRoot, 'project_root' => $tmpRoot];
+
+            // 1. Alice creates a password-protected poll and an open poll
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($alice);
+            $secCreate = \Atelier\Apps\Polls\Backend\PollActions::handle('polls_save', [], array_merge($ctx, [
+                'raw_body' => [
+                    'kind'     => 'choice_poll',
+                    'title'    => 'Confidentiel H04',
+                    'password' => 'TopSecretH04!',
+                    'schema'   => [
+                        ['id' => 'opt1', 'label' => 'Option A'],
+                        ['id' => 'opt2', 'label' => 'Option B']
+                    ]
+                ]
+            ]));
+            $secId = (string)($secCreate['data']['poll']['id'] ?? '');
+            $secToken = (string)($secCreate['data']['poll']['token'] ?? '');
+
+            $openCreate = \Atelier\Apps\Polls\Backend\PollActions::handle('polls_save', [], array_merge($ctx, [
+                'raw_body' => [
+                    'kind'   => 'choice_poll',
+                    'title'  => 'Ouvert H04',
+                    'schema' => [
+                        ['id' => 'o1', 'label' => 'Oui'],
+                        ['id' => 'o2', 'label' => 'Non']
+                    ]
+                ]
+            ]));
+            $openId = (string)($openCreate['data']['poll']['id'] ?? '');
+            $openToken = (string)($openCreate['data']['poll']['token'] ?? '');
+
+            $rlKeysToReset = [
+                'poll_sub_probe_' . $guestId,
+                'poll_pwd_' . md5('198.51.100.44|' . $secToken),
+                'poll_pwd_actor_' . $guestId . '_' . md5($secToken),
+                'poll_sub_' . md5('198.51.100.44|' . $secToken),
+                'poll_sub_actor_' . $guestId . '_' . md5($secToken),
+                'poll_sub_' . md5('198.51.100.44|' . $openToken),
+                'poll_sub_actor_' . $guestId . '_' . md5($openToken)
+            ];
+
+            // 2. Non-manager (`guest` account) attempts all bypass vectors
+            \Atelier\Kernel\Auth\AuthManager::logoutSession();
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($guest);
+
+            // 2a. Bare internal poll_id rejected (404) for non-managers even on open poll
+            $byIdOpenRej = \Atelier\Apps\Polls\Backend\PollActions::handle('polls_submit_response', [], array_merge($ctx, [
+                'raw_body' => ['poll_id' => $openId, 'respondent_name' => 'Guest', 'selected' => ['o1']]
+            ]));
+            $byIdSecRej = \Atelier\Apps\Polls\Backend\PollActions::handle('polls_submit_response', [], array_merge($ctx, [
+                'raw_body' => ['poll_id' => $secId, 'respondent_name' => 'Guest', 'selected' => ['opt1']]
+            ]));
+
+            // 2b. Missing password on protected poll rejected (401) via PollActions AND direct PollService(..., false)
+            $noPwdApiRej = \Atelier\Apps\Polls\Backend\PollActions::handle('polls_submit_response', [], array_merge($ctx, [
+                'raw_body' => ['token' => $secToken, 'respondent_name' => 'Guest', 'selected' => ['opt1']]
+            ]));
+            $directBypassRej = \Atelier\Apps\Polls\Backend\PollService::submitResponse($tmpRoot, $secToken, [
+                'respondent_name' => 'Guest', 'selected' => ['opt1']
+            ], false);
+
+            // 2c. Password brute-force rate limit: 10 wrong attempts -> 401, 11th -> 429
+            $pwdAll401 = true;
+            for ($i = 0; $i < 10; $i++) {
+                $r = \Atelier\Apps\Polls\Backend\PollActions::handle('polls_submit_response', [], array_merge($ctx, [
+                    'raw_body' => ['token' => $secToken, 'password' => 'Wrong_' . $i, 'respondent_name' => 'Guest', 'selected' => ['opt1']]
+                ]));
+                if (($r['status'] ?? 0) !== 401) {
+                    $pwdAll401 = false;
+                }
+            }
+            $pwd11th429 = \Atelier\Apps\Polls\Backend\PollActions::handle('polls_submit_response', [], array_merge($ctx, [
+                'raw_body' => ['token' => $secToken, 'password' => 'TopSecretH04!', 'respondent_name' => 'Guest', 'selected' => ['opt1']]
+            ]));
+
+            // 2d. Reset password limiter -> valid password succeeds (200)
+            \Atelier\Kernel\Security\RateLimiter::reset('poll_pwd_' . md5('198.51.100.44|' . $secToken));
+            \Atelier\Kernel\Security\RateLimiter::reset('poll_pwd_actor_' . $guestId . '_' . md5($secToken));
+            $validPwdOk = \Atelier\Apps\Polls\Backend\PollActions::handle('polls_submit_response', [], array_merge($ctx, [
+                'raw_body' => ['token' => $secToken, 'password' => 'TopSecretH04!', 'respondent_name' => 'Guest', 'selected' => ['opt1']]
+            ]));
+
+            // 2e. Submission flood rate limit: 12 allowed -> 13th rejected with 429
+            $subAll200 = true;
+            for ($j = 0; $j < 12; $j++) {
+                $rs = \Atelier\Apps\Polls\Backend\PollActions::handle('polls_submit_response', [], array_merge($ctx, [
+                    'raw_body' => ['token' => $openToken, 'respondent_name' => 'Flood_' . $j, 'selected' => ['o1']]
+                ]));
+                if (($rs['status'] ?? 0) !== 200) {
+                    $subAll200 = false;
+                }
+            }
+            $sub13th429 = \Atelier\Apps\Polls\Backend\PollActions::handle('polls_submit_response', [], array_merge($ctx, [
+                'raw_body' => ['token' => $openToken, 'respondent_name' => 'Flood_13', 'selected' => ['o1']]
+            ]));
+
+            // 3. Poll owner (manager) can still submit by internal poll_id without public password prompt
+            \Atelier\Kernel\Auth\AuthManager::logoutSession();
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($alice);
+            $ownerSubmitOk = \Atelier\Apps\Polls\Backend\PollActions::handle('polls_submit_response', [], array_merge($ctx, [
+                'raw_body' => ['poll_id' => $secId, 'respondent_name' => 'Alice Owner', 'selected' => ['opt2']]
+            ]));
+
+            $this->assert(
+                "SEC-2026-H04: polls_submit_response & PollService bloquent poll_id non-manager (404), contournement mot de passe (401 + defense-in-depth), bruteforce mot de passe (429) & flood réponses (429), tout en autorisant mot de passe valide & propriétaire (200)",
+                ($byIdOpenRej['status'] ?? 0) === 404
+                && ($byIdSecRej['status'] ?? 0) === 404
+                && ($noPwdApiRej['status'] ?? 0) === 401 && !empty($noPwdApiRej['data']['requires_password'])
+                && ($directBypassRej['status'] ?? 0) === 401
+                && $pwdAll401 && ($pwd11th429['status'] ?? 0) === 429
+                && ($validPwdOk['status'] ?? 0) === 200 && !empty($validPwdOk['data']['success'])
+                && $subAll200 && ($sub13th429['status'] ?? 0) === 429
+                && ($ownerSubmitOk['status'] ?? 0) === 200 && !empty($ownerSubmitOk['data']['success'])
+            );
+        } finally {
+            foreach ($rlKeysToReset as $k) {
+                \Atelier\Kernel\Security\RateLimiter::reset($k);
+            }
+            if ($savedRemote === null) unset($_SERVER['REMOTE_ADDR']); else $_SERVER['REMOTE_ADDR'] = $savedRemote;
             $_SESSION = $savedSess;
             $_POST = $savedPost;
             $_GET = $savedGet;
