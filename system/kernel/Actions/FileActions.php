@@ -264,6 +264,10 @@ class FileActions {
                         $errs[] = "Forbidden format '{$raw_n}'.";
                         continue;
                     }
+                    if (!FormatRegistry::validateFileMagicBytes($tmp_n, $ext, true)) {
+                        $errs[] = "Sécurité : Contenu binaire incohérent avec l'extension '.{$ext}' pour '{$raw_n}'.";
+                        continue;
+                    }
                     $destRel = $ext_up['rel_path'] === '' ? $safe_n : ($ext_up['rel_path'] . '/' . $safe_n);
                     $mime = FormatRegistry::getHttpContentType($ext, $project_root, $media_types);
                     $uploadSrc = $tmp_n;
@@ -392,6 +396,10 @@ class FileActions {
                 $ext = strtolower(pathinfo($safe_filename, PATHINFO_EXTENSION));
                 if ($ext === '' || FormatRegistry::isForbiddenExtension($ext) || !in_array($ext, $allowed_exts, true)) {
                     $errors[] = "Sécurité : L'extension '.{$ext}' du fichier '{$raw_name}' n'est pas autorisée.";
+                    continue;
+                }
+                if (!FormatRegistry::validateFileMagicBytes($tmp_name, $ext, true)) {
+                    $errors[] = "Sécurité : Contenu binaire incohérent avec l'extension '.{$ext}' pour '{$raw_name}'.";
                     continue;
                 }
 
@@ -594,7 +602,7 @@ class FileActions {
                 // Prevent renaming a benign file into a server-executable or active forbidden extension
                 if (!is_dir($source_full)) {
                     $dest_ext = strtolower(pathinfo($dest_name, PATHINFO_EXTENSION));
-                    if (FormatRegistry::isForbiddenExtension($dest_ext) || FormatRegistry::hasForbiddenDoubleExtension($dest_name)) {
+                    if (!FormatRegistry::isAllowedWriteFilename($project_root, $dest_name, $media_types)) {
                         return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_forbidden_file_type')]];
                     }
                 }
@@ -698,7 +706,7 @@ class FileActions {
                 }
                 if (!is_dir($source_full)) {
                     $dest_ext = strtolower(pathinfo($dest_name, PATHINFO_EXTENSION));
-                    if (FormatRegistry::isForbiddenExtension($dest_ext) || FormatRegistry::hasForbiddenDoubleExtension($dest_name)) {
+                    if (!FormatRegistry::isAllowedWriteFilename($project_root, $dest_name, $media_types)) {
                         $errors[] = basename($src_item) . ' (type de fichier interdit)';
                         continue;
                     }
@@ -804,7 +812,7 @@ class FileActions {
                 $extSvgClean = null;
                 if (!$isDir) {
                     $ext = strtolower(pathinfo($new_name_raw, PATHINFO_EXTENSION));
-                    if (FormatRegistry::isForbiddenExtension($ext) || FormatRegistry::hasForbiddenDoubleExtension($new_name_raw)) {
+                    if (!FormatRegistry::isAllowedWriteFilename($project_root, $new_name_raw, $media_types)) {
                         return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_forbidden_file_type')]];
                     }
                     if ($ext === 'svg' && method_exists($driver, 'readContent')) {
@@ -862,7 +870,7 @@ class FileActions {
 
             if (!is_dir($source_full)) {
                 $dest_ext = strtolower(pathinfo($new_name_raw, PATHINFO_EXTENSION));
-                if (FormatRegistry::isForbiddenExtension($dest_ext) || FormatRegistry::hasForbiddenDoubleExtension($new_name_raw)) {
+                if (!FormatRegistry::isAllowedWriteFilename($project_root, $new_name_raw, $media_types)) {
                     return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_forbidden_file_type')]];
                 }
             }
@@ -938,7 +946,7 @@ class FileActions {
             }
             if (!is_dir($source_full)) {
                 $dest_ext = strtolower(pathinfo($dest_name, PATHINFO_EXTENSION));
-                if (FormatRegistry::isForbiddenExtension($dest_ext) || FormatRegistry::hasForbiddenDoubleExtension($dest_name)) {
+                if (!FormatRegistry::isAllowedWriteFilename($project_root, $dest_name, $media_types)) {
                     return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_forbidden_file_type')]];
                 }
                 if ($dest_ext === 'svg') {
@@ -973,7 +981,7 @@ class FileActions {
                 } while (file_exists($destination));
             }
 
-            $copy_recursive = function(string $src, string $dst) use (&$copy_recursive, $base_dir): bool {
+            $copy_recursive = function(string $src, string $dst) use (&$copy_recursive, $base_dir, $project_root, $media_types): bool {
                 if (is_link($src)) {
                     return true; // Never follow symlinks during recursive copy
                 }
@@ -993,7 +1001,7 @@ class FileActions {
                         }
                         if (!is_dir($childSrc)) {
                             $childExt = strtolower(pathinfo($file, PATHINFO_EXTENSION));
-                            if (FormatRegistry::isForbiddenExtension($childExt) || FormatRegistry::hasForbiddenDoubleExtension($file)) {
+                            if (!FormatRegistry::isAllowedWriteFilename($project_root, $file, $media_types)) {
                                 continue;
                             }
                         }
@@ -1246,7 +1254,7 @@ class FileActions {
                 }
                 $ext_bn = basename($ext_save['rel_path']);
                 $ext = strtolower(pathinfo($ext_bn, PATHINFO_EXTENSION));
-                if ($ext_bn === '' || $ext_bn[0] === '.' || FormatRegistry::isForbiddenExtension($ext) || FormatRegistry::hasForbiddenDoubleExtension($ext_bn)) {
+                if (!FormatRegistry::isAllowedWriteFilename($project_root, $ext_bn, $media_types)) {
                     return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_forbidden_file_type')]];
                 }
                 $extPayload = (string)$content;
@@ -1289,7 +1297,7 @@ class FileActions {
             }
 
             $ext = strtolower(pathinfo($file_full, PATHINFO_EXTENSION));
-            if (FormatRegistry::isForbiddenExtension($ext) || FormatRegistry::hasForbiddenDoubleExtension($filename) || in_array($ext, ['user.ini', 'admin_password_hash'], true)) {
+            if (!$is_allowed_dotfile && (!FormatRegistry::isAllowedWriteFilename($project_root, $filename, $media_types) || in_array($ext, ['user.ini', 'admin_password_hash'], true))) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_forbidden_file_type')]];
             }
 

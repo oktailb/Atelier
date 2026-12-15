@@ -383,6 +383,11 @@ class ChunkedUploadManager {
 
         $filename = (string)$meta['filename'];
         $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
+        // SEC-2026-M08: Validate assembled binary magic bytes & finfo MIME consistency before persisting
+        if (!FormatRegistry::validateFileMagicBytes($assembledTmp, $ext, true)) {
+            self::rrmdir($sess['dir']);
+            return ['success' => false, 'status' => 415, 'error' => 'File content does not match declared extension.'];
+        }
         if ($ext === 'svg' && \Atelier\Kernel\Security\CryptoPolicyService::parseAte2HeaderFromFile($assembledTmp) === null) {
             if (!SecurityManager::sanitizeSvgContent($assembledTmp)) {
                 self::rrmdir($sess['dir']);

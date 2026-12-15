@@ -658,7 +658,7 @@ class ArchiveImportService {
                     continue;
                 }
 
-                if ($ext === '' || FormatRegistry::isForbiddenExtension($ext) || FormatRegistry::hasForbiddenDoubleExtension($baseName)) {
+                if (!FormatRegistry::isAllowedWriteFilename($projectRoot, $baseName, $mediaTypes)) {
                     $skipped[] = ['entry' => $normName, 'reason' => 'forbidden_extension'];
                     continue;
                 }
@@ -725,6 +725,13 @@ class ArchiveImportService {
                 if ($deduplicate && isset($seenHashes[$sha256])) {
                     @unlink($tmpFile);
                     $duplicates++;
+                    continue;
+                }
+
+                // SEC-2026-M08: Reject PHP/HTML/JS/executable/SVG-as-raster payloads detected via finfo magic bytes
+                if (!FormatRegistry::validateFileMagicBytes($tmpFile, $ext, false)) {
+                    @unlink($tmpFile);
+                    $skipped[] = ['entry' => $normName, 'reason' => 'invalid_magic_bytes'];
                     continue;
                 }
 

@@ -26,19 +26,20 @@ class FormatRegistry {
         // Server-side executable scripts
         'php', 'phtml', 'php3', 'php4', 'php5', 'php7', 'php8', 'phps', 'phar', 'inc', 'pht', 'shtml',
         'asp', 'aspx', 'jsp', 'jspx', 'war', 'cgi', 'pl', 'py', 'rb',
-        // Active web / XSS vectors
-        'js', 'mjs', 'cjs', 'css', 'html', 'htm', 'xhtml', 'svgz',
+        // Active web / XSS / browser-executable vectors (SEC-2026-M08)
+        'js', 'mjs', 'cjs', 'css', 'html', 'htm', 'xhtml', 'xht', 'xhtm', 'svgz', 'mhtml', 'mht', 'hta', 'swf',
         // Server / environment config files
         'htaccess', 'htpasswd', 'env',
-        // OS scripts & native executables
-        'sh', 'bash', 'zsh', 'bat', 'cmd', 'ps1', 'vbs', 'wsf',
-        'exe', 'msi', 'dll', 'so', 'dylib', 'com', 'scr'
+        // OS scripts, archives-as-code & native executables (SEC-2026-M08)
+        'sh', 'bash', 'zsh', 'bat', 'cmd', 'ps1', 'ps2', 'psc1', 'psm1', 'psd1', 'vbs', 'vbe', 'jse', 'wsf', 'wsh',
+        'exe', 'msi', 'dll', 'so', 'dylib', 'com', 'scr', 'jar', 'jnlp', 'lnk', 'scf', 'url', 'pif', 'reg',
+        'msc', 'cpl', 'chm', 'cab', 'iso', 'img', 'gadget', 'inf', 'application', 'appref-ms'
     ];
 
     /**
      * Regex detecting dangerous double extensions (e.g. `payload.php.jpg`, `script.exe.png`).
      */
-    public const FORBIDDEN_DOUBLE_EXT_REGEX = '/\.(php|phtml|php3|php4|php5|php7|php8|phps|phar|inc|pl|py|rb|cgi|sh|exe|bat|cmd|ps1|vbs|dll|msi)\./i';
+    public const FORBIDDEN_DOUBLE_EXT_REGEX = '/\.(php|phtml|php3|php4|php5|php7|php8|phps|phar|inc|pht|shtml|asp|aspx|jsp|jspx|war|pl|py|rb|cgi|sh|bash|exe|bat|cmd|ps1|vbs|vbe|jse|wsf|wsh|dll|msi|com|scr|hta|mhtml|mht|jar|jnlp|svgz|xhtml|xht)\./i';
 
     /**
      * Canonical extension -> MIME type dictionary shared across Kernel, Thumbnails,
@@ -212,6 +213,140 @@ class FormatRegistry {
      */
     public static function hasForbiddenDoubleExtension(string $filename): bool {
         return preg_match(self::FORBIDDEN_DOUBLE_EXT_REGEX, $filename) === 1;
+    }
+
+    /**
+     * Unified write/upload/rename filename check (SEC-2026-M08):
+     * Enforces BOTH the immutable blacklist + double-extension guard AND the resolved upload whitelist.
+     *
+     * @param array<string, mixed> $baseMediaTypes
+     */
+    public static function isAllowedWriteFilename(string $projectRoot, string $filename, array $baseMediaTypes = []): bool {
+        $base = basename($filename);
+        if ($base === '' || $base[0] === '.' || preg_match('/[\x00-\x1f\x7f]/', $base)) {
+            return false;
+        }
+        if (self::hasForbiddenDoubleExtension($base)) {
+            return false;
+        }
+        $ext = self::normalizeExtension((string)pathinfo($base, PATHINFO_EXTENSION));
+        if ($ext === '' || self::isForbiddenExtension($ext)) {
+            return false;
+        }
+        $allowed = self::getAllowedUploadExtensions($projectRoot, $baseMediaTypes);
+        return in_array($ext, $allowed, true);
+    }
+
+    /**
+     * Validates binary magic bytes & `finfo_file()` MIME consistency against the declared file extension
+     * (SEC-2026-M08). Transparently passes Zero-Knowledge E2EE `ATE2` opaque envelopes.
+     */
+    public static function validateFileMagicBytes(string $absPath, string $ext, bool $strictBinaryHeader = true): bool {
+        if (!is_file($absPath) || !is_readable($absPath)) {
+            return false;
+        }
+        $cleanExt = self::normalizeExtension($ext);
+        if ($cleanExt === '' || self::isForbiddenExtension($cleanExt)) {
+            return false;
+        }
+        $size = (int)@filesize($absPath);
+        if ($size === 0) {
+            return !$strictBinaryHeader || !in_array($cleanExt, ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'ico', 'pdf', 'zip', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar'], true);
+        }
+
+        $fh = @fopen($absPath, 'rb');
+        if (!$fh) {
+            return false;
+        }
+        $head = @fread($fh, 512);
+        @fclose($fh);
+        if (!is_string($head)) {
+            return false;
+        }
+
+        // Zero-Knowledge E2EE ATE2 v1 envelope: opaque ciphertext is always valid regardless of outer extension
+        if (strlen($head) >= 5 && strncmp($head, 'ATE2', 4) === 0 && ord($head[4]) === 1) {
+            return true;
+        }
+
+        // 1. Always reject active/executable/server-script MIMEs detected by finfo_file()
+        $detectedMime = '';
+        if (function_exists('finfo_open') && defined('FILEINFO_MIME_TYPE')) {
+            $fi = @finfo_open(FILEINFO_MIME_TYPE);
+            if ($fi) {
+                $detectedMime = strtolower(trim((string)@finfo_file($fi, $absPath)));
+                @finfo_close($fi);
+            }
+        }
+        $alwaysDangerousMimes = [
+            'text/x-php', 'application/x-php', 'text/x-httpd-php',
+            'text/html', 'application/xhtml+xml',
+            'text/javascript', 'application/javascript', 'application/x-javascript',
+            'application/x-executable', 'application/x-dosexec', 'application/x-sharedlib',
+            'application/x-elf', 'application/x-mach-binary', 'application/x-msdos-program',
+            'text/x-shellscript', 'application/x-shellscript',
+            'application/java-archive', 'application/x-java-applet', 'application/x-shockwave-flash'
+        ];
+        if ($detectedMime !== '' && in_array($detectedMime, $alwaysDangerousMimes, true)) {
+            return false;
+        }
+
+        // Reject SVG/XML masquerading as raster image, PDF, video, audio, or archive
+        $binaryMediaOrArchiveExts = [
+            'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'ico', 'avif', 'heic', 'heif', 'tif', 'tiff',
+            'pdf', 'zip', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar', 'tar',
+            'mp4', 'm4v', 'mov', 'webm', 'mkv', 'avi', 'ogv', 'mp3', 'wav', 'ogg', 'flac', 'm4a'
+        ];
+        if (in_array($cleanExt, $binaryMediaOrArchiveExts, true)) {
+            if ($detectedMime === 'image/svg+xml' || $detectedMime === 'text/xml' || $detectedMime === 'application/xml') {
+                return false;
+            }
+            $headTrim = strtolower(ltrim($head, "\xEF\xBB\xBF \t\r\n"));
+            foreach (['<?php', '<?=', '#!/', '<!doctype html', '<html', '<script', '<svg'] as $badPfx) {
+                if (strpos($headTrim, $badPfx) === 0) {
+                    return false;
+                }
+            }
+        }
+
+        if (!$strictBinaryHeader) {
+            return true;
+        }
+
+        // 2. Strict binary header verification for high-risk raster, PDF & archive formats
+        switch ($cleanExt) {
+            case 'jpg':
+            case 'jpeg':
+                return strlen($head) >= 3 && substr($head, 0, 3) === "\xFF\xD8\xFF";
+            case 'png':
+                return strlen($head) >= 8 && substr($head, 0, 8) === "\x89PNG\r\n\x1A\n";
+            case 'gif':
+                return strlen($head) >= 6 && (substr($head, 0, 6) === 'GIF87a' || substr($head, 0, 6) === 'GIF89a');
+            case 'webp':
+                return strlen($head) >= 12 && substr($head, 0, 4) === 'RIFF' && substr($head, 8, 4) === 'WEBP';
+            case 'bmp':
+                return strlen($head) >= 2 && substr($head, 0, 2) === 'BM';
+            case 'ico':
+                return strlen($head) >= 4 && (substr($head, 0, 4) === "\x00\x00\x01\x00" || substr($head, 0, 4) === "\x00\x00\x02\x00");
+            case 'pdf':
+                $pdfTrim = ltrim($head, "\xEF\xBB\xBF \t\r\n");
+                return strncmp($pdfTrim, '%PDF-', 5) === 0;
+            case 'zip':
+                return strlen($head) >= 4 && in_array(substr($head, 0, 4), ["PK\x03\x04", "PK\x05\x06", "PK\x07\x08"], true);
+            case 'gz':
+            case 'tgz':
+                return strlen($head) >= 2 && substr($head, 0, 2) === "\x1F\x8B";
+            case 'bz2':
+                return strlen($head) >= 3 && substr($head, 0, 3) === 'BZh';
+            case 'xz':
+                return strlen($head) >= 6 && substr($head, 0, 6) === "\xFD7zXZ\x00";
+            case '7z':
+                return strlen($head) >= 6 && substr($head, 0, 6) === "7z\xBC\xAF\x27\x1C";
+            case 'rar':
+                return strlen($head) >= 4 && substr($head, 0, 4) === 'Rar!';
+            default:
+                return true;
+        }
     }
 
     /**

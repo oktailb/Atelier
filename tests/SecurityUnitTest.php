@@ -158,6 +158,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026M05MaxDownloadsEnforcementAndPollMetadataPrivacy();
         $this->testSec2026M06GitAndOneDriveDriverHardening();
         $this->testSec2026M07ZipBombQuotaAndGdPixelFlood();
+        $this->testSec2026M08UnifiedWhitelistAndFinfoMagicBytes();
 
         $_SESSION = $saved_session;
 
@@ -12740,6 +12741,120 @@ PHP;
         } finally {
             $_SESSION = $savedSess;
             \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-M08:
+     *   1. Enriched immutable blacklist (`hta`, `mhtml`, `mht`, `jar`, `svgz`, `lnk`, etc.) + double-ext regex.
+     *   2. Unified write/rename/copy/save/WebDAV whitelist (`FormatRegistry::isAllowedWriteFilename()`) blocking
+     *      arbitrary unlisted extensions (e.g. `.hta`, `.mhtml`, `.jar`, `.xyz`) across `FileActions` and `WebDavServer`.
+     *   3. `FormatRegistry::validateFileMagicBytes()` (`finfo_file()` + binary signatures) rejects PHP/HTML/SVG
+     *      masquerading as `.jpg`/`.pdf`/`.zip`, accepts valid binary headers, and transparently accepts `ATE2` E2EE blobs.
+     */
+    private function testSec2026M08UnifiedWhitelistAndFinfoMagicBytes(): void {
+        echo "\n🧪 [SEC-2026-M08] Liste blanche unifiée d'écriture (.hta/.mhtml/.jar/.svgz) & validation finfo magic-bytes...\n";
+
+        $savedSess = $_SESSION;
+        $tmpRoot = sys_get_temp_dir() . '/atelier_m08_' . bin2hex(random_bytes(4));
+        $tmpMedia = $tmpRoot . '/storage/media';
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpMedia . '/docs', 0755, true);
+        @mkdir($tmpRoot . '/storage/users', 0755, true);
+
+        try {
+            \Atelier\Kernel\Media\FormatRegistry::clearCache();
+            $mtypes = ['image' => ['jpg', 'png', 'svg'], 'document' => ['txt', 'pdf'], 'archive' => ['zip']];
+
+            // 1. Enriched blacklist & unified whitelist
+            $blacklistOk = true;
+            foreach (['svgz', 'hta', 'mhtml', 'mht', 'jar', 'jnlp', 'lnk', 'xhtml', 'swf'] as $badExt) {
+                if (!\Atelier\Kernel\Media\FormatRegistry::isForbiddenExtension($badExt)) {
+                    $blacklistOk = false;
+                }
+            }
+            $doubleExtOk = \Atelier\Kernel\Media\FormatRegistry::hasForbiddenDoubleExtension('evil.hta.jpg') === true
+                && \Atelier\Kernel\Media\FormatRegistry::hasForbiddenDoubleExtension('evil.jar.zip') === true
+                && \Atelier\Kernel\Media\FormatRegistry::hasForbiddenDoubleExtension('evil.mhtml.txt') === true;
+
+            $whitelistOk = \Atelier\Kernel\Media\FormatRegistry::isAllowedWriteFilename($tmpRoot, 'photo.jpg', $mtypes) === true
+                && \Atelier\Kernel\Media\FormatRegistry::isAllowedWriteFilename($tmpRoot, 'notes.txt', $mtypes) === true
+                && \Atelier\Kernel\Media\FormatRegistry::isAllowedWriteFilename($tmpRoot, 'payload.hta', $mtypes) === false
+                && \Atelier\Kernel\Media\FormatRegistry::isAllowedWriteFilename($tmpRoot, 'payload.mhtml', $mtypes) === false
+                && \Atelier\Kernel\Media\FormatRegistry::isAllowedWriteFilename($tmpRoot, 'payload.jar', $mtypes) === false
+                && \Atelier\Kernel\Media\FormatRegistry::isAllowedWriteFilename($tmpRoot, 'payload.unknownext', $mtypes) === false;
+
+            // 2. Magic bytes + finfo_file validation (and transparent ATE2 E2EE pass-through)
+            $fakeJpgPhp = $tmpRoot . '/fake_php.jpg';
+            $fakePdfHtml = $tmpRoot . '/fake_html.pdf';
+            $fakeZipTxt = $tmpRoot . '/fake_txt.zip';
+            $realPng = $tmpRoot . '/real.png';
+            $realPdf = $tmpRoot . '/real.pdf';
+            $e2eeJpg = $tmpRoot . '/cipher.jpg';
+            @file_put_contents($fakeJpgPhp, "<?php echo 'pwn'; ?>");
+            @file_put_contents($fakePdfHtml, "<!DOCTYPE html><html><script>alert(1)</script></html>");
+            @file_put_contents($fakeZipTxt, "not a zip archive at all");
+            @file_put_contents($realPng, base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='));
+            @file_put_contents($realPdf, "%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n");
+            @file_put_contents($e2eeJpg, "ATE2\x01" . str_repeat("\xAB", 64));
+
+            $magicOk = \Atelier\Kernel\Media\FormatRegistry::validateFileMagicBytes($fakeJpgPhp, 'jpg', true) === false
+                && \Atelier\Kernel\Media\FormatRegistry::validateFileMagicBytes($fakePdfHtml, 'pdf', true) === false
+                && \Atelier\Kernel\Media\FormatRegistry::validateFileMagicBytes($fakeZipTxt, 'zip', true) === false
+                && \Atelier\Kernel\Media\FormatRegistry::validateFileMagicBytes($realPng, 'png', true) === true
+                && \Atelier\Kernel\Media\FormatRegistry::validateFileMagicBytes($realPdf, 'pdf', true) === true
+                && \Atelier\Kernel\Media\FormatRegistry::validateFileMagicBytes($e2eeJpg, 'jpg', true) === true;
+
+            // 3. End-to-end FileActions save_text_file & rename_item reject .hta / .mhtml / .jar / unlisted ext
+            $_SESSION['atelier_admin_logged'] = true;
+            $_SESSION['is_admin'] = true;
+            $ctx = ['project_root' => $tmpRoot, 'base_dir' => $tmpMedia, 'media_types' => $mtypes, 'ignore_list' => []];
+            $saveHta = \Atelier\Kernel\Actions\FileActions::handle('save_text_file', [], array_merge($ctx, [
+                'raw_body' => ['file' => 'docs/x.hta', 'content' => '<script>x</script>']
+            ]));
+            $saveUnlisted = \Atelier\Kernel\Actions\FileActions::handle('save_text_file', [], array_merge($ctx, [
+                'raw_body' => ['file' => 'docs/x.customfoo', 'content' => 'hello']
+            ]));
+            @file_put_contents($tmpMedia . '/docs/ok.txt', 'hello');
+            $renJar = \Atelier\Kernel\Actions\FileActions::handle('rename_item', [], array_merge($ctx, [
+                'raw_body' => ['source' => 'docs/ok.txt', 'new_name' => 'ok.jar']
+            ]));
+            $fileActionsOk = ($saveHta['status'] ?? 0) === 403
+                && ($saveUnlisted['status'] ?? 0) === 403
+                && ($renJar['status'] ?? 0) === 403;
+
+            // 4. End-to-end WebDAV PUT rejects .hta (403) and HTML masquerading as .pdf (415) while accepting valid .pdf (201)
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            $uDav = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'm08_dav', 'password' => 'DavPassM08!@#', 'role' => 'user', 'email' => 'm08@e.test'
+            ]);
+            $ap = \Atelier\Kernel\Auth\AppPasswordManager::createForUser($tmpRoot, (int)$uDav['user']['id'], 'M08DAV', 'write');
+            $davSecret = (string)($ap['app_password']['secret'] ?? '');
+            $davHta = \Atelier\Kernel\Dav\WebDavServer::handleRequest($tmpRoot, $tmpMedia, [
+                'method' => 'PUT', 'dav_path' => 'home/evil.hta', 'body' => '<html></html>',
+                'auth_user' => 'm08_dav', 'auth_pass' => $davSecret
+            ]);
+            $davSpoofPdf = \Atelier\Kernel\Dav\WebDavServer::handleRequest($tmpRoot, $tmpMedia, [
+                'method' => 'PUT', 'dav_path' => 'home/spoof.pdf', 'body' => '<!DOCTYPE html><script>alert(1)</script>',
+                'auth_user' => 'm08_dav', 'auth_pass' => $davSecret
+            ]);
+            $davGoodPdf = \Atelier\Kernel\Dav\WebDavServer::handleRequest($tmpRoot, $tmpMedia, [
+                'method' => 'PUT', 'dav_path' => 'home/valid.pdf', 'body' => "%PDF-1.4\n%%EOF\n",
+                'auth_user' => 'm08_dav', 'auth_pass' => $davSecret
+            ]);
+            $webdavOk = ($davHta['status'] ?? 0) === 403
+                && ($davSpoofPdf['status'] ?? 0) === 415
+                && ($davGoodPdf['status'] ?? 0) === 201;
+
+            $this->assert(
+                "SEC-2026-M08: Liste noire enrichie (.hta/.mhtml/.jar/.svgz), liste blanche unifiée sur FileActions/WebDAV/Imports et validation magic-bytes finfo (avec pass-through E2EE ATE2)",
+                $blacklistOk && $doubleExtOk && $whitelistOk && $magicOk && $fileActionsOk && $webdavOk
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            \Atelier\Kernel\Media\FormatRegistry::clearCache();
             if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
         }
     }

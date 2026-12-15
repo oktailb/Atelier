@@ -608,7 +608,8 @@ class WebDavServer {
 
         $filename = basename($davPath);
         $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
-        if ($filename === '' || $filename[0] === '.' || FormatRegistry::isForbiddenExtension($ext) || FormatRegistry::hasForbiddenDoubleExtension($filename)) {
+        // SEC-2026-M08: Enforce unified extension whitelist (not blacklist alone) on WebDAV PUT
+        if (!FormatRegistry::isAllowedWriteFilename($projectRoot, $filename)) {
             return self::textResponse(403, 'Forbidden file type.');
         }
 
@@ -656,6 +657,11 @@ class WebDavServer {
         }
         if (!$written) {
             return self::textResponse(500, 'Failed to write file.');
+        }
+        // SEC-2026-M08: Validate binary magic bytes & finfo MIME consistency (transparent for ATE2 E2EE blobs)
+        if (!FormatRegistry::validateFileMagicBytes($abs, $ext, true)) {
+            @unlink($abs);
+            return self::textResponse(415, 'Unsupported Media Type: file content does not match declared extension.');
         }
         if ($ext === 'svg' && \Atelier\Kernel\Security\CryptoPolicyService::parseAte2HeaderFromFile($abs) === null) {
             if (!SecurityManager::sanitizeSvgContent($abs)) {
@@ -747,7 +753,7 @@ class WebDavServer {
 
         $destName = basename($destDavPath);
         $destExt = strtolower(pathinfo($destName, PATHINFO_EXTENSION));
-        if (!is_dir($src['abs_target']) && (FormatRegistry::isForbiddenExtension($destExt) || FormatRegistry::hasForbiddenDoubleExtension($destName))) {
+        if (!is_dir($src['abs_target']) && !FormatRegistry::isAllowedWriteFilename($projectRoot, $destName)) {
             return self::textResponse(403, 'Forbidden destination extension.');
         }
 
@@ -819,7 +825,7 @@ class WebDavServer {
             FileIndexManager::removePath($projectRoot, $src['rel_target']);
         } else {
             if (is_dir($src['abs_target'])) {
-                self::rcopy($src['abs_target'], $dst['abs_target'], $mediaDir, !$isAdmin && !empty($src['mount']['is_public']));
+                self::rcopy($src['abs_target'], $dst['abs_target'], $mediaDir, !$isAdmin && !empty($src['mount']['is_public']), $projectRoot);
             } else {
                 if (!@copy($src['abs_target'], $dst['abs_target'])) {
                     return self::textResponse(500, 'Copy operation failed.');
@@ -914,7 +920,7 @@ class WebDavServer {
         @rmdir($dir);
     }
 
-    private static function rcopy(string $src, string $dst, string $mediaDir = '', bool $enforceAcl = true): void {
+    private static function rcopy(string $src, string $dst, string $mediaDir = '', bool $enforceAcl = true, string $projectRoot = ''): void {
         if (is_link($src)) return;
         if ($enforceAcl && $mediaDir !== '' && is_dir($src) && !DotfileManager::isDirAccessible($src, $mediaDir)) {
             return;
@@ -929,10 +935,11 @@ class WebDavServer {
                 if ($enforceAcl && $mediaDir !== '' && !DotfileManager::isDirAccessible($sp, $mediaDir)) {
                     continue;
                 }
-                self::rcopy($sp, $dp, $mediaDir, $enforceAcl);
+                self::rcopy($sp, $dp, $mediaDir, $enforceAcl, $projectRoot);
             } else {
                 $childExt = strtolower(pathinfo($dp, PATHINFO_EXTENSION));
-                if (FormatRegistry::isForbiddenExtension($childExt) || FormatRegistry::hasForbiddenDoubleExtension($item)) {
+                $effRoot = $projectRoot !== '' ? $projectRoot : ($mediaDir !== '' ? $mediaDir : dirname($dst));
+                if (!FormatRegistry::isAllowedWriteFilename($effRoot, $item)) {
                     continue;
                 }
                 if (@copy($sp, $dp) && $childExt === 'svg'
