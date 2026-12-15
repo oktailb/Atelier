@@ -355,9 +355,11 @@ class AuthSettings {
 
     /**
      * Checks whether REMOTE_ADDR matches an explicitly configured trusted reverse proxy (IP or CIDR).
+     * SEC-2026-L02: Supports optional $serverOverride for unit tests / ComplianceService evaluation.
      */
-    public static function isTrustedProxy(array $cfg): bool {
-        $remote = trim((string)($_SERVER['REMOTE_ADDR'] ?? ''));
+    public static function isTrustedProxy(array $cfg, ?array $serverOverride = null): bool {
+        $srv = is_array($serverOverride) ? $serverOverride : $_SERVER;
+        $remote = trim((string)($srv['REMOTE_ADDR'] ?? ''));
         if ($remote === '' || filter_var($remote, FILTER_VALIDATE_IP) === false) {
             return false;
         }
@@ -383,6 +385,24 @@ class AuthSettings {
                     if ($match) return true;
                 }
             }
+        }
+        return false;
+    }
+
+    /**
+     * SEC-2026-L02: Determines whether the current HTTP request arrived over HTTPS.
+     * Trusts `X-Forwarded-Proto: https` ONLY when REMOTE_ADDR matches configured `trusted_proxies`.
+     */
+    public static function isRequestHttps(?string $baseOrRoot = null, ?array $serverOverride = null): bool {
+        $srv = is_array($serverOverride) ? $serverOverride : $_SERVER;
+        if ((!empty($srv['HTTPS']) && strtolower((string)$srv['HTTPS']) !== 'off')
+            || (isset($srv['SERVER_PORT']) && (int)$srv['SERVER_PORT'] === 443)) {
+            return true;
+        }
+        if (isset($srv['HTTP_X_FORWARDED_PROTO']) && strtolower(trim((string)$srv['HTTP_X_FORWARDED_PROTO'])) === 'https') {
+            $root = ($baseOrRoot !== null && $baseOrRoot !== '') ? $baseOrRoot : dirname(__DIR__, 3);
+            $cfg = self::load($root);
+            return self::isTrustedProxy($cfg, $srv);
         }
         return false;
     }

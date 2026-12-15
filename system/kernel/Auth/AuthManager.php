@@ -17,9 +17,15 @@ class AuthManager {
                 @session_save_path($session_save_path);
             }
 
-            $is_https = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
-                || (isset($_SERVER['SERVER_PORT']) && $_SERVER['SERVER_PORT'] == 443)
-                || (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower($_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https');
+            // SEC-2026-L02: Only trust X-Forwarded-Proto when REMOTE_ADDR is in trusted_proxies
+            $sessProjectRoot = null;
+            if ($session_save_path !== null && $session_save_path !== '') {
+                $normSess = rtrim(str_replace('\\', '/', $session_save_path), '/');
+                if (substr($normSess, -16) === '/storage/session') {
+                    $sessProjectRoot = dirname(dirname($normSess));
+                }
+            }
+            $is_https = AuthSettings::isRequestHttps($sessProjectRoot);
 
             if (!headers_sent()) {
                 @ini_set('session.use_strict_mode', '1');

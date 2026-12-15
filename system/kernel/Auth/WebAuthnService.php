@@ -73,17 +73,57 @@ class WebAuthnService {
         return false;
     }
 
-    public static function resolveRpInfo(?string $overrideRpId = null, ?string $overrideOrigin = null): array {
-        $host = trim((string)($overrideRpId ?: ($_SERVER['HTTP_HOST'] ?? 'localhost')));
-        $rpId = strtolower(preg_replace('/:\d+$/', '', $host));
+    public static function resolveRpInfo(?string $overrideRpId = null, ?string $overrideOrigin = null, ?string $projectRoot = null): array {
+        // SEC-2026-L02: Prefer configured public_base_url for RP ID & Origin when no explicit override is provided,
+        // and gate X-Forwarded-Proto / X-Forwarded-Host strictly on configured trusted_proxies.
+        $authCfg = ($projectRoot !== null && $projectRoot !== '')
+            ? AuthSettings::load(ConfigStore::resolveRoot($projectRoot))
+            : [];
+        $trustedProxy = !empty($authCfg) && AuthSettings::isTrustedProxy($authCfg);
+
+        $pubScheme = '';
+        $pubHostPort = '';
+        $pubHost = '';
+        if (!empty($authCfg['public_base_url'])) {
+            $pp = @parse_url(trim((string)$authCfg['public_base_url']));
+            if (is_array($pp) && !empty($pp['scheme']) && !empty($pp['host'])) {
+                $pubScheme = strtolower((string)$pp['scheme']);
+                $pubHost = strtolower((string)$pp['host']);
+                $pubHostPort = $pubHost . (isset($pp['port']) ? ':' . (int)$pp['port'] : '');
+            }
+        }
+
+        if ($overrideRpId !== null && trim($overrideRpId) !== '') {
+            $host = trim($overrideRpId);
+        } elseif ($pubHostPort !== '') {
+            $host = $pubHostPort;
+        } elseif ($trustedProxy && !empty($_SERVER['HTTP_X_FORWARDED_HOST'])) {
+            $host = trim(explode(',', (string)$_SERVER['HTTP_X_FORWARDED_HOST'])[0]);
+        } else {
+            $serverName = trim((string)($_SERVER['SERVER_NAME'] ?? ''));
+            if ($serverName !== '' && $serverName !== '_' && $serverName !== '0.0.0.0') {
+                $port = (int)($_SERVER['SERVER_PORT'] ?? 0);
+                $host = $serverName;
+                if ($port > 0 && $port !== 80 && $port !== 443) {
+                    $host .= ':' . $port;
+                }
+            } else {
+                $host = trim((string)($_SERVER['HTTP_HOST'] ?? 'localhost'));
+            }
+        }
+
+        $rpId = strtolower((string)preg_replace('/:\d+$/', '', $host));
         if ($rpId === '' || !preg_match('/^[a-z0-9.-]+$/', $rpId)) {
             $rpId = 'localhost';
         }
-        $isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
-            || (isset($_SERVER['SERVER_PORT']) && (int)$_SERVER['SERVER_PORT'] === 443)
-            || (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower((string)$_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https');
+        $isHttps = ($pubScheme !== '')
+            ? ($pubScheme === 'https')
+            : AuthSettings::isRequestHttps($projectRoot);
         $scheme = $isHttps ? 'https' : 'http';
-        $origin = trim((string)($overrideOrigin ?: ($scheme . '://' . $host)));
+        $defaultOrigin = ($pubScheme !== '' && $pubHostPort !== '')
+            ? ($pubScheme . '://' . $pubHostPort)
+            : ($scheme . '://' . $host);
+        $origin = trim((string)($overrideOrigin ?: $defaultOrigin));
         return ['rp_id' => $rpId, 'rp_name' => 'Atelier WebOS', 'origin' => rtrim($origin, '/')];
     }
 
@@ -572,7 +612,7 @@ class WebAuthnService {
         $hardPol = HardeningService::getPolicy($root);
         $enforceP384 = !empty($hardPol['webauthn_enforce_p384']);
         $requireAttest = !empty($hardPol['webauthn_require_attestation']);
-        $rp = self::resolveRpInfo($rpIdOverride, $originOverride);
+        $rp = self::resolveRpInfo($rpIdOverride, $originOverride, $root);
 
         $challenge = random_bytes(32);
         $challengeB64 = self::b64uEncode($challenge);
@@ -787,7 +827,7 @@ class WebAuthnService {
     public static function beginAuthentication(string $projectRoot, string $username = '', ?string $rpIdOverride = null, ?string $originOverride = null): array {
         AuthManager::ensureSessionStarted();
         $root = ConfigStore::resolveRoot($projectRoot);
-        $rp = self::resolveRpInfo($rpIdOverride, $originOverride);
+        $rp = self::resolveRpInfo($rpIdOverride, $originOverride, $root);
         $challengeB64 = self::b64uEncode(random_bytes(32));
 
         $hardPol = HardeningService::getPolicy($root);

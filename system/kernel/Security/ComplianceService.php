@@ -56,12 +56,12 @@ class ComplianceService {
         $credsRes = WebAuthnService::listCredentials($root);
         $creds = is_array($credsRes['credentials'] ?? null) ? $credsRes['credentials'] : [];
 
-        // Check HTTPS transport & TLS headers (including reverse-proxy PQ TLS hint if exposed)
-        $isHttps = (!empty($srv['HTTPS']) && strtolower((string)$srv['HTTPS']) !== 'off')
-            || (isset($srv['SERVER_PORT']) && (int)$srv['SERVER_PORT'] === 443)
-            || (isset($srv['HTTP_X_FORWARDED_PROTO']) && strtolower((string)$srv['HTTP_X_FORWARDED_PROTO']) === 'https');
-        $tlsCipher = trim((string)($srv['SSL_CIPHER'] ?? $srv['HTTP_X_TLS_CIPHER'] ?? ''));
-        $tlsGroup = trim((string)($srv['SSL_CIPHER_USEKEYSIZE'] ?? $srv['HTTP_X_TLS_GROUP'] ?? ''));
+        // Check HTTPS transport & TLS headers (SEC-2026-L02: trust X-Forwarded-Proto & X-TLS-* ONLY from trusted_proxies)
+        $authCfgTls = \Atelier\Kernel\Auth\AuthSettings::load($root);
+        $trustedProxyTls = \Atelier\Kernel\Auth\AuthSettings::isTrustedProxy($authCfgTls, $srv);
+        $isHttps = \Atelier\Kernel\Auth\AuthSettings::isRequestHttps($root, $srv);
+        $tlsCipher = trim((string)($srv['SSL_CIPHER'] ?? ($trustedProxyTls ? ($srv['HTTP_X_TLS_CIPHER'] ?? '') : '')));
+        $tlsGroup = trim((string)($srv['SSL_CIPHER_USEKEYSIZE'] ?? ($trustedProxyTls ? ($srv['HTTP_X_TLS_GROUP'] ?? '') : '')));
         $hasPqTlsHint = stripos($tlsGroup, 'mlkem') !== false || stripos($tlsGroup, 'kyber') !== false;
 
         // Check active crypto suite against >=384-bit / Level-5 floor

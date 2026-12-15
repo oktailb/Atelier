@@ -40,6 +40,7 @@ class SecurityAudit2026P2Suite {
         $this->testSec2026M14BackupHmacMaintenanceAndUpdateRollback();
         $this->testSec2026M15InfraParityPermissionsAndCicd();
         $this->testSec2026L01PathSymlinkAndNonCanonicalIpv4();
+        $this->testSec2026L02TrustedProxyHeaderGating();
     }
 
     /**
@@ -609,6 +610,85 @@ class SecurityAudit2026P2Suite {
             "SEC-2026-L01: PathValidator bloque les feuilles symlinks (must_exist=false) & UrlValidator rejette IPv4 octales/courtes et omet CURLOPT_RESOLVE sur IP littérale",
             $pvGuardOk && $symlinkRtOk && $urlBadOk && $resolveOk
         );
+    }
+
+    /**
+     * SEC-2026-L02:
+     *   1. `AuthSettings::isRequestHttps()` ignores `X-Forwarded-Proto: https` from untrusted IPs, accepts from `trusted_proxies`.
+     *   2. `WebAuthnService::resolveRpInfo()` prefers configured `public_base_url` over spoofed `HTTP_HOST`.
+     *   3. `ComplianceService::evaluateReadiness()` ignores spoofed `X-Forwarded-Proto` & `X-TLS-Group` from untrusted IPs.
+     *   4. `AuthManager.php`, `index.php` & `webapp.php` all gate forwarded headers via `AuthSettings::isRequestHttps()`.
+     */
+    public function testSec2026L02TrustedProxyHeaderGating(): void {
+        echo "\n🧪 [SEC-2026-L02] Contrôle trusted_proxies (X-Forwarded-Proto / HTTP_HOST / X-TLS-*) & WebAuthn public_base_url...\n";
+
+        $savedServer = $_SERVER;
+        $tmpRoot = sys_get_temp_dir() . '/atelier_l02_' . bin2hex(random_bytes(4));
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpRoot . '/storage', 0755, true);
+
+        try {
+            \Atelier\Kernel\Auth\AuthSettings::save($tmpRoot, [
+                'trusted_proxies' => ['10.0.0.0/24'],
+                'public_base_url' => 'https://vault.sovereign.example:8443/atelier'
+            ]);
+
+            $untrustedSrv = [
+                'REMOTE_ADDR'            => '203.0.113.99',
+                'HTTPS'                  => 'off',
+                'SERVER_PORT'            => 80,
+                'HTTP_X_FORWARDED_PROTO' => 'https',
+                'HTTP_X_TLS_GROUP'       => 'SecP384r1MLKEM1024'
+            ];
+            $trustedSrv = [
+                'REMOTE_ADDR'            => '10.0.0.42',
+                'HTTPS'                  => 'off',
+                'SERVER_PORT'            => 80,
+                'HTTP_X_FORWARDED_PROTO' => 'https',
+                'HTTP_X_TLS_GROUP'       => 'SecP384r1MLKEM1024'
+            ];
+
+            $httpsUntrusted = \Atelier\Kernel\Auth\AuthSettings::isRequestHttps($tmpRoot, $untrustedSrv);
+            $httpsTrusted   = \Atelier\Kernel\Auth\AuthSettings::isRequestHttps($tmpRoot, $trustedSrv);
+
+            // WebAuthn RP prefers public_base_url over poisoned HTTP_HOST
+            $_SERVER['HTTP_HOST'] = 'evil.attacker.test';
+            $_SERVER['REMOTE_ADDR'] = '203.0.113.99';
+            $_SERVER['HTTPS'] = 'off';
+            $rp = \Atelier\Kernel\Auth\WebAuthnService::resolveRpInfo(null, null, $tmpRoot);
+            $rpOk = ($rp['rp_id'] ?? '') === 'vault.sovereign.example'
+                && ($rp['origin'] ?? '') === 'https://vault.sovereign.example:8443';
+
+            // ComplianceService ignores spoofed X-Forwarded-Proto & X-TLS-Group from untrusted IP, trusts proxy IP
+            $findTlsCheck = static function (array $dash): array {
+                foreach (($dash['checks'] ?? []) as $c) {
+                    if (($c['id'] ?? '') === 'https_tls_transport') return $c;
+                }
+                return [];
+            };
+            $cUntrusted = $findTlsCheck(\Atelier\Kernel\Security\ComplianceService::evaluateReadiness($tmpRoot, $untrustedSrv));
+            $cTrusted   = $findTlsCheck(\Atelier\Kernel\Security\ComplianceService::evaluateReadiness($tmpRoot, $trustedSrv));
+            $compOk = ($cUntrusted['status'] ?? '') === 'warn'
+                && ($cUntrusted['detail_key'] ?? '') !== 'compliance.det_https_pq'
+                && ($cTrusted['status'] ?? '') === 'pass'
+                && ($cTrusted['detail_key'] ?? '') === 'compliance.det_https_pq';
+
+            // Static gating check on AuthManager, index.php, webapp.php
+            $amSrc  = (string)@file_get_contents($this->baseDir . '/system/kernel/Auth/AuthManager.php');
+            $idxSrc = (string)@file_get_contents($this->baseDir . '/index.php');
+            $webSrc = (string)@file_get_contents($this->baseDir . '/system/endpoints/webapp.php');
+            $staticOk = strpos($amSrc, 'AuthSettings::isRequestHttps(') !== false
+                && strpos($idxSrc, 'AuthSettings::isRequestHttps(') !== false
+                && strpos($webSrc, 'AuthSettings::isRequestHttps(') !== false;
+
+            $this->assert(
+                "SEC-2026-L02: X-Forwarded-Proto / X-TLS-* conditionnés à trusted_proxies & WebAuthn RP ancré sur public_base_url",
+                $httpsUntrusted === false && $httpsTrusted === true && $rpOk && $compOk && $staticOk
+            );
+        } finally {
+            $_SERVER = $savedServer;
+            if (is_dir($tmpRoot)) $this->rrmdir($tmpRoot);
+        }
     }
 }
 

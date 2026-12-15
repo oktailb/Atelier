@@ -91,10 +91,13 @@ if ($extOrigin !== '' && $isExternalApp) {
         $port = isset($p['port']) ? (int)$p['port'] : ($sch === 'https' ? 443 : 80);
         return $sch . '://' . $host . ':' . $port;
     };
-    $reqHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
-        || ((int)($_SERVER['SERVER_PORT'] ?? 0) === 443)
-        || (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower((string)$_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https');
-    $reqHost = trim((string)($_SERVER['HTTP_HOST'] ?? ''));
+    // SEC-2026-L02: Gate X-Forwarded-Proto / X-Forwarded-Host strictly on configured trusted_proxies
+    $authCfgOrigin = \Atelier\Kernel\Auth\AuthSettings::load($projectRoot);
+    $trustedProxyOrigin = \Atelier\Kernel\Auth\AuthSettings::isTrustedProxy($authCfgOrigin);
+    $reqHttps = \Atelier\Kernel\Auth\AuthSettings::isRequestHttps($projectRoot);
+    $reqHost = ($trustedProxyOrigin && !empty($_SERVER['HTTP_X_FORWARDED_HOST']))
+        ? trim(explode(',', (string)$_SERVER['HTTP_X_FORWARDED_HOST'])[0])
+        : trim((string)($_SERVER['HTTP_HOST'] ?? ''));
     $reqOrigin = $reqHost !== '' ? (($reqHttps ? 'https://' : 'http://') . $reqHost) : '';
     if ($reqOrigin === '' || $normOrigin($reqOrigin) !== $normOrigin($extOrigin)) {
         http_response_code(403);
