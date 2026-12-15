@@ -14,6 +14,12 @@ use Atelier\Kernel\Security\UrlValidator;
 
 class SftpStorageDriver implements StorageDriverInterface {
 
+    /** Hard ceiling for in-memory file reads (`readContent`), preventing OOM (SEC-2026-H06). */
+    public const MAX_READ_BYTES = 67108864; // 64 MiB
+
+    /** Maximum recursive directory deletion depth (prevents symlink loops). */
+    private const MAX_DELETE_DEPTH = 20;
+
     /** @var string */
     private $host;
     /** @var int */
@@ -32,6 +38,10 @@ class SftpStorageDriver implements StorageDriverInterface {
     private $expectedFingerprint;
     /** @var bool */
     private $allowPrivateLan;
+    /** @var bool */
+    private $allowTofuProbe;
+    /** @var int */
+    private $maxReadBytes;
 
     public function __construct(array $config) {
         $this->host = trim((string)($config['host'] ?? ''));
@@ -45,6 +55,15 @@ class SftpStorageDriver implements StorageDriverInterface {
         $this->basePath = $bp !== '' ? ('/' . $bp) : '';
         $this->expectedFingerprint = self::normalizeFingerprint((string)($config['host_fingerprint_sha256'] ?? ''));
         $this->allowPrivateLan = !empty($config['allow_private_lan']);
+        $this->allowTofuProbe = !empty($config['_allow_tofu_probe']);
+        $cfgMax = isset($config['max_read_bytes']) ? (int)$config['max_read_bytes'] : self::MAX_READ_BYTES;
+        $this->maxReadBytes = ($cfgMax > 0)
+            ? max(1024, min(self::MAX_READ_BYTES, $cfgMax))
+            : self::MAX_READ_BYTES;
+    }
+
+    public function getMaxReadBytes(): int {
+        return $this->maxReadBytes;
     }
 
     public function getDriverName(): string {
@@ -98,26 +117,83 @@ class SftpStorageDriver implements StorageDriverInterface {
 
     /**
      * Validates host & SSRF policy before opening any TCP/SSH connection (unit-testable).
+     * Resolves and pins a single validated IP address (`resolved_ip`) so `connect()` never
+     * re-resolves DNS (anti-DNS-rebinding, SEC-2026-H06).
      *
-     * @return array{ok: bool, error: string}
+     * @return array{ok: bool, error: string, resolved_ip?: string}
      */
     public function validatePolicy(): array {
-        if ($this->host === '' || preg_match('/[\r\n\s\/]/', $this->host)) {
+        $rawHost = $this->host;
+        if ($rawHost === '') {
             return ['ok' => false, 'error' => 'Valid SFTP hostname is required.'];
+        }
+        $cleanHost = $rawHost;
+        if (strpos($rawHost, '[') !== false || strpos($rawHost, ']') !== false) {
+            if (substr($rawHost, 0, 1) !== '[' || substr($rawHost, -1) !== ']') {
+                return ['ok' => false, 'error' => 'Valid SFTP hostname is required.'];
+            }
+            $inner = substr($rawHost, 1, -1);
+            if (filter_var($inner, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false) {
+                return ['ok' => false, 'error' => 'Valid SFTP IPv6 literal is required.'];
+            }
+            $cleanHost = $inner;
+        }
+        if ($cleanHost === '' || preg_match('/[\x00-\x20\x7f\/\\\\@?#]/', $cleanHost)) {
+            return ['ok' => false, 'error' => 'Valid SFTP hostname is required.'];
+        }
+        if (strpos($cleanHost, ':') !== false && filter_var($cleanHost, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false) {
+            return ['ok' => false, 'error' => 'Valid SFTP hostname is required (do not embed port in host).'];
         }
         if ($this->username === '') {
             return ['ok' => false, 'error' => 'SFTP username is required.'];
         }
-        $checkUrl = 'https://' . $this->host . ':' . $this->port . '/';
+        $urlHost = (strpos($cleanHost, ':') !== false) ? ('[' . $cleanHost . ']') : $cleanHost;
+        $checkUrl = 'https://' . $urlHost . ':' . $this->port . '/';
         $val = UrlValidator::validateExternalUrl($checkUrl, $this->allowPrivateLan);
         if (empty($val['ok'])) {
             return ['ok' => false, 'error' => 'SSRF protection blocked SFTP host: ' . (string)($val['error'] ?? 'invalid host')];
         }
-        return ['ok' => true, 'error' => ''];
+        $resolvedIp = trim((string)($val['resolved_ip'] ?? ''));
+        if ($resolvedIp === '' || filter_var($resolvedIp, FILTER_VALIDATE_IP) === false) {
+            return ['ok' => false, 'error' => 'SSRF protection: unable to resolve a valid pinned IP for SFTP host.'];
+        }
+        return ['ok' => true, 'error' => '', 'resolved_ip' => $resolvedIp];
     }
 
     /**
-     * Connects to the SFTP server, verifies pinned SHA-256 host key, and authenticates.
+     * Reads at most $maxBytes from an open binary stream in fixed-size chunks.
+     * Returns null immediately if the stream exceeds $maxBytes (anti-OOM, SEC-2026-H06).
+     * Public & static for deterministic unit testing.
+     *
+     * @param resource $stream
+     */
+    public static function readStreamBounded($stream, int $maxBytes): ?string {
+        if (!is_resource($stream) || $maxBytes < 1) {
+            return null;
+        }
+        $buf = '';
+        $total = 0;
+        while (!feof($stream)) {
+            $remaining = ($maxBytes - $total) + 1;
+            $chunkSize = min(65536, $remaining);
+            $chunk = @fread($stream, $chunkSize);
+            if ($chunk === false) {
+                return null;
+            }
+            if ($chunk === '') {
+                break;
+            }
+            $total += strlen($chunk);
+            if ($total > $maxBytes) {
+                return null;
+            }
+            $buf .= $chunk;
+        }
+        return $buf;
+    }
+
+    /**
+     * Connects to the SFTP server via the DNS-pinned IP, verifies pinned SHA-256 host key, and authenticates.
      *
      * @return array{ok: bool, sftp: mixed, session: mixed, error: string, code?: string, observed_fingerprint_sha256?: string}
      */
@@ -126,6 +202,24 @@ class SftpStorageDriver implements StorageDriverInterface {
         if (empty($pol['ok'])) {
             return ['ok' => false, 'sftp' => null, 'session' => null, 'error' => (string)$pol['error']];
         }
+        $pinnedIp = trim((string)($pol['resolved_ip'] ?? ''));
+        if ($pinnedIp === '' || filter_var($pinnedIp, FILTER_VALIDATE_IP) === false) {
+            return ['ok' => false, 'sftp' => null, 'session' => null, 'error' => 'SSRF protection: failed to resolve a valid pinned IP for SFTP host.'];
+        }
+
+        // SEC-2026-H06: Prevent SSH fingerprint/port scanning oracle!
+        // Only an explicit admin-authorized TOFU probe (`_allow_tofu_probe`) may connect without a pre-pinned fingerprint.
+        $effectiveTofu = $allowTofuProbe && $this->allowTofuProbe;
+        if ($this->expectedFingerprint === '' && !$effectiveTofu) {
+            return [
+                'ok'      => false,
+                'sftp'    => null,
+                'session' => null,
+                'code'    => 'sftp_fingerprint_required',
+                'error'   => 'SFTP connection refused: host_fingerprint_sha256 must be pinned before connecting.'
+            ];
+        }
+
         if (!extension_loaded('ssh2') || !function_exists('ssh2_connect') || !function_exists('ssh2_sftp')) {
             return [
                 'ok'      => false,
@@ -135,7 +229,8 @@ class SftpStorageDriver implements StorageDriverInterface {
             ];
         }
 
-        $session = @ssh2_connect($this->host, $this->port);
+        // SEC-2026-H06: Connect directly to the validated pinned IP (prevents DNS rebinding TOCTOU)
+        $session = @ssh2_connect($pinnedIp, $this->port);
         if (!$session) {
             return [
                 'ok'      => false,
@@ -163,38 +258,43 @@ class SftpStorageDriver implements StorageDriverInterface {
         }
 
         if ($this->expectedFingerprint === '') {
+            // Reachable only when $effectiveTofu === true (admin-only pre-mount TOFU workflow)
             return [
                 'ok'                          => false,
                 'sftp'                        => null,
                 'session'                     => null,
                 'code'                        => 'sftp_fingerprint_required',
                 'observed_fingerprint_sha256' => $observed,
-                'error'                       => $allowTofuProbe
-                    ? 'Host-key fingerprint pinning required. Verify and pin SHA-256 fingerprint: ' . $observed
-                    : 'SFTP connection refused: host_fingerprint_sha256 must be pinned before connecting.'
+                'error'                       => 'Host-key fingerprint pinning required. Verify and pin SHA-256 fingerprint: ' . $observed
             ];
         }
 
         if (!self::verifyFingerprint($this->expectedFingerprint, $observed)) {
-            return [
-                'ok'                          => false,
-                'sftp'                        => null,
-                'session'                     => null,
-                'code'                        => 'sftp_fingerprint_mismatch',
-                'observed_fingerprint_sha256' => $observed,
-                'error'                       => 'CRITICAL: SFTP host-key SHA-256 mismatch (possible MITM attack)! Observed: ' . $observed
+            $mismatchRes = [
+                'ok'      => false,
+                'sftp'    => null,
+                'session' => null,
+                'code'    => 'sftp_fingerprint_mismatch',
+                'error'   => $effectiveTofu
+                    ? ('CRITICAL: SFTP host-key SHA-256 mismatch (possible MITM attack)! Observed: ' . $observed)
+                    : 'CRITICAL: SFTP host-key SHA-256 mismatch (possible MITM attack).'
             ];
+            if ($effectiveTofu) {
+                $mismatchRes['observed_fingerprint_sha256'] = $observed;
+            }
+            return $mismatchRes;
         }
 
         $authed = false;
         if ($this->privateKey !== '' && function_exists('ssh2_auth_pubkey_file')) {
+            $oldUmask = umask(0077);
             $tmpPriv = tempnam(sys_get_temp_dir(), 'at_sftp_key_');
             $tmpPub = $tmpPriv ? ($tmpPriv . '.pub') : false;
+            umask($oldUmask);
             if ($tmpPriv && $tmpPub) {
                 try {
                     @chmod($tmpPriv, 0600);
                     file_put_contents($tmpPriv, $this->privateKey . "\n");
-                    // Derive public key if openssl supports PEM export, otherwise pass empty string if libssh2 supports it
                     $pubContent = '';
                     $pkey = @openssl_pkey_get_private($this->privateKey, $this->passphrase);
                     if ($pkey) {
@@ -213,6 +313,10 @@ class SftpStorageDriver implements StorageDriverInterface {
                         $this->passphrase !== '' ? $this->passphrase : null
                     );
                 } finally {
+                    $sz = @filesize($tmpPriv);
+                    if (is_int($sz) && $sz > 0) {
+                        @file_put_contents($tmpPriv, str_repeat("\0", $sz));
+                    }
                     @unlink($tmpPriv);
                     @unlink($tmpPub);
                 }
@@ -318,13 +422,32 @@ class SftpStorageDriver implements StorageDriverInterface {
     }
 
     public function readContent(string $relPath): ?string {
+        $rel = $this->normalizeRel($relPath);
+        if ($rel === '') {
+            return null;
+        }
         $c = $this->connect(false);
         if (empty($c['ok'])) {
             return null;
         }
-        $uri = $this->sftpUri($c['sftp'], $this->buildRemotePath($relPath));
-        $data = @file_get_contents($uri);
-        return is_string($data) ? $data : null;
+        $remote = $this->buildRemotePath($rel);
+        // Fast pre-check via SFTP stat (still enforced mid-stream below against lying servers/FIFOs)
+        if (function_exists('ssh2_sftp_stat')) {
+            $st = @ssh2_sftp_stat($c['sftp'], $remote);
+            if (is_array($st) && isset($st['size']) && (int)$st['size'] > $this->maxReadBytes) {
+                return null;
+            }
+        }
+        $uri = $this->sftpUri($c['sftp'], $remote);
+        $fp = @fopen($uri, 'rb');
+        if (!$fp) {
+            return null;
+        }
+        try {
+            return self::readStreamBounded($fp, $this->maxReadBytes);
+        } finally {
+            fclose($fp);
+        }
     }
 
     public function putContent(string $relPath, string $content, string $mime = 'application/octet-stream'): bool {
@@ -376,7 +499,10 @@ class SftpStorageDriver implements StorageDriverInterface {
     /**
      * @param mixed $sftp
      */
-    private function deleteDirRecursive($sftp, string $remoteDir): bool {
+    private function deleteDirRecursive($sftp, string $remoteDir, int $depth = 0): bool {
+        if ($depth > self::MAX_DELETE_DEPTH) {
+            return false;
+        }
         $uri = $this->sftpUri($sftp, $remoteDir);
         $dh = @opendir($uri);
         if ($dh) {
@@ -385,7 +511,7 @@ class SftpStorageDriver implements StorageDriverInterface {
                     if ($entry === '.' || $entry === '..') continue;
                     $child = rtrim($remoteDir, '/') . '/' . $entry;
                     if (!function_exists('ssh2_sftp_unlink') || !@ssh2_sftp_unlink($sftp, $child)) {
-                        $this->deleteDirRecursive($sftp, $child);
+                        $this->deleteDirRecursive($sftp, $child, $depth + 1);
                     }
                 }
             } finally {

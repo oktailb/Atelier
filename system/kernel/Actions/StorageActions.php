@@ -70,17 +70,52 @@ class StorageActions {
         }
 
         if ($action === 'test_external_mount') {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $curU = AuthManager::getCurrentUser();
+            $actorKey = (is_array($curU) && !empty($curU['id'])) ? ('u_' . (int)$curU['id']) : 'admin';
+            $rlKeyIp = 'ext_mount_saved_ip_' . \Atelier\Kernel\Security\RateLimiter::getClientIp();
+            $rlKeyActor = 'ext_mount_saved_actor_' . $actorKey;
+            if (!\Atelier\Kernel\Security\RateLimiter::check($rlKeyIp, 12, 300)
+                || !\Atelier\Kernel\Security\RateLimiter::check($rlKeyActor, 12, 300)) {
+                return ['status' => 429, 'data' => ['success' => false, 'error' => __t('api.err_rate_limit')]];
+            }
+            \Atelier\Kernel\Security\RateLimiter::increment($rlKeyIp);
+            \Atelier\Kernel\Security\RateLimiter::increment($rlKeyActor);
             $id = (int)($in['mount_id'] ?? $in['id'] ?? 0);
             $res = ExternalMountManager::testMount($project_root, $id);
             return ['status' => $res['status'], 'data' => $res];
         }
 
         if ($action === 'test_external_mount_config') {
-            $rlKey = 'ext_mount_test_' . \Atelier\Kernel\Security\RateLimiter::getClientIp();
-            if (!\Atelier\Kernel\Security\RateLimiter::check($rlKey, 20, 60)) {
+            if (!AuthManager::isLoggedIn()) {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $curU = AuthManager::getCurrentUser();
+            if (!AuthManager::isAdminLoggedIn() && is_array($curU) && strtolower((string)($curU['role'] ?? '')) === 'guest') {
+                return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
+            }
+            $actorKey = (is_array($curU) && !empty($curU['id'])) ? ('u_' . (int)$curU['id']) : 'admin';
+            $drvType = strtolower(trim((string)($in['driver'] ?? '')));
+            $rlKeyIp = 'ext_mount_test_ip_' . \Atelier\Kernel\Security\RateLimiter::getClientIp();
+            $rlKeyActor = 'ext_mount_test_actor_' . $actorKey;
+            if (!\Atelier\Kernel\Security\RateLimiter::check($rlKeyIp, 8, 300)
+                || !\Atelier\Kernel\Security\RateLimiter::check($rlKeyActor, 8, 300)) {
                 return ['status' => 429, 'data' => ['success' => false, 'error' => __t('api.err_rate_limit')]];
             }
-            \Atelier\Kernel\Security\RateLimiter::increment($rlKey);
+            if ($drvType === 'sftp') {
+                $rlSftpIp = 'ext_mount_test_sftp_ip_' . \Atelier\Kernel\Security\RateLimiter::getClientIp();
+                $rlSftpActor = 'ext_mount_test_sftp_actor_' . $actorKey;
+                if (!\Atelier\Kernel\Security\RateLimiter::check($rlSftpIp, 5, 300)
+                    || !\Atelier\Kernel\Security\RateLimiter::check($rlSftpActor, 5, 300)) {
+                    return ['status' => 429, 'data' => ['success' => false, 'error' => __t('api.err_rate_limit')]];
+                }
+                \Atelier\Kernel\Security\RateLimiter::increment($rlSftpIp);
+                \Atelier\Kernel\Security\RateLimiter::increment($rlSftpActor);
+            }
+            \Atelier\Kernel\Security\RateLimiter::increment($rlKeyIp);
+            \Atelier\Kernel\Security\RateLimiter::increment($rlKeyActor);
             $res = ExternalMountManager::testRawConfig($project_root, $in);
             return ['status' => $res['status'], 'data' => $res];
         }

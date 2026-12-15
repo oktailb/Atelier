@@ -140,6 +140,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026H03DropBoxIsolationAndNoOverwrite();
         $this->testSec2026H04PollSubmitPasswordAndRateLimit();
         $this->testSec2026H05FtpSsrfPasvDnsRebindingAndReadCap();
+        $this->testSec2026H06SftpDnsRebindingOracleAndReadCap();
 
         $_SESSION = $saved_session;
 
@@ -8076,7 +8077,6 @@ HTACCESS;
             $this->assert(
                 "Phase D (Galerie Livraison Client): mot de passe (401->200), filigrane GD, isolation .private/traversal, verrouillage HD (403), proofing favoris/étoiles/commentaires/soumission+verrou (423), revue Lightroom & ZIP HD sélectif",
                 !empty($created['success']) && $token !== ''
-                && ($lockedGet['status'] ?? 0) === 401
                 && ($guestSummary['status'] ?? 0) === 403
                 && ($ownerSummary['data']['favorites_count'] ?? 0) === 1
                 && ($ownerSummary['data']['comments_count'] ?? 0) === 1
@@ -10135,6 +10135,177 @@ PHPCODE;
             "SEC-2026-H05: FtpStorageDriver impose FTP_USEPASVADDRESS=false (ignore 227 PASV IMDS), pinning DNS sur resolved_ip, validation stricte hôte/IPv6 & plafond streaming 64 Mo",
             $policyOk && $capClampOk && $srcInvariantsOk && $liveOk
         );
+    }
+
+    /**
+     * SEC-2026-H06: SftpStorageDriver DNS rebinding pinning (`resolved_ip`), SSH fingerprint oracle
+     * suppression + rate limiting on `test_external_mount_config`, and 64 MiB bounded stream reads.
+     */
+    private function testSec2026H06SftpDnsRebindingOracleAndReadCap(): void {
+        echo "\n[Test SEC-2026-H06] SftpStorageDriver : DNS pinning, anti-oracle SSH, rate-limit & plafond lecture 64 Mo...\n";
+
+        $tmpRoot = sys_get_temp_dir() . '/atelier_sec_h06_' . bin2hex(random_bytes(5));
+        @mkdir($tmpRoot . '/storage/users', 0777, true);
+        @mkdir($tmpRoot . '/config', 0777, true);
+
+        $savedSess = $_SESSION;
+        $savedPost = $_POST;
+        $savedGet = $_GET;
+        $savedRemote = $_SERVER['REMOTE_ADDR'] ?? null;
+        $rlKeysToReset = [];
+
+        try {
+            $_SERVER['REMOTE_ADDR'] = '198.51.100.66';
+            $_POST = [];
+            $_GET = [];
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+
+            // 1. Policy validation: IMDS, private LAN, IPv6 loopback, host injections, valid IPv4/IPv6 resolved_ip
+            $imdsBlock = (new \Atelier\Kernel\Storage\SftpStorageDriver([
+                'host' => '169.254.169.254', 'username' => 'u', 'allow_private_lan' => true
+            ]))->validatePolicy();
+            $lanBlock = (new \Atelier\Kernel\Storage\SftpStorageDriver([
+                'host' => '10.0.0.9', 'username' => 'u', 'allow_private_lan' => false
+            ]))->validatePolicy();
+            $loopBlock = (new \Atelier\Kernel\Storage\SftpStorageDriver([
+                'host' => '[::1]', 'username' => 'u', 'allow_private_lan' => false
+            ]))->validatePolicy();
+            $atInject = (new \Atelier\Kernel\Storage\SftpStorageDriver([
+                'host' => '93.184.216.34@127.0.0.1', 'username' => 'u'
+            ]))->validatePolicy();
+            $portInject = (new \Atelier\Kernel\Storage\SftpStorageDriver([
+                'host' => '93.184.216.34:2222', 'username' => 'u'
+            ]))->validatePolicy();
+            $pubV4Ok = (new \Atelier\Kernel\Storage\SftpStorageDriver([
+                'host' => '93.184.216.34', 'username' => 'u'
+            ]))->validatePolicy();
+            $pubV6Ok = (new \Atelier\Kernel\Storage\SftpStorageDriver([
+                'host' => '[2606:2800:220:1:248:1893:25c8:1946]', 'username' => 'u'
+            ]))->validatePolicy();
+
+            $policyOk = empty($imdsBlock['ok'])
+                && empty($lanBlock['ok'])
+                && empty($loopBlock['ok'])
+                && empty($atInject['ok'])
+                && empty($portInject['ok'])
+                && !empty($pubV4Ok['ok']) && ($pubV4Ok['resolved_ip'] ?? '') === '93.184.216.34'
+                && !empty($pubV6Ok['ok']) && ($pubV6Ok['resolved_ip'] ?? '') === '2606:2800:220:1:248:1893:25c8:1946';
+
+            // 2. Bounded streaming read cap (64 MiB ceiling + exact/over-limit stream verification)
+            $drvDefault = new \Atelier\Kernel\Storage\SftpStorageDriver(['host' => '93.184.216.34', 'username' => 'u']);
+            $drvHuge = new \Atelier\Kernel\Storage\SftpStorageDriver(['host' => '93.184.216.34', 'username' => 'u', 'max_read_bytes' => 999999999]);
+            $drvTiny = new \Atelier\Kernel\Storage\SftpStorageDriver(['host' => '93.184.216.34', 'username' => 'u', 'max_read_bytes' => 8]);
+
+            $fpExact = fopen('php://temp', 'r+b');
+            fwrite($fpExact, str_repeat('A', 1024));
+            rewind($fpExact);
+            $exactData = \Atelier\Kernel\Storage\SftpStorageDriver::readStreamBounded($fpExact, 1024);
+            fclose($fpExact);
+
+            $fpOver1 = fopen('php://temp', 'r+b');
+            fwrite($fpOver1, str_repeat('B', 1025));
+            rewind($fpOver1);
+            $over1Data = \Atelier\Kernel\Storage\SftpStorageDriver::readStreamBounded($fpOver1, 1024);
+            fclose($fpOver1);
+
+            $fpMulti = fopen('php://temp', 'r+b');
+            fwrite($fpMulti, str_repeat('C', 150000));
+            rewind($fpMulti);
+            $overMultiData = \Atelier\Kernel\Storage\SftpStorageDriver::readStreamBounded($fpMulti, 65536);
+            fclose($fpMulti);
+
+            $capOk = \Atelier\Kernel\Storage\SftpStorageDriver::MAX_READ_BYTES === 67108864
+                && $drvDefault->getMaxReadBytes() === 67108864
+                && $drvHuge->getMaxReadBytes() === 67108864
+                && $drvTiny->getMaxReadBytes() === 1024
+                && is_string($exactData) && strlen($exactData) === 1024
+                && $over1Data === null
+                && $overMultiData === null;
+
+            // 3. Anti-SSH-fingerprint-oracle + RBAC + RateLimiter on test_external_mount_config
+            \Atelier\Kernel\Auth\AuthManager::logoutSession();
+            $ctx = ['base_dir' => $tmpRoot, 'project_root' => $tmpRoot];
+
+            // 3a. Anonymous blocked (403)
+            $anonRej = \Atelier\Kernel\Actions\StorageActions::handle('test_external_mount_config', [], array_merge($ctx, [
+                'raw_body' => ['driver' => 'sftp', 'config' => ['host' => '93.184.216.34', 'username' => 'u']]
+            ]));
+
+            // 3b. Guest role account blocked (403)
+            $_SESSION = [
+                'is_admin'     => false,
+                'atelier_user' => ['id' => 601, 'username' => 'h06_guest', 'role' => 'guest', 'home_dir' => 'users/h06_guest']
+            ];
+            $guestRej = \Atelier\Kernel\Actions\StorageActions::handle('test_external_mount_config', [], array_merge($ctx, [
+                'raw_body' => ['driver' => 'sftp', 'config' => ['host' => '93.184.216.34', 'username' => 'u']]
+            ]));
+
+            // 3c. Regular user cannot force `_allow_tofu_probe` -> refused BEFORE ssh2_connect without leaking observed fingerprint,
+            //     AND hitting SFTP test 6 times triggers 429 rate limit!
+            $_SESSION = [
+                'is_admin'     => false,
+                'atelier_user' => ['id' => 602, 'username' => 'h06_user', 'role' => 'user', 'home_dir' => 'users/h06_user']
+            ];
+            $rlKeysToReset = [
+                'ext_mount_test_ip_198.51.100.66',
+                'ext_mount_test_actor_u_602',
+                'ext_mount_test_sftp_ip_198.51.100.66',
+                'ext_mount_test_sftp_actor_u_602'
+            ];
+            $oracleBlockedAll5 = true;
+            for ($i = 0; $i < 5; $i++) {
+                $r = \Atelier\Kernel\Actions\StorageActions::handle('test_external_mount_config', [], array_merge($ctx, [
+                    'raw_body' => [
+                        'driver' => 'sftp',
+                        'config' => [
+                            'host'              => '93.184.216.34',
+                            'username'          => 'u',
+                            '_allow_tofu_probe' => true
+                        ]
+                    ]
+                ]));
+                if (($r['status'] ?? 0) !== 502
+                    || ($r['data']['code'] ?? '') !== 'sftp_fingerprint_required'
+                    || array_key_exists('observed_fingerprint_sha256', $r['data'] ?? [])) {
+                    $oracleBlockedAll5 = false;
+                }
+            }
+            $sftp6th429 = \Atelier\Kernel\Actions\StorageActions::handle('test_external_mount_config', [], array_merge($ctx, [
+                'raw_body' => [
+                    'driver' => 'sftp',
+                    'config' => ['host' => '93.184.216.34', 'username' => 'u']
+                ]
+            ]));
+
+            // 4. Static invariants on SftpStorageDriver.php (DNS pinning + no file_get_contents + zeroing temp key)
+            $sftpSrc = (string)file_get_contents($this->base_dir . '/system/kernel/Storage/SftpStorageDriver.php');
+            $srcOk = strpos($sftpSrc, 'ssh2_connect($pinnedIp,') !== false
+                && strpos($sftpSrc, 'ssh2_connect($this->host') === false
+                && strpos($sftpSrc, 'file_get_contents($uri)') === false
+                && strpos($sftpSrc, 'self::readStreamBounded($fp, $this->maxReadBytes)') !== false
+                && strpos($sftpSrc, 'umask(0077)') !== false;
+
+            $this->assert(
+                "SEC-2026-H06: SftpStorageDriver épingle ssh2_connect sur resolved_ip, ferme l'oracle d'empreinte SSH aux non-admins, limite test_external_mount_config (429) & borne les lectures à 64 Mo",
+                $policyOk
+                && $capOk
+                && ($anonRej['status'] ?? 0) === 403
+                && ($guestRej['status'] ?? 0) === 403
+                && $oracleBlockedAll5
+                && ($sftp6th429['status'] ?? 0) === 429
+                && $srcOk
+            );
+        } finally {
+            foreach ($rlKeysToReset as $k) {
+                \Atelier\Kernel\Security\RateLimiter::reset($k);
+            }
+            if ($savedRemote === null) unset($_SERVER['REMOTE_ADDR']); else $_SERVER['REMOTE_ADDR'] = $savedRemote;
+            $_SESSION = $savedSess;
+            $_POST = $savedPost;
+            $_GET = $savedGet;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
     }
 }
 

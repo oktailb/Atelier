@@ -355,7 +355,8 @@ class ExternalMountManager {
         $icon = \Atelier\Kernel\Auth\ShareManager::sanitizeMountIcon((string)($input['mount_icon'] ?? $defaultIcon), $defaultIcon);
         $cfg = is_array($input['config'] ?? null) ? $input['config'] : [];
 
-        // Non-admins cannot bypass SSRF protection for private LAN targets or enable unencrypted plain FTP
+        // Never accept internal TOFU probe flag from client payloads; non-admins cannot bypass SSRF or plain-FTP restrictions
+        unset($cfg['_allow_tofu_probe']);
         if (!$isAdmin) {
             unset($cfg['allow_private_lan'], $cfg['allow_insecure_ftp']);
         }
@@ -419,7 +420,7 @@ class ExternalMountManager {
         if (!empty($res['code'])) {
             $out['code'] = (string)$res['code'];
         }
-        if (!empty($res['observed_fingerprint_sha256'])) {
+        if (AuthManager::isAdminLoggedIn() && !empty($res['observed_fingerprint_sha256'])) {
             $out['observed_fingerprint_sha256'] = (string)$res['observed_fingerprint_sha256'];
         }
         return $out;
@@ -434,6 +435,9 @@ class ExternalMountManager {
         if (!$isAdmin && !$user) {
             return ['success' => false, 'status' => 403, 'error' => 'Authentication required.'];
         }
+        if (!$isAdmin && strtolower((string)($user['role'] ?? '')) === 'guest') {
+            return ['success' => false, 'status' => 403, 'error' => 'Guest accounts cannot probe external mount configurations.'];
+        }
         $driver = strtolower(trim((string)($input['driver'] ?? '')));
         if (!in_array($driver, self::VALID_DRIVERS, true)) {
             return ['success' => false, 'status' => 400, 'error' => 'Unsupported storage driver.'];
@@ -442,8 +446,12 @@ class ExternalMountManager {
             return ['success' => false, 'status' => 403, 'error' => 'Only administrators can test local filesystem mounts.'];
         }
         $cfg = is_array($input['config'] ?? null) ? $input['config'] : [];
+        unset($cfg['_allow_tofu_probe']);
         if (!$isAdmin) {
             unset($cfg['allow_private_lan'], $cfg['allow_insecure_ftp']);
+        } elseif ($driver === 'sftp') {
+            // SEC-2026-H06: Restrict SFTP TOFU fingerprint probing strictly to authenticated administrators
+            $cfg['_allow_tofu_probe'] = true;
         }
         $fakeRow = [
             'id'         => 0,
@@ -463,7 +471,7 @@ class ExternalMountManager {
         if (!empty($res['code'])) {
             $out['code'] = (string)$res['code'];
         }
-        if (!empty($res['observed_fingerprint_sha256'])) {
+        if ($isAdmin && !empty($res['observed_fingerprint_sha256'])) {
             $out['observed_fingerprint_sha256'] = (string)$res['observed_fingerprint_sha256'];
         }
         return $out;
