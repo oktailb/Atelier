@@ -182,8 +182,9 @@ class TeeAttestationService {
         $bits = (int)($det['bits'] ?? 0);
         if ($type === OPENSSL_KEYTYPE_EC) {
             $curve = strtolower((string)($det['ec']['curve_name'] ?? ''));
-            if ($bits < 384 || in_array($curve, ['prime256v1', 'secp256r1', 'secp256k1'], true)) {
-                return ['ok' => false, 'code' => 'tee_weak_key_rejected', 'error' => 'Weak EC attestation key rejected (< 384 bits / P-256 forbidden under CNSA 2.0 floor).'];
+            // SEC-2026-M12: Strict CNSA 2.0 curve allowlist (secp384r1 / secp521r1 only)
+            if ($bits < 384 || !in_array($curve, ['secp384r1', 'secp521r1'], true)) {
+                return ['ok' => false, 'code' => 'tee_weak_key_rejected', 'error' => 'Weak or unsupported EC attestation curve rejected (only secp384r1 / secp521r1 allowed under CNSA 2.0 floor).'];
             }
         } elseif ($type === OPENSSL_KEYTYPE_RSA) {
             if ($bits < 3072) {
@@ -246,7 +247,7 @@ class TeeAttestationService {
      * Verifies an EAT / NVIDIA NRAS JWT attestation token (or signed JSON report) cryptographically
      * and persists the verified enclave record for the target sovereign AI domain.
      */
-    public static function verifyAttestationToken(string $projectRoot, array $input, bool $persist = true): array {
+    public static function verifyAttestationToken(string $projectRoot, array $input, bool $persist = true, string $trustMode = 'pinned_root'): array {
         $root = self::normalizeRoot($projectRoot);
         $domain = self::normalizeDomainHost((string)($input['domain'] ?? ($input['endpoint'] ?? '')));
         if ($domain === '') {
@@ -364,53 +365,94 @@ class TeeAttestationService {
             return ['success' => false, 'status' => 400, 'code' => 'tee_nonce_mismatch', 'error' => 'TEE attestation nonce mismatch (possible replay attack).'];
         }
 
-        // Security posture claims (AUD-2026-13): fail closed on empty/missing posture AND inspect NVIDIA `submods` recursively
-        $validatePosture = static function (array $node, bool &$hasDbgOk, bool &$hasSecBootOk, bool &$hasMeasOk) use (&$validatePosture): ?array {
+        // Security posture claims (AUD-2026-13 + SEC-2026-M12):
+        // - Strict boolean checks (`!== true`, never truthy string "false")
+        // - Validate EVERY submod independently (no cross-submod piggybacking)
+        // - Enforce `$hasMeasOk` whenever measurement verification / NVIDIA NRAS / submod measurement is present
+        $checkLocalNode = static function (array $node): array {
+            $dbgOk = false;
+            $secBootOk = false;
+            $measOk = false;
             if (array_key_exists('dbgstat', $node)) {
-                if (strtolower((string)$node['dbgstat']) !== 'disabled') {
-                    return ['code' => 'tee_debug_enabled', 'error' => 'TEE enclave rejected: hardware debug mode is enabled (dbgstat != disabled).'];
+                if (!is_string($node['dbgstat']) || strtolower(trim($node['dbgstat'])) !== 'disabled') {
+                    return ['err' => ['code' => 'tee_debug_enabled', 'error' => 'TEE enclave rejected: hardware debug mode is enabled (dbgstat != disabled).']];
                 }
-                $hasDbgOk = true;
+                $dbgOk = true;
             }
             if (array_key_exists('debug_disabled', $node)) {
-                if (!$node['debug_disabled']) {
-                    return ['code' => 'tee_debug_enabled', 'error' => 'TEE enclave rejected: debug_disabled must be true.'];
+                if ($node['debug_disabled'] !== true) {
+                    return ['err' => ['code' => 'tee_debug_enabled', 'error' => 'TEE enclave rejected: debug_disabled must be strictly boolean true.']];
                 }
-                $hasDbgOk = true;
+                $dbgOk = true;
             }
             if (array_key_exists('secboot', $node)) {
-                if (!$node['secboot']) {
-                    return ['code' => 'tee_secboot_failed', 'error' => 'TEE enclave rejected: hardware secure boot is not active.'];
+                if ($node['secboot'] !== true) {
+                    return ['err' => ['code' => 'tee_secboot_failed', 'error' => 'TEE enclave rejected: hardware secure boot must be strictly boolean true.']];
                 }
-                $hasSecBootOk = true;
+                $secBootOk = true;
             }
             if (array_key_exists('measres', $node)) {
-                if (strtolower((string)$node['measres']) !== 'success') {
-                    return ['code' => 'tee_measurement_failed', 'error' => 'TEE enclave rejected: remote attestation measurement status is not success.'];
+                if (!is_string($node['measres']) || strtolower(trim($node['measres'])) !== 'success') {
+                    return ['err' => ['code' => 'tee_measurement_failed', 'error' => 'TEE enclave rejected: remote attestation measurement status is not success.']];
                 }
-                $hasMeasOk = true;
+                $measOk = true;
             }
-            if (isset($node['submods']) && is_array($node['submods'])) {
-                foreach ($node['submods'] as $sub) {
-                    if (is_array($sub)) {
-                        $subErr = $validatePosture($sub, $hasDbgOk, $hasSecBootOk, $hasMeasOk);
-                        if ($subErr !== null) {
-                            return $subErr;
-                        }
-                    }
-                }
-            }
-            return null;
+            return ['err' => null, 'dbg' => $dbgOk, 'secboot' => $secBootOk, 'meas' => $measOk];
         };
 
-        $hasDbgOk = false;
-        $hasSecBootOk = false;
-        $hasMeasOk = false;
-        $postureErr = $validatePosture($claims, $hasDbgOk, $hasSecBootOk, $hasMeasOk);
-        if ($postureErr !== null) {
-            AuditLogger::log($root, 'tee_attestation_failed', $domain, 'blocked', ['reason' => $postureErr['code']]);
-            return ['success' => false, 'status' => 400, 'code' => $postureErr['code'], 'error' => $postureErr['error']];
+        $validateTree = static function (array $node, bool $parentDbg, bool $parentSecBoot, bool $requireMeas, int $depth = 0) use (&$validateTree, $checkLocalNode): array {
+            if ($depth > 8) {
+                return ['err' => ['code' => 'tee_invalid_submods', 'error' => 'TEE attestation submods nesting depth exceeded.']];
+            }
+            $loc = $checkLocalNode($node);
+            if ($loc['err'] !== null) {
+                return ['err' => $loc['err']];
+            }
+            $effDbg = $parentDbg || $loc['dbg'];
+            $effSecBoot = $parentSecBoot || $loc['secboot'];
+            $effMeas = $loc['meas'];
+
+            if (array_key_exists('submods', $node)) {
+                if (!is_array($node['submods']) || empty($node['submods'])) {
+                    return ['err' => ['code' => 'tee_invalid_submods', 'error' => 'TEE attestation submods claim must be a non-empty object.']];
+                }
+                $allSubMeas = true;
+                foreach ($node['submods'] as $sub) {
+                    if (!is_array($sub)) {
+                        return ['err' => ['code' => 'tee_invalid_submods', 'error' => 'TEE attestation submod entry must be an object.']];
+                    }
+                    $subNeedMeas = $requireMeas || array_key_exists('measres', $sub) || isset($sub['x-nvidia-gpu-arch']) || isset($sub['x-nvidia-gpu-driver-rim']);
+                    $sr = $validateTree($sub, $effDbg, $effSecBoot, $subNeedMeas, $depth + 1);
+                    if ($sr['err'] !== null) {
+                        return ['err' => $sr['err']];
+                    }
+                    if (!$sr['dbg'] || !$sr['secboot']) {
+                        return ['err' => ['code' => 'tee_incomplete_posture', 'error' => 'Every TEE submod must explicitly attest debug-disabled and secboot=true.']];
+                    }
+                    if ($subNeedMeas && !$sr['meas']) {
+                        return ['err' => ['code' => 'tee_measurement_failed', 'error' => 'Every measured TEE submod must attest measres=success.']];
+                    }
+                    $allSubMeas = $allSubMeas && !empty($sr['meas']);
+                }
+                return ['err' => null, 'dbg' => true, 'secboot' => true, 'meas' => ($effMeas || $allSubMeas)];
+            }
+
+            return ['err' => null, 'dbg' => $effDbg, 'secboot' => $effSecBoot, 'meas' => $effMeas];
+        };
+
+        $expectsMeasStatus = ($expectedMeas !== '')
+            || isset($claims['x-nvidia-gpu-arch'])
+            || isset($claims['x-nvidia-gpu-driver-rim'])
+            || array_key_exists('measres', $claims);
+
+        $treeRes = $validateTree($claims, false, false, $expectsMeasStatus, 0);
+        if ($treeRes['err'] !== null) {
+            AuditLogger::log($root, 'tee_attestation_failed', $domain, 'blocked', ['reason' => $treeRes['err']['code']]);
+            return ['success' => false, 'status' => 400, 'code' => $treeRes['err']['code'], 'error' => $treeRes['err']['error']];
         }
+        $hasDbgOk = !empty($treeRes['dbg']);
+        $hasSecBootOk = !empty($treeRes['secboot']);
+        $hasMeasOk = !empty($treeRes['meas']);
         if (!$hasDbgOk || !$hasSecBootOk) {
             AuditLogger::log($root, 'tee_attestation_failed', $domain, 'blocked', ['reason' => 'incomplete_posture_claims']);
             return [
@@ -418,6 +460,15 @@ class TeeAttestationService {
                 'status'  => 400,
                 'code'    => 'tee_incomplete_posture',
                 'error'   => 'TEE attestation token must explicitly attest debug-disabled and secboot=true.'
+            ];
+        }
+        if ($expectsMeasStatus && !$hasMeasOk) {
+            AuditLogger::log($root, 'tee_attestation_failed', $domain, 'blocked', ['reason' => 'missing_measres_success']);
+            return [
+                'success' => false,
+                'status'  => 400,
+                'code'    => 'tee_measurement_failed',
+                'error'   => 'TEE attestation token must include measres=success when hardware measurement is attested.'
             ];
         }
 
@@ -432,7 +483,8 @@ class TeeAttestationService {
         $rawExp = (isset($claims['exp']) && is_numeric($claims['exp'])) ? (int)$claims['exp'] : ($now + 86400);
         // AUD-J-19: Cap persisted attestation lifetime to 30 days max to prevent immortal tokens
         $expiresAt = min($rawExp, $now + self::MAX_ATTESTATION_TTL_SECONDS);
-        $trustMode = (string)($input['_trust_mode'] ?? 'pinned_root');
+        // SEC-2026-M12: Never read `_trust_mode` from untrusted `$input`; accept only explicit typed parameter
+        $safeTrustMode = in_array($trustMode, ['pinned_root', 'tofu_self_asserted'], true) ? $trustMode : 'pinned_root';
 
         $record = [
             'domain'             => $domain,
@@ -442,7 +494,7 @@ class TeeAttestationService {
             'issuer'             => trim((string)($claims['iss'] ?? 'verified-enclave')),
             'signature_alg'      => $alg,
             'key_bits'           => (int)$keyRes['bits'],
-            'trust_mode'         => $trustMode,
+            'trust_mode'         => $safeTrustMode,
             'measurement_sha384' => $measurement,
             'nonce_bound'        => ($expectedNonce !== '' && $tokenNonce !== ''),
             'verified_at'        => gmdate('c', $now),
@@ -583,9 +635,39 @@ class TeeAttestationService {
             'token'                       => $token,
             'public_key_pem'              => $pubKey,
             'expected_nonce'              => $nonce,
-            'expected_measurement_sha384' => (string)($input['expected_measurement_sha384'] ?? ''),
-            '_trust_mode'                 => $trustMode
-        ], true);
+            'expected_measurement_sha384' => (string)($input['expected_measurement_sha384'] ?? '')
+        ], true, $trustMode);
+    }
+
+    /**
+     * Evaluates runtime TEE attestation state for a target sovereign AI hostname (SEC-2026-M12).
+     *
+     * @return array{has_record: bool, valid: bool, expired: bool, record: array<string, mixed>|null}
+     */
+    public static function inspectAttestationForHost(string $projectRoot, string $host): array {
+        $root = self::normalizeRoot($projectRoot);
+        $cleanHost = self::normalizeDomainHost($host);
+        if ($cleanHost === '') {
+            return ['has_record' => false, 'valid' => false, 'expired' => false, 'record' => null];
+        }
+        $all = self::loadRawRecords($root);
+        $now = time();
+        $matched = null;
+        foreach ($all as $dom => $rec) {
+            if (!is_array($rec)) continue;
+            $recDom = self::normalizeDomainHost((string)($rec['domain'] ?? $dom));
+            if ($recDom === '') continue;
+            if ($cleanHost === $recDom || (strlen($cleanHost) > strlen($recDom) && substr($cleanHost, -(strlen($recDom) + 1)) === '.' . $recDom)) {
+                $matched = $rec;
+                if ((int)($rec['expires_ts'] ?? 0) > $now) {
+                    return ['has_record' => true, 'valid' => true, 'expired' => false, 'record' => $rec];
+                }
+            }
+        }
+        if ($matched !== null) {
+            return ['has_record' => true, 'valid' => false, 'expired' => true, 'record' => $matched];
+        }
+        return ['has_record' => false, 'valid' => false, 'expired' => false, 'record' => null];
     }
 
     private static function persistRecord(string $root, array $record): void {

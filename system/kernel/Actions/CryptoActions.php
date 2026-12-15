@@ -143,10 +143,12 @@ class CryptoActions {
             if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
-            $token = trim((string)($raw_body['token'] ?? ($raw_body['attestation_token'] ?? '')));
+            $safeBody = is_array($raw_body) ? $raw_body : [];
+            unset($safeBody['_trust_mode']);
+            $token = trim((string)($safeBody['token'] ?? ($safeBody['attestation_token'] ?? '')));
             $res = $token !== ''
-                ? TeeAttestationService::verifyAttestationToken($project_root, $raw_body, true)
-                : TeeAttestationService::verifyRemoteEndpoint($project_root, $raw_body);
+                ? TeeAttestationService::verifyAttestationToken($project_root, $safeBody, true, 'pinned_root')
+                : TeeAttestationService::verifyRemoteEndpoint($project_root, $safeBody);
             return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
         }
 

@@ -165,6 +165,7 @@ class CryptoPolicyService {
             'ai_e2ee_mode'                    => self::AI_E2EE_SOVEREIGN_ONLY,
             'block_third_party_cloud_ai'      => true,
             'sovereign_ai_domains'            => [],
+            'require_tee_attestation'         => false,
             'pseudonymize_logs'               => false,
             'log_retention_days'              => 90,
             'enabled_at'                      => null,
@@ -225,6 +226,7 @@ class CryptoPolicyService {
         $merged['ai_e2ee_mode'] = $rawAiMode;
         $merged['block_third_party_cloud_ai'] = ($rawAiMode === self::AI_E2EE_SOVEREIGN_ONLY);
         $merged['sovereign_ai_domains'] = self::normalizeDomainList($merged['sovereign_ai_domains'] ?? []);
+        $merged['require_tee_attestation'] = !empty($merged['require_tee_attestation']);
         $merged['pseudonymize_logs'] = !empty($merged['pseudonymize_logs']);
         $merged['log_retention_days'] = max(7, min(3650, (int)($merged['log_retention_days'] ?? 90)));
         return $merged;
@@ -335,6 +337,48 @@ class CryptoPolicyService {
         $sovereign = self::isProfileInherentlySovereign($projectRoot, $profile);
 
         if (!$e2eeActive || $sovereign) {
+            // SEC-2026-M12: Enforce TEE remote attestation at runtime on remote sovereign_ai_domains enclaves
+            // (blocks expired registered enclaves unconditionally, and requires valid attestation when `require_tee_attestation` is active)
+            if ($e2eeActive && $sovereign && class_exists(TeeAttestationService::class)) {
+                $baseUrl = trim((string)($profile['base_url'] ?? ''));
+                $host = $baseUrl !== '' ? rtrim(strtolower(trim((string)(@parse_url($baseUrl, PHP_URL_HOST) ?: ''), '[]')), '.') : '';
+                if ($host !== '') {
+                    $matchedSovDomain = false;
+                    foreach ((array)($policy['sovereign_ai_domains'] ?? []) as $dom) {
+                        if ($host === $dom || (strlen($host) > strlen($dom) && substr($host, -(strlen($dom) + 1)) === '.' . $dom)) {
+                            $matchedSovDomain = true;
+                            break;
+                        }
+                    }
+                    if ($matchedSovDomain) {
+                        $attState = TeeAttestationService::inspectAttestationForHost($projectRoot, $host);
+                        if ($attState['expired']) {
+                            AuditLogger::log($projectRoot, 'tee_runtime_blocked', $host, 'blocked', ['reason' => 'tee_attestation_expired']);
+                            return [
+                                'allowed'              => false,
+                                'e2ee_active'          => true,
+                                'mode'                 => $mode,
+                                'is_sovereign_profile' => true,
+                                'cloud_e2ee_warning'   => false,
+                                'code'                 => 'tee_attestation_expired',
+                                'error'                => 'Sovereign enclave TEE attestation has expired; re-verify hardware attestation before sending E2EE data.'
+                            ];
+                        }
+                        if (!empty($policy['require_tee_attestation']) && !$attState['valid']) {
+                            AuditLogger::log($projectRoot, 'tee_runtime_blocked', $host, 'blocked', ['reason' => 'tee_attestation_required']);
+                            return [
+                                'allowed'              => false,
+                                'e2ee_active'          => true,
+                                'mode'                 => $mode,
+                                'is_sovereign_profile' => true,
+                                'cloud_e2ee_warning'   => false,
+                                'code'                 => 'tee_attestation_required',
+                                'error'                => 'Valid hardware TEE remote attestation is required by instance policy for this sovereign AI enclave.'
+                            ];
+                        }
+                    }
+                }
+            }
             return [
                 'allowed'              => true,
                 'e2ee_active'          => $e2eeActive,
@@ -514,6 +558,7 @@ class CryptoPolicyService {
             'ai_e2ee_mode'                 => $aiE2eeMode,
             'block_third_party_cloud_ai'   => $blockCloudAi,
             'sovereign_ai_domains'         => $sovereignDomains,
+            'require_tee_attestation'      => array_key_exists('require_tee_attestation', $input) ? !empty($input['require_tee_attestation']) : !empty($current['require_tee_attestation']),
             'pseudonymize_logs'            => $pseudonymizeLogs,
             'log_retention_days'           => $clampInt($input['log_retention_days'] ?? null, 7, 3650, (int)($current['log_retention_days'] ?? 90)),
             'enabled_at'                   => $switchingToE2ee ? gmdate('c') : ($mode === self::MODE_E2EE_ENCRYPTED ? ($current['enabled_at'] ?: gmdate('c')) : $current['enabled_at']),

@@ -35,6 +35,7 @@ class SecurityAudit2026P2Suite {
 
     public function runAll(): void {
         $this->testSec2026M11WebAuthnCborCoseAndLoginP384();
+        $this->testSec2026M12TeeAttestationAndRuntimeEnforcement();
     }
 
     /**
@@ -177,6 +178,131 @@ class SecurityAudit2026P2Suite {
         } finally {
             $_SESSION = $savedSess;
             \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->rrmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-M12:
+     *   1. TeeAttestationService rejects string `"false"` for `secboot`/`debug_disabled`, rejects missing `measres=success`
+     *      when measurement/NVIDIA claims are present, blocks multi-submod piggybacking (GPU-1 missing posture),
+     *      ignores injected `_trust_mode`, and enforces strict EC curve allowlist (`secp384r1`/`secp521r1`).
+     *   2. `CryptoPolicyService::evaluateAiRequestPolicy()` enforces TEE attestation at runtime on `sovereign_ai_domains`
+     *      (blocks unattested when `require_tee_attestation=true`, allows valid attestation, blocks expired attestation).
+     */
+    public function testSec2026M12TeeAttestationAndRuntimeEnforcement(): void {
+        echo "\n🧪 [SEC-2026-M12] TeeAttestationService (strict bool, measres, multi-submod, _trust_mode & enforcement runtime IA)...\n";
+
+        $savedSess = $_SESSION;
+        $tmpRoot = sys_get_temp_dir() . '/atelier_m12_' . bin2hex(random_bytes(4));
+        $tmpMedia = $tmpRoot . '/storage/media';
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpMedia, 0755, true);
+
+        try {
+            $ec384 = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+            $det384 = openssl_pkey_get_details($ec384);
+            $pub384 = (string)$det384['key'];
+
+            $b64u = static fn(string $s): string => rtrim(strtr(base64_encode($s), '+/', '-_'), '=');
+            $signJwt = static function (array $claims) use ($ec384, $b64u): string {
+                $inp = $b64u((string)json_encode(['alg' => 'ES384', 'typ' => 'eat+jwt'])) . '.' . $b64u((string)json_encode($claims));
+                $sig = '';
+                openssl_sign($inp, $sig, $ec384, OPENSSL_ALGO_SHA384);
+                return $inp . '.' . $b64u($sig);
+            };
+            $exp = time() + 3600;
+            $meas = str_repeat('b', 96);
+
+            // 1. String "false" for secboot / debug_disabled MUST be rejected (strict !== true)
+            $strFalseSecboot = \Atelier\Kernel\Security\TeeAttestationService::verifyAttestationToken($tmpRoot, [
+                'domain' => 'enclave1.sovereign.fr',
+                'token' => $signJwt(['dbgstat' => 'disabled', 'secboot' => 'false', 'exp' => $exp]),
+                'public_key_pem' => $pub384
+            ], false);
+            $strFalseDbg = \Atelier\Kernel\Security\TeeAttestationService::verifyAttestationToken($tmpRoot, [
+                'domain' => 'enclave1.sovereign.fr',
+                'token' => $signJwt(['debug_disabled' => 'false', 'secboot' => true, 'exp' => $exp]),
+                'public_key_pem' => $pub384
+            ], false);
+
+            // 2. Missing measres=success when NVIDIA/expected measurement present MUST be rejected
+            $missingMeas = \Atelier\Kernel\Security\TeeAttestationService::verifyAttestationToken($tmpRoot, [
+                'domain' => 'enclave1.sovereign.fr',
+                'token' => $signJwt(['dbgstat' => 'disabled', 'secboot' => true, 'x-nvidia-gpu-arch' => 'HOPPER', 'x-nvidia-gpu-driver-rim' => $meas, 'exp' => $exp]),
+                'public_key_pem' => $pub384,
+                'expected_measurement_sha384' => $meas
+            ], false);
+
+            // 3. Multi-submod piggybacking: GPU-0 valid, GPU-1 missing secboot -> MUST be rejected!
+            $submodBypass = \Atelier\Kernel\Security\TeeAttestationService::verifyAttestationToken($tmpRoot, [
+                'domain' => 'enclave1.sovereign.fr',
+                'token' => $signJwt([
+                    'exp' => $exp,
+                    'submods' => [
+                        'GPU-0' => ['dbgstat' => 'disabled', 'secboot' => true, 'measres' => 'success'],
+                        'GPU-1' => ['dbgstat' => 'disabled']
+                    ]
+                ]),
+                'public_key_pem' => $pub384
+            ], false);
+
+            // 4. Injected _trust_mode in $input MUST be ignored (remains 'pinned_root')
+            $trustInject = \Atelier\Kernel\Security\TeeAttestationService::verifyAttestationToken($tmpRoot, [
+                'domain' => 'gpu.sovereign.fr',
+                'token' => $signJwt(['dbgstat' => 'disabled', 'secboot' => true, 'measres' => 'success', 'x-nvidia-gpu-driver-rim' => $meas, 'exp' => $exp]),
+                'public_key_pem' => $pub384,
+                'expected_measurement_sha384' => $meas,
+                '_trust_mode' => 'forged_bypass_mode'
+            ], true);
+
+            $tokenChecksOk = empty($strFalseSecboot['success']) && ($strFalseSecboot['code'] ?? '') === 'tee_secboot_failed'
+                && empty($strFalseDbg['success']) && ($strFalseDbg['code'] ?? '') === 'tee_debug_enabled'
+                && empty($missingMeas['success']) && ($missingMeas['code'] ?? '') === 'tee_measurement_failed'
+                && empty($submodBypass['success']) && ($submodBypass['code'] ?? '') === 'tee_incomplete_posture'
+                && !empty($trustInject['success']) && ($trustInject['attestation']['trust_mode'] ?? '') === 'pinned_root';
+
+            // 5. Runtime enforcement in CryptoPolicyService::evaluateAiRequestPolicy()
+            @file_put_contents(\Atelier\Kernel\Security\CryptoPolicyService::getPolicyPath($tmpRoot), json_encode([
+                'user_storage_mode'       => \Atelier\Kernel\Security\CryptoPolicyService::MODE_E2EE_ENCRYPTED,
+                'ai_e2ee_mode'            => \Atelier\Kernel\Security\CryptoPolicyService::AI_E2EE_SOVEREIGN_ONLY,
+                'sovereign_ai_domains'    => ['gpu.sovereign.fr', 'unattested.sovereign.fr'],
+                'require_tee_attestation' => true
+            ]));
+
+            $evalAttested = \Atelier\Kernel\Security\CryptoPolicyService::evaluateAiRequestPolicy($tmpRoot, [
+                'type' => 'openai_compat', 'base_url' => 'https://gpu.sovereign.fr/v1'
+            ], true);
+            $evalUnattested = \Atelier\Kernel\Security\CryptoPolicyService::evaluateAiRequestPolicy($tmpRoot, [
+                'type' => 'openai_compat', 'base_url' => 'https://unattested.sovereign.fr/v1'
+            ], true);
+
+            // Force persisted record for gpu.sovereign.fr to expired -> MUST be blocked even when require_tee_attestation=false
+            $refPath = new \ReflectionMethod(\Atelier\Kernel\Security\TeeAttestationService::class, 'getStoragePath');
+            $attFile = (string)$refPath->invoke(null, $tmpRoot);
+            $attMap = json_decode((string)file_get_contents($attFile), true);
+            $attMap['gpu.sovereign.fr']['expires_ts'] = time() - 120;
+            file_put_contents($attFile, json_encode($attMap));
+            @file_put_contents(\Atelier\Kernel\Security\CryptoPolicyService::getPolicyPath($tmpRoot), json_encode([
+                'user_storage_mode'       => \Atelier\Kernel\Security\CryptoPolicyService::MODE_E2EE_ENCRYPTED,
+                'ai_e2ee_mode'            => \Atelier\Kernel\Security\CryptoPolicyService::AI_E2EE_SOVEREIGN_ONLY,
+                'sovereign_ai_domains'    => ['gpu.sovereign.fr'],
+                'require_tee_attestation' => false
+            ]));
+            $evalExpired = \Atelier\Kernel\Security\CryptoPolicyService::evaluateAiRequestPolicy($tmpRoot, [
+                'type' => 'openai_compat', 'base_url' => 'https://gpu.sovereign.fr/v1'
+            ], true);
+
+            $runtimeOk = !empty($evalAttested['allowed'])
+                && empty($evalUnattested['allowed']) && ($evalUnattested['code'] ?? '') === 'tee_attestation_required'
+                && empty($evalExpired['allowed']) && ($evalExpired['code'] ?? '') === 'tee_attestation_expired';
+
+            $this->assert(
+                "SEC-2026-M12: TeeAttestationService (booléen strict, measres=success, multi-submod indépendant, _trust_mode non injectable, allowlist courbes) & application runtime evaluateAiRequestPolicy",
+                $tokenChecksOk && $runtimeOk
+            );
+        } finally {
+            $_SESSION = $savedSess;
             if (is_dir($tmpRoot)) $this->rrmdir($tmpRoot);
         }
     }
