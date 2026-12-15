@@ -43,6 +43,7 @@ class SecurityAudit2026P2Suite {
         $this->testSec2026L02TrustedProxyHeaderGating();
         $this->testSec2026L03ActivePathAndOidcEmailVerified();
         $this->testSec2026L04TotpLockDisableAndUserPurge();
+        $this->testSec2026L06CliSbomAndDiskHealth();
     }
 
     /**
@@ -816,6 +817,58 @@ class SecurityAudit2026P2Suite {
             \Atelier\Kernel\Data\AtelierStore::resetCache();
             if (is_dir($tmpRoot)) $this->rrmdir($tmpRoot);
         }
+    }
+
+    /**
+     * SEC-2026-L06:
+     *   1. `bin/set_admin_password.php` checks `PHP_SAPI !== 'cli'` before `bootstrap.php`, drops `$argv[1]` secret arg & logs to `AuditLogger`.
+     *   2. `bin/worker.php` logs caught exceptions from schedule, calendar & SIEM subsystems to `STDERR`.
+     *   3. `bin/generate_sbom.php` tracks `system/endpoints/`, `system/userland/crypto/MlKem1024.js`, and `apps/<app>/backend/`.
+     *   4. `MaintenanceAndMigrationService::getProductionHealth()` treats 0 free bytes / failed `disk_free_space()` as `diskOk = false`.
+     */
+    public function testSec2026L06CliSbomAndDiskHealth(): void {
+        echo "\n🧪 [SEC-2026-L06] CLI set_admin_password/worker, couverture SBOM (endpoints/MlKem1024/backends) & santé disque...\n";
+
+        $setPwdSrc = (string)@file_get_contents($this->baseDir . '/bin/set_admin_password.php');
+        $posCli = strpos($setPwdSrc, "PHP_SAPI !== 'cli'");
+        $posBoot = strpos($setPwdSrc, 'bootstrap.php');
+        $setPwdOk = $posCli !== false && $posBoot !== false && $posCli < $posBoot
+            && strpos($setPwdSrc, '$argv[1]') === false
+            && strpos($setPwdSrc, '$argc > 1') !== false
+            && strpos($setPwdSrc, 'AuditLogger::log(') !== false;
+
+        $workerSrc = (string)@file_get_contents($this->baseDir . '/bin/worker.php');
+        $workerOk = strpos($workerSrc, '[worker:schedule]') !== false
+            && strpos($workerSrc, '[worker:calendar]') !== false
+            && strpos($workerSrc, '[worker:siem]') !== false;
+
+        if (!class_exists(\Atelier\Tools\SbomGenerator::class, false)) {
+            require_once $this->baseDir . '/bin/generate_sbom.php';
+        }
+        $components = \Atelier\Tools\SbomGenerator::collectComponents($this->baseDir);
+        $refs = [];
+        foreach ($components as $c) {
+            if (isset($c['bom-ref'])) $refs[(string)$c['bom-ref']] = true;
+        }
+        $hasBackend = false;
+        foreach (array_keys($refs) as $r) {
+            if (preg_match('#^toe:apps/[^/]+/backend/.+\.php$#', $r)) {
+                $hasBackend = true;
+                break;
+            }
+        }
+        $sbomOk = isset($refs['toe:system/endpoints/api.php'])
+            && isset($refs['toe:system/userland/crypto/MlKem1024.js'])
+            && $hasBackend;
+
+        $maintSrc = (string)@file_get_contents($this->baseDir . '/system/kernel/Ops/MaintenanceAndMigrationService.php');
+        $diskOk = strpos($maintSrc, '$diskFreeBytes === 0 ||') === false
+            && strpos($maintSrc, '$diskFree !== false && $diskFreeBytes >= 100 * 1024 * 1024') !== false;
+
+        $this->assert(
+            "SEC-2026-L06: set_admin_password (CLI ligne 1/sans argv[1]/AuditLogger), worker.php (STDERR), SBOM (endpoints/MlKem1024/apps backends) & santé disque 0o=KO",
+            $setPwdOk && $workerOk && $sbomOk && $diskOk
+        );
     }
 }
 

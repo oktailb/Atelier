@@ -58,7 +58,8 @@ while ($running) {
                 echo sprintf("[%s] schedule => enqueued %d automation rule(s)\n", gmdate('Y-m-d H:i:s'), $schedEnqueued);
             }
         } catch (\Throwable $e) {
-            // Never crash worker loop on schedule check failure
+            // SEC-2026-L06: Log exception to STDERR without crashing the worker loop
+            fwrite(STDERR, sprintf("[%s] [worker:schedule] ERROR %s: %s\n", gmdate('Y-m-d H:i:s'), get_class($e), $e->getMessage()));
         }
         try {
             $calSvcFile = $projectRoot . '/apps/calendar/backend/CalendarService.php';
@@ -78,7 +79,8 @@ while ($running) {
                 }
             }
         } catch (\Throwable $e) {
-            // Never crash worker loop on calendar reminder failure
+            // SEC-2026-L06: Log exception to STDERR without crashing the worker loop
+            fwrite(STDERR, sprintf("[%s] [worker:calendar] ERROR %s: %s\n", gmdate('Y-m-d H:i:s'), get_class($e), $e->getMessage()));
         }
         try {
             $siemRes = AuditLogger::flushSiemQueue($projectRoot, 25);
@@ -86,7 +88,8 @@ while ($running) {
                 echo sprintf("[%s] siem => forwarded %d queued audit event(s)\n", gmdate('Y-m-d H:i:s'), (int)$siemRes['sent']);
             }
         } catch (\Throwable $e) {
-            // Never crash worker loop on SIEM flush failure
+            // SEC-2026-L06: Log exception to STDERR without crashing the worker loop
+            fwrite(STDERR, sprintf("[%s] [worker:siem] ERROR %s: %s\n", gmdate('Y-m-d H:i:s'), get_class($e), $e->getMessage()));
         }
     }
 

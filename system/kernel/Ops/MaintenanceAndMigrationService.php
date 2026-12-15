@@ -505,9 +505,10 @@ class MaintenanceAndMigrationService {
         $migration = self::getMigrationStatus($root);
         $backups = InstanceBackupService::listBackups($root);
 
+        // SEC-2026-L06: A full disk (0 bytes free) or failed disk_free_space() MUST report diskOk = false
         $diskFree = @disk_free_space($storageDir);
         $diskFreeBytes = ($diskFree !== false) ? (int)$diskFree : 0;
-        $diskOk = ($diskFreeBytes === 0 || $diskFreeBytes >= 100 * 1024 * 1024);
+        $diskOk = ($diskFree !== false && $diskFreeBytes >= 100 * 1024 * 1024);
 
         $storageWritable = is_dir($storageDir) && is_writable($storageDir);
         $backupsWritable = is_dir($backupsDir) && is_writable($backupsDir);

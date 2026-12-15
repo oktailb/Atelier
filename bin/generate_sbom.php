@@ -103,12 +103,25 @@ class SbomGenerator {
             }
         }
 
-        // 3. TOE Kernel & Core Userland Modules (digest-tracked)
+        // 3. TOE Kernel, Endpoints, Crypto & Core Userland Modules (digest-tracked — SEC-2026-L06)
         $toePaths = [
+            'system/boot',
+            'system/endpoints',
             'system/kernel',
             'system/userland/core',
+            'system/userland/crypto',
+            'system/userland/delivery',
             'system/userland/services'
         ];
+        // Also include built-in application PHP backends (`apps/*/backend`)
+        $appBackendDirs = glob($root . '/apps/*/backend', GLOB_ONLYDIR) ?: [];
+        sort($appBackendDirs);
+        foreach ($appBackendDirs as $abd) {
+            $relAbd = ltrim(substr(str_replace('\\', '/', $abd), strlen($root)), '/');
+            if ($relAbd !== '') {
+                $toePaths[] = $relAbd;
+            }
+        }
         foreach ($toePaths as $sub) {
             $dir = $root . '/' . $sub;
             if (!is_dir($dir)) continue;
