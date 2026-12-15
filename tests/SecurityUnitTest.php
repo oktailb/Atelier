@@ -8646,7 +8646,7 @@ HTACCESS;
                 && !empty($csvRes['data']['success']) && $vfsFileExists && $csvNeutralized
                 && !empty($delRes['data']['success'])
                 && strpos($htContent, 'RewriteRule ^f/([A-Za-z0-9_-]{12,128})/?$') !== false
-                && strpos($ngxContent, 'location ~ ^/f/([A-Za-z0-9_-]{12,128})/?$') !== false
+                && strpos($ngxContent, 'location ~ "^/f/([A-Za-z0-9_-]{12,128})/?$"') !== false
             );
         } finally {
             $_SESSION = $savedSess;
@@ -9086,7 +9086,7 @@ HTACCESS;
                 && strpos($ht, 'RedirectMatch 403 (?i)^/apps/external(/|$)') !== false
                 && strpos($ht, 'RewriteRule ^webapp/([a-zA-Z0-9._-]{1,80})/(.+)$') !== false;
             $ngxBlocksExt = strpos($ngx, 'location ~* ^/apps/external(?:/|$)') !== false
-                && strpos($ngx, 'location ~ ^/webapp/([a-zA-Z0-9._-]{1,80})/(.+)$') !== false;
+                && strpos($ngx, 'location ~ "^/webapp/([a-zA-Z0-9._-]{1,80})/(.+)$"') !== false;
             $webappHardened = strpos($webapp, '$project_root') === false
                 && strpos($webapp, 'Content-Security-Policy: sandbox allow-scripts allow-forms allow-downloads allow-modals;') !== false
                 && strpos($webapp, "object-src 'none';") !== false;
@@ -11290,9 +11290,12 @@ SVG;
             && strpos($compose, '/run:rw,noexec,nosuid,nodev') !== false
             && strpos($compose, '127.0.0.1:${ATELIER_PORT:-8080}:8080') !== false;
 
+        // 5. Nginx regexes containing `{m,n}` quantifiers MUST be quoted (prevents `nginx -t` pcre2_compile failure)
+        $nginxQuotedBracesOk = preg_match('/^\s*(?:location\s+~\*?|rewrite)\s+[^"\']\S*\{\d+,/m', $nginxSite) !== 1;
+
         $this->assert(
             "SEC-2026-H12: Docker durci (PHP-FPM unix:/run/php-fpm.sock 0660 sans port 9000, USER www-data:8080, cap_drop ALL, read_only + tmpfs noexec & config/ root:root :ro)",
-            $fpmOk && $nonRootOk && $configRoOk && $composeOk
+            $fpmOk && $nonRootOk && $configRoOk && $composeOk && $nginxQuotedBracesOk
         );
     }
 
