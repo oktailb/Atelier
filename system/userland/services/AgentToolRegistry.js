@@ -84,8 +84,20 @@
       const risk = tool ? tool.risk : 'destructive';
       if (risk === 'read') return false;
       if (risk === 'destructive' || risk === 'mutate_fs') return true;
-      // Security (AUD-2026-16): Any Craft call that saves/exports to VFS MUST require HITL confirmation
+      // Security (AUD-2026-16 / SEC-2026-M16): Any Craft call that saves/exports to VFS,
+      // arbitrary low-level `craft_request` RPCs, and Explorer Trash restore (`mutate_fs`) MUST require HITL confirmation
       const tName = tool ? String(tool.name || '') : '';
+      if (tName === 'craft_request') {
+        return true;
+      }
+      if (tName === 'app_explorer_manage_trash') {
+        const trashAct = (toolArgs && typeof toolArgs === 'object')
+          ? String(toolArgs.action || '').trim().toLowerCase()
+          : '';
+        if (trashAct !== 'list' && trashAct !== 'open') {
+          return true;
+        }
+      }
       if (tName === 'craft_execute' && toolArgs && typeof toolArgs === 'object') {
         if (/^(?:craft_save_to_vfs|file\.(?:save|saveAs|export))/i.test(String(toolArgs.command || '').trim())) {
           return true;

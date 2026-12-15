@@ -8112,6 +8112,56 @@ try {
           m10KemMathOk && m10KemCtSrcOk && m10ArgonFloorOk && m10ManifestOk,
           `kemMath=${m10KemMathOk},kemCt=${m10KemCtSrcOk},argon=${m10ArgonFloorOk},manifest=${m10ManifestOk}`
         );
+
+        // SEC-2026-M16: BrowserApp same-origin sandbox & pre-render normalization, MapsApp HTML escaping, AgentToolRegistry HITL (craft_request & manage_trash restore)
+        const m16BrowserSrc = fs.readFileSync(path.join(appsDir, 'browser', 'app.js'), 'utf8');
+        const m16MapsSrc = fs.readFileSync(path.join(appsDir, 'maps', 'maps.js'), 'utf8');
+        const m16RegSrc = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'services', 'AgentToolRegistry.js'), 'utf8');
+        const m16OpenCalls = [];
+        class M16BaseApp {
+          constructor(id) { this.id = id || 'browser'; this.storage = { get: () => null, set: () => {} }; }
+          t(k) { return k; }
+        }
+        const m16Doc = { getElementById: () => null };
+        const m16Win = {
+          WebOSApp: M16BaseApp,
+          document: m16Doc,
+          location: { origin: 'https://atelier.local', href: 'https://atelier.local/' },
+          open: (u, tgt, feat) => m16OpenCalls.push({ u, tgt, feat }),
+          addEventListener: () => {}
+        };
+        new Function('window', 'document', m16BrowserSrc)(m16Win, m16Doc);
+        const m16Browser = m16Win.BrowserApp;
+        const sbSameAbs = m16Browser.getIframeSandbox('https://atelier.local/storage/evil.html');
+        const sbSameUpper = m16Browser.getIframeSandbox('HTTPS://ATELIER.LOCAL/api.php');
+        const sbExt = m16Browser.getIframeSandbox('https://example.org/docs');
+        const jsTab = m16Browser.addTab('javascript:alert(1)');
+        const okTab = m16Browser.addTab('https://example.org/page');
+        m16Browser.viewSource();
+        const m16BrowserOk = !sbSameAbs.includes('allow-same-origin')
+          && !sbSameUpper.includes('allow-same-origin')
+          && sbExt.includes('allow-same-origin')
+          && jsTab.url === ''
+          && okTab.url === 'https://example.org/page'
+          && m16OpenCalls.length === 1 && m16OpenCalls[0].feat === 'noopener,noreferrer';
+
+        const m16MapsOk = m16MapsSrc.includes('const safeImgSrc =')
+          && m16MapsSrc.includes('<img src="${safeImgSrc}"')
+          && m16MapsSrc.includes('this.escapeHtml(file.size_formatted')
+          && !m16MapsSrc.includes('<img src="${file.thumb_url || file.file_url}"');
+
+        const m16RegWin = { sys: {}, WindowManager: { windows: new Map() } };
+        new Function('window', m16RegSrc)(m16RegWin);
+        const m16Reg = m16RegWin.sys.agentTools;
+        const hitlCraftReq = m16Reg.requiresConfirmation({ name: 'craft_request', risk: 'mutate_app', appId: 'wordcraft' }, 'autonomous_app', 'wordcraft', { method: 'export' });
+        const hitlTrashRestore = m16Reg.requiresConfirmation({ name: 'app_explorer_manage_trash', risk: 'mutate_app', appId: 'explorer' }, 'autonomous_app', 'explorer', { action: 'restore', id: 42 });
+        const hitlTrashList = m16Reg.requiresConfirmation({ name: 'app_explorer_manage_trash', risk: 'mutate_app', appId: 'explorer' }, 'autonomous_app', 'explorer', { action: 'list' });
+        const m16HitlOk = hitlCraftReq === true && hitlTrashRestore === true && hitlTrashList === false;
+
+        assert("SEC-2026-M16 (BrowserApp sandbox même-origine + normalisation avant rendu + noopener, MapsApp échappement imgSrc/size, HITL craft_request & manage_trash restore)",
+          m16BrowserOk && m16MapsOk && m16HitlOk,
+          `browser=${m16BrowserOk},maps=${m16MapsOk},hitl=${m16HitlOk}`
+        );
       }
     }
   }

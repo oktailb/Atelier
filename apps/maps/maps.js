@@ -401,11 +401,14 @@
         const sparkle = isMagic ? `<div class="marker-magic-sparkle" title="Position déduite par horodatage">✨</div>` : '';
         const pointer = isMagic ? `marker-pointer magic-pointer` : `marker-pointer`;
 
+        const rawImgSrc = String(file.thumb_url || file.file_url || '');
+        const safeImgSrc = /^\s*(?:javascript|vbscript|data):/i.test(rawImgSrc) ? '' : this.escapeHtml(rawImgSrc);
+
         const markerIcon = window.L.divIcon({
           className: 'custom-map-marker',
           html: `
             <div class="${markerClass}">
-              <img src="${file.thumb_url || file.file_url}" alt="${this.escapeHtml(file.name)}" loading="lazy" />
+              <img src="${safeImgSrc}" alt="${this.escapeHtml(file.name)}" loading="lazy" />
               ${sparkle}
             </div>
             <div class="${pointer}"></div>
@@ -430,11 +433,11 @@
 
         const popupHtml = `
           <div class="map-popup-card">
-            <img src="${file.thumb_url || file.file_url}" class="map-popup-thumb" id="popupThumb-${this.id}-${file.path.replace(/[^a-zA-Z0-9]/g, '_')}" alt="${this.escapeHtml(file.name)}" />
+            <img src="${safeImgSrc}" class="map-popup-thumb" id="popupThumb-${this.id}-${file.path.replace(/[^a-zA-Z0-9]/g, '_')}" alt="${this.escapeHtml(file.name)}" />
             <div class="map-popup-body">
               ${badgeHtml}
               <div class="map-popup-title" title="${this.escapeHtml(file.name)}">${this.escapeHtml(file.name)}</div>
-              <div class="map-popup-meta">📅 ${this.escapeHtml(dateStr)} • ${file.size_formatted}</div>
+              <div class="map-popup-meta">📅 ${this.escapeHtml(dateStr)} • ${this.escapeHtml(file.size_formatted || '')}</div>
               <button type="button" class="map-popup-btn" id="popupOpenBtn-${this.id}-${file.path.replace(/[^a-zA-Z0-9]/g, '_')}">
                 🖼️ Ouvrir dans la visionneuse
               </button>

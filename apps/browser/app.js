@@ -92,8 +92,23 @@
         // Proxied same-origin responses MUST NOT receive allow-same-origin
         return 'allow-scripts allow-forms allow-popups';
       }
-      // Security (AUD-2026-15): Never grant allow-same-origin to non-HTTP(S) / local HTML frames
+      // Security (AUD-2026-15 / SEC-2026-M16): Never grant allow-same-origin to non-HTTP(S),
+      // local HTML frames, OR any absolute URL resolving to the host WebOS's own origin.
       if (!/^https?:\/\//i.test(effectiveUrl)) {
+        return 'allow-scripts allow-forms allow-popups';
+      }
+      try {
+        const ownOrigin = (typeof window !== 'undefined' && window.location && window.location.origin)
+          ? String(window.location.origin).toLowerCase()
+          : '';
+        const parsed = new URL(effectiveUrl, (typeof window !== 'undefined' && window.location && window.location.href) || undefined);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          return 'allow-scripts allow-forms allow-popups';
+        }
+        if (ownOrigin && ownOrigin !== 'null' && parsed.origin.toLowerCase() === ownOrigin) {
+          return 'allow-scripts allow-forms allow-popups';
+        }
+      } catch (e) {
         return 'allow-scripts allow-forms allow-popups';
       }
       return 'allow-scripts allow-same-origin allow-forms allow-popups';
@@ -185,12 +200,14 @@
     addTab(url = '', title = '') {
       this.tabCounter++;
       const id = `tab-${this.tabCounter}`;
+      // Security (SEC-2026-M16): Normalize URL BEFORE storing or initial render to block javascript:/data: injection
+      const safeUrl = url ? this.normalizeUrl(url) : '';
       const newTab = {
         id,
-        url: url || '',
-        title: title || (url ? this.formatUrlTitle(url) : this.t('browser.new_tab')),
-        history: url ? [url] : [],
-        historyIndex: url ? 0 : -1,
+        url: safeUrl,
+        title: title || (safeUrl ? this.formatUrlTitle(safeUrl) : this.t('browser.new_tab')),
+        history: safeUrl ? [safeUrl] : [],
+        historyIndex: safeUrl ? 0 : -1,
         isLoading: false
       };
 
@@ -198,8 +215,8 @@
       this.activeTabIndex = this.tabs.length - 1;
       this.render();
 
-      if (url) {
-        this.loadUrlInTab(this.activeTabIndex, url);
+      if (safeUrl) {
+        this.loadUrlInTab(this.activeTabIndex, safeUrl);
       }
       return newTab;
     }
@@ -380,7 +397,10 @@
           };
           window.DocViewerApp.open(pseudoFile);
         } else {
-          window.open(tab.url, '_blank');
+          const safeExtUrl = this.normalizeUrl(tab.url);
+          if (safeExtUrl) {
+            window.open(safeExtUrl, '_blank', 'noopener,noreferrer');
+          }
         }
       }
     }
