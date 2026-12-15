@@ -147,6 +147,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026H10SvgSanitizerFailClosedAndBypassClosures();
         $this->testSec2026H11CatalogSignatureBypassPemP521AndHttpsOnly();
         $this->testSec2026H12DockerFpmSocketNonRootReadOnlyHardening();
+        $this->testSec2026H13JsonStoreDriverFailClosedAndSetupLock();
 
         $_SESSION = $saved_session;
 
@@ -11290,6 +11291,167 @@ SVG;
             "SEC-2026-H12: Docker durci (PHP-FPM unix:/run/php-fpm.sock 0660 sans port 9000, USER www-data:8080, cap_drop ALL, read_only + tmpfs noexec & config/ root:root :ro)",
             $fpmOk && $nonRootOk && $configRoOk && $composeOk
         );
+    }
+
+    /**
+     * SEC-2026-H13: JsonStoreDriver fail-closed encoding (no 0-byte wipe on json_encode === false),
+     * fail-closed read on corrupt/empty JSON tables, LOCK_SH on select(), chmod 0600,
+     * and SetupWizard fail-closed lock when JSON store fails.
+     */
+    private function testSec2026H13JsonStoreDriverFailClosedAndSetupLock(): void {
+        echo "\n🧪 [SEC-2026-H13] JsonStoreDriver fail-closed (json_encode, tables corrompues, LOCK_SH, 0600) & verrouillage /setup...\n";
+
+        $savedSess = $_SESSION;
+        $tmpRoot = sys_get_temp_dir() . '/atelier_h13_' . bin2hex(random_bytes(4));
+        $dbDir = $tmpRoot . '/storage/atelier_db';
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpRoot . '/storage/media', 0755, true);
+
+        try {
+            // 1. Direct JsonStoreDriver CRUD + json_encode failure MUST throw & NEVER wipe table to 0 bytes
+            $drv = new \Atelier\Kernel\Data\JsonStoreDriver($dbDir);
+            $uid = $drv->insert('users', [
+                'username'  => 'root_admin',
+                'role'      => 'superadmin',
+                'is_active' => 1
+            ]);
+            $usersFile = $dbDir . '/users.json';
+            $beforeRaw = is_file($usersFile) ? (string)file_get_contents($usersFile) : '';
+
+            $utf8Threw = false;
+            try {
+                $drv->insert('users', ['username' => "bad\xB1utf8", 'role' => 'user', 'is_active' => 1]);
+            } catch (\RuntimeException $e) {
+                $utf8Threw = true;
+            }
+            $nanThrew = false;
+            try {
+                $drv->insert('users', ['username' => 'nan_user', 'role' => 'user', 'quota_bytes' => NAN]);
+            } catch (\RuntimeException $e) {
+                $nanThrew = true;
+            }
+            $afterRaw = is_file($usersFile) ? (string)file_get_contents($usersFile) : '';
+            $rowsAfterErr = $drv->select('users', []);
+
+            $encodeFailClosedOk = ($uid === 1)
+                && $utf8Threw
+                && $nanThrew
+                && $beforeRaw !== ''
+                && $afterRaw === $beforeRaw
+                && count($rowsAfterErr) === 1
+                && ($rowsAfterErr[0]['username'] ?? '') === 'root_admin'
+                && is_file($dbDir . '/users.json.lock');
+
+            // 2. Corrupt / 0-byte / schema-broken existing table MUST throw on select/insert/update/delete (never return [] or overwrite!)
+            $corruptCases = ['', '{truncated_json', '{"next_id":1}'];
+            $readFailClosedOk = true;
+            foreach ($corruptCases as $badPayload) {
+                file_put_contents($usersFile, $badPayload);
+                $selThrew = false;
+                try {
+                    $drv->select('users', []);
+                } catch (\RuntimeException $e) {
+                    $selThrew = true;
+                }
+                $insThrew = false;
+                try {
+                    $drv->insert('users', ['username' => 'should_not_wipe', 'role' => 'user']);
+                } catch (\RuntimeException $e) {
+                    $insThrew = true;
+                }
+                if (!$selThrew || !$insThrew || file_get_contents($usersFile) !== $badPayload) {
+                    $readFailClosedOk = false;
+                }
+            }
+
+            // Restore valid JSON and verify upsert/update/delete still work cleanly
+            file_put_contents($usersFile, $beforeRaw);
+            $updCount = $drv->update('users', ['display_name' => 'Root'], ['username' => 'root_admin']);
+            $rowAfterUpd = $drv->selectOne('users', ['username' => 'root_admin']);
+            $drv->upsert('storage_meta', 'meta_key', ['meta_key' => 'k1', 'meta_value' => 'v1']);
+            $drv->upsert('storage_meta', 'meta_key', ['meta_key' => 'k1', 'meta_value' => 'v2']);
+            $metaRow = $drv->selectOne('storage_meta', ['meta_key' => 'k1']);
+            $crudOk = ($updCount === 1)
+                && ($rowAfterUpd['display_name'] ?? '') === 'Root'
+                && ($metaRow['meta_value'] ?? '') === 'v2';
+
+            // 3. End-to-end SetupWizard under real JsonStoreDriver (isolated PHP -n subprocess with pdo_sqlite unloaded)
+            $subRoot = $tmpRoot . '/json_setup_sandbox';
+            @mkdir($subRoot . '/config', 0755, true);
+            @mkdir($subRoot . '/storage/media', 0755, true);
+            $probeFile = $tmpRoot . '/probe_json_setup.php';
+            $baseDirEsc = var_export($this->base_dir, true);
+            $subRootEsc = var_export($subRoot, true);
+            $probeCode = <<<PHP
+<?php
+require_once {$baseDirEsc} . '/system/boot/autoloader.php';
+
+\$r = {$subRootEsc};
+\$m = \$r . '/storage/media';
+\$drvName = \\Atelier\\Kernel\\Data\\AtelierStore::forRoot(\$r)->getDriverName();
+\$reqBefore = \\Atelier\\Kernel\\Setup\\SetupWizard::isSetupRequired(\$r);
+\$done = \\Atelier\\Kernel\\Setup\\SetupWizard::completeSetup(\$r, \$m, [
+    'username' => 'super_json', 'password' => 'StrongPassH13!@#', 'display_name' => 'Super JSON'
+]);
+\$reqAfter = \\Atelier\\Kernel\\Setup\\SetupWizard::isSetupRequired(\$r);
+
+// Corrupt storage_meta.json to 0 bytes -> /setup MUST stay locked (fail-closed)
+file_put_contents(\$r . '/storage/atelier_db/storage_meta.json', '');
+\$reqCorruptMeta = \\Atelier\\Kernel\\Setup\\SetupWizard::isSetupRequired(\$r);
+\$reopenCorruptMeta = \\Atelier\\Kernel\\Setup\\SetupWizard::completeSetup(\$r, \$m, [
+    'username' => 'attacker1', 'password' => 'AttackerPass123!'
+]);
+
+// Delete storage_meta.json and corrupt users.json -> /setup MUST STILL stay locked (fail-closed)
+@unlink(\$r . '/storage/atelier_db/storage_meta.json');
+file_put_contents(\$r . '/storage/atelier_db/users.json', '{corrupt');
+\$reqCorruptUsers = \\Atelier\\Kernel\\Setup\\SetupWizard::isSetupRequired(\$r);
+\$reopenCorruptUsers = \\Atelier\\Kernel\\Setup\\SetupWizard::completeSetup(\$r, \$m, [
+    'username' => 'attacker2', 'password' => 'AttackerPass123!'
+]);
+
+echo json_encode([
+    'driver'              => \$drvName,
+    'req_before'          => \$reqBefore,
+    'complete_status'     => \$done['status'] ?? 0,
+    'req_after'           => \$reqAfter,
+    'req_corrupt_meta'    => \$reqCorruptMeta,
+    'reopen_meta_status'  => \$reopenCorruptMeta['status'] ?? 0,
+    'req_corrupt_users'   => \$reqCorruptUsers,
+    'reopen_users_status' => \$reopenCorruptUsers['status'] ?? 0
+]);
+PHP;
+            file_put_contents($probeFile, $probeCode);
+            $cmd = escapeshellarg(PHP_BINARY) . ' -n ' . escapeshellarg($probeFile);
+            $probeOut = @shell_exec($cmd);
+            $probeJson = is_string($probeOut) ? @json_decode(trim($probeOut), true) : null;
+
+            $setupJsonOk = is_array($probeJson)
+                && ($probeJson['driver'] ?? '') === 'json'
+                && ($probeJson['req_before'] ?? false) === true
+                && ($probeJson['complete_status'] ?? 0) === 200
+                && ($probeJson['req_after'] ?? true) === false
+                && ($probeJson['req_corrupt_meta'] ?? true) === false
+                && ($probeJson['reopen_meta_status'] ?? 0) === 403
+                && ($probeJson['req_corrupt_users'] ?? true) === false
+                && ($probeJson['reopen_users_status'] ?? 0) === 403;
+
+            // 4. Verify LOCK_SH and chmod 0600 hardening in JsonStoreDriver.php
+            $drvSrc = (string)@file_get_contents($this->base_dir . '/system/kernel/Data/JsonStoreDriver.php');
+            $staticOk = strpos($drvSrc, 'LOCK_SH') !== false
+                && strpos($drvSrc, 'chmod($path, 0600)') !== false
+                && strpos($drvSrc, 'chmod($tmp, 0600)') !== false
+                && strpos($drvSrc, 'chmod($lockPath, 0600)') !== false;
+
+            $this->assert(
+                "SEC-2026-H13: JsonStoreDriver fail-closed (exception json_encode sans effacement 0 octet, lecture corrompue bloquée, LOCK_SH, chmod 0600) & /setup verrouillé sous erreur JSON",
+                $encodeFailClosedOk && $readFailClosedOk && $crudOk && $setupJsonOk && $staticOk
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
     }
 }
 

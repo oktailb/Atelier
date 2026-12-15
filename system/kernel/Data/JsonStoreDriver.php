@@ -57,8 +57,11 @@ class JsonStoreDriver implements AtelierStoreInterface {
     public function __construct(string $dbDir) {
         $this->dbDir = rtrim(str_replace('\\', '/', $dbDir), '/');
         if (!is_dir($this->dbDir)) {
-            @mkdir($this->dbDir, 0755, true);
+            if (!@mkdir($this->dbDir, 0700, true) && !is_dir($this->dbDir)) {
+                throw new \RuntimeException("Unable to create JSON store directory: {$this->dbDir}");
+            }
         }
+        @chmod($this->dbDir, 0700);
         $htaccess = $this->dbDir . '/.htaccess';
         if (!file_exists($htaccess)) {
             @file_put_contents($htaccess, "Deny from all\n", LOCK_EX);
@@ -76,34 +79,87 @@ class JsonStoreDriver implements AtelierStoreInterface {
         return $this->dbDir . '/' . $table . '.json';
     }
 
+    /**
+     * Reads and decodes a JSON table strictly (caller MUST hold at least LOCK_SH).
+     * SEC-2026-H13: Fails closed with RuntimeException if an existing table file cannot be read
+     * or contains empty/corrupted JSON (never silently returns empty rows).
+     */
     private function readTable(string $table): array {
         $path = $this->tablePath($table);
+        clearstatcache(true, $path);
         if (!file_exists($path)) {
             return ['next_id' => 1, 'rows' => []];
         }
+        if (!is_file($path) || !is_readable($path)) {
+            throw new \RuntimeException("JSON table '{$table}' exists but is not readable.");
+        }
         $raw = @file_get_contents($path);
-        $decoded = @json_decode((string)$raw, true);
-        if (!is_array($decoded) || !isset($decoded['rows']) || !is_array($decoded['rows'])) {
-            return ['next_id' => 1, 'rows' => []];
+        if (!is_string($raw) || trim($raw) === '') {
+            throw new \RuntimeException("JSON table '{$table}' is empty or unreadable.");
+        }
+        $decoded = json_decode($raw, true);
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($decoded) || !isset($decoded['rows']) || !is_array($decoded['rows'])) {
+            throw new \RuntimeException("Corrupted JSON table '{$table}': " . json_last_error_msg());
         }
         return [
-            'next_id' => isset($decoded['next_id']) ? (int)$decoded['next_id'] : 1,
+            'next_id' => isset($decoded['next_id']) && is_numeric($decoded['next_id']) ? max(1, (int)$decoded['next_id']) : 1,
             'rows'    => $decoded['rows']
         ];
     }
 
+    /**
+     * Atomically serializes and commits a JSON table with `0600` permissions (caller MUST hold LOCK_EX).
+     * SEC-2026-H13: Throws RuntimeException if `json_encode()` fails (prevents 0-byte table wipe)
+     * or if disk write/commit fails.
+     */
     private function writeTable(string $table, array $payload): bool {
         $path = $this->tablePath($table);
-        $tmp = $path . '.tmp.' . getmypid() . '.' . mt_rand(1000, 9999);
         $json = json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        if (@file_put_contents($tmp, $json, LOCK_EX) === false) {
-            return false;
+        if (!is_string($json) || $json === '' || json_last_error() !== JSON_ERROR_NONE) {
+            throw new \RuntimeException("Failed to JSON-encode table '{$table}': " . json_last_error_msg());
         }
-        if (!@rename($tmp, $path)) {
-            $ok = @file_put_contents($path, $json, LOCK_EX) !== false;
+
+        $tmp = $path . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(6));
+        $fh = @fopen($tmp, 'wb');
+        if ($fh === false) {
+            throw new \RuntimeException("Unable to open temporary file for JSON table '{$table}'.");
+        }
+        @chmod($tmp, 0600);
+        $expectedLen = strlen($json);
+        $written = @fwrite($fh, $json);
+        $flushed = @fflush($fh);
+        if (function_exists('fsync')) {
+            @fsync($fh);
+        }
+        @fclose($fh);
+
+        if ($written !== $expectedLen || !$flushed) {
             @unlink($tmp);
-            return $ok;
+            throw new \RuntimeException("Incomplete write to temporary file for JSON table '{$table}'.");
         }
+
+        if (!@rename($tmp, $path)) {
+            // Windows fallback when destination is transiently inspected: rewrite in place under active LOCK_EX
+            $directFh = @fopen($path, 'c+b');
+            if ($directFh === false) {
+                @unlink($tmp);
+                throw new \RuntimeException("Failed to commit JSON table '{$table}'.");
+            }
+            @chmod($path, 0600);
+            $okDirect = @ftruncate($directFh, 0)
+                && @rewind($directFh)
+                && (@fwrite($directFh, $json) === $expectedLen)
+                && @fflush($directFh);
+            if (function_exists('fsync')) {
+                @fsync($directFh);
+            }
+            @fclose($directFh);
+            @unlink($tmp);
+            if (!$okDirect) {
+                throw new \RuntimeException("Failed to commit fallback write for JSON table '{$table}'.");
+            }
+        }
+        @chmod($path, 0600);
         return true;
     }
 
@@ -122,7 +178,9 @@ class JsonStoreDriver implements AtelierStoreInterface {
     }
 
     public function select(string $table, array $where = [], array $orderBy = [], ?int $limit = null): array {
-        $tbl = $this->readTable($table);
+        $tbl = $this->withTableLock($table, LOCK_SH, function () use ($table): array {
+            return $this->readTable($table);
+        });
         $rows = [];
         foreach ($tbl['rows'] as $row) {
             if ($this->matches($row, $where)) {
@@ -156,24 +214,27 @@ class JsonStoreDriver implements AtelierStoreInterface {
         return $rows[0] ?? null;
     }
 
-    private function withTableLock(string $table, callable $fn) {
+    private function withTableLock(string $table, int $lockMode, callable $fn) {
         $lockPath = $this->tablePath($table) . '.lock';
         $fp = @fopen($lockPath, 'c+b');
-        if ($fp) {
-            @flock($fp, LOCK_EX);
+        if ($fp === false) {
+            throw new \RuntimeException("Unable to open lock file for JSON table '{$table}'.");
+        }
+        @chmod($lockPath, 0600);
+        if (!@flock($fp, $lockMode)) {
+            @fclose($fp);
+            throw new \RuntimeException("Unable to acquire lock for JSON table '{$table}'.");
         }
         try {
             return $fn();
         } finally {
-            if ($fp) {
-                @flock($fp, LOCK_UN);
-                fclose($fp);
-            }
+            @flock($fp, LOCK_UN);
+            @fclose($fp);
         }
     }
 
     public function insert(string $table, array $data) {
-        return $this->withTableLock($table, function () use ($table, $data) {
+        return $this->withTableLock($table, LOCK_EX, function () use ($table, $data) {
             $tbl = $this->readTable($table);
 
             // Enforce declared UNIQUE constraints
@@ -203,7 +264,7 @@ class JsonStoreDriver implements AtelierStoreInterface {
     }
 
     public function upsert(string $table, string $pkColumn, array $data): bool {
-        return (bool)$this->withTableLock($table, function () use ($table, $pkColumn, $data) {
+        return (bool)$this->withTableLock($table, LOCK_EX, function () use ($table, $pkColumn, $data) {
             $tbl = $this->readTable($table);
             $pkVal = $data[$pkColumn] ?? null;
             $found = false;
@@ -222,7 +283,7 @@ class JsonStoreDriver implements AtelierStoreInterface {
     }
 
     public function update(string $table, array $data, array $where): int {
-        return (int)$this->withTableLock($table, function () use ($table, $data, $where) {
+        return (int)$this->withTableLock($table, LOCK_EX, function () use ($table, $data, $where) {
             $tbl = $this->readTable($table);
             $affected = 0;
             foreach ($tbl['rows'] as $i => $row) {
@@ -239,7 +300,7 @@ class JsonStoreDriver implements AtelierStoreInterface {
     }
 
     public function delete(string $table, array $where): int {
-        return (int)$this->withTableLock($table, function () use ($table, $where) {
+        return (int)$this->withTableLock($table, LOCK_EX, function () use ($table, $where) {
             $tbl = $this->readTable($table);
             $kept = [];
             $deleted = 0;

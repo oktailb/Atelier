@@ -27,11 +27,17 @@ class SetupWizard {
         $root = rtrim(str_replace('\\', '/', $projectRoot), '/');
         $storageDir = ConfigStore::getStorageDir($root);
 
-        if (is_file($root . '/.admin_password_hash') && trim((string)@file_get_contents($root . '/.admin_password_hash')) !== '') {
-            return false;
+        if (file_exists($root . '/.admin_password_hash')) {
+            $rawRootHash = @file_get_contents($root . '/.admin_password_hash');
+            if ($rawRootHash === false || trim($rawRootHash) !== '') {
+                return false;
+            }
         }
-        if (is_file($storageDir . '/.admin_password_hash') && trim((string)@file_get_contents($storageDir . '/.admin_password_hash')) !== '') {
-            return false;
+        if (file_exists($storageDir . '/.admin_password_hash')) {
+            $rawStorageHash = @file_get_contents($storageDir . '/.admin_password_hash');
+            if ($rawStorageHash === false || trim($rawStorageHash) !== '') {
+                return false;
+            }
         }
 
         try {
@@ -50,12 +56,8 @@ class SetupWizard {
                 }
             }
         } catch (\Throwable $e) {
-            // Fail-closed if an existing database could not be read (prevents transient SQLite lock unlocking /setup)
-            if (is_file($storageDir . '/atelier.sqlite')
-                || is_file($storageDir . '/atelier_db/users.json')
-                || is_file($storageDir . '/atelier_db/storage_meta.json')) {
-                return false;
-            }
+            // SEC-2026-H13: Always fail closed on any store/lock/JSON decode error so /setup can NEVER reopen
+            return false;
         }
 
         return true;
@@ -111,10 +113,15 @@ class SetupWizard {
         if (!is_dir($storageDir)) {
             @mkdir($storageDir, 0755, true);
         }
-        $lockFp = @fopen($storageDir . '/.setup.lock', 'c+');
-        if ($lockFp) {
-            @flock($lockFp, LOCK_EX);
+        $lockPath = $storageDir . '/.setup.lock';
+        $lockFp = @fopen($lockPath, 'c+b');
+        if ($lockFp === false || !@flock($lockFp, LOCK_EX)) {
+            if ($lockFp !== false) {
+                @fclose($lockFp);
+            }
+            return ['success' => false, 'status' => 500, 'error' => 'Unable to acquire setup lock.'];
         }
+        @chmod($lockPath, 0600);
 
         try {
             if (!self::isSetupRequired($projectRoot)) {
