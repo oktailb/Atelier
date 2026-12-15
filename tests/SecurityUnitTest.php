@@ -160,6 +160,8 @@ class SecurityUnitTestSuite {
         $this->testSec2026M07ZipBombQuotaAndGdPixelFlood();
         $this->testSec2026M08UnifiedWhitelistAndFinfoMagicBytes();
         $this->testSec2026M10ServerManifestFlockAndAadVersion();
+        require_once __DIR__ . '/SecurityAudit2026P2Test.php';
+        (new SecurityAudit2026P2Suite(function (string $d, bool $ok): void { $this->assert($d, $ok); }, $this->base_dir, function (string $dir): void { $this->recursive_rmdir($dir); }))->runAll();
 
         $_SESSION = $saved_session;
 

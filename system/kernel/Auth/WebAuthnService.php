@@ -23,6 +23,12 @@ class WebAuthnService {
     public const COSE_ALG_ES384 = -35;
     public const COSE_ALG_ES512 = -36;
 
+    // SEC-2026-M11: Hard CBOR parser bounds (prevents uint64 negative DoS, recursion & allocation bombs)
+    private const MAX_CBOR_DEPTH = 16;
+    private const MAX_CBOR_ITEMS = 256;
+    private const MAX_CBOR_STRING_BYTES = 65536;
+    private const MAX_CBOR_CONTAINER_LEN = 128;
+
     // ASN.1 DER SubjectPublicKeyInfo headers for uncompressed EC points (0x04 || x || y)
     private const DER_EC_HEADERS = [
         1 => "\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x42\x00\x04", // P-256 (32+32)
@@ -86,11 +92,22 @@ class WebAuthnService {
     // -------------------------------------------------------------------------
 
     /**
+     * Hardened RFC 8949 CBOR decoder (SEC-2026-M11):
+     * - Rejects uint64 values with MSB set (signed negative int overflow DoS in 64-bit PHP)
+     * - Caps recursion depth, total decoded items, string byte lengths & container entry counts
+     * - Rejects duplicate map keys and non-scalar map keys
+     *
      * @return mixed
      */
-    public static function cborDecode(string $bytes, int &$offset = 0) {
+    public static function cborDecode(string $bytes, int &$offset = 0, int $depth = 0, int &$itemCount = 0) {
+        if ($depth > self::MAX_CBOR_DEPTH) {
+            throw new \RuntimeException('CBOR maximum nesting depth exceeded.');
+        }
+        if (++$itemCount > self::MAX_CBOR_ITEMS) {
+            throw new \RuntimeException('CBOR maximum item count exceeded.');
+        }
         $len = strlen($bytes);
-        if ($offset >= $len) {
+        if ($offset < 0 || $offset >= $len) {
             throw new \RuntimeException('CBOR unexpected end of input.');
         }
         $initial = ord($bytes[$offset++]);
@@ -100,26 +117,34 @@ class WebAuthnService {
         $readUint = static function (int $ai) use ($bytes, &$offset, $len): int {
             if ($ai < 24) return $ai;
             if ($ai === 24) {
-                if ($offset + 1 > $len) throw new \RuntimeException('CBOR truncated uint8.');
+                if (($len - $offset) < 1) throw new \RuntimeException('CBOR truncated uint8.');
                 return ord($bytes[$offset++]);
             }
             if ($ai === 25) {
-                if ($offset + 2 > $len) throw new \RuntimeException('CBOR truncated uint16.');
+                if (($len - $offset) < 2) throw new \RuntimeException('CBOR truncated uint16.');
                 $v = unpack('n', substr($bytes, $offset, 2))[1];
                 $offset += 2;
                 return (int)$v;
             }
             if ($ai === 26) {
-                if ($offset + 4 > $len) throw new \RuntimeException('CBOR truncated uint32.');
+                if (($len - $offset) < 4) throw new \RuntimeException('CBOR truncated uint32.');
                 $v = unpack('N', substr($bytes, $offset, 4))[1];
                 $offset += 4;
                 return (int)$v;
             }
             if ($ai === 27) {
-                if ($offset + 8 > $len) throw new \RuntimeException('CBOR truncated uint64.');
+                if (($len - $offset) < 8) throw new \RuntimeException('CBOR truncated uint64.');
+                // Reject uint64 >= 2^63 (would wrap to negative signed int in PHP)
+                if (ord($bytes[$offset]) >= 0x80) {
+                    throw new \RuntimeException('CBOR uint64 exceeds signed integer range.');
+                }
                 $v = unpack('J', substr($bytes, $offset, 8))[1];
                 $offset += 8;
-                return (int)$v;
+                $iv = (int)$v;
+                if ($iv < 0) {
+                    throw new \RuntimeException('CBOR uint64 negative overflow.');
+                }
+                return $iv;
             }
             throw new \RuntimeException("CBOR unsupported additional info {$ai}.");
         };
@@ -132,23 +157,37 @@ class WebAuthnService {
             case 2: // byte string
             case 3: // text string
                 $n = $readUint($add);
-                if ($offset + $n > $len) throw new \RuntimeException('CBOR truncated string/bytes.');
+                if ($n < 0 || $n > self::MAX_CBOR_STRING_BYTES || ($len - $offset) < $n) {
+                    throw new \RuntimeException('CBOR invalid or truncated string/bytes length.');
+                }
                 $out = substr($bytes, $offset, $n);
                 $offset += $n;
                 return $out;
             case 4: // array
                 $n = $readUint($add);
+                if ($n < 0 || $n > self::MAX_CBOR_CONTAINER_LEN) {
+                    throw new \RuntimeException('CBOR array length exceeds safety limit.');
+                }
                 $arr = [];
                 for ($i = 0; $i < $n; $i++) {
-                    $arr[] = self::cborDecode($bytes, $offset);
+                    $arr[] = self::cborDecode($bytes, $offset, $depth + 1, $itemCount);
                 }
                 return $arr;
             case 5: // map
                 $n = $readUint($add);
+                if ($n < 0 || $n > self::MAX_CBOR_CONTAINER_LEN) {
+                    throw new \RuntimeException('CBOR map length exceeds safety limit.');
+                }
                 $map = [];
                 for ($i = 0; $i < $n; $i++) {
-                    $k = self::cborDecode($bytes, $offset);
-                    $v = self::cborDecode($bytes, $offset);
+                    $k = self::cborDecode($bytes, $offset, $depth + 1, $itemCount);
+                    if (!is_int($k) && !is_string($k)) {
+                        throw new \RuntimeException('CBOR map key must be an integer or string.');
+                    }
+                    if (array_key_exists($k, $map)) {
+                        throw new \RuntimeException('CBOR duplicate map key rejected.');
+                    }
+                    $v = self::cborDecode($bytes, $offset, $depth + 1, $itemCount);
                     $map[$k] = $v;
                 }
                 return $map;
@@ -164,34 +203,42 @@ class WebAuthnService {
 
     /**
      * Converts a COSE EC2 public key map into a standard PEM SubjectPublicKeyInfo string.
+     * Enforces strict `(crv, alg)` pairing, exact RFC 9053 coordinate lengths, and OpenSSL curve point validation (SEC-2026-M11).
      *
      * @return array{pem:string, alg:int, curve:string}
      */
     public static function coseEc2ToPem(array $cose, bool $enforceP384 = false): array {
-        $kty = (int)($cose[1] ?? 0);
-        $alg = (int)($cose[3] ?? 0);
-        $crv = (int)($cose[-1] ?? 0);
+        $kty = isset($cose[1]) && is_int($cose[1]) ? $cose[1] : 0;
+        $alg = isset($cose[3]) && is_int($cose[3]) ? $cose[3] : 0;
+        $crv = isset($cose[-1]) && is_int($cose[-1]) ? $cose[-1] : 0;
         $x = $cose[-2] ?? null;
         $y = $cose[-3] ?? null;
 
         if ($kty !== 2 || !isset(self::DER_EC_HEADERS[$crv]) || !is_string($x) || !is_string($y)) {
             throw new \RuntimeException('Unsupported COSE key type (EC2 P-384 / P-521 / P-256 required).');
         }
+
+        $expectedAlg = ($crv === 2) ? self::COSE_ALG_ES384 : (($crv === 3) ? self::COSE_ALG_ES512 : self::COSE_ALG_ES256);
+        if ($alg !== $expectedAlg) {
+            throw new \RuntimeException('COSE public key algorithm is missing or does not match EC curve.');
+        }
         if ($enforceP384 && ($crv === 1 || $alg === self::COSE_ALG_ES256)) {
             throw new \RuntimeException('Passkey curve P-256 (ES256) rejected by strict >=384-bit policy; use a P-384/P-521 authenticator.');
         }
 
         $coordLen = self::CURVE_COORD_LEN[$crv];
-        $xPad = str_pad(substr($x, -$coordLen), $coordLen, "\x00", STR_PAD_LEFT);
-        $yPad = str_pad(substr($y, -$coordLen), $coordLen, "\x00", STR_PAD_LEFT);
-        $der = self::DER_EC_HEADERS[$crv] . $xPad . $yPad;
+        if (strlen($x) !== $coordLen || strlen($y) !== $coordLen) {
+            throw new \RuntimeException('COSE EC2 coordinate length does not match curve specification.');
+        }
+
+        $der = self::DER_EC_HEADERS[$crv] . $x . $y;
         $pem = "-----BEGIN PUBLIC KEY-----\n" . chunk_split(base64_encode($der), 64, "\n") . "-----END PUBLIC KEY-----\n";
 
-        $expectedAlg = ($crv === 2) ? self::COSE_ALG_ES384 : (($crv === 3) ? self::COSE_ALG_ES512 : self::COSE_ALG_ES256);
-        if ($alg === 0) {
-            $alg = $expectedAlg;
-        } elseif ($alg !== $expectedAlg) {
-            throw new \RuntimeException('COSE public key algorithm does not match EC curve.');
+        if (function_exists('openssl_pkey_get_public')) {
+            $pub = @openssl_pkey_get_public($pem);
+            if ($pub === false) {
+                throw new \RuntimeException('COSE EC2 public key failed cryptographic curve validation.');
+            }
         }
 
         return [
@@ -604,8 +651,9 @@ class WebAuthnService {
         if (!is_array($clientData)
             || ($clientData['type'] ?? '') !== 'webauthn.create'
             || !hash_equals((string)$pending['challenge'], (string)($clientData['challenge'] ?? ''))
-            || rtrim((string)($clientData['origin'] ?? ''), '/') !== rtrim((string)$pending['origin'], '/')) {
-            return ['success' => false, 'status' => 400, 'error' => 'WebAuthn clientDataJSON verification failed (type/challenge/origin mismatch).'];
+            || rtrim((string)($clientData['origin'] ?? ''), '/') !== rtrim((string)$pending['origin'], '/')
+            || (array_key_exists('crossOrigin', $clientData) && $clientData['crossOrigin'] !== false)) {
+            return ['success' => false, 'status' => 400, 'error' => 'WebAuthn clientDataJSON verification failed (type/challenge/origin/crossOrigin mismatch).'];
         }
 
         try {
@@ -818,7 +866,8 @@ class WebAuthnService {
         if (!is_array($clientData)
             || ($clientData['type'] ?? '') !== 'webauthn.get'
             || !hash_equals((string)$pending['challenge'], (string)($clientData['challenge'] ?? ''))
-            || rtrim((string)($clientData['origin'] ?? ''), '/') !== rtrim((string)$pending['origin'], '/')) {
+            || rtrim((string)($clientData['origin'] ?? ''), '/') !== rtrim((string)$pending['origin'], '/')
+            || (array_key_exists('crossOrigin', $clientData) && $clientData['crossOrigin'] !== false)) {
             return ['success' => false, 'status' => 400, 'error' => 'WebAuthn assertion clientDataJSON verification failed.'];
         }
 
@@ -865,6 +914,18 @@ class WebAuthnService {
         }
 
         $alg = (int)($meta['alg'] ?? self::COSE_ALG_ES384);
+        $storedCurve = (string)($meta['curve'] ?? '');
+        // SEC-2026-M11: Enforce >=384-bit curve policy at authentication time too (blocks legacy P-256 passkeys once policy is enabled)
+        if (!empty($hardPol['webauthn_enforce_p384'])
+            && ($alg === self::COSE_ALG_ES256
+                || !in_array($alg, [self::COSE_ALG_ES384, self::COSE_ALG_ES512], true)
+                || !in_array($storedCurve, ['P-384', 'P-521'], true))) {
+            AuditLogger::log($root, 'webauthn_p384_policy_rejected_login', (string)($meta['username'] ?? ''), 'blocked', [
+                'alg'   => $alg,
+                'curve' => $storedCurve
+            ]);
+            return ['success' => false, 'status' => 403, 'error' => 'Passkey curve rejected by strict >=384-bit policy; re-enroll a P-384/P-521 authenticator.'];
+        }
         $opensslAlg = ($alg === self::COSE_ALG_ES384)
             ? OPENSSL_ALGO_SHA384
             : (($alg === self::COSE_ALG_ES512) ? OPENSSL_ALGO_SHA512 : OPENSSL_ALGO_SHA256);
