@@ -28,8 +28,13 @@ class OidcProvider {
         }
 
         $discovery = self::fetchDiscovery($issuer);
-        if (empty($discovery['authorization_endpoint'])) {
-            return ['success' => false, 'status' => 502, 'error' => 'Unable to load OIDC discovery document from issuer.'];
+        if (empty($discovery['authorization_endpoint']) || empty($discovery['token_endpoint']) || empty($discovery['jwks_uri'])) {
+            return ['success' => false, 'status' => 502, 'error' => 'Unable to load OIDC discovery document (missing authorization_endpoint, token_endpoint, or jwks_uri).'];
+        }
+        if (!self::isValidHttpUrl((string)$discovery['authorization_endpoint'])
+            || !self::isValidHttpUrl((string)$discovery['token_endpoint'])
+            || !self::isValidHttpUrl((string)$discovery['jwks_uri'])) {
+            return ['success' => false, 'status' => 502, 'error' => 'OIDC discovery endpoints must all use valid HTTPS URLs.'];
         }
 
         AuthManager::ensureSessionStarted();
@@ -45,7 +50,8 @@ class OidcProvider {
             'nonce'          => $nonce,
             'code_verifier'  => $verifier,
             'redirect_uri'   => $redirectUri,
-            'token_endpoint' => (string)($discovery['token_endpoint'] ?? ''),
+            'token_endpoint' => (string)$discovery['token_endpoint'],
+            'jwks_uri'       => (string)$discovery['jwks_uri'],
             'userinfo_ep'    => (string)($discovery['userinfo_endpoint'] ?? ''),
             'expires_at'     => time() + 600
         ];
@@ -70,9 +76,13 @@ class OidcProvider {
 
     /**
      * Completes an OIDC callback (`code` + `state`), exchanges token with PKCE verifier,
-     * resolves user identity, and authenticates (or JIT-provisions) the Atelier account.
+     * cryptographically verifies the `id_token` JWS against `jwks_uri` (SEC-2026-H14),
+     * enforces local MFA policies (`webauthn_policy` / `totp_policy` / enrolled TOTP),
+     * and authenticates (or JIT-provisions) the Atelier account.
+     *
+     * @param array<string, mixed> $testHooks Internal PHP-only callbacks for unit testing (never exposed to HTTP).
      */
-    public static function completeCallback(string $projectRoot, string $mediaDir, string $code, string $state): array {
+    public static function completeCallback(string $projectRoot, string $mediaDir, string $code, string $state, array $testHooks = []): array {
         AuthManager::ensureSessionStarted();
         $saved = $_SESSION['atelier_oidc_state'] ?? null;
         unset($_SESSION['atelier_oidc_state']);
@@ -86,8 +96,9 @@ class OidcProvider {
 
         $cfg = AuthSettings::load($projectRoot);
         $tokenEp = (string)($saved['token_endpoint'] ?? '');
-        if ($tokenEp === '') {
-            return ['success' => false, 'status' => 502, 'error' => 'OIDC token endpoint unavailable.'];
+        $jwksUri = (string)($saved['jwks_uri'] ?? '');
+        if ($tokenEp === '' || $jwksUri === '') {
+            return ['success' => false, 'status' => 502, 'error' => 'OIDC token or JWKS endpoint unavailable.'];
         }
 
         $postFields = [
@@ -101,46 +112,56 @@ class OidcProvider {
             $postFields['client_secret'] = (string)$cfg['oidc_client_secret'];
         }
 
-        $tokenResp = self::httpJsonPost($tokenEp, $postFields);
-        // Security (AUD-2026-24): Always require an OIDC id_token (prevents bypassing iss/aud/exp/nonce validation)
-        if (!is_array($tokenResp) || empty($tokenResp['id_token'])) {
+        $tokenFetcher = (isset($testHooks['token_fetcher']) && is_callable($testHooks['token_fetcher']))
+            ? $testHooks['token_fetcher']
+            : null;
+        $tokenResp = $tokenFetcher !== null ? $tokenFetcher($tokenEp, $postFields) : self::httpJsonPost($tokenEp, $postFields);
+        // Security (AUD-2026-24): Always require an OIDC id_token (prevents bypassing iss/aud/exp/nonce/JWS validation)
+        if (!is_array($tokenResp) || empty($tokenResp['id_token']) || !is_string($tokenResp['id_token'])) {
             return ['success' => false, 'status' => 401, 'error' => 'OIDC token exchange failed or omitted required id_token.'];
         }
 
-        $claims = [];
-        if (!empty($tokenResp['id_token'])) {
-            $claims = self::decodeJwtPayload((string)$tokenResp['id_token']);
-            if (empty($claims) || empty($claims['exp']) || time() > ((int)$claims['exp'] + 60)) {
-                return ['success' => false, 'status' => 401, 'error' => 'OIDC ID token is missing or expired.'];
-            }
-            // Validate issuer strictly against configured oidc_issuer_url (SEC-AUD-15)
-            $expectedIssuer = rtrim(trim((string)($cfg['oidc_issuer_url'] ?? '')), '/');
-            $tokenIssuer = rtrim(trim((string)($claims['iss'] ?? '')), '/');
-            if ($expectedIssuer !== '' && ($tokenIssuer === '' || !hash_equals($expectedIssuer, $tokenIssuer))) {
-                return ['success' => false, 'status' => 401, 'error' => 'OIDC token issuer mismatch.'];
-            }
-            // Require aud claim to be present and include our client_id
-            $expectedClient = (string)($cfg['oidc_client_id'] ?? '');
-            if ($expectedClient !== '') {
-                if (!isset($claims['aud'])) {
-                    return ['success' => false, 'status' => 401, 'error' => 'OIDC token audience missing.'];
-                }
-                $audList = is_array($claims['aud']) ? $claims['aud'] : [(string)$claims['aud']];
-                if (!in_array($expectedClient, $audList, true)) {
-                    return ['success' => false, 'status' => 401, 'error' => 'OIDC token audience mismatch.'];
-                }
-            }
-            // Require nonce claim to be present and strictly match session nonce
-            $expectedNonce = (string)($saved['nonce'] ?? '');
-            if ($expectedNonce !== '' && (empty($claims['nonce']) || !hash_equals($expectedNonce, (string)$claims['nonce']))) {
-                return ['success' => false, 'status' => 401, 'error' => 'OIDC nonce missing or mismatch.'];
-            }
+        // Security (SEC-2026-H14): Fetch JWKS from discovery `jwks_uri` and cryptographically verify the ID token JWS
+        $jwksFetcher = (isset($testHooks['jwks_fetcher']) && is_callable($testHooks['jwks_fetcher']))
+            ? $testHooks['jwks_fetcher']
+            : null;
+        $jwks = $jwksFetcher !== null ? $jwksFetcher($jwksUri) : self::httpJsonGet($jwksUri);
+        if (!is_array($jwks) || empty($jwks['keys']) || !is_array($jwks['keys'])) {
+            AuditLogger::log($projectRoot, 'oidc_jwks_fetch_failed', $jwksUri, 'failed', []);
+            return ['success' => false, 'status' => 502, 'error' => 'Unable to load OIDC JWKS signing keys from issuer.'];
         }
+
+        $verified = self::verifyIdToken($tokenResp['id_token'], $jwks, [
+            'issuer'    => rtrim(trim((string)($cfg['oidc_issuer_url'] ?? '')), '/'),
+            'client_id' => trim((string)($cfg['oidc_client_id'] ?? '')),
+            'nonce'     => (string)($saved['nonce'] ?? '')
+        ]);
+        if (empty($verified['verified']) || !is_array($verified['claims'] ?? null)) {
+            AuditLogger::log($projectRoot, 'oidc_id_token_rejected', (string)($cfg['oidc_issuer_url'] ?? 'oidc'), 'blocked', [
+                'code'   => (string)($verified['code'] ?? 'invalid_id_token'),
+                'reason' => (string)($verified['error'] ?? '')
+            ]);
+            return ['success' => false, 'status' => 401, 'error' => (string)($verified['error'] ?? 'OIDC ID token cryptographic verification failed.')];
+        }
+
+        $claims = $verified['claims'];
         if (!empty($tokenResp['access_token']) && !empty($saved['userinfo_ep'])) {
             $cleanAccessTok = preg_replace('/[\r\n\0]+/', '', (string)$tokenResp['access_token']);
-            $ui = self::httpJsonGet((string)$saved['userinfo_ep'], ['Authorization: Bearer ' . $cleanAccessTok]);
+            $userinfoFetcher = (isset($testHooks['userinfo_fetcher']) && is_callable($testHooks['userinfo_fetcher']))
+                ? $testHooks['userinfo_fetcher']
+                : null;
+            $ui = $userinfoFetcher !== null
+                ? $userinfoFetcher((string)$saved['userinfo_ep'], $cleanAccessTok)
+                : self::httpJsonGet((string)$saved['userinfo_ep'], ['Authorization: Bearer ' . $cleanAccessTok]);
             if (is_array($ui)) {
-                $claims = array_merge($claims, $ui);
+                // OIDC Core §5.3.4: UserInfo `sub` MUST match verified ID token `sub` if returned
+                $idSub = (string)($claims['sub'] ?? '');
+                $uiSub = isset($ui['sub']) ? (string)$ui['sub'] : '';
+                if ($uiSub === '' || ($idSub !== '' && hash_equals($idSub, $uiSub))) {
+                    // Never allow UserInfo to overwrite cryptographically verified token security claims
+                    unset($ui['iss'], $ui['aud'], $ui['azp'], $ui['exp'], $ui['iat'], $ui['nbf'], $ui['nonce'], $ui['sub']);
+                    $claims = array_merge($claims, $ui);
+                }
             }
         }
 
@@ -195,22 +216,84 @@ class OidcProvider {
             return ['success' => false, 'status' => 403, 'error' => 'Account is disabled.'];
         }
 
+        // Security (SEC-2026-H14): Enforce local MFA policies (webauthn_policy, enrolled TOTP & totp_policy) on OIDC login
+        $userRole = (string)($user['role'] ?? 'user');
+        $webauthnRequired = WebAuthnService::isRequiredForRole($projectRoot, $userRole);
+        $hasPasskey = $webauthnRequired ? WebAuthnService::hasEnrolledCredential($projectRoot, (int)$user['id']) : false;
+        if ($webauthnRequired && $hasPasskey) {
+            AuditLogger::log($projectRoot, 'oidc_login_webauthn_required', (string)($user['home_dir'] ?? ''), 'blocked', [
+                'username' => (string)($user['username'] ?? ''),
+                'role'     => $userRole
+            ]);
+            return [
+                'success'           => false,
+                'status'            => 403,
+                'code'              => 'webauthn_required',
+                'requires_webauthn' => true,
+                'username'          => (string)($user['username'] ?? ''),
+                'error'             => 'Passkey (FIDO2) authentication is required by instance hardening policy. Please sign in with your Passkey.'
+            ];
+        }
+
+        $has2fa = TotpManager::isActiveForUser($user);
+        $totpRequired = AuthSettings::isTotpRequiredForRole($userRole, $cfg);
+
+        if ($has2fa) {
+            AuthManager::ensureSessionStarted();
+            $_SESSION['atelier_2fa_pending'] = [
+                'user_id'    => (int)$user['id'],
+                'mode'       => 'verify',
+                'expires_at' => time() + 300
+            ];
+            AuditLogger::log($projectRoot, 'oidc_login_2fa_challenge', (string)($user['home_dir'] ?? ''), 'pending', [
+                'username' => (string)($user['username'] ?? '')
+            ]);
+            return [
+                'success'      => false,
+                'status'       => 200,
+                'requires_2fa' => true,
+                'username'     => (string)($user['username'] ?? '')
+            ];
+        }
+
+        if ($totpRequired && ($cfg['totp_policy'] ?? 'optional') !== 'disabled') {
+            AuthManager::ensureSessionStarted();
+            $_SESSION['atelier_2fa_pending'] = [
+                'user_id'    => (int)$user['id'],
+                'mode'       => 'setup',
+                'expires_at' => time() + 600
+            ];
+            $setup = TotpManager::beginSetup($projectRoot, (int)$user['id']);
+            AuditLogger::log($projectRoot, 'oidc_login_2fa_setup_required', (string)($user['home_dir'] ?? ''), 'pending', [
+                'username' => (string)($user['username'] ?? '')
+            ]);
+            return [
+                'success'            => false,
+                'status'             => 200,
+                'requires_2fa_setup' => true,
+                'username'           => (string)($user['username'] ?? ''),
+                'setup'              => $setup
+            ];
+        }
+
         $store = AtelierStore::forRoot($projectRoot);
         $now = time();
         $store->update('users', ['last_login_at' => $now], ['id' => (int)$user['id']]);
         $user['last_login_at'] = $now;
 
         $sanitized = UserManager::sanitizeUserForOutput($user);
+        unset($_SESSION['atelier_2fa_pending']);
         AuthManager::loginUserSession($sanitized, $projectRoot);
         AuditLogger::log($projectRoot, 'oidc_login', $sanitized['home_dir'], 'ok', ['username' => $sanitized['username']]);
 
         return [
-            'success'         => true,
-            'status'          => 200,
-            'user'            => $sanitized,
-            'is_admin'        => AuthManager::isAdminLoggedIn(),
-            'mounted_volumes' => ShareManager::getMountedVolumesForCurrentUser($mediaDir),
-            'csrf_token'      => get_csrf_token()
+            'success'                      => true,
+            'status'                       => 200,
+            'user'                         => $sanitized,
+            'is_admin'                     => AuthManager::isAdminLoggedIn(),
+            'mounted_volumes'              => ShareManager::getMountedVolumesForCurrentUser($mediaDir),
+            'webauthn_enrollment_required' => $webauthnRequired,
+            'csrf_token'                   => get_csrf_token()
         ];
     }
 
@@ -274,17 +357,334 @@ class OidcProvider {
         ];
     }
 
+    /**
+     * Allowed asymmetric JWS algorithms for OIDC ID Token verification (SEC-2026-H14).
+     * Explicitly excludes `none` and all symmetric HMAC `HS*` algorithms.
+     */
+    private const ALLOWED_JWS_ALGS = ['RS256', 'RS384', 'RS512', 'ES256', 'ES384', 'ES512', 'EdDSA'];
+
+    /**
+     * Cryptographically verifies an OIDC ID Token JWS against a trusted JWKS keyset
+     * and validates standard OIDC claims (`exp`, `nbf`, `iat`, `iss`, `aud`, `azp`, `nonce`, `sub`).
+     *
+     * @param array<string, mixed> $jwks
+     * @param array<string, mixed> $expectations
+     * @return array{verified: bool, code: string, error: string, alg?: string, claims?: array<string, mixed>}
+     */
+    public static function verifyIdToken(string $jwt, array $jwks, array $expectations = []): array {
+        $parts = explode('.', $jwt);
+        if (count($parts) !== 3 || $parts[0] === '' || $parts[1] === '' || $parts[2] === '') {
+            return ['verified' => false, 'code' => 'malformed_jwt', 'error' => 'Malformed OIDC ID token (3 non-empty JWS segments required).'];
+        }
+
+        $headerRaw = self::base64UrlDecode($parts[0]);
+        $payloadRaw = self::base64UrlDecode($parts[1]);
+        $sigRaw = self::base64UrlDecode($parts[2]);
+        if ($headerRaw === null || $payloadRaw === null || $sigRaw === null || $sigRaw === '') {
+            return ['verified' => false, 'code' => 'invalid_base64url', 'error' => 'Invalid base64url encoding in OIDC ID token.'];
+        }
+
+        $header = json_decode($headerRaw, true);
+        $claims = json_decode($payloadRaw, true);
+        if (!is_array($header) || !is_array($claims)) {
+            return ['verified' => false, 'code' => 'invalid_json', 'error' => 'Invalid JSON in OIDC ID token header or payload.'];
+        }
+
+        // Reject embedded key injection headers (`jwk`, `jku`, `x5u`)
+        if (isset($header['jwk']) || isset($header['jku']) || isset($header['x5u'])) {
+            return ['verified' => false, 'code' => 'embedded_key_rejected', 'error' => 'OIDC ID token embedded key headers (jwk/jku/x5u) are forbidden.'];
+        }
+
+        $alg = isset($header['alg']) && is_string($header['alg']) ? trim($header['alg']) : '';
+        if (!in_array($alg, self::ALLOWED_JWS_ALGS, true)) {
+            return ['verified' => false, 'code' => 'disallowed_alg', 'error' => 'Unsupported or insecure OIDC JWT algorithm rejected (none/HS* forbidden).'];
+        }
+
+        $keys = is_array($jwks['keys'] ?? null) ? $jwks['keys'] : [];
+        if (empty($keys)) {
+            return ['verified' => false, 'code' => 'empty_jwks', 'error' => 'No signing keys found in issuer JWKS.'];
+        }
+
+        $kid = isset($header['kid']) && is_string($header['kid']) ? $header['kid'] : '';
+        $candidates = [];
+        foreach ($keys as $jwk) {
+            if (!is_array($jwk)) {
+                continue;
+            }
+            if (isset($jwk['use']) && is_string($jwk['use']) && strtolower($jwk['use']) !== 'sig') {
+                continue;
+            }
+            if (isset($jwk['alg']) && is_string($jwk['alg']) && $jwk['alg'] !== '' && $jwk['alg'] !== $alg) {
+                continue;
+            }
+            if ($kid !== '') {
+                $jwkKid = isset($jwk['kid']) && is_string($jwk['kid']) ? $jwk['kid'] : '';
+                if ($jwkKid !== $kid) {
+                    continue;
+                }
+            }
+            $candidates[] = $jwk;
+            if (count($candidates) >= 16) {
+                break;
+            }
+        }
+
+        if (empty($candidates)) {
+            return ['verified' => false, 'code' => 'no_matching_jwk', 'error' => 'No matching signing key found in issuer JWKS for token kid/alg.'];
+        }
+
+        $signingInput = $parts[0] . '.' . $parts[1];
+        $sigVerified = false;
+        foreach ($candidates as $jwk) {
+            if (self::verifyJwsSignatureWithJwk($signingInput, $sigRaw, $alg, $jwk)) {
+                $sigVerified = true;
+                break;
+            }
+        }
+        if (!$sigVerified) {
+            return ['verified' => false, 'code' => 'invalid_signature', 'error' => 'OIDC ID token cryptographic signature verification failed.'];
+        }
+
+        // Claims validation (strictly AFTER cryptographic signature succeeds)
+        $now = isset($expectations['now']) ? (int)$expectations['now'] : time();
+        if (!isset($claims['exp']) || !is_numeric($claims['exp']) || $now > ((int)$claims['exp'] + 60)) {
+            return ['verified' => false, 'code' => 'token_expired', 'error' => 'OIDC ID token is missing or expired.'];
+        }
+        if (isset($claims['nbf']) && (!is_numeric($claims['nbf']) || ($now + 60) < (int)$claims['nbf'])) {
+            return ['verified' => false, 'code' => 'token_not_yet_valid', 'error' => 'OIDC ID token is not yet valid (nbf).'];
+        }
+        if (isset($claims['iat']) && (!is_numeric($claims['iat']) || (int)$claims['iat'] > ($now + 300))) {
+            return ['verified' => false, 'code' => 'token_future_iat', 'error' => 'OIDC ID token iat claim is in the future.'];
+        }
+        if (!isset($claims['sub']) || !is_string($claims['sub']) || trim($claims['sub']) === '') {
+            return ['verified' => false, 'code' => 'missing_sub', 'error' => 'OIDC ID token is missing required sub claim.'];
+        }
+
+        $expectedIssuer = rtrim(trim((string)($expectations['issuer'] ?? '')), '/');
+        if ($expectedIssuer !== '') {
+            $tokenIssuer = rtrim(trim((string)($claims['iss'] ?? '')), '/');
+            if ($tokenIssuer === '' || !hash_equals($expectedIssuer, $tokenIssuer)) {
+                return ['verified' => false, 'code' => 'issuer_mismatch', 'error' => 'OIDC token issuer mismatch.'];
+            }
+        }
+
+        $expectedClient = trim((string)($expectations['client_id'] ?? ''));
+        if ($expectedClient !== '') {
+            if (!isset($claims['aud'])) {
+                return ['verified' => false, 'code' => 'audience_missing', 'error' => 'OIDC token audience missing.'];
+            }
+            $audList = is_array($claims['aud']) ? $claims['aud'] : [(string)$claims['aud']];
+            $audMatch = false;
+            foreach ($audList as $a) {
+                if (is_string($a) && hash_equals($expectedClient, $a)) {
+                    $audMatch = true;
+                    break;
+                }
+            }
+            if (!$audMatch) {
+                return ['verified' => false, 'code' => 'audience_mismatch', 'error' => 'OIDC token audience mismatch.'];
+            }
+            if (is_array($claims['aud']) && count($claims['aud']) > 1 && isset($claims['azp'])) {
+                if (!is_string($claims['azp']) || !hash_equals($expectedClient, $claims['azp'])) {
+                    return ['verified' => false, 'code' => 'azp_mismatch', 'error' => 'OIDC token authorized party (azp) mismatch.'];
+                }
+            }
+        }
+
+        $expectedNonce = (string)($expectations['nonce'] ?? '');
+        if ($expectedNonce !== '') {
+            if (!isset($claims['nonce']) || !is_string($claims['nonce']) || !hash_equals($expectedNonce, $claims['nonce'])) {
+                return ['verified' => false, 'code' => 'nonce_mismatch', 'error' => 'OIDC nonce missing or mismatch.'];
+            }
+        }
+
+        return [
+            'verified' => true,
+            'code'     => 'ok',
+            'error'    => '',
+            'alg'      => $alg,
+            'claims'   => $claims
+        ];
+    }
+
+    /**
+     * Verifies a single JWS signature against a candidate JWK (RSA, ECDSA P-256/P-384/P-521, Ed25519).
+     *
+     * @param array<string, mixed> $jwk
+     */
+    private static function verifyJwsSignatureWithJwk(string $signingInput, string $sigRaw, string $alg, array $jwk): bool {
+        $kty = isset($jwk['kty']) && is_string($jwk['kty']) ? strtoupper($jwk['kty']) : '';
+
+        if ($alg === 'EdDSA') {
+            $crv = isset($jwk['crv']) && is_string($jwk['crv']) ? $jwk['crv'] : '';
+            if ($kty !== 'OKP' || $crv !== 'Ed25519' || !function_exists('sodium_crypto_sign_verify_detached')) {
+                return false;
+            }
+            $xBin = isset($jwk['x']) && is_string($jwk['x']) ? self::base64UrlDecode($jwk['x']) : null;
+            if ($xBin === null || strlen($xBin) !== 32 || strlen($sigRaw) !== 64) {
+                return false;
+            }
+            try {
+                return sodium_crypto_sign_verify_detached($sigRaw, $signingInput, $xBin);
+            } catch (\Throwable $e) {
+                return false;
+            }
+        }
+
+        if (!function_exists('openssl_verify') || !function_exists('openssl_pkey_get_public')) {
+            return false;
+        }
+
+        if (in_array($alg, ['RS256', 'RS384', 'RS512'], true)) {
+            if ($kty !== 'RSA') {
+                return false;
+            }
+            $pem = self::rsaJwkToPem($jwk);
+            if ($pem === null) {
+                return false;
+            }
+            $pubKey = @openssl_pkey_get_public($pem);
+            if ($pubKey === false) {
+                return false;
+            }
+            $hashAlg = $alg === 'RS512' ? OPENSSL_ALGO_SHA512 : ($alg === 'RS384' ? OPENSSL_ALGO_SHA384 : OPENSSL_ALGO_SHA256);
+            return @openssl_verify($signingInput, $sigRaw, $pubKey, $hashAlg) === 1;
+        }
+
+        if (in_array($alg, ['ES256', 'ES384', 'ES512'], true)) {
+            if ($kty !== 'EC') {
+                return false;
+            }
+            $curveMap = [
+                'ES256' => ['crv' => 'P-256', 'len' => 32, 'oid' => "\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07", 'hash' => OPENSSL_ALGO_SHA256],
+                'ES384' => ['crv' => 'P-384', 'len' => 48, 'oid' => "\x06\x05\x2b\x81\x04\x00\x22",             'hash' => OPENSSL_ALGO_SHA384],
+                'ES512' => ['crv' => 'P-521', 'len' => 66, 'oid' => "\x06\x05\x2b\x81\x04\x00\x23",             'hash' => OPENSSL_ALGO_SHA512],
+            ];
+            $spec = $curveMap[$alg];
+            if (($jwk['crv'] ?? '') !== $spec['crv']) {
+                return false;
+            }
+            $pem = self::ecJwkToPem($jwk, $spec['len'], $spec['oid']);
+            if ($pem === null) {
+                return false;
+            }
+            $derSig = self::ecdsaRawToDer($sigRaw, $spec['len']);
+            if ($derSig === null) {
+                return false;
+            }
+            $pubKey = @openssl_pkey_get_public($pem);
+            if ($pubKey === false) {
+                return false;
+            }
+            return @openssl_verify($signingInput, $derSig, $pubKey, $spec['hash']) === 1;
+        }
+
+        return false;
+    }
+
+    /**
+     * Converts an RSA JWK (`n`, `e`) into a SubjectPublicKeyInfo PEM public key (requires >= 2048-bit modulus).
+     *
+     * @param array<string, mixed> $jwk
+     */
+    private static function rsaJwkToPem(array $jwk): ?string {
+        $n = isset($jwk['n']) && is_string($jwk['n']) ? self::base64UrlDecode($jwk['n']) : null;
+        $e = isset($jwk['e']) && is_string($jwk['e']) ? self::base64UrlDecode($jwk['e']) : null;
+        if ($n === null || $e === null || strlen($n) < 256 || strlen($e) < 1) {
+            return null;
+        }
+        $rsaPubKey = self::asn1Tag(0x30, self::asn1Integer($n) . self::asn1Integer($e));
+        $algId = "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00";
+        $spki = self::asn1Tag(0x30, $algId . self::asn1Tag(0x03, "\x00" . $rsaPubKey));
+        return "-----BEGIN PUBLIC KEY-----\n" . chunk_split(base64_encode($spki), 64, "\n") . "-----END PUBLIC KEY-----\n";
+    }
+
+    /**
+     * Converts an EC JWK (`crv`, `x`, `y`) into a SubjectPublicKeyInfo PEM public key.
+     *
+     * @param array<string, mixed> $jwk
+     */
+    private static function ecJwkToPem(array $jwk, int $coordLen, string $curveOidDer): ?string {
+        $x = isset($jwk['x']) && is_string($jwk['x']) ? self::base64UrlDecode($jwk['x']) : null;
+        $y = isset($jwk['y']) && is_string($jwk['y']) ? self::base64UrlDecode($jwk['y']) : null;
+        if ($x === null || $y === null || strlen($x) !== $coordLen || strlen($y) !== $coordLen) {
+            return null;
+        }
+        $ecPoint = "\x04" . $x . $y;
+        $algId = self::asn1Tag(0x30, "\x06\x07\x2a\x86\x48\xce\x3d\x02\x01" . $curveOidDer);
+        $spki = self::asn1Tag(0x30, $algId . self::asn1Tag(0x03, "\x00" . $ecPoint));
+        return "-----BEGIN PUBLIC KEY-----\n" . chunk_split(base64_encode($spki), 64, "\n") . "-----END PUBLIC KEY-----\n";
+    }
+
+    /**
+     * Converts a JWS IEEE P1363 ECDSA signature (`R || S`) to ASN.1 DER (`SEQUENCE(INTEGER R, INTEGER S)`).
+     */
+    private static function ecdsaRawToDer(string $rawSig, int $coordLen): ?string {
+        if (strlen($rawSig) !== ($coordLen * 2)) {
+            return null;
+        }
+        $r = substr($rawSig, 0, $coordLen);
+        $s = substr($rawSig, $coordLen, $coordLen);
+        if (ltrim($r, "\x00") === '' || ltrim($s, "\x00") === '') {
+            return null;
+        }
+        return self::asn1Tag(0x30, self::asn1Integer($r) . self::asn1Integer($s));
+    }
+
+    private static function asn1Length(int $len): string {
+        if ($len < 0x80) {
+            return chr($len);
+        }
+        $bytes = '';
+        $tmp = $len;
+        while ($tmp > 0) {
+            $bytes = chr($tmp & 0xFF) . $bytes;
+            $tmp >>= 8;
+        }
+        return chr(0x80 | strlen($bytes)) . $bytes;
+    }
+
+    private static function asn1Tag(int $tag, string $content): string {
+        return chr($tag) . self::asn1Length(strlen($content)) . $content;
+    }
+
+    private static function asn1Integer(string $unsignedBytes): string {
+        $trimmed = ltrim($unsignedBytes, "\x00");
+        if ($trimmed === '') {
+            $trimmed = "\x00";
+        } elseif ((ord($trimmed[0]) & 0x80) !== 0) {
+            $trimmed = "\x00" . $trimmed;
+        }
+        return self::asn1Tag(0x02, $trimmed);
+    }
+
+    private static function base64UrlDecode(string $input): ?string {
+        if ($input === '' || preg_match('/^[A-Za-z0-9_-]+={0,2}$/', $input) !== 1) {
+            return null;
+        }
+        $b64 = strtr($input, '-_', '+/');
+        $pad = strlen($b64) % 4;
+        if ($pad > 0) {
+            $b64 .= str_repeat('=', 4 - $pad);
+        }
+        $decoded = base64_decode($b64, true);
+        return is_string($decoded) ? $decoded : null;
+    }
+
+    /**
+     * Unverified base64url JWT payload inspector (diagnostic/test helper only).
+     * Authentication flows MUST ALWAYS use `verifyIdToken()` against issuer JWKS (SEC-2026-H14).
+     */
     public static function decodeJwtPayload(string $jwt): array {
         $parts = explode('.', $jwt);
         if (count($parts) < 2) {
             return [];
         }
-        $payload = strtr($parts[1], '-_', '+/');
-        $pad = strlen($payload) % 4;
-        if ($pad > 0) {
-            $payload .= str_repeat('=', 4 - $pad);
+        $raw = self::base64UrlDecode($parts[1]);
+        if ($raw === null) {
+            return [];
         }
-        $decoded = @json_decode((string)base64_decode($payload), true);
+        $decoded = @json_decode($raw, true);
         return is_array($decoded) ? $decoded : [];
     }
 

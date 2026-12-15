@@ -1356,7 +1356,11 @@
               state: params.get('state')
             });
             cleanUrlParams(['oidc_callback', 'code', 'state', 'session_state', 'iss']);
-            if (res && res.success) {
+            if (res && res.requires_2fa) {
+              this.open({ mode: 'totp_challenge', context: { username: res.username || '', openHome: true } });
+            } else if (res && res.requires_2fa_setup && res.setup) {
+              this.open({ mode: 'totp_setup', context: { mandatory: true, isLoginFlow: true, openHome: true, setup: res.setup } });
+            } else if (res && res.success) {
               await this.finalizeSuccessfulLogin(res, true);
             } else {
               this.open({ mode: 'password' });

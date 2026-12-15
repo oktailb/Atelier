@@ -148,6 +148,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026H11CatalogSignatureBypassPemP521AndHttpsOnly();
         $this->testSec2026H12DockerFpmSocketNonRootReadOnlyHardening();
         $this->testSec2026H13JsonStoreDriverFailClosedAndSetupLock();
+        $this->testSec2026H14OidcJwksVerificationAndMfaEnforcement();
 
         $_SESSION = $saved_session;
 
@@ -11446,6 +11447,244 @@ PHP;
             $this->assert(
                 "SEC-2026-H13: JsonStoreDriver fail-closed (exception json_encode sans effacement 0 octet, lecture corrompue bloquée, LOCK_SH, chmod 0600) & /setup verrouillé sous erreur JSON",
                 $encodeFailClosedOk && $readFailClosedOk && $crudOk && $setupJsonOk && $staticOk
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-H14: Cryptographic JWS verification of OIDC `id_token` against `jwks_uri`
+     * (RS256/ES384 verified; `none`/`HS256`/embedded `jwk`/tampered/wrong kid rejected)
+     * and local MFA enforcement (`totp_policy`, enrolled TOTP, `webauthn_policy`) on OIDC login.
+     */
+    private function testSec2026H14OidcJwksVerificationAndMfaEnforcement(): void {
+        echo "\n🧪 [SEC-2026-H14] Vérification cryptographique JWKS OIDC (RS256/ES384, rejet none/HS256) & politique MFA locale...\n";
+
+        $savedSess = $_SESSION;
+        $tmpRoot = sys_get_temp_dir() . '/atelier_h14_' . bin2hex(random_bytes(4));
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpRoot . '/storage/media', 0755, true);
+
+        $b64u = static fn(string $bin): string => rtrim(strtr(base64_encode($bin), '+/', '-_'), '=');
+
+        try {
+            // 1. Build real RSA-2048 (RS256) & ECDSA P-384 (ES384) keypairs + JWKS
+            $rsaPriv = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+            $rsaDet = openssl_pkey_get_details($rsaPriv);
+            $rsaJwk = [
+                'kty' => 'RSA',
+                'kid' => 'rsa-k1',
+                'use' => 'sig',
+                'alg' => 'RS256',
+                'n'   => $b64u((string)$rsaDet['rsa']['n']),
+                'e'   => $b64u((string)$rsaDet['rsa']['e'])
+            ];
+
+            $ecPriv = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+            $ecDet = openssl_pkey_get_details($ecPriv);
+            $ecX = str_pad((string)$ecDet['ec']['x'], 48, "\x00", STR_PAD_LEFT);
+            $ecY = str_pad((string)$ecDet['ec']['y'], 48, "\x00", STR_PAD_LEFT);
+            $ecJwk = [
+                'kty' => 'EC',
+                'crv' => 'P-384',
+                'kid' => 'ec-k1',
+                'use' => 'sig',
+                'alg' => 'ES384',
+                'x'   => $b64u($ecX),
+                'y'   => $b64u($ecY)
+            ];
+            $encOnlyJwk = array_merge($rsaJwk, ['kid' => 'enc-only', 'use' => 'enc']);
+            $jwks = ['keys' => [$rsaJwk, $ecJwk, $encOnlyJwk]];
+
+            $issuer = 'https://idp.studio.test';
+            $clientId = 'atelier-client-h14';
+            $nonce = 'nonce-h14-abcdef';
+            $now = time();
+            $baseClaims = [
+                'iss'            => $issuer,
+                'sub'            => 'oidc-sub-alice-001',
+                'aud'            => $clientId,
+                'exp'            => $now + 300,
+                'iat'            => $now,
+                'nonce'          => $nonce,
+                'email'          => 'alice.sso@studio.test',
+                'email_verified' => true,
+                'name'           => 'Alice SSO'
+            ];
+
+            $signRs256 = static function (array $hdr, array $claims) use ($rsaPriv, $b64u): string {
+                $h = $b64u((string)json_encode($hdr));
+                $p = $b64u((string)json_encode($claims));
+                $sig = '';
+                openssl_sign($h . '.' . $p, $sig, $rsaPriv, OPENSSL_ALGO_SHA256);
+                return $h . '.' . $p . '.' . $b64u($sig);
+            };
+
+            // Sign ES384 and convert DER SEQUENCE(INTEGER r, INTEGER s) -> JWS IEEE P1363 R||S (96 bytes)
+            $derToP1363 = static function (string $der, int $len): string {
+                $off = 2;
+                if ((ord($der[1]) & 0x80) !== 0) {
+                    $off += (ord($der[1]) & 0x7F);
+                }
+                $rLen = ord($der[$off + 1]);
+                $r = ltrim(substr($der, $off + 2, $rLen), "\x00");
+                $off += 2 + $rLen;
+                $sLen = ord($der[$off + 1]);
+                $s = ltrim(substr($der, $off + 2, $sLen), "\x00");
+                return str_pad($r, $len, "\x00", STR_PAD_LEFT) . str_pad($s, $len, "\x00", STR_PAD_LEFT);
+            };
+            $ecHdrB64 = $b64u((string)json_encode(['alg' => 'ES384', 'typ' => 'JWT', 'kid' => 'ec-k1']));
+            $ecPayB64 = $b64u((string)json_encode($baseClaims));
+            $ecDerSig = '';
+            openssl_sign($ecHdrB64 . '.' . $ecPayB64, $ecDerSig, $ecPriv, OPENSSL_ALGO_SHA384);
+            $jwtEs384 = $ecHdrB64 . '.' . $ecPayB64 . '.' . $b64u($derToP1363($ecDerSig, 48));
+
+            $jwtRs256 = $signRs256(['alg' => 'RS256', 'typ' => 'JWT', 'kid' => 'rsa-k1'], $baseClaims);
+            $expect = ['issuer' => $issuer, 'client_id' => $clientId, 'nonce' => $nonce, 'now' => $now];
+
+            $verRs256 = \Atelier\Kernel\Auth\OidcProvider::verifyIdToken($jwtRs256, $jwks, $expect);
+            $verEs384 = \Atelier\Kernel\Auth\OidcProvider::verifyIdToken($jwtEs384, $jwks, $expect);
+
+            // Attack tokens: alg=none, HS256 key-confusion, embedded jwk, tampered payload, enc-only kid, wrong nonce
+            $jwtNone = $b64u((string)json_encode(['alg' => 'none', 'typ' => 'JWT'])) . '.' . $b64u((string)json_encode($baseClaims)) . '.' . $b64u('fake');
+            $hsHdr = $b64u((string)json_encode(['alg' => 'HS256', 'typ' => 'JWT', 'kid' => 'rsa-k1']));
+            $hsPay = $b64u((string)json_encode($baseClaims));
+            $jwtHs256 = $hsHdr . '.' . $hsPay . '.' . $b64u(hash_hmac('sha256', $hsHdr . '.' . $hsPay, (string)$rsaDet['key'], true));
+            $jwtEmbJwk = $signRs256(['alg' => 'RS256', 'kid' => 'rsa-k1', 'jwk' => $rsaJwk], $baseClaims);
+            $partsTamper = explode('.', $jwtRs256);
+            $evilClaims = $baseClaims;
+            $evilClaims['email'] = 'admin@studio.test';
+            $jwtTampered = $partsTamper[0] . '.' . $b64u((string)json_encode($evilClaims)) . '.' . $partsTamper[2];
+            $jwtEncKey = $signRs256(['alg' => 'RS256', 'kid' => 'enc-only'], $baseClaims);
+
+            $jwsOk = !empty($verRs256['verified']) && ($verRs256['alg'] ?? '') === 'RS256'
+                && !empty($verEs384['verified']) && ($verEs384['alg'] ?? '') === 'ES384'
+                && empty(\Atelier\Kernel\Auth\OidcProvider::verifyIdToken($jwtNone, $jwks, $expect)['verified'])
+                && (\Atelier\Kernel\Auth\OidcProvider::verifyIdToken($jwtNone, $jwks, $expect)['code'] ?? '') === 'disallowed_alg'
+                && empty(\Atelier\Kernel\Auth\OidcProvider::verifyIdToken($jwtHs256, $jwks, $expect)['verified'])
+                && (\Atelier\Kernel\Auth\OidcProvider::verifyIdToken($jwtHs256, $jwks, $expect)['code'] ?? '') === 'disallowed_alg'
+                && empty(\Atelier\Kernel\Auth\OidcProvider::verifyIdToken($jwtEmbJwk, $jwks, $expect)['verified'])
+                && (\Atelier\Kernel\Auth\OidcProvider::verifyIdToken($jwtEmbJwk, $jwks, $expect)['code'] ?? '') === 'embedded_key_rejected'
+                && empty(\Atelier\Kernel\Auth\OidcProvider::verifyIdToken($jwtTampered, $jwks, $expect)['verified'])
+                && (\Atelier\Kernel\Auth\OidcProvider::verifyIdToken($jwtTampered, $jwks, $expect)['code'] ?? '') === 'invalid_signature'
+                && empty(\Atelier\Kernel\Auth\OidcProvider::verifyIdToken($jwtEncKey, $jwks, $expect)['verified'])
+                && (\Atelier\Kernel\Auth\OidcProvider::verifyIdToken($jwtEncKey, $jwks, $expect)['code'] ?? '') === 'no_matching_jwk';
+
+            // 2. End-to-end completeCallback(): rejects tampered JWT (401), enforces totp_policy, enrolled TOTP & webauthn_policy
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            \Atelier\Kernel\Auth\AuthSettings::save($tmpRoot, [
+                'oidc_enabled'     => true,
+                'oidc_issuer_url'  => $issuer,
+                'oidc_client_id'   => $clientId,
+                'oidc_auto_create' => false,
+                'totp_policy'      => 'optional'
+            ]);
+            \Atelier\Kernel\Security\HardeningService::savePolicy($tmpRoot, ['webauthn_policy' => 'optional']);
+            $uRes = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpRoot . '/storage/media', [
+                'username'          => 'alice_sso',
+                'display_name'      => 'Alice SSO',
+                'email'             => 'alice.sso@studio.test',
+                'password'          => 'AlicePassH14!@#',
+                'role'              => 'user',
+                'is_active'         => 1,
+                'approval_status'   => 'approved',
+                'email_verified_at' => $now
+            ]);
+            $aliceId = (int)($uRes['user']['id'] ?? 0);
+
+            $seedOidcSession = static function () use ($nonce, $now): void {
+                \Atelier\Kernel\Auth\AuthManager::logoutSession();
+                $_SESSION['atelier_oidc_state'] = [
+                    'state'          => 'st-h14-valid',
+                    'nonce'          => $nonce,
+                    'code_verifier'  => 'ver-h14',
+                    'redirect_uri'   => 'https://cloud.studio.test/?oidc_callback=1',
+                    'token_endpoint' => 'https://idp.studio.test/token',
+                    'jwks_uri'       => 'https://idp.studio.test/.well-known/jwks.json',
+                    'userinfo_ep'    => '',
+                    'expires_at'     => $now + 300
+                ];
+            };
+
+            // 2a. Tampered JWT rejected (401)
+            $seedOidcSession();
+            $cbTampered = \Atelier\Kernel\Auth\OidcProvider::completeCallback($tmpRoot, $tmpRoot . '/storage/media', 'code1', 'st-h14-valid', [
+                'token_fetcher' => static fn(): array => ['id_token' => $jwtTampered],
+                'jwks_fetcher'  => static fn(): array => $jwks
+            ]);
+            $cbTamperedOk = ($cbTampered['status'] ?? 0) === 401 && empty($_SESSION['atelier_user']);
+
+            // 2b. Valid RS256 with optional policies succeeds (200)
+            $seedOidcSession();
+            $cbClean = \Atelier\Kernel\Auth\OidcProvider::completeCallback($tmpRoot, $tmpRoot . '/storage/media', 'code2', 'st-h14-valid', [
+                'token_fetcher' => static fn(): array => ['id_token' => $jwtRs256],
+                'jwks_fetcher'  => static fn(): array => $jwks
+            ]);
+            $cbCleanOk = ($cbClean['status'] ?? 0) === 200 && !empty($cbClean['success'])
+                && (($_SESSION['atelier_user']['username'] ?? '') === 'alice_sso');
+
+            // 2c. totp_policy = required_all forces 2FA setup (NO session elevation!)
+            \Atelier\Kernel\Auth\AuthSettings::save($tmpRoot, ['totp_policy' => 'required_all']);
+            $seedOidcSession();
+            $cbTotpSetup = \Atelier\Kernel\Auth\OidcProvider::completeCallback($tmpRoot, $tmpRoot . '/storage/media', 'code3', 'st-h14-valid', [
+                'token_fetcher' => static fn(): array => ['id_token' => $jwtRs256],
+                'jwks_fetcher'  => static fn(): array => $jwks
+            ]);
+            $cbTotpSetupOk = empty($cbTotpSetup['success'])
+                && !empty($cbTotpSetup['requires_2fa_setup'])
+                && empty($_SESSION['atelier_user'])
+                && (($_SESSION['atelier_2fa_pending']['mode'] ?? '') === 'setup')
+                && ((int)($_SESSION['atelier_2fa_pending']['user_id'] ?? 0) === $aliceId);
+
+            // 2d. Enrolled confirmed TOTP on user forces 2FA challenge even under totp_policy = optional (NO session elevation!)
+            \Atelier\Kernel\Auth\AuthSettings::save($tmpRoot, ['totp_policy' => 'optional']);
+            \Atelier\Kernel\Data\AtelierStore::forRoot($tmpRoot)->update('users', [
+                'totp_secret'       => 'JBSWY3DPEHPK3PXP',
+                'totp_confirmed_at' => $now
+            ], ['id' => $aliceId]);
+            $seedOidcSession();
+            $cbTotpVerify = \Atelier\Kernel\Auth\OidcProvider::completeCallback($tmpRoot, $tmpRoot . '/storage/media', 'code4', 'st-h14-valid', [
+                'token_fetcher' => static fn(): array => ['id_token' => $jwtRs256],
+                'jwks_fetcher'  => static fn(): array => $jwks
+            ]);
+            $cbTotpVerifyOk = empty($cbTotpVerify['success'])
+                && !empty($cbTotpVerify['requires_2fa'])
+                && empty($_SESSION['atelier_user'])
+                && (($_SESSION['atelier_2fa_pending']['mode'] ?? '') === 'verify')
+                && ((int)($_SESSION['atelier_2fa_pending']['user_id'] ?? 0) === $aliceId);
+
+            // 2e. webauthn_policy = required_all + enrolled Passkey blocks OIDC downgrade (403, NO session elevation!)
+            \Atelier\Kernel\Security\HardeningService::savePolicy($tmpRoot, ['webauthn_policy' => 'required_all']);
+            \Atelier\Kernel\Data\AtelierStore::forRoot($tmpRoot)->insert('vault_keys', [
+                'owner_user_id'   => $aliceId,
+                'key_fingerprint' => 'cred_h14_' . bin2hex(random_bytes(8)),
+                'algorithm'       => 'webauthn-p-384',
+                'wrapped_key'     => json_encode([
+                    'kind'          => 'webauthn_cred_v1',
+                    'username'      => 'alice_sso',
+                    'credential_id' => 'cred_h14_id',
+                    'sign_count'    => 1
+                ]),
+                'kdf_params_json' => '{}',
+                'created_at'      => $now,
+                'rotated_at'      => null
+            ]);
+            $seedOidcSession();
+            $cbWebAuthn = \Atelier\Kernel\Auth\OidcProvider::completeCallback($tmpRoot, $tmpRoot . '/storage/media', 'code5', 'st-h14-valid', [
+                'token_fetcher' => static fn(): array => ['id_token' => $jwtRs256],
+                'jwks_fetcher'  => static fn(): array => $jwks
+            ]);
+            $cbWebAuthnOk = ($cbWebAuthn['status'] ?? 0) === 403
+                && ($cbWebAuthn['code'] ?? '') === 'webauthn_required'
+                && !empty($cbWebAuthn['requires_webauthn'])
+                && empty($_SESSION['atelier_user']);
+
+            $this->assert(
+                "SEC-2026-H14: OidcProvider vérifie la signature JWS via jwks_uri (RS256/ES384 OK, none/HS256/jwk/altéré rejetés) & applique les politiques MFA locales (TOTP + WebAuthn)",
+                $jwsOk && $cbTamperedOk && $cbCleanOk && $cbTotpSetupOk && $cbTotpVerifyOk && $cbWebAuthnOk
             );
         } finally {
             $_SESSION = $savedSess;
