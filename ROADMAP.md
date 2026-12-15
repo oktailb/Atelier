@@ -80,8 +80,47 @@ flowchart TB
 
 ---
 
+### 🛡️ Chantier Sécurité & Ingénierie — Garde-Fous Structurels *(Post-Audit 2026)*
+*Objectif : empêcher structurellement la réapparition des classes de vulnérabilités identifiées lors de l'audit 2026 (`SEC-2026-C01..C07`, `H01..H16`) via l'architecture, l'outillage CI/SAST, les tests adversariaux et la méthode.*
+
+#### 1. Architecture (*Secure by Construction*)
+- [ ] **ACL centralisée & *deny-by-default* dans `ActionRouter`** : déclarer explicitement pour chaque action le rôle minimal requis (`public`, `user`, `admin`, `superadmin`) et l'exigence CSRF directement dans `system/kernel/Actions/ActionRouter.php`, vérifiés avant tout contrôleur.
+- [ ] **Déclaration obligatoire de portée E2EE dans `AgentToolRegistry`** : exiger sur chaque outil IA enregistré une propriété `e2eeScope` (`none` | `path_args` | `active_window` | `blocked_in_cloud`) avec refus par défaut (*fail-closed*) en cas d'omission.
+- [ ] **Source unique de vérité (Single Source of Truth) sur les invariants critiques** :
+  - `AuthManager::assertCanManageTargetUser()` (protection SuperAdmin centralisée),
+  - `TotpService::isActiveForUser($row)` (éliminer toute référence libre à des colonnes DB comme `totp_enabled`),
+  - `DotfileManager::isDirAccessible()` / `isDirPrivate()` appelé partout (importateurs cloud, livraisons, partage),
+  - `VfsPath::normalize()` exécuté *avant* tout contrôle d'accès,
+  - Capacités explicites (`can_read`, `can_list`, `can_upload`, `can_overwrite`) dans `ShareManager` au lieu d'une échelle numérique linéaire.
+- [ ] **Zéro post-traitement HTML par regex & encapsulation des secrets JS** : manipuler le DOM (`TEXT_NODE` / `TreeWalker`) après sanitisation (jamais de substitution de marqueurs après DOMPurify), et encapsuler toute clé/session JS sensible dans des champs privés `#field` ou closures.
+- [ ] **Isolation stricte des contenus non fiables** : liste blanche MIME + vérification magic bytes sur tous les `Blob`, et exécution des contenus actifs/tiers (apps externes, PDF, SVG, sandbox JS) en origine opaque (`sandbox` sans `allow-same-origin`) ou origine dédiée.
+
+#### 2. Tests & Analyse Statique (CI `security-sdlc.yml`)
+- [ ] **Étendre PHPStan niveau 6 (`phpstan.neon`)** : couvrir `system/kernel/Actions`, `system/kernel/AI`, `system/kernel/FS`, `system/kernel/Storage`, `system/endpoints`, `index.php` et `apps/*/backend` avec PHPDoc typés sur les lignes DB critiques.
+- [ ] **Ajouter une vérification statique JS sans bundler** : exécuter ESLint (`no-undef`, `no-unused-vars`) ou `tsc --noEmit --allowJs --checkJs` sur `system/userland/` et `apps/` en CI pour éliminer le code mort silencieux (ex. méthodes/propriétés inexistantes).
+- [ ] **Ajouter des règles Semgrep maison (`.semgrep/atelier-security.yml`)** :
+  - Bloquer `new Blob(..., { type: ... })` hors helper `sanitizeBlobMime`,
+  - Bloquer `<object` / `<embed` dans les viewers,
+  - Bloquer `allow-same-origin` combiné à `allow-scripts` sur les iframes d'apps externes,
+  - Bloquer `ffmpeg`/`ffprobe` sans `-protocol_whitelist file`,
+  - Bloquer `ftp_pasv` sans `FTP_USEPASVADDRESS=false` et lectures réseau non bornées dans les drivers externes,
+  - Bloquer les accès directs aux colonnes/marqueurs sensibles hors helpers canoniques.
+- [ ] **Tests par matrices & tests adversariaux** :
+  - **Matrice RBAC automatique** : vérifier que 100 % des actions `ActionRouter` refusent les rôles inférieurs (échec immédiat si une nouvelle action n'est pas classée),
+  - **Test d'inventaire des outils IA** : vérifier que 100 % des outils enregistrés dans `AgentToolRegistry` passent un test comportemental sous `blockE2eeContext: true`,
+  - **Tests négatifs systématiques** (contournements réels : `""`, `..`, `~/`, `.private`, MIME falsifié, bascule de modèle) au lieu de simples vérifications `includes(...)`,
+  - **Mini-suite Playwright en CI** (5–10 scénarios navigateur réel : CSP, `blob:` XSS, Markdown/LaTeX, SVG, sandbox iframe).
+
+#### 3. Méthode & Discipline Projet
+- [ ] **Inscrire les invariants sécurité dans `.agents/AGENTS.md`** : codifier les règles ci-dessus au même niveau contraignant que les règles i18n, `fetch()` et tokens CSS.
+- [ ] **Revue « Red Team » systématique en fin de feature** : checklist fixe en 5 points avant clôture (RBAC par rôle, entrées vides/path traversal/MIME, impact E2EE, comportement *fail-closed*, preuves par tests négatifs).
+- [ ] **Constantes de schéma & tests sur vraie base SQLite** : centraliser les noms de colonnes/rôles critiques dans des constantes PHP et valider les services critiques contre le schéma SQLite réel.
+
+---
+
 ## 3. Ordre de Priorité Recommandé *(Chantiers Restants)*
 
-1. **Backlog Produit Haute Priorité ([`TODO.md`](TODO.md))** : nouvelles apps natives *Compagnon-First* (`FEAT-13` Sondages `/f/<token>`, `FEAT-15` Kanban/Tâches, `FEAT-16` Notes/Wiki, `FEAT-22` Timeline Photos, `FEAT-19` Visio WebRTC P2P).
-2. **Phase F** : Démo live publique + Control Plane SaaS (« Atelier Cloud ») en silos isolés *(effort `L` — monétisation récurrente)*.
-3. **Certifications Externes (Opérateur)** : audit indépendant **PASSI**, puis trajectoire **ISO 27001 / CSPN / SecNumCloud**.
+1. **Remédiation Audit Sécurité 2026 & Garde-Fous Structurels** : finaliser les constats `H01..H16` / `M01..M16` puis ancrer les garde-fous CI/Architecture ci-dessus.
+2. **Backlog Produit Haute Priorité ([`TODO.md`](TODO.md))** : nouvelles apps natives *Compagnon-First* (`FEAT-15` Kanban/Tâches, `FEAT-16` Notes/Wiki, `FEAT-22` Timeline Photos, `FEAT-19` Visio WebRTC P2P).
+3. **Phase F** : Démo live publique + Control Plane SaaS (« Atelier Cloud ») en silos isolés *(effort `L` — monétisation récurrente)*.
+4. **Certifications Externes (Opérateur)** : audit indépendant **PASSI**, puis trajectoire **ISO 27001 / CSPN / SecNumCloud**.
