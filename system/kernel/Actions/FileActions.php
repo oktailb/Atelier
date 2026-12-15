@@ -233,11 +233,11 @@ class FileActions {
         if ($action === 'upload_file' || $action === 'upload_media') {
             $dir_param = $_POST['dir'] ?? $_GET['dir'] ?? '';
 
-            // Phase B: Direct upload into an external mount (`ext://<mount_id>/...`)
+            // Phase B / SEC-2026-M03: Direct upload into an external mount (`ext://<mount_id>/...`) with RBAC override check
             $ext_up = \Atelier\Kernel\Storage\ExternalMountManager::parseExternalPath((string)$dir_param);
             if ($ext_up !== null) {
                 $resolved = \Atelier\Kernel\Storage\ExternalMountManager::resolveMountForCurrentUser($project_root, (int)$ext_up['mount_id']);
-                if (!$resolved || empty($resolved['can_write'])) {
+                if (!$resolved || empty($resolved['can_write']) || !PermissionsManager::hasPermission('can_upload', $base_dir, (string)$dir_param)) {
                     return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_upload_denied')]];
                 }
                 $allowed_exts = FormatRegistry::getAllowedUploadExtensions($project_root, $media_types);
@@ -490,7 +490,7 @@ class FileActions {
             $ext_mk = \Atelier\Kernel\Storage\ExternalMountManager::parseExternalPath((string)$dir_param);
             if ($ext_mk !== null) {
                 $resolved = \Atelier\Kernel\Storage\ExternalMountManager::resolveMountForCurrentUser($project_root, (int)$ext_mk['mount_id']);
-                if (!$resolved || empty($resolved['can_write'])) {
+                if (!$resolved || empty($resolved['can_write']) || !PermissionsManager::hasPermission('can_create_folder', $base_dir, (string)$dir_param)) {
                     return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_create_folder_denied')]];
                 }
                 $clean_name = basename($name_param);
@@ -782,11 +782,11 @@ class FileActions {
                 return ['status' => 400, 'data' => ['success' => false, 'error' => __t('api.err_invalid_name')]];
             }
 
-            // Phase B / G: External mount rename (`ext://<mount_id>/...`)
+            // Phase B / G / SEC-2026-M03: External mount rename (`ext://<mount_id>/...`) with RBAC override check
             $ext_src = \Atelier\Kernel\Storage\ExternalMountManager::parseExternalPath($source_param);
             if ($ext_src !== null) {
                 $resolved = \Atelier\Kernel\Storage\ExternalMountManager::resolveMountForCurrentUser($project_root, (int)$ext_src['mount_id']);
-                if (!$resolved || empty($resolved['can_write']) || $ext_src['rel_path'] === '') {
+                if (!$resolved || empty($resolved['can_write']) || $ext_src['rel_path'] === '' || !PermissionsManager::hasPermission('can_move', $base_dir, $source_param)) {
                     return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_move_denied')]];
                 }
                 $driver = $resolved['driver'];
@@ -1030,11 +1030,11 @@ class FileActions {
                 ?? $_POST['path'] ?? $_GET['path'] ?? $raw_body['path']
                 ?? $_POST['file'] ?? $raw_body['file'] ?? '';
 
-            // Phase B: Delete inside an external mount (`ext://<mount_id>/...`)
+            // Phase B / SEC-2026-M03: Delete inside an external mount (`ext://<mount_id>/...`) with RBAC override check
             $ext_del = \Atelier\Kernel\Storage\ExternalMountManager::parseExternalPath((string)$target_param);
             if ($ext_del !== null) {
                 $resolved = \Atelier\Kernel\Storage\ExternalMountManager::resolveMountForCurrentUser($project_root, (int)$ext_del['mount_id']);
-                if (!$resolved || empty($resolved['can_write']) || $ext_del['rel_path'] === '') {
+                if (!$resolved || empty($resolved['can_write']) || $ext_del['rel_path'] === '' || !PermissionsManager::hasPermission('can_delete', $base_dir, (string)$target_param)) {
                     return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_delete_denied')]];
                 }
                 if ($resolved['driver']->delete($ext_del['rel_path'])) {
@@ -1237,11 +1237,11 @@ class FileActions {
             $file_param = $raw_body['file'] ?? $raw_body['path'] ?? $_POST['file'] ?? $_POST['path'] ?? '';
             $content    = $raw_body['content'] ?? $_POST['content'] ?? '';
 
-            // Phase B: Save text file inside an external mount (`ext://<mount_id>/...`)
+            // Phase B / SEC-2026-M03: Save text file inside an external mount (`ext://<mount_id>/...`) with RBAC override check
             $ext_save = \Atelier\Kernel\Storage\ExternalMountManager::parseExternalPath((string)$file_param);
             if ($ext_save !== null) {
                 $resolved = \Atelier\Kernel\Storage\ExternalMountManager::resolveMountForCurrentUser($project_root, (int)$ext_save['mount_id']);
-                if (!$resolved || empty($resolved['can_write']) || $ext_save['rel_path'] === '') {
+                if (!$resolved || empty($resolved['can_write']) || $ext_save['rel_path'] === '' || !PermissionsManager::hasPermission('can_upload', $base_dir, (string)$file_param)) {
                     return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_save_denied')]];
                 }
                 $ext_bn = basename($ext_save['rel_path']);

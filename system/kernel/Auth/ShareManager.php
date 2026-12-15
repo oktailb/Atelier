@@ -457,6 +457,27 @@ class ShareManager {
         return $volumes;
     }
 
+    /**
+     * SEC-2026-M03: Returns true ONLY if the current actor is a system Admin OR the true home owner
+     * of `$relPath` (`users/<currentUser>/...`). Unlike `canManagePath()`, receiving an `admin`-level
+     * share on another user's folder NEVER grants ownership to mint persistent third-party re-shares/links.
+     */
+    public static function isPathOwner(string $relPath): bool {
+        if (AuthManager::isAdminLoggedIn()) {
+            return true;
+        }
+        $user = AuthManager::getCurrentUser();
+        if (!$user || empty($user['username'])) {
+            return false;
+        }
+        $rel = self::normalizeRelPath($relPath);
+        if ($rel === '') {
+            return false;
+        }
+        $homeDir = self::normalizeRelPath((string)($user['home_dir'] ?? ('users/' . $user['username'])));
+        return $homeDir !== '' && self::isPathWithin($rel, $homeDir);
+    }
+
     public static function createUserShare(string $projectRoot, string $mediaDir, array $input): array {
         $isAdmin = AuthManager::isAdminLoggedIn();
         $currentUser = AuthManager::getCurrentUser();
@@ -474,8 +495,8 @@ class ShareManager {
             return ['success' => false, 'status' => 404, 'error' => 'Target folder does not exist.'];
         }
 
-        // Only Admin or owner of the path can share it
-        if (!$isAdmin && !self::canManagePath($sourceRel, $mediaDir)) {
+        // SEC-2026-M03: Only Admin or the true home owner of the path can create new user shares (prevents unrevocable re-sharing by `admin` share recipients)
+        if (!$isAdmin && !self::isPathOwner($sourceRel)) {
             return ['success' => false, 'status' => 403, 'error' => 'You can only share folders you own.'];
         }
 
@@ -590,12 +611,32 @@ class ShareManager {
 
         $isAdmin = AuthManager::isAdminLoggedIn();
         $user = AuthManager::getCurrentUser();
-        if (!$isAdmin && (!$user || (int)$share['owner_user_id'] !== (int)$user['id'])) {
+        $srcPath = (string)($share['source_path'] ?? '');
+        $isCreator = ($user && (int)$share['owner_user_id'] === (int)$user['id']);
+        $isHomeOwner = self::isPathOwner($srcPath);
+        if (!$isAdmin && !$isCreator && !$isHomeOwner) {
             return ['success' => false, 'status' => 403, 'error' => 'Not authorized to revoke this share.'];
         }
 
         $store->delete('user_shares', ['id' => $shareId]);
-        AuditLogger::log($projectRoot, 'share_revoke', (string)$share['source_path'], 'ok', ['share_id' => $shareId]);
+
+        // SEC-2026-M03: Cascade-revoke any legacy sub-shares or share links created by the revoked recipient under this path
+        if (($share['target_type'] ?? '') === 'user' && !empty($share['target_id']) && $srcPath !== '') {
+            $revokedUid = (int)$share['target_id'];
+            foreach ($store->select('user_shares', ['owner_user_id' => $revokedUid]) as $sub) {
+                if (!empty($sub['id']) && self::isPathWithin((string)($sub['source_path'] ?? ''), $srcPath)) {
+                    $store->delete('user_shares', ['id' => (int)$sub['id']]);
+                }
+            }
+            $now = time();
+            foreach ($store->select('share_links', ['owner_user_id' => $revokedUid]) as $subLink) {
+                if (!empty($subLink['id']) && empty($subLink['revoked_at']) && self::isPathWithin((string)($subLink['target_path'] ?? ''), $srcPath)) {
+                    $store->update('share_links', ['revoked_at' => $now], ['id' => (int)$subLink['id']]);
+                }
+            }
+        }
+
+        AuditLogger::log($projectRoot, 'share_revoke', $srcPath, 'ok', ['share_id' => $shareId]);
         return ['success' => true, 'status' => 200];
     }
 
@@ -622,7 +663,8 @@ class ShareManager {
         if ($abs === null || !file_exists($abs)) {
             return ['success' => false, 'status' => 404, 'error' => 'Target path not found.'];
         }
-        if (!$isAdmin && !self::canManagePath($targetRel, $mediaDir)) {
+        // SEC-2026-M03: Only Admin or the true home owner of `$targetRel` can create external share links
+        if (!$isAdmin && !self::isPathOwner($targetRel)) {
             return ['success' => false, 'status' => 403, 'error' => 'Permission denied to share this path.'];
         }
 
@@ -768,7 +810,9 @@ class ShareManager {
         }
         $isAdmin = AuthManager::isAdminLoggedIn();
         $user = AuthManager::getCurrentUser();
-        if (!$isAdmin && (!$user || (int)$link['owner_user_id'] !== (int)$user['id'])) {
+        $isCreator = ($user && (int)$link['owner_user_id'] === (int)$user['id']);
+        $isHomeOwner = self::isPathOwner((string)($link['target_path'] ?? ''));
+        if (!$isAdmin && !$isCreator && !$isHomeOwner) {
             return ['success' => false, 'status' => 403, 'error' => 'Not authorized.'];
         }
         $store->update('share_links', ['revoked_at' => time()], ['id' => $linkId]);

@@ -153,6 +153,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026H16E2eeHistoryWorkerCspAndNonce();
         $this->testSec2026M01UndefinedMethodFixes();
         $this->testSec2026M02CalendarMomE2eeQuotaAndAutomationRateLimit();
+        $this->testSec2026M03ExtRbacOverridesAndNoResharePersistence();
 
         $_SESSION = $saved_session;
 
@@ -12259,6 +12260,157 @@ PHP;
                 \Atelier\Kernel\Security\RateLimiter::reset($k);
             }
             $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-M03:
+     *   1. `FileActions` enforces `PermissionsManager::hasPermission()` on all 5 `ext://` mutation actions
+     *      (upload_file, create_folder, rename_item, delete_item, save_text_file) so `ext:<id>` / `mounts` deny overrides cannot be bypassed.
+     *   2. An `admin`-level share recipient on another user's home folder CANNOT mint persistent sub-shares or share links
+     *      (403), and revoking a parent share cascade-revokes any legacy sub-shares/links created by the recipient under that path.
+     */
+    private function testSec2026M03ExtRbacOverridesAndNoResharePersistence(): void {
+        echo "\n🧪 [SEC-2026-M03] Refus RBAC ext://<id> sur mutations FileActions & anti-repartage persistant...\n";
+
+        $savedSess = $_SESSION;
+        $savedPost = $_POST;
+        $tmpRoot = sys_get_temp_dir() . '/atelier_m03_' . bin2hex(random_bytes(4));
+        $tmpMedia = $tmpRoot . '/storage/media';
+        $extRoot = $tmpRoot . '/ext_local_mount';
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpMedia, 0755, true);
+        @mkdir($extRoot, 0755, true);
+        @file_put_contents($extRoot . '/existing.txt', 'hello');
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            $uAlice = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'm03_alice', 'password' => 'AlicePassM03!@#', 'role' => 'user', 'email' => 'm03_alice@example.test'
+            ]);
+            $uBob = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'm03_bob', 'password' => 'BobPassM03!@#', 'role' => 'user', 'email' => 'm03_bob@example.test'
+            ]);
+            $uCharlie = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'm03_charlie', 'password' => 'CharliePassM03!@#', 'role' => 'user', 'email' => 'm03_charlie@example.test'
+            ]);
+            $alice = $uAlice['user'];
+            $bob = $uBob['user'];
+            $charlie = $uCharlie['user'];
+
+            // 1. External mount owned by Bob (`can_write=true`), with explicit RBAC deny overrides on `ext:<id>`
+            $store = \Atelier\Kernel\Data\AtelierStore::forRoot($tmpRoot);
+            $mountId = (int)$store->insert('external_mounts', [
+                'owner_user_id'   => (int)$bob['id'],
+                'mount_name'      => 'Bob Local Ext',
+                'mount_icon'      => '☁️',
+                'driver'          => 'local',
+                'config_enc'      => \Atelier\Kernel\Storage\CredentialVault::encryptJson($tmpRoot, ['root_path' => $extRoot]),
+                'permission'      => 'write',
+                'show_on_desktop' => 0,
+                'is_active'       => 1,
+                'created_at'      => time(),
+                'updated_at'      => time()
+            ]);
+            $store->update('users', [
+                'permissions_json' => json_encode([
+                    '_scopes' => [
+                        'ext:' . $mountId => [
+                            'can_upload'        => 'deny',
+                            'can_create_folder' => 'deny',
+                            'can_move'          => 'deny',
+                            'can_delete'        => 'deny'
+                        ]
+                    ]
+                ])
+            ], ['id' => (int)$bob['id']]);
+            $bobFresh = \Atelier\Kernel\Auth\UserManager::findById($tmpRoot, (int)$bob['id']);
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($bobFresh, $tmpRoot);
+
+            $mtypes = ['image' => ['jpg'], 'video' => ['mp4'], 'audio' => ['mp3'], 'document' => ['txt', 'md']];
+            $ctxBase = ['project_root' => $tmpRoot, 'base_dir' => $tmpMedia, 'media_types' => $mtypes, 'ignore_list' => []];
+            $_POST = [];
+            $rUp = \Atelier\Kernel\Actions\FileActions::handle('upload_file', [], array_merge($ctxBase, ['raw_body' => ['dir' => 'ext://' . $mountId]]));
+            $rMk = \Atelier\Kernel\Actions\FileActions::handle('create_folder', [], array_merge($ctxBase, ['raw_body' => ['dir' => 'ext://' . $mountId, 'name' => 'sub']]));
+            $rRn = \Atelier\Kernel\Actions\FileActions::handle('rename_item', [], array_merge($ctxBase, ['raw_body' => ['source' => 'ext://' . $mountId . '/existing.txt', 'new_name' => 'renamed.txt']]));
+            $rDl = \Atelier\Kernel\Actions\FileActions::handle('delete_item', [], array_merge($ctxBase, ['raw_body' => ['target' => 'ext://' . $mountId . '/existing.txt']]));
+            $rSv = \Atelier\Kernel\Actions\FileActions::handle('save_text_file', [], array_merge($ctxBase, ['raw_body' => ['file' => 'ext://' . $mountId . '/existing.txt', 'content' => 'pwned']]));
+            $extRbacAll403 = ($rUp['status'] ?? 0) === 403
+                && ($rMk['status'] ?? 0) === 403
+                && ($rRn['status'] ?? 0) === 403
+                && ($rDl['status'] ?? 0) === 403
+                && ($rSv['status'] ?? 0) === 403
+                && is_file($extRoot . '/existing.txt')
+                && @file_get_contents($extRoot . '/existing.txt') === 'hello';
+
+            // 2. Alice shares `users/m03_alice/project` with Bob (`permission='admin'`).
+            //    Bob MUST NOT be able to re-share with Charlie OR create a public share_link (403).
+            $aliceProjAbs = \Atelier\Kernel\Security\PathValidator::getUsersRoot($tmpMedia) . '/m03_alice/project';
+            @mkdir($aliceProjAbs, 0755, true);
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($alice, $tmpRoot);
+            $shAB = \Atelier\Kernel\Auth\ShareManager::createUserShare($tmpRoot, $tmpMedia, [
+                'source_path' => 'users/m03_alice/project',
+                'target_type' => 'user',
+                'target_id'   => (int)$bob['id'],
+                'permission'  => 'admin'
+            ]);
+            $shABId = (int)($shAB['share']['id'] ?? 0);
+
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($bobFresh, $tmpRoot);
+            $bobReshare = \Atelier\Kernel\Auth\ShareManager::createUserShare($tmpRoot, $tmpMedia, [
+                'source_path' => 'users/m03_alice/project',
+                'target_type' => 'user',
+                'target_id'   => (int)$charlie['id'],
+                'permission'  => 'write'
+            ]);
+            $bobLink = \Atelier\Kernel\Auth\ShareManager::createShareLink($tmpRoot, $tmpMedia, [
+                'target_path' => 'users/m03_alice/project',
+                'mode'        => 'read'
+            ]);
+
+            // 3. Cascade revocation: even if a legacy sub-share/link existed in DB owned by Bob under Alice's folder,
+            //    revoking Alice->Bob's share MUST cascade-revoke both Bob->Charlie's sub-share and Bob's link!
+            $legacySubShareId = (int)$store->insert('user_shares', [
+                'owner_user_id' => (int)$bob['id'],
+                'source_path'   => 'users/m03_alice/project',
+                'mount_name'    => 'Legacy Sub',
+                'mount_icon'    => '📁',
+                'target_type'   => 'user',
+                'target_id'     => (int)$charlie['id'],
+                'permission'    => 'read',
+                'created_at'    => time()
+            ]);
+            $legacySubLinkId = (int)$store->insert('share_links', [
+                'token'         => bin2hex(random_bytes(16)),
+                'owner_user_id' => (int)$bob['id'],
+                'target_path'   => 'users/m03_alice/project',
+                'label'         => 'Legacy Link',
+                'mode'          => 'read',
+                'created_at'    => time(),
+                'revoked_at'    => null
+            ]);
+
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($alice, $tmpRoot);
+            $revRes = \Atelier\Kernel\Auth\ShareManager::revokeUserShare($tmpRoot, $shABId);
+            $subShareGone = ($store->selectOne('user_shares', ['id' => $legacySubShareId]) === null);
+            $subLinkRow = $store->selectOne('share_links', ['id' => $legacySubLinkId]);
+            $subLinkRevoked = is_array($subLinkRow) && !empty($subLinkRow['revoked_at']);
+
+            $this->assert(
+                "SEC-2026-M03: FileActions applique les refus RBAC ext://<id> (403 sur 5 mutations), ShareManager bloque le repartage/lien par un destinataire admin (403) & révoque en cascade",
+                $extRbacAll403
+                && !empty($shAB['success'])
+                && ($bobReshare['status'] ?? 0) === 403
+                && ($bobLink['status'] ?? 0) === 403
+                && ($revRes['status'] ?? 0) === 200
+                && $subShareGone
+                && $subLinkRevoked
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            $_POST = $savedPost;
             \Atelier\Kernel\Data\AtelierStore::resetCache();
             if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
         }
