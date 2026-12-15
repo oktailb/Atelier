@@ -6,10 +6,14 @@
 
 namespace Atelier\Kernel\Storage;
 
+use Atelier\Kernel\Security\UrlValidator;
+
 class OneDriveStorageDriver implements StorageDriverInterface {
 
     private const GRAPH_BASE = 'https://graph.microsoft.com/v1.0';
     private const SIMPLE_UPLOAD_LIMIT = 4194304; // 4 MiB
+    private const CHUNK_SIZE = 3276800; // 10 * 320 KiB per Microsoft Graph spec
+    private const MAX_READ_BYTES = 67108864; // 64 MiB safety cap in RAM
 
     /** @var string */
     private $accessToken;
@@ -40,10 +44,93 @@ class OneDriveStorageDriver implements StorageDriverInterface {
         $t = trim((string)($config['tenant'] ?? 'common'));
         $this->tenant = preg_match('/^[a-zA-Z0-9._-]{1,128}$/', $t) ? $t : 'common';
         $this->expiresAt = (int)($config['expires_at'] ?? 0);
-        $this->driveId = trim((string)($config['drive_id'] ?? ''));
-        $this->siteId = trim((string)($config['site_id'] ?? ''));
-        $this->rootPath = trim(str_replace('\\', '/', (string)($config['root_path'] ?? '')), '/');
+        $rawDriveId = trim((string)($config['drive_id'] ?? ''));
+        $rawSiteId = trim((string)($config['site_id'] ?? ''));
+        $this->driveId = ($rawDriveId !== '' && !preg_match('/[\x00-\x1f\x7f\/\\\\]/', $rawDriveId) && $rawDriveId !== '..') ? $rawDriveId : '';
+        $this->siteId = ($rawSiteId !== '' && !preg_match('/[\x00-\x1f\x7f\/\\\\]/', $rawSiteId) && $rawSiteId !== '..') ? $rawSiteId : '';
+        $rawRoot = (string)($config['root_path'] ?? '');
+        $this->rootPath = $rawRoot !== '' ? $this->normalizeRel($rawRoot) : '';
         $this->onTokenRefresh = $onTokenRefresh;
+    }
+
+    /**
+     * Checks whether a hostname belongs to the strict Microsoft Graph / OneDrive / SharePoint allowlist.
+     */
+    public static function isTrustedMicrosoftHost(string $host, string $purpose = 'graph'): bool {
+        $h = rtrim(strtolower(trim($host, '[]')), '.');
+        if ($h === '' || filter_var($h, FILTER_VALIDATE_IP)) {
+            return false;
+        }
+        $exactGraph = ['graph.microsoft.com', 'graph.microsoft.us', 'dod-graph.microsoft.us', 'microsoftgraph.chinacloudapi.cn'];
+        $exactToken = ['login.microsoftonline.com', 'login.microsoftonline.us', 'login.chinacloudapi.cn'];
+        if ($purpose === 'graph') {
+            return in_array($h, $exactGraph, true);
+        }
+        if ($purpose === 'token') {
+            return in_array($h, $exactToken, true);
+        }
+        $uploadSuffixes = [
+            'graph.microsoft.com', 'graph.microsoft.us', 'dod-graph.microsoft.us', 'microsoftgraph.chinacloudapi.cn',
+            'onedrive.com', 'sharepoint.com', 'sharepoint.us', 'sharepoint.de', 'sharepoint.cn',
+            'sharepoint-df.com', 'live.com', 'svc.ms', 'microsoft.com', 'office.com', 'office365.com'
+        ];
+        $downloadSuffixes = array_merge($uploadSuffixes, [
+            '1drv.com', 'livefilestore.com', 'storage.live.com', 'msecnd.net',
+            'akamaized.net', 'office.net', 'blob.core.windows.net', 'cdn.office.net', 'sharepointonline.com'
+        ]);
+        $allowed = ($purpose === 'download') ? $downloadSuffixes : $uploadSuffixes;
+        foreach ($allowed as $suffix) {
+            if ($h === $suffix || substr($h, -strlen('.' . $suffix)) === '.' . $suffix) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Validates a Microsoft Graph / uploadUrl / CDN download URL against HTTPS-only,
+     * host allowlist, and anti-SSRF DNS pinning (SEC-2026-M06).
+     *
+     * @return array{valid: bool, url: string, host: string, port: int, curl_resolve: string, error: string}
+     */
+    public static function validateMicrosoftUrl(string $url, string $purpose = 'graph', bool $resolveDns = true): array {
+        $url = trim($url);
+        if ($url === '' || preg_match('/[\x00-\x1f\x7f]/', $url)) {
+            return ['valid' => false, 'url' => $url, 'host' => '', 'port' => 0, 'curl_resolve' => '', 'error' => 'Invalid URL.'];
+        }
+        $parts = @parse_url($url);
+        if (!is_array($parts) || empty($parts['scheme']) || empty($parts['host'])) {
+            return ['valid' => false, 'url' => $url, 'host' => '', 'port' => 0, 'curl_resolve' => '', 'error' => 'Malformed URL.'];
+        }
+        if (strtolower((string)$parts['scheme']) !== 'https') {
+            return ['valid' => false, 'url' => $url, 'host' => '', 'port' => 0, 'curl_resolve' => '', 'error' => 'HTTPS is required for OneDrive/SharePoint requests.'];
+        }
+        if (isset($parts['user']) || isset($parts['pass'])) {
+            return ['valid' => false, 'url' => $url, 'host' => '', 'port' => 0, 'curl_resolve' => '', 'error' => 'Embedded credentials are forbidden.'];
+        }
+        $port = isset($parts['port']) ? (int)$parts['port'] : 443;
+        if ($port !== 443) {
+            return ['valid' => false, 'url' => $url, 'host' => '', 'port' => $port, 'curl_resolve' => '', 'error' => 'Non-standard HTTPS port is forbidden.'];
+        }
+        $host = rtrim(strtolower(trim((string)$parts['host'], '[]')), '.');
+        if (!self::isTrustedMicrosoftHost($host, $purpose)) {
+            return ['valid' => false, 'url' => $url, 'host' => $host, 'port' => $port, 'curl_resolve' => '', 'error' => 'Untrusted OneDrive/SharePoint host: ' . $host];
+        }
+        if (!$resolveDns) {
+            return ['valid' => true, 'url' => $url, 'host' => $host, 'port' => $port, 'curl_resolve' => '', 'error' => ''];
+        }
+        $ssrf = UrlValidator::validateExternalUrl($url, false);
+        if (empty($ssrf['valid'])) {
+            return ['valid' => false, 'url' => $url, 'host' => $host, 'port' => $port, 'curl_resolve' => '', 'error' => (string)($ssrf['error'] ?? 'Blocked by SSRF policy.')];
+        }
+        return [
+            'valid'        => true,
+            'url'          => $url,
+            'host'         => $host,
+            'port'         => $port,
+            'curl_resolve' => (string)($ssrf['curl_resolve'] ?? ''),
+            'error'        => ''
+        ];
     }
 
     public function getDriverName(): string {
@@ -99,6 +186,10 @@ class OneDriveStorageDriver implements StorageDriverInterface {
             return $this->accessToken !== '';
         }
         $tokenUrl = 'https://login.microsoftonline.com/' . rawurlencode($this->tenant) . '/oauth2/v2.0/token';
+        $tokenCheck = self::validateMicrosoftUrl($tokenUrl, 'token');
+        if (empty($tokenCheck['valid'])) {
+            return $this->accessToken !== '';
+        }
         $post = [
             'grant_type'    => 'refresh_token',
             'refresh_token' => $this->refreshToken,
@@ -112,12 +203,16 @@ class OneDriveStorageDriver implements StorageDriverInterface {
         curl_setopt($ch, CURLOPT_POST, true);
         curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($post));
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
         curl_setopt($ch, CURLOPT_TIMEOUT, 15);
         curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
         curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
         curl_setopt($ch, CURLOPT_NOSIGNAL, true);
         if (defined('CURLPROTO_HTTPS')) {
             curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+        }
+        if (!empty($tokenCheck['curl_resolve']) && defined('CURLOPT_RESOLVE')) {
+            curl_setopt($ch, CURLOPT_RESOLVE, [$tokenCheck['curl_resolve']]);
         }
         $raw = curl_exec($ch);
         $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
@@ -151,47 +246,108 @@ class OneDriveStorageDriver implements StorageDriverInterface {
         if (!$this->ensureAccessToken()) {
             return ['status' => 401, 'body' => '', 'json' => null, 'error' => 'Missing OneDrive access token.'];
         }
-        $headers = ['Authorization: Bearer ' . $this->accessToken];
-        $payload = '';
-        if (is_array($body)) {
-            $payload = json_encode($body, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '{}';
-            $headers[] = 'Content-Type: application/json';
-        } elseif (is_string($body) && $body !== '') {
-            $payload = $body;
-            $headers[] = 'Content-Type: ' . $contentType;
-        }
-        foreach ($extraHeaders as $h) {
-            $headers[] = $h;
+
+        $currentUrl = $url;
+        $currentMethod = strtoupper($method);
+        $maxHops = $followRedirects ? 3 : 0;
+        $initialParts = @parse_url($url) ?: [];
+        $initialHost = rtrim(strtolower((string)($initialParts['host'] ?? '')), '.');
+
+        for ($hop = 0; $hop <= $maxHops; $hop++) {
+            $purpose = ($hop === 0) ? 'graph' : 'download';
+            $check = self::validateMicrosoftUrl($currentUrl, $purpose);
+            if (empty($check['valid'])) {
+                return ['status' => 403, 'body' => '', 'json' => null, 'error' => $check['error']];
+            }
+
+            $isCrossOrigin = ($hop > 0 && $check['host'] !== $initialHost);
+            $headers = [];
+            if (!$isCrossOrigin) {
+                $headers[] = 'Authorization: Bearer ' . $this->accessToken;
+            }
+            $payload = '';
+            if ($hop === 0) {
+                if (is_array($body)) {
+                    $payload = json_encode($body, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '{}';
+                    $headers[] = 'Content-Type: application/json';
+                } elseif (is_string($body) && $body !== '') {
+                    $payload = $body;
+                    $headers[] = 'Content-Type: ' . $contentType;
+                }
+                foreach ($extraHeaders as $h) {
+                    $headers[] = $h;
+                }
+            }
+
+            $respBody = '';
+            $respTooLarge = false;
+            $location = '';
+            $maxBytes = self::MAX_READ_BYTES;
+
+            $ch = curl_init($currentUrl);
+            curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $currentMethod);
+            curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
+            // Security (SEC-2026-M06): Never enable CURLOPT_FOLLOWLOCATION; validate every hop manually with DNS pinning
+            curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
+            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 8);
+            curl_setopt($ch, CURLOPT_TIMEOUT, $timeout);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
+            curl_setopt($ch, CURLOPT_NOSIGNAL, true);
+            curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+            if (defined('CURLPROTO_HTTPS')) {
+                curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+            }
+            if (!empty($check['curl_resolve']) && defined('CURLOPT_RESOLVE')) {
+                curl_setopt($ch, CURLOPT_RESOLVE, [$check['curl_resolve']]);
+            }
+            if ($payload !== '') {
+                curl_setopt($ch, CURLOPT_POSTFIELDS, $payload);
+            }
+            curl_setopt($ch, CURLOPT_HEADERFUNCTION, static function ($chRef, $headerLine) use (&$location) {
+                if (stripos($headerLine, 'Location:') === 0) {
+                    $location = trim(substr($headerLine, 9));
+                }
+                return strlen($headerLine);
+            });
+            curl_setopt($ch, CURLOPT_WRITEFUNCTION, static function ($chRef, $chunk) use (&$respBody, &$respTooLarge, $maxBytes) {
+                $len = strlen($chunk);
+                if ((strlen($respBody) + $len) > $maxBytes) {
+                    $respTooLarge = true;
+                    return 0;
+                }
+                $respBody .= $chunk;
+                return $len;
+            });
+
+            curl_exec($ch);
+            $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $err = $respTooLarge ? 'Remote response exceeded 64 MB limit.' : curl_error($ch);
+            curl_close($ch);
+
+            if ($respTooLarge) {
+                return ['status' => 413, 'body' => '', 'json' => null, 'error' => $err];
+            }
+
+            if ($followRedirects && in_array($status, [301, 302, 303, 307, 308], true) && $location !== '' && $hop < $maxHops) {
+                $resolvedNext = UrlValidator::resolveRedirectUrl($currentUrl, $location);
+                if ($resolvedNext === null) {
+                    return ['status' => 403, 'body' => '', 'json' => null, 'error' => 'Invalid redirect Location header.'];
+                }
+                $currentUrl = $resolvedNext;
+                $currentMethod = 'GET';
+                continue;
+            }
+
+            return [
+                'status' => $status,
+                'body'   => $respBody,
+                'json'   => $respBody !== '' ? @json_decode($respBody, true) : null,
+                'error'  => $err
+            ];
         }
 
-        $ch = curl_init($url);
-        curl_setopt($ch, CURLOPT_CUSTOMREQUEST, strtoupper($method));
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, $followRedirects);
-        curl_setopt($ch, CURLOPT_MAXREDIRS, 3);
-        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 8);
-        curl_setopt($ch, CURLOPT_TIMEOUT, $timeout);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
-        curl_setopt($ch, CURLOPT_NOSIGNAL, true);
-        curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
-        if (defined('CURLPROTO_HTTPS')) {
-            curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
-        }
-        if ($payload !== '') {
-            curl_setopt($ch, CURLOPT_POSTFIELDS, $payload);
-        }
-        $respBody = curl_exec($ch);
-        $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $err = curl_error($ch);
-        curl_close($ch);
-
-        return [
-            'status' => $status,
-            'body'   => is_string($respBody) ? $respBody : '',
-            'json'   => is_string($respBody) ? @json_decode($respBody, true) : null,
-            'error'  => $err
-        ];
+        return ['status' => 502, 'body' => '', 'json' => null, 'error' => 'Too many redirects.'];
     }
 
     public function listDir(string $relPath = ''): array {
@@ -262,6 +418,69 @@ class OneDriveStorageDriver implements StorageDriverInterface {
         return ($res['status'] >= 200 && $res['status'] < 300) ? $res['body'] : null;
     }
 
+    /**
+     * Streams a readable PHP stream resource into a validated Microsoft Graph chunked upload session
+     * without loading the full file into memory (SEC-2026-M06).
+     *
+     * @param resource $stream
+     */
+    private function uploadChunkedStream(string $rel, $stream, int $totalLen): bool {
+        if ($totalLen <= 0) {
+            return false;
+        }
+        $sess = $this->graphRequest('POST', $this->buildGraphItemUrl($rel, '/createUploadSession'), [
+            'item' => ['@microsoft.graph.conflictBehavior' => 'replace']
+        ]);
+        if ($sess['status'] < 200 || $sess['status'] >= 300 || empty($sess['json']['uploadUrl']) || !is_string($sess['json']['uploadUrl'])) {
+            return false;
+        }
+        $uploadUrl = trim($sess['json']['uploadUrl']);
+        $urlCheck = self::validateMicrosoftUrl($uploadUrl, 'upload');
+        if (empty($urlCheck['valid'])) {
+            return false;
+        }
+
+        $off = 0;
+        while ($off < $totalLen) {
+            $toRead = min(self::CHUNK_SIZE, $totalLen - $off);
+            $chunk = fread($stream, $toRead);
+            if (!is_string($chunk) || $chunk === '') {
+                return false;
+            }
+            $chunkLen = strlen($chunk);
+            $end = $off + $chunkLen - 1;
+
+            $ch = curl_init($uploadUrl);
+            curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'PUT');
+            curl_setopt($ch, CURLOPT_POSTFIELDS, $chunk);
+            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
+            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 8);
+            curl_setopt($ch, CURLOPT_TIMEOUT, 60);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
+            curl_setopt($ch, CURLOPT_NOSIGNAL, true);
+            curl_setopt($ch, CURLOPT_HTTPHEADER, [
+                'Content-Length: ' . $chunkLen,
+                'Content-Range: bytes ' . $off . '-' . $end . '/' . $totalLen
+            ]);
+            if (defined('CURLPROTO_HTTPS')) {
+                curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+            }
+            if (!empty($urlCheck['curl_resolve']) && defined('CURLOPT_RESOLVE')) {
+                curl_setopt($ch, CURLOPT_RESOLVE, [$urlCheck['curl_resolve']]);
+            }
+            curl_exec($ch);
+            $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            curl_close($ch);
+            if ($code < 200 || $code >= 300) {
+                return false;
+            }
+            $off += $chunkLen;
+        }
+        return true;
+    }
+
     public function putContent(string $relPath, string $content, string $mime = 'application/octet-stream'): bool {
         $rel = $this->normalizeRel($relPath);
         if ($rel === '') return false;
@@ -272,48 +491,45 @@ class OneDriveStorageDriver implements StorageDriverInterface {
             return ($res['status'] >= 200 && $res['status'] < 300);
         }
 
-        // Chunked Graph upload session (3.2 MiB multiples of 320 KiB per Microsoft spec)
-        $sess = $this->graphRequest('POST', $this->buildGraphItemUrl($rel, '/createUploadSession'), [
-            'item' => ['@microsoft.graph.conflictBehavior' => 'replace']
-        ]);
-        if ($sess['status'] < 200 || $sess['status'] >= 300 || empty($sess['json']['uploadUrl'])) {
+        $tmp = @fopen('php://temp', 'r+b');
+        if ($tmp === false) {
             return false;
         }
-        $uploadUrl = (string)$sess['json']['uploadUrl'];
-        $chunkSize = 3276800; // 10 * 320 KiB
-        for ($off = 0; $off < $len; $off += $chunkSize) {
-            $chunk = substr($content, $off, $chunkSize);
-            $end = $off + strlen($chunk) - 1;
-            $ch = curl_init($uploadUrl);
-            curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'PUT');
-            curl_setopt($ch, CURLOPT_POSTFIELDS, $chunk);
-            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($ch, CURLOPT_TIMEOUT, 60);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
-            curl_setopt($ch, CURLOPT_NOSIGNAL, true);
-            curl_setopt($ch, CURLOPT_HTTPHEADER, [
-                'Content-Length: ' . strlen($chunk),
-                'Content-Range: bytes ' . $off . '-' . $end . '/' . $len
-            ]);
-            if (defined('CURLPROTO_HTTPS')) {
-                curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
-            }
-            curl_exec($ch);
-            $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            curl_close($ch);
-            if ($code < 200 || $code >= 300) {
-                return false;
-            }
+        fwrite($tmp, $content);
+        rewind($tmp);
+        try {
+            return $this->uploadChunkedStream($rel, $tmp, $len);
+        } finally {
+            fclose($tmp);
         }
-        return true;
     }
 
     public function putFile(string $relPath, string $localTmpPath, string $mime = 'application/octet-stream'): bool {
-        if (!is_file($localTmpPath) || !is_readable($localTmpPath)) return false;
-        $bytes = @file_get_contents($localTmpPath);
-        if ($bytes === false) return false;
-        return $this->putContent($relPath, $bytes, $mime);
+        $rel = $this->normalizeRel($relPath);
+        if ($rel === '' || !is_file($localTmpPath) || !is_readable($localTmpPath)) {
+            return false;
+        }
+        $size = @filesize($localTmpPath);
+        if ($size === false || $size < 0) {
+            return false;
+        }
+        if ($size <= self::SIMPLE_UPLOAD_LIMIT) {
+            $bytes = @file_get_contents($localTmpPath);
+            if ($bytes === false) {
+                return false;
+            }
+            return $this->putContent($rel, $bytes, $mime);
+        }
+        // Security (SEC-2026-M06): Stream files > 4 MiB in bounded 3.2 MiB chunks without full-file RAM buffering
+        $fh = @fopen($localTmpPath, 'rb');
+        if ($fh === false) {
+            return false;
+        }
+        try {
+            return $this->uploadChunkedStream($rel, $fh, (int)$size);
+        } finally {
+            fclose($fh);
+        }
     }
 
     public function delete(string $relPath): bool {

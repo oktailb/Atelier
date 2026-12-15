@@ -156,6 +156,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026M03ExtRbacOverridesAndNoResharePersistence();
         $this->testSec2026M04FullSessionWipeOnLogout();
         $this->testSec2026M05MaxDownloadsEnforcementAndPollMetadataPrivacy();
+        $this->testSec2026M06GitAndOneDriveDriverHardening();
 
         $_SESSION = $saved_session;
 
@@ -12534,6 +12535,77 @@ PHP;
             \Atelier\Kernel\Data\AtelierStore::resetCache();
             if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
         }
+    }
+
+    /**
+     * SEC-2026-M06:
+     *   1. GitRemoteStorageDriver: rejects `..` / multi-segment traversal in `$repo`, validates `download_url`
+     *      domain/scheme allowlist, and never leaks PAT cross-origin.
+     *   2. OneDriveStorageDriver: disables CURLOPT_FOLLOWLOCATION everywhere, validates `uploadUrl`/download hops
+     *      with Microsoft host allowlist + UrlValidator + CURLOPT_RESOLVE, and streams `putFile()` (> 4 MiB) in
+     *      bounded 3.2 MiB chunks without loading full files into RAM.
+     */
+    private function testSec2026M06GitAndOneDriveDriverHardening(): void {
+        echo "\n🧪 [SEC-2026-M06] GitRemoteStorageDriver (PAT/download_url + repo traversal) & OneDriveStorageDriver (SSRF/redirect/streaming)...\n";
+
+        // 1. GitRemoteStorageDriver repo slug sanitization
+        $slugOk = \Atelier\Kernel\Storage\GitRemoteStorageDriver::sanitizeRepoSlug('gallustech/docs', 'github') === 'gallustech/docs'
+            && \Atelier\Kernel\Storage\GitRemoteStorageDriver::sanitizeRepoSlug('org/sub/project', 'gitlab') === 'org/sub/project'
+            && \Atelier\Kernel\Storage\GitRemoteStorageDriver::sanitizeRepoSlug('org/sub/project', 'github') === ''
+            && \Atelier\Kernel\Storage\GitRemoteStorageDriver::sanitizeRepoSlug('owner/../admin', 'github') === ''
+            && \Atelier\Kernel\Storage\GitRemoteStorageDriver::sanitizeRepoSlug('owner/..', 'gitlab') === ''
+            && \Atelier\Kernel\Storage\GitRemoteStorageDriver::sanitizeRepoSlug('../evil', 'gitea') === ''
+            && \Atelier\Kernel\Storage\GitRemoteStorageDriver::sanitizeRepoSlug("owner/repo\nX-Injected: 1", 'github') === '';
+
+        $travDriver = new \Atelier\Kernel\Storage\GitRemoteStorageDriver([
+            'provider' => 'github', 'repo' => 'owner/../secret', 'pat_token' => 'ghp_secret'
+        ]);
+        $travThrows = false;
+        try {
+            $travDriver->buildContentsUrl('readme.md');
+        } catch (\InvalidArgumentException $e) {
+            $travThrows = true;
+        }
+        $travTestConn = $travDriver->testConnection();
+
+        // 2. GitRemoteStorageDriver download_url allowlist & same-origin auth isolation
+        $gh = new \Atelier\Kernel\Storage\GitRemoteStorageDriver([
+            'provider' => 'github', 'owner' => 'gallustech', 'repo' => 'docs', 'pat_token' => 'ghp_secret'
+        ]);
+        $dlUrlOk = $gh->isAllowedDownloadUrl('https://raw.githubusercontent.com/gallustech/docs/main/a.txt') === true
+            && $gh->isAllowedDownloadUrl('https://api.github.com/repos/gallustech/docs/contents/a.txt') === true
+            && $gh->isAllowedDownloadUrl('https://evil.attacker.example/steal-pat') === false
+            && $gh->isAllowedDownloadUrl('http://raw.githubusercontent.com/gallustech/docs/main/a.txt') === false
+            && $gh->isAllowedDownloadUrl('https://169.254.169.254/latest/meta-data/') === false
+            && $gh->isSameOriginAsApiBase('https://raw.githubusercontent.com/gallustech/docs/main/a.txt') === false
+            && $gh->isSameOriginAsApiBase('https://api.github.com/repos/gallustech/docs/contents/a.txt') === true;
+
+        // 3. OneDriveStorageDriver host/URL validation (no DNS call needed via resolveDns=false)
+        $odUrlOk = \Atelier\Kernel\Storage\OneDriveStorageDriver::validateMicrosoftUrl('https://graph.microsoft.com/v1.0/me/drive', 'graph', false)['valid'] === true
+            && \Atelier\Kernel\Storage\OneDriveStorageDriver::validateMicrosoftUrl('https://contoso.sharepoint.com/_api/v2.0/drives/1/upload', 'upload', false)['valid'] === true
+            && \Atelier\Kernel\Storage\OneDriveStorageDriver::validateMicrosoftUrl('https://api.onedrive.com/rup/abc', 'upload', false)['valid'] === true
+            && \Atelier\Kernel\Storage\OneDriveStorageDriver::validateMicrosoftUrl('https://evil.example.com/upload', 'upload', false)['valid'] === false
+            && \Atelier\Kernel\Storage\OneDriveStorageDriver::validateMicrosoftUrl('http://contoso.sharepoint.com/upload', 'upload', false)['valid'] === false
+            && \Atelier\Kernel\Storage\OneDriveStorageDriver::validateMicrosoftUrl('https://169.254.169.254/latest/meta-data/', 'upload', false)['valid'] === false
+            && \Atelier\Kernel\Storage\OneDriveStorageDriver::validateMicrosoftUrl('https://graph.microsoft.com:8443/v1.0/me', 'graph', false)['valid'] === false
+            && \Atelier\Kernel\Storage\OneDriveStorageDriver::validateMicrosoftUrl('https://user:pass@graph.microsoft.com/v1.0/me', 'graph', false)['valid'] === false;
+
+        // 4. Static invariants: no CURLOPT_FOLLOWLOCATION true, CURLOPT_RESOLVE present, streaming putFile
+        $gitSrc = (string)@file_get_contents($this->base_dir . '/system/kernel/Storage/GitRemoteStorageDriver.php');
+        $odSrc = (string)@file_get_contents($this->base_dir . '/system/kernel/Storage/OneDriveStorageDriver.php');
+        $invariantsOk = strpos($gitSrc, 'isAllowedDownloadUrl(') !== false
+            && strpos($gitSrc, '$sendAuth = $this->isSameOriginAsApiBase($dlUrl)') !== false
+            && strpos($odSrc, 'CURLOPT_FOLLOWLOCATION, $followRedirects') === false
+            && strpos($odSrc, 'CURLOPT_FOLLOWLOCATION, true') === false
+            && strpos($odSrc, 'CURLOPT_FOLLOWLOCATION, false') !== false
+            && strpos($odSrc, 'CURLOPT_RESOLVE') !== false
+            && strpos($odSrc, 'uploadChunkedStream(') !== false
+            && strpos($odSrc, 'fopen($localTmpPath, \'rb\')') !== false;
+
+        $this->assert(
+            "SEC-2026-M06: GitRemoteStorageDriver (rejet '..' repo, filtrage download_url & isolation PAT) et OneDriveStorageDriver (sans FOLLOWLOCATION, validation uploadUrl + DNS pinning + streaming putFile)",
+            $slugOk && $travThrows && empty($travTestConn['success']) && $dlUrlOk && $odUrlOk && $invariantsOk
+        );
     }
 }
 

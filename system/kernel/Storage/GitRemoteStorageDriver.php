@@ -35,13 +35,46 @@ class GitRemoteStorageDriver implements StorageDriverInterface {
         $this->apiBase = rtrim(trim((string)($config['api_base'] ?? '')), '/');
         $owner = trim(str_replace('\\', '/', (string)($config['owner'] ?? '')), '/');
         $repoRaw = trim(str_replace('\\', '/', (string)($config['repo'] ?? '')), '/');
-        $this->repo = ($owner !== '' && $repoRaw !== '' && strpos($repoRaw, '/') === false)
+        $combinedRepo = ($owner !== '' && $repoRaw !== '' && strpos($repoRaw, '/') === false)
             ? ($owner . '/' . $repoRaw)
             : $repoRaw;
+        $this->repo = self::sanitizeRepoSlug($combinedRepo, $this->provider);
         $this->branch = trim((string)($config['branch'] ?? 'main')) ?: 'main';
-        $this->basePath = trim(str_replace('\\', '/', (string)($config['base_path'] ?? '')), '/');
+        $rawBasePath = (string)($config['base_path'] ?? '');
+        $this->basePath = $rawBasePath !== '' ? $this->normalizeRel($rawBasePath) : '';
         $this->patToken = trim((string)($config['pat_token'] ?? ($config['bearer_token'] ?? '')));
         $this->allowPrivateLan = !empty($config['allow_private_lan']);
+    }
+
+    /**
+     * Validates a Git repository slug (`owner/repo`, or nested `group/subgroup/repo` for GitLab)
+     * and rejects any dot-segment (`..`, `.`), empty segment, control character, or unsafe character.
+     */
+    public static function sanitizeRepoSlug(string $repo, string $provider = 'github'): string {
+        $clean = trim(str_replace('\\', '/', $repo), '/');
+        if ($clean === '' || preg_match('/[\x00-\x1f\x7f]/', $clean)) {
+            return '';
+        }
+        $parts = explode('/', $clean);
+        $count = count($parts);
+        if ($provider === 'gitlab') {
+            if ($count < 2 || $count > 10) {
+                return '';
+            }
+        } else {
+            if ($count !== 2) {
+                return '';
+            }
+        }
+        foreach ($parts as $seg) {
+            if ($seg === '' || $seg === '.' || $seg === '..') {
+                return '';
+            }
+            if (!preg_match('/^[A-Za-z0-9._-]{1,128}$/', $seg)) {
+                return '';
+            }
+        }
+        return implode('/', $parts);
     }
 
     public function getDriverName(): string {
@@ -92,6 +125,9 @@ class GitRemoteStorageDriver implements StorageDriverInterface {
      * Builds provider-specific REST URLs for repository inspection & file operations (unit-testable).
      */
     public function buildContentsUrl(string $relPath, bool $forListing = false): string {
+        if ($this->repo === '') {
+            throw new \InvalidArgumentException('Invalid Git repository slug.');
+        }
         $base = $this->getEffectiveApiBase();
         $full = $this->fullRepoPath($relPath);
         $encBranch = rawurlencode($this->branch);
@@ -111,7 +147,67 @@ class GitRemoteStorageDriver implements StorageDriverInterface {
         return $base . '/repos/' . $repoClean . '/contents' . $pathPart . '?ref=' . $encBranch;
     }
 
-    private function apiRequest(string $method, string $url, ?array $jsonBody = null, array $extraHeaders = [], int $timeout = 25): array {
+    /**
+     * Extracts a canonical origin key ("scheme://host:port") or null for invalid URLs.
+     */
+    private static function extractCanonicalOrigin(string $url): ?string {
+        if ($url === '' || preg_match('/[\x00-\x1f\x7f]/', $url)) {
+            return null;
+        }
+        $p = @parse_url($url);
+        if (!is_array($p) || empty($p['scheme']) || empty($p['host'])) {
+            return null;
+        }
+        if (isset($p['user']) || isset($p['pass'])) {
+            return null;
+        }
+        $scheme = strtolower((string)$p['scheme']);
+        if ($scheme !== 'https' && $scheme !== 'http') {
+            return null;
+        }
+        $host = rtrim(strtolower(trim((string)$p['host'], '[]')), '.');
+        if ($host === '') {
+            return null;
+        }
+        $port = isset($p['port']) ? (int)$p['port'] : ($scheme === 'https' ? 443 : 80);
+        if ($port < 1 || $port > 65535) {
+            return null;
+        }
+        return $scheme . '://' . $host . ':' . $port;
+    }
+
+    /**
+     * Checks whether a remote URL shares the exact origin (scheme, host, port) with the configured API base.
+     */
+    public function isSameOriginAsApiBase(string $url): bool {
+        $baseOrigin = self::extractCanonicalOrigin($this->getEffectiveApiBase());
+        $targetOrigin = self::extractCanonicalOrigin($url);
+        return ($baseOrigin !== null && $targetOrigin !== null && $baseOrigin === $targetOrigin);
+    }
+
+    /**
+     * Validates a provider-supplied raw `download_url` before fetching it (SEC-2026-M06):
+     * allows only same-origin URLs or official GitHub raw hosts when targeting api.github.com.
+     */
+    public function isAllowedDownloadUrl(string $downloadUrl): bool {
+        $targetOrigin = self::extractCanonicalOrigin($downloadUrl);
+        $baseOrigin = self::extractCanonicalOrigin($this->getEffectiveApiBase());
+        if ($targetOrigin === null || $baseOrigin === null) {
+            return false;
+        }
+        if ($targetOrigin === $baseOrigin) {
+            return true;
+        }
+        if ($this->provider === 'github' && $baseOrigin === 'https://api.github.com:443') {
+            return in_array($targetOrigin, [
+                'https://raw.githubusercontent.com:443',
+                'https://objects.githubusercontent.com:443'
+            ], true);
+        }
+        return false;
+    }
+
+    private function apiRequest(string $method, string $url, ?array $jsonBody = null, array $extraHeaders = [], int $timeout = 25, bool $sendAuth = true): array {
         $check = UrlValidator::validateExternalUrl($url, $this->allowPrivateLan);
         if (empty($check['valid'])) {
             throw new \RuntimeException($check['error'] ?? 'Blocked Git API URL.');
@@ -124,7 +220,7 @@ class GitRemoteStorageDriver implements StorageDriverInterface {
         if ($this->provider === 'github') {
             $headers[] = 'X-GitHub-Api-Version: 2022-11-28';
         }
-        if ($this->patToken !== '') {
+        if ($sendAuth && $this->patToken !== '') {
             if ($this->provider === 'gitlab') {
                 $headers[] = 'PRIVATE-TOKEN: ' . $this->patToken;
             } elseif ($this->provider === 'gitea') {
@@ -278,8 +374,14 @@ class GitRemoteStorageDriver implements StorageDriverInterface {
             $raw = $this->apiRequest('GET', $rawUrl, null, ['Accept: application/octet-stream'], 45);
             return ($raw['status'] >= 200 && $raw['status'] < 300) ? $raw['body'] : null;
         }
-        if ($this->provider === 'github' && !empty($j['download_url'])) {
-            $raw = $this->apiRequest('GET', (string)$j['download_url'], null, ['Accept: application/octet-stream'], 45);
+        if ($this->provider === 'github' && !empty($j['download_url']) && is_string($j['download_url'])) {
+            $dlUrl = trim($j['download_url']);
+            // Security (SEC-2026-M06): Reject untrusted/cross-origin download_url targets and never leak PAT cross-origin
+            if (!$this->isAllowedDownloadUrl($dlUrl)) {
+                return null;
+            }
+            $sendAuth = $this->isSameOriginAsApiBase($dlUrl);
+            $raw = $this->apiRequest('GET', $dlUrl, null, ['Accept: application/octet-stream'], 45, $sendAuth);
             return ($raw['status'] >= 200 && $raw['status'] < 300) ? $raw['body'] : null;
         }
         return null;
