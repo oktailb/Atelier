@@ -16,10 +16,13 @@ namespace Atelier\Apps\Calendar\Backend;
 
 use Atelier\Kernel\Auth\AuditLogger;
 use Atelier\Kernel\Auth\AuthManager;
+use Atelier\Kernel\Auth\UserManager;
 use Atelier\Kernel\Config\ConfigStore;
 use Atelier\Kernel\Data\AtelierStore;
 use Atelier\Kernel\Mail\Mailer;
+use Atelier\Kernel\Security\CryptoPolicyService;
 use Atelier\Kernel\Security\PathValidator;
+use Atelier\Kernel\Security\RateLimiter;
 use Atelier\Kernel\Security\UrlValidator;
 
 class CalendarService {
@@ -1047,6 +1050,19 @@ class CalendarService {
             ? self::sanitizeAutomations($input['automations'])
             : (is_array($prevAutomations) ? $prevAutomations : []);
 
+        // SEC-2026-M02: Collaborators with `write` ACL on someone else's calendar cannot add/modify `create_mom` rules writing into the owner's home
+        if ($access !== 'owner' && array_key_exists('automations', $input) && is_array($input['automations'])) {
+            foreach ($automations as $aRule) {
+                if (is_array($aRule) && (($aRule['action'] ?? '') === 'create_mom')) {
+                    return [
+                        'success' => false,
+                        'status'  => 403,
+                        'error'   => 'Only the calendar owner can configure MoM file-creation automations on this calendar.'
+                    ];
+                }
+            }
+        }
+
         $conflicts = $allDay ? [] : self::findConflicts($projectRoot, $actorId, $startTs, $endTs, $eventId);
         $now = time();
 
@@ -1571,7 +1587,8 @@ class CalendarService {
         ?array $owner,
         array $rule,
         int $occStart,
-        int $occEnd
+        int $occEnd,
+        ?int $triggerActorId = null
     ): array {
         $action = (string)($rule['action'] ?? '');
         $cfg = is_array($rule['config'] ?? null) ? $rule['config'] : [];
@@ -1603,6 +1620,17 @@ class CalendarService {
         };
 
         if ($action === 'create_mom') {
+            $calOwnerId = (int)($cal['owner_user_id'] ?? 0);
+            // SEC-2026-M02: Restrict MoM writes into `users/<owner>` strictly to the calendar owner
+            if ($triggerActorId !== null && $calOwnerId > 0 && $triggerActorId !== $calOwnerId) {
+                return [
+                    'success' => false,
+                    'status'  => 403,
+                    'action'  => $action,
+                    'error'   => 'Only the calendar owner can generate MoM files in the owner home directory.'
+                ];
+            }
+
             $mediaDir = rtrim(str_replace('\\', '/', $projectRoot), '/') . '/storage/media';
             if (is_file($projectRoot . '/config/config.php')) {
                 $cfgArr = ConfigStore::loadConfig($projectRoot);
@@ -1610,8 +1638,19 @@ class CalendarService {
                     $mediaDir = rtrim(str_replace('\\', '/', (string)$cfgArr['base_dir']), '/');
                 }
             }
-            $subDir = trim(str_replace('\\', '/', (string)($cfg['dir'] ?? 'Documents')), '/');
-            if ($subDir === '' || strpos($subDir, '..') !== false) $subDir = 'Documents';
+            $rawSubDir = trim(str_replace('\\', '/', (string)($cfg['dir'] ?? 'Documents')), '/');
+            $safeSegs = [];
+            if ($rawSubDir !== '') {
+                foreach (explode('/', $rawSubDir) as $seg) {
+                    $seg = trim($seg);
+                    if ($seg === '' || $seg === '.' || $seg === '..' || strpos($seg, '.') === 0 || preg_match('/[\x00-\x1f\x7f]/', $seg)) {
+                        $safeSegs = [];
+                        break;
+                    }
+                    $safeSegs[] = $seg;
+                }
+            }
+            $subDir = !empty($safeSegs) ? implode('/', $safeSegs) : 'Documents';
             $rawTitle = (string)($ev['title'] ?? 'reunion');
             $asciiTitle = function_exists('iconv') ? (@iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $rawTitle) ?: $rawTitle) : $rawTitle;
             $slug = trim((string)preg_replace('/[^a-zA-Z0-9_-]+/', '-', $asciiTitle), '-');
@@ -1620,6 +1659,16 @@ class CalendarService {
             $filename = "MoM_{$dateIso}_{$slug}.md";
 
             if ($owner && !empty($owner['username'])) {
+                // SEC-2026-M02: Block server-side plaintext writes into user homes when E2EE is enabled
+                if (CryptoPolicyService::isUserE2eeEnabled($projectRoot)) {
+                    return [
+                        'success' => false,
+                        'status'  => 403,
+                        'code'    => 'e2ee_server_write_blocked',
+                        'action'  => $action,
+                        'error'   => 'Server-side plaintext MoM creation in user home is blocked while E2EE is active.'
+                    ];
+                }
                 $uname = preg_replace('/[^a-zA-Z0-9._-]/', '', (string)$owner['username']);
                 $usersRoot = PathValidator::getUsersRoot($mediaDir);
                 $targetDir = $usersRoot . '/' . $uname . '/' . $subDir;
@@ -1629,23 +1678,36 @@ class CalendarService {
                 $relPath = 'MoM/' . $filename;
             }
 
-            if (!is_dir($targetDir)) {
-                @mkdir($targetDir, 0755, true);
-            }
+            $attMd = !empty($attendees)
+                ? implode("\n", array_map(static fn($a) => "- **{$a['name']}**" . (!empty($a['email']) ? " (`{$a['email']}`)" : '') . " — *" . ($a['status'] ?? 'pending') . "*", $attendees))
+                : "- {$ownerName}";
+            $md = "# 📝 Compte-Rendu (MoM) — {$ev['title']}\n\n"
+                . "- **Date** : {$startStr} – {$endStr} ({$tzName})\n"
+                . "- **Organisateur** : {$ownerName}\n"
+                . (!empty($ev['location']) ? "- **Lieu / Visio** : {$ev['location']}\n" : '')
+                . "\n## 👥 Participants\n{$attMd}\n\n"
+                . "## 📋 Ordre du jour & Contexte\n"
+                . (!empty($ev['description']) ? "{$ev['description']}\n\n" : "_À compléter._\n\n")
+                . "## ✅ Décisions\n- \n\n"
+                . "## 🚀 Actions à suivre\n- [ ] \n";
+
             $fullPath = $targetDir . '/' . $filename;
             if (!file_exists($fullPath)) {
-                $attMd = !empty($attendees)
-                    ? implode("\n", array_map(static fn($a) => "- **{$a['name']}**" . (!empty($a['email']) ? " (`{$a['email']}`)" : '') . " — *" . ($a['status'] ?? 'pending') . "*", $attendees))
-                    : "- {$ownerName}";
-                $md = "# 📝 Compte-Rendu (MoM) — {$ev['title']}\n\n"
-                    . "- **Date** : {$startStr} – {$endStr} ({$tzName})\n"
-                    . "- **Organisateur** : {$ownerName}\n"
-                    . (!empty($ev['location']) ? "- **Lieu / Visio** : {$ev['location']}\n" : '')
-                    . "\n## 👥 Participants\n{$attMd}\n\n"
-                    . "## 📋 Ordre du jour & Contexte\n"
-                    . (!empty($ev['description']) ? "{$ev['description']}\n\n" : "_À compléter._\n\n")
-                    . "## ✅ Décisions\n- \n\n"
-                    . "## 🚀 Actions à suivre\n- [ ] \n";
+                // SEC-2026-M02: Enforce owner disk quota before writing MoM file
+                if ($owner && !empty($owner['username'])) {
+                    $qInfo = UserManager::getUserQuotaInfo($projectRoot, $mediaDir, $owner);
+                    if (!empty($qInfo['is_limited']) && ((int)$qInfo['used_bytes'] + strlen($md)) > (int)$qInfo['quota_bytes']) {
+                        return [
+                            'success' => false,
+                            'status'  => 413,
+                            'action'  => $action,
+                            'error'   => 'Storage quota exceeded.'
+                        ];
+                    }
+                }
+                if (!is_dir($targetDir)) {
+                    @mkdir($targetDir, 0755, true);
+                }
                 if (@file_put_contents($fullPath, $md, LOCK_EX) === false) {
                     return ['success' => false, 'action' => $action, 'error' => 'Unable to write MoM file.'];
                 }
@@ -1673,7 +1735,7 @@ class CalendarService {
                 $ownerEm = trim((string)($owner['email'] ?? ''));
                 if ($ownerEm !== '' && filter_var($ownerEm, FILTER_VALIDATE_EMAIL)) $recipients[] = $ownerEm;
             }
-            $recipients = array_values(array_unique($recipients));
+            $recipients = array_slice(array_values(array_unique($recipients)), 0, 20);
             if (empty($recipients)) {
                 return ['success' => false, 'action' => $action, 'error' => 'No valid recipient email configured.'];
             }
@@ -1773,6 +1835,13 @@ class CalendarService {
      * Manually triggers an event's attached automations immediately (owner/write ACL enforced).
      */
     public static function runEventAutomationsNow(string $projectRoot, int $actorId, int $eventId, ?string $ruleId = null): array {
+        // SEC-2026-M02: Rate-limit manual event automation triggers (prevents SMTP / MoM flood)
+        $rlKey = 'cal_auto_run_' . md5($actorId . '|' . RateLimiter::getClientIp());
+        if (!RateLimiter::check($rlKey, 10, 60)) {
+            return ['success' => false, 'status' => 429, 'error' => 'Too many calendar automation requests. Please retry shortly.'];
+        }
+        RateLimiter::increment($rlKey);
+
         $store = AtelierStore::forRoot($projectRoot);
         $ev = $store->selectOne('calendar_events', ['id' => $eventId]);
         if (!$ev) {
@@ -1794,12 +1863,31 @@ class CalendarService {
         }
 
         $results = [];
+        $anySuccess = false;
+        $firstErrorStatus = null;
+        $firstErrorMsg = null;
         foreach ($rules as $rule) {
             if ($ruleId !== null && $ruleId !== '' && ($rule['id'] ?? '') !== $ruleId) continue;
             $freshEv = $store->selectOne('calendar_events', ['id' => $eventId]) ?: $ev;
-            $results[] = self::executeAutomationRule($projectRoot, $freshEv, $cal, $owner, $rule, (int)$ev['start_ts'], (int)$ev['end_ts']);
+            $res = self::executeAutomationRule($projectRoot, $freshEv, $cal, $owner, $rule, (int)$ev['start_ts'], (int)$ev['end_ts'], $actorId);
+            $results[] = $res;
+            if (!empty($res['success'])) {
+                $anySuccess = true;
+            } elseif ($firstErrorStatus === null && !empty($res['status'])) {
+                $firstErrorStatus = (int)$res['status'];
+                $firstErrorMsg = (string)($res['error'] ?? 'Automation rule blocked.');
+            }
         }
         $updatedEv = $store->selectOne('calendar_events', ['id' => $eventId]) ?: $ev;
+        if (!$anySuccess && $firstErrorStatus !== null && in_array($firstErrorStatus, [403, 413, 429], true)) {
+            return [
+                'success'  => false,
+                'status'   => $firstErrorStatus,
+                'error'    => $firstErrorMsg,
+                'results'  => $results,
+                'vfs_path' => (string)($updatedEv['vfs_path'] ?? '')
+            ];
+        }
         return [
             'success'  => true,
             'status'   => 200,

@@ -152,6 +152,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026H15SecretOriginPurgeAuditCheckpointAndVaultAtomicRotation();
         $this->testSec2026H16E2eeHistoryWorkerCspAndNonce();
         $this->testSec2026M01UndefinedMethodFixes();
+        $this->testSec2026M02CalendarMomE2eeQuotaAndAutomationRateLimit();
 
         $_SESSION = $saved_session;
 
@@ -12125,6 +12126,138 @@ PHP;
                 $csrfFixed && $quotaFixed
             );
         } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-M02: Calendar `create_mom` cross-user isolation (owner-only), dot-dir guard,
+     * disk quota enforcement (413), E2EE server-write block (403), and RateLimiter (429) on
+     * `calendar_run_event_automations` & `automation_test_rule`.
+     */
+    private function testSec2026M02CalendarMomE2eeQuotaAndAutomationRateLimit(): void {
+        echo "\n🧪 [SEC-2026-M02] Isolation MoM Calendrier (propriétaire, quota 413, E2EE 403) & rate-limit automatisations (429)...\n";
+
+        require_once $this->base_dir . '/apps/calendar/backend/CalendarService.php';
+        $savedSess = $_SESSION;
+        $tmpRoot = sys_get_temp_dir() . '/atelier_m02_' . bin2hex(random_bytes(4));
+        $tmpMedia = $tmpRoot . '/storage/media';
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpMedia, 0755, true);
+        $rlKeysToClear = [];
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            $uAlice = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username'    => 'm02_alice',
+                'password'    => 'AlicePassM02!@#',
+                'role'        => 'user',
+                'email'       => 'm02_alice@example.test',
+                'quota_bytes' => 1048576
+            ]);
+            $uBob = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username'    => 'm02_bob',
+                'password'    => 'BobPassM02!@#',
+                'role'        => 'user',
+                'email'       => 'm02_bob@example.test',
+                'quota_bytes' => 1048576
+            ]);
+            $aliceId = (int)$uAlice['user']['id'];
+            $bobId = (int)$uBob['user']['id'];
+            $rlKeysToClear[] = 'cal_auto_run_' . md5($aliceId . '|' . \Atelier\Kernel\Security\RateLimiter::getClientIp());
+            $rlKeysToClear[] = 'cal_auto_run_' . md5($bobId . '|' . \Atelier\Kernel\Security\RateLimiter::getClientIp());
+            $rlKeysToClear[] = 'auto_test_rule_' . md5($bobId . '|' . \Atelier\Kernel\Security\RateLimiter::getClientIp());
+
+            $calRes = \Atelier\Apps\Calendar\Backend\CalendarService::saveCalendar($tmpRoot, $aliceId, [
+                'name' => 'Alice Agenda'
+            ]);
+            $calId = (int)($calRes['calendar']['id'] ?? 0);
+            \Atelier\Apps\Calendar\Backend\CalendarService::shareCalendar($tmpRoot, $aliceId, $calId, 'user', $bobId, 'write');
+
+            $now = time();
+            // 1. Bob (write collaborator) CANNOT add a `create_mom` rule on Alice's calendar (403)
+            $bobSaveMom = \Atelier\Apps\Calendar\Backend\CalendarService::saveEvent($tmpRoot, $bobId, [
+                'calendar_id' => $calId,
+                'title'       => 'Sneaky MoM',
+                'start_ts'    => $now + 60,
+                'end_ts'      => $now + 1860,
+                'automations' => [['id' => 'r_bob', 'trigger' => 'on_start', 'action' => 'create_mom', 'config' => ['dir' => 'Documents']]]
+            ]);
+
+            // Alice creates legitimate event with `create_mom` pointing at a dot-dir (must fallback to Documents, never .private)
+            $aliceEv = \Atelier\Apps\Calendar\Backend\CalendarService::saveEvent($tmpRoot, $aliceId, [
+                'calendar_id' => $calId,
+                'title'       => 'Board Review',
+                'start_ts'    => $now + 60,
+                'end_ts'      => $now + 1860,
+                'automations' => [['id' => 'r_alice', 'trigger' => 'on_start', 'action' => 'create_mom', 'config' => ['dir' => '.private/leak']]]
+            ]);
+            $evId = (int)($aliceEv['event']['id'] ?? 0);
+
+            // 2. Bob CANNOT trigger Alice's `create_mom` rule via runEventAutomationsNow (403)
+            $bobRunMom = \Atelier\Apps\Calendar\Backend\CalendarService::runEventAutomationsNow($tmpRoot, $bobId, $evId, 'r_alice');
+
+            // 3. Alice over quota -> 413 Storage quota exceeded
+            \Atelier\Kernel\Data\AtelierStore::forRoot($tmpRoot)->update('users', ['quota_bytes' => 5], ['id' => $aliceId]);
+            $aliceQuota413 = \Atelier\Apps\Calendar\Backend\CalendarService::runEventAutomationsNow($tmpRoot, $aliceId, $evId, 'r_alice');
+            \Atelier\Kernel\Data\AtelierStore::forRoot($tmpRoot)->update('users', ['quota_bytes' => 1048576], ['id' => $aliceId]);
+
+            // 4. Alice with E2EE enabled -> 403 e2ee_server_write_blocked
+            \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($tmpRoot, $tmpMedia, [
+                'user_storage_mode' => \Atelier\Kernel\Security\CryptoPolicyService::MODE_E2EE_ENCRYPTED
+            ]);
+            $aliceE2ee403 = \Atelier\Apps\Calendar\Backend\CalendarService::runEventAutomationsNow($tmpRoot, $aliceId, $evId, 'r_alice');
+
+            // 5. Switch back to standard_webdav -> Alice succeeds (200) & dot-dir `.private/leak` falls back to `Documents`
+            \Atelier\Kernel\Security\CryptoPolicyService::savePolicy($tmpRoot, $tmpMedia, [
+                'user_storage_mode' => \Atelier\Kernel\Security\CryptoPolicyService::MODE_STANDARD_WEBDAV
+            ]);
+            $aliceOk = \Atelier\Apps\Calendar\Backend\CalendarService::runEventAutomationsNow($tmpRoot, $aliceId, $evId, 'r_alice');
+            $momPath = (string)($aliceOk['vfs_path'] ?? '');
+            $momSafePathOk = ($aliceOk['status'] ?? 0) === 200
+                && strpos($momPath, 'users/m02_alice/Documents/MoM_') === 0
+                && strpos($momPath, '.private') === false;
+
+            // 6. Rate-limit on runEventAutomationsNow (10/min -> 429) & automation_test_rule (15/min -> 429)
+            $calRl429 = false;
+            for ($i = 0; $i < 12; $i++) {
+                $r = \Atelier\Apps\Calendar\Backend\CalendarService::runEventAutomationsNow($tmpRoot, $aliceId, $evId, 'r_alice');
+                if (($r['status'] ?? 0) === 429) {
+                    $calRl429 = true;
+                    break;
+                }
+            }
+
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($uBob['user'], $tmpRoot);
+            $autoRl429 = false;
+            for ($i = 0; $i < 18; $i++) {
+                $r = \Atelier\Kernel\Actions\AutomationActions::handle('automation_test_rule', [], [
+                    'project_root' => $tmpRoot,
+                    'base_dir'     => $tmpMedia,
+                    'raw_body'     => ['rule_id' => 999999]
+                ]);
+                if (($r['status'] ?? 0) === 429) {
+                    $autoRl429 = true;
+                    break;
+                }
+            }
+
+            $this->assert(
+                "SEC-2026-M02: create_mom bloqué pour non-propriétaire (403), hors quota (413), sous E2EE (403), dot-dir neutralisé & rate-limit 429 sur calendar_run_event_automations + automation_test_rule",
+                ($bobSaveMom['status'] ?? 0) === 403
+                && ($bobRunMom['status'] ?? 0) === 403
+                && ($aliceQuota413['status'] ?? 0) === 413
+                && ($aliceE2ee403['status'] ?? 0) === 403
+                && $momSafePathOk
+                && $calRl429
+                && $autoRl429
+            );
+        } finally {
+            foreach ($rlKeysToClear as $k) {
+                \Atelier\Kernel\Security\RateLimiter::reset($k);
+            }
             $_SESSION = $savedSess;
             \Atelier\Kernel\Data\AtelierStore::resetCache();
             if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);

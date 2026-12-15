@@ -15,6 +15,7 @@ namespace Atelier\Kernel\Actions;
 
 use Atelier\Kernel\Auth\AuthManager;
 use Atelier\Kernel\Automation\AutomationEngine;
+use Atelier\Kernel\Security\RateLimiter;
 
 class AutomationActions {
 
@@ -72,6 +73,12 @@ class AutomationActions {
                 return ['status' => (int)($res['status'] ?? 200), 'data' => $res];
 
             case 'automation_test_rule':
+                // SEC-2026-M02: Rate-limit manual automation rule testing to prevent SMTP / Webhook relay spam
+                $rlKey = 'auto_test_rule_' . md5(($actorUid !== null ? (string)$actorUid : 'admin') . '|' . RateLimiter::getClientIp());
+                if (!RateLimiter::check($rlKey, 15, 60)) {
+                    return ['status' => 429, 'data' => ['success' => false, 'error' => 'Too many automation test requests. Please retry shortly.']];
+                }
+                RateLimiter::increment($rlKey);
                 $ruleId = (int)($in['rule_id'] ?? $in['id'] ?? 0);
                 $samplePath = (string)($in['target_path'] ?? $in['path'] ?? '');
                 $runSync = !array_key_exists('sync', $in) || !empty($in['sync']);
