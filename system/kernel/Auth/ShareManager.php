@@ -196,6 +196,7 @@ class ShareManager {
                 $link = $store->selectOne('share_links', ['token' => (string)$token]);
                 if (!$link || !empty($link['revoked_at'])) continue;
                 if (!empty($link['expires_at']) && (int)$link['expires_at'] < $now) continue;
+                if (!empty($link['max_downloads']) && (int)($link['download_count'] ?? 0) >= (int)$link['max_downloads']) continue;
                 $linkTarget = self::normalizeRelPath((string)($link['target_path'] ?? ''));
                 if ($linkTarget === '') continue;
                 $linkMode = strtolower((string)($link['mode'] ?? 'read'));
@@ -304,6 +305,73 @@ class ShareManager {
             }
         }
         return null;
+    }
+
+    /**
+     * SEC-2026-M05: Consumes a `max_downloads` slot when a download/raw stream (`thumb.php`, `archive.php`)
+     * relies on an unlocked session `share_links` token with a download cap.
+     * Never penalizes admins, home owners, or direct user/group share recipients.
+     */
+    public static function consumeUnlockedReadShareSlot(string $projectRoot, string $mediaDir, string $relPath): bool {
+        if (AuthManager::isAdminLoggedIn()) {
+            return true;
+        }
+        $rel = self::normalizeRelPath($relPath);
+        if ($rel === '') {
+            return true;
+        }
+        AuthManager::ensureSessionStarted();
+        $unlockedLinks = $_SESSION['atelier_unlocked_shares'] ?? [];
+        if (!is_array($unlockedLinks) || empty($unlockedLinks)) {
+            return true;
+        }
+
+        // If the logged-in user already has direct access (own home / user_shares), do not consume link quota
+        $user = AuthManager::getCurrentUser();
+        if ($user && !empty($user['id'])) {
+            $homeDir = self::normalizeRelPath((string)($user['home_dir'] ?? ('users/' . $user['username'])));
+            if ($homeDir !== '' && self::isPathWithin($rel, $homeDir)) {
+                return true;
+            }
+            $store = AtelierStore::forRoot($projectRoot);
+            $userId = (int)$user['id'];
+            $groupIds = UserManager::getUserGroupIds($projectRoot, $userId);
+            $nowCheck = time();
+            foreach ($store->select('user_shares') as $s) {
+                if (!empty($s['expires_at']) && (int)$s['expires_at'] < $nowCheck) continue;
+                $hit = ($s['target_type'] === 'user' && (int)$s['target_id'] === $userId)
+                    || ($s['target_type'] === 'group' && in_array((int)$s['target_id'], $groupIds, true));
+                if ($hit && self::isPathWithin($rel, (string)$s['source_path']) && strtolower((string)($s['permission'] ?? 'read')) !== 'drop') {
+                    return true;
+                }
+            }
+        }
+
+        $store = AtelierStore::forRoot($projectRoot);
+        $now = time();
+        $matchedAny = false;
+        $anyAllowed = false;
+        foreach ($unlockedLinks as $token => $_grantedAt) {
+            $link = $store->selectOne('share_links', ['token' => (string)$token]);
+            if (!$link || !empty($link['revoked_at'])) continue;
+            if (!empty($link['expires_at']) && (int)$link['expires_at'] < $now) continue;
+            $mode = strtolower((string)($link['mode'] ?? 'read'));
+            if ($mode === 'drop') continue;
+            $linkTarget = self::normalizeRelPath((string)($link['target_path'] ?? ''));
+            if ($linkTarget === '' || !self::isPathWithin($rel, $linkTarget)) continue;
+
+            $matchedAny = true;
+            if (empty($link['max_downloads'])) {
+                $anyAllowed = true;
+                break;
+            }
+            if (\Atelier\Kernel\Media\DeliveryGalleryService::consumeDownloadSlot($projectRoot, $link)) {
+                $anyAllowed = true;
+                break;
+            }
+        }
+
+        return !$matchedAny || $anyAllowed;
     }
 
     // -------------------------------------------------------------------------

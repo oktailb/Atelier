@@ -172,12 +172,19 @@ if ($assetMode !== '') {
                 ], JSON_HEX_TAG);
                 exit;
             }
+            // SEC-2026-M05: Enforce atomic max_downloads quota on E2EE `asset=raw` deliveries
+            if (!DeliveryGalleryService::consumeDownloadSlot($project_root, $link)) {
+                http_response_code(410);
+                header('Content-Type: text/plain; charset=utf-8');
+                echo 'Download quota reached.';
+                exit;
+            }
             header('Content-Type: application/octet-stream');
             header('X-Atelier-E2EE: ate2');
             header('X-Content-Type-Options: nosniff');
             header("Content-Security-Policy: default-src 'none'; sandbox;");
             header('Content-Length: ' . (int)@filesize($itemInfo['abs']));
-            header('Cache-Control: private, max-age=600');
+            header(!empty($link['max_downloads']) ? 'Cache-Control: private, no-store, max-age=0' : 'Cache-Control: private, max-age=600');
             readfile($itemInfo['abs']);
             exit;
         }
@@ -285,7 +292,8 @@ if ($assetMode !== '') {
         ], JSON_HEX_TAG);
         exit;
     }
-    if (!empty($link['max_downloads']) && (int)($link['download_count'] ?? 0) >= (int)$link['max_downloads']) {
+    // SEC-2026-M05: Atomically consume a download slot on non-raster original fallback previews
+    if (!DeliveryGalleryService::consumeDownloadSlot($project_root, $link)) {
         http_response_code(410);
         header('Content-Type: text/plain; charset=utf-8');
         echo 'Download quota reached.';
@@ -295,7 +303,7 @@ if ($assetMode !== '') {
     $mime = FormatRegistry::getHttpContentType($itemInfo['ext'], $project_root, is_array($media_types ?? null) ? $media_types : []);
     $emitSafeAssetHeaders($itemInfo['ext'], $mime, 'inline', basename($itemInfo['abs']));
     header('Content-Length: ' . (int)@filesize($itemInfo['abs']));
-    header('Cache-Control: private, max-age=600');
+    header(!empty($link['max_downloads']) ? 'Cache-Control: private, no-store, max-age=0' : 'Cache-Control: private, max-age=600');
     readfile($itemInfo['abs']);
     exit;
 }

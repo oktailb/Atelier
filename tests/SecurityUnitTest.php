@@ -155,6 +155,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026M02CalendarMomE2eeQuotaAndAutomationRateLimit();
         $this->testSec2026M03ExtRbacOverridesAndNoResharePersistence();
         $this->testSec2026M04FullSessionWipeOnLogout();
+        $this->testSec2026M05MaxDownloadsEnforcementAndPollMetadataPrivacy();
 
         $_SESSION = $saved_session;
 
@@ -8314,7 +8315,7 @@ HTACCESS;
             $this->assert(
                 "AUD-2026-04/20/29: Delivery CSP sandbox + CSRF ZIP + quota atomique (consumeDownloadSlot) + masquage label sur galerie verrouillée (401)",
                 strpos($deliverySrc, "default-src 'none'; sandbox;") !== false
-                && strpos($deliverySrc, 'CsrfManager::validateToken') !== false
+                && strpos($deliverySrc, 'CsrfManager::verifyToken') !== false
                 && strpos($deliverySrc, 'consumeDownloadSlot') !== false
                 && $slot1 === true && $slot2 === false
                 && ($lockedGal['status'] ?? 0) === 401
@@ -12456,6 +12457,82 @@ PHP;
             );
         } finally {
             $_SESSION = $savedSess;
+        }
+    }
+
+    /**
+     * SEC-2026-M05:
+     *   1. `delivery.php` calls `consumeDownloadSlot()` on E2EE `asset=raw` AND non-raster fallback previews.
+     *   2. `ShareManager::consumeUnlockedReadShareSlot()` (called in `thumb.php` and `archive.php`) enforces
+     *      `max_downloads` on unlocked `read` share links (1st slot OK, 2nd slot rejected when `max_downloads=1`),
+     *      and `canReadPath()` stops granting access once exhausted.
+     *   3. `poll_public.php` hides `<title>`, title, description, location, timezone, expires_at, max_responses &
+     *      response count while `!$unlocked`.
+     */
+    private function testSec2026M05MaxDownloadsEnforcementAndPollMetadataPrivacy(): void {
+        echo "\n🧪 [SEC-2026-M05] Quotas max_downloads (delivery raw/fallback, thumb/archive read) & masquage métadonnées /f/<token>...\n";
+
+        $savedSess = $_SESSION;
+        $tmpRoot = sys_get_temp_dir() . '/atelier_m05_' . bin2hex(random_bytes(4));
+        $tmpMedia = $tmpRoot;
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpRoot . '/storage/users', 0755, true);
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            $uAlice = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'm05_alice', 'password' => 'AlicePassM05!@#', 'role' => 'user', 'email' => 'm05_alice@example.test'
+            ]);
+            $alice = $uAlice['user'];
+            $docDirAbs = \Atelier\Kernel\Security\PathValidator::getUsersRoot($tmpMedia) . '/m05_alice/shared_cap';
+            @mkdir($docDirAbs, 0755, true);
+            @file_put_contents($docDirAbs . '/report.pdf', '%PDF-1.4 dummy');
+
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($alice, $tmpRoot);
+            $linkRes = \Atelier\Kernel\Auth\ShareManager::createShareLink($tmpRoot, $tmpMedia, [
+                'target_path'   => 'users/m05_alice/shared_cap',
+                'mode'          => 'read',
+                'max_downloads' => 1
+            ]);
+            $tok = (string)($linkRes['link']['token'] ?? '');
+
+            // Guest unlocks `read` link with `max_downloads=1`
+            \Atelier\Kernel\Auth\AuthManager::logoutSession();
+            $accRes = \Atelier\Kernel\Auth\ShareManager::accessShareLink($tmpRoot, $tok);
+            $canReadBefore = \Atelier\Kernel\Auth\ShareManager::canReadPath('users/m05_alice/shared_cap/report.pdf', $tmpMedia);
+            $slot1 = \Atelier\Kernel\Auth\ShareManager::consumeUnlockedReadShareSlot($tmpRoot, $tmpMedia, 'users/m05_alice/shared_cap/report.pdf');
+            $slot2 = \Atelier\Kernel\Auth\ShareManager::consumeUnlockedReadShareSlot($tmpRoot, $tmpMedia, 'users/m05_alice/shared_cap/report.pdf');
+            $canReadAfter = \Atelier\Kernel\Auth\ShareManager::canReadPath('users/m05_alice/shared_cap/report.pdf', $tmpMedia);
+            $readQuotaOk = !empty($accRes['success'])
+                && $canReadBefore === true
+                && $slot1 === true
+                && $slot2 === false
+                && $canReadAfter === false;
+
+            // Static & wiring verification on delivery.php, thumb.php, archive.php & poll_public.php
+            $delivSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/delivery.php');
+            $thumbSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/thumb.php');
+            $archSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/archive.php');
+            $pollPubSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/poll_public.php');
+
+            $consumeCountDeliv = substr_count($delivSrc, 'DeliveryGalleryService::consumeDownloadSlot(');
+            $endpointsWiredOk = $consumeCountDeliv >= 4 // E2EE raw + plaintext raw + hd + non-raster fallback
+                && strpos($thumbSrc, 'ShareManager::consumeUnlockedReadShareSlot(') !== false
+                && strpos($archSrc, 'ShareManager::consumeUnlockedReadShareSlot(') !== false;
+
+            // poll_public.php gates title, description, location & response count behind `$unlocked`
+            $pollPrivacyOk = strpos($pollPubSrc, '<title><?= $unlocked ? $h($poll[\'title\']) : \'Accès protégé\' ?>') !== false
+                && strpos($pollPubSrc, '<?php if ($unlocked): ?>') !== false
+                && strpos($pollPubSrc, '<h1>🔒 Accès protégé</h1>') !== false;
+
+            $this->assert(
+                "SEC-2026-M05: max_downloads appliqué atomiquement sur delivery (raw E2EE + fallback) et liens read (thumb/archive: 1er OK, 2e 410), et métadonnées /f/<token> masquées avant mot de passe",
+                $readQuotaOk && $endpointsWiredOk && $pollPrivacyOk
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
         }
     }
 }

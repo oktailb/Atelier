@@ -140,7 +140,7 @@ header('Content-Type: text/html; charset=utf-8');
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <base href="<?= $h($baseHref) ?>">
   <meta name="theme-color" content="<?= $h($accent1) ?>">
-  <title><?= $h($poll['title']) ?> — <?= $h($brandName) ?></title>
+  <title><?= $unlocked ? $h($poll['title']) : 'Accès protégé' ?> — <?= $h($brandName) ?></title>
   <style>
     :root { --accent: <?= $h($accent1) ?>; --accent-2: <?= $h($accent2) ?>; }
     * { box-sizing: border-box; }
@@ -199,39 +199,47 @@ header('Content-Type: text/html; charset=utf-8');
         <span><?= $h($brandName) ?></span>
       </div>
       <div class="meta-row" style="margin:0;">
-        <span class="pill"><?= $h($kindBadge) ?></span>
-        <span class="pill"><?= (int)count($responses) ?> réponse(s)</span>
-        <?php if (!empty($resolved['is_closed'])): ?>
-          <span class="pill pill-warn">🔒 Clôturé</span>
-        <?php elseif (!empty($resolved['is_expired'])): ?>
-          <span class="pill pill-warn">⏱️ Expiré</span>
-        <?php elseif (!empty($resolved['is_full'])): ?>
-          <span class="pill pill-warn">🚫 Complet</span>
+        <?php if ($unlocked): ?>
+          <span class="pill"><?= $h($kindBadge) ?></span>
+          <span class="pill"><?= (int)count($responses) ?> réponse(s)</span>
+          <?php if (!empty($resolved['is_closed'])): ?>
+            <span class="pill pill-warn">🔒 Clôturé</span>
+          <?php elseif (!empty($resolved['is_expired'])): ?>
+            <span class="pill pill-warn">⏱️ Expiré</span>
+          <?php elseif (!empty($resolved['is_full'])): ?>
+            <span class="pill pill-warn">🚫 Complet</span>
+          <?php else: ?>
+            <span class="pill pill-ok">🟢 Ouvert</span>
+          <?php endif; ?>
         <?php else: ?>
-          <span class="pill pill-ok">🟢 Ouvert</span>
+          <span class="pill pill-warn">🔒 Protégé</span>
         <?php endif; ?>
       </div>
     </div>
 
     <div class="card">
-      <h1><?= $h($poll['title']) ?></h1>
-      <?php if ($poll['description'] !== ''): ?>
-        <p class="desc"><?= $h($poll['description']) ?></p>
+      <?php if ($unlocked): ?>
+        <h1><?= $h($poll['title']) ?></h1>
+        <?php if ($poll['description'] !== ''): ?>
+          <p class="desc"><?= $h($poll['description']) ?></p>
+        <?php endif; ?>
+        <div class="meta-row">
+          <?php if ($poll['location'] !== ''): ?>
+            <span class="pill">📍 <?= $h($poll['location']) ?></span>
+          <?php endif; ?>
+          <?php if ($kind === 'date_poll'): ?>
+            <span class="pill">🌐 <?= $h($poll['timezone']) ?></span>
+          <?php endif; ?>
+          <?php if ($poll['expires_at'] !== null): ?>
+            <span class="pill">⏱️ Clôture : <?= $h(gmdate('Y-m-d H:i', (int)$poll['expires_at'])) ?> UTC</span>
+          <?php endif; ?>
+          <?php if ($poll['max_responses'] !== null): ?>
+            <span class="pill">👥 Limite : <?= (int)count($responses) ?> / <?= (int)$poll['max_responses'] ?></span>
+          <?php endif; ?>
+        </div>
+      <?php else: ?>
+        <h1>🔒 Accès protégé</h1>
       <?php endif; ?>
-      <div class="meta-row">
-        <?php if ($poll['location'] !== ''): ?>
-          <span class="pill">📍 <?= $h($poll['location']) ?></span>
-        <?php endif; ?>
-        <?php if ($kind === 'date_poll'): ?>
-          <span class="pill">🌐 <?= $h($poll['timezone']) ?></span>
-        <?php endif; ?>
-        <?php if ($poll['expires_at'] !== null): ?>
-          <span class="pill">⏱️ Clôture : <?= $h(gmdate('Y-m-d H:i', (int)$poll['expires_at'])) ?> UTC</span>
-        <?php endif; ?>
-        <?php if ($poll['max_responses'] !== null): ?>
-          <span class="pill">👥 Limite : <?= (int)count($responses) ?> / <?= (int)$poll['max_responses'] ?></span>
-        <?php endif; ?>
-      </div>
 
       <?php if ($statusMsg !== ''): ?>
         <div class="msg <?= $statusOk ? 'msg-ok' : 'msg-err' ?>"><?= $h($statusMsg) ?></div>

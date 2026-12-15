@@ -44,6 +44,13 @@ if (!AuthManager::isDirAccessible($dir_target, $real_base_dir)) {
     die("Accès refusé : Ce dossier est protégé ou privé.");
 }
 
+// SEC-2026-M05: Enforce max_downloads quota on unlocked `read` share links for archive downloads
+if (!\Atelier\Kernel\Auth\ShareManager::consumeUnlockedReadShareSlot($project_root, $real_base_dir, $rel_target)) {
+    http_response_code(410);
+    header('Content-Type: text/plain; charset=utf-8');
+    die("Quota de téléchargement atteint pour ce lien de partage.");
+}
+
 $available_formats = BinaryLocator::findArchiveBinaries();
 if (!isset($available_formats[$format])) {
     $format = 'zip';

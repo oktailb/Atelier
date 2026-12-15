@@ -674,6 +674,15 @@ if ($is_download_req || $is_raw_req) {
         exit;
     }
 
+    // SEC-2026-M05: Enforce max_downloads quota on unlocked `read` share links for raw/download delivery
+    $rel_for_quota = \Atelier\Kernel\Security\PathValidator::getRelativePath($file_path, $real_base_dir);
+    if (!\Atelier\Kernel\Auth\ShareManager::consumeUnlockedReadShareSlot($project_root, $real_base_dir, $rel_for_quota)) {
+        http_response_code(410);
+        header('Content-Type: text/plain; charset=utf-8');
+        echo "410 Gone: Download quota reached.";
+        exit;
+    }
+
     // Serve raw media: as attachment if downloading, or inline if streaming/viewing
     serve_raw_file($file_path, $ext, $is_download_req, $is_restricted || $is_e2ee_user_file);
 }
