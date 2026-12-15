@@ -611,16 +611,30 @@
     applyFolderOverrides(overrides) {
       if (!this.containerEl) return;
       if (overrides && overrides.background) {
-        const bg = overrides.background;
-        if (bg.startsWith('#') || bg.startsWith('rgb') || bg.startsWith('hsl') || bg.startsWith('linear-gradient') || bg.startsWith('radial-gradient')) {
-          this.containerEl.style.backgroundColor = bg;
-          this.containerEl.style.backgroundImage = 'none';
+        // Security (SEC-2026-L05): Allow only safe CSS colors/gradients or local same-origin image paths (block external tracking URLs & CSS injection)
+        const bg = String(overrides.background).trim();
+        const isSafeColorOrGradient = /^(?:#[0-9a-fA-F]{3,8}|(?:rgba?|hsla?)\([0-9.,%\s/+-]+\)|(?:linear|radial)-gradient\([a-zA-Z0-9#.,%\s/+()-]+\))$/.test(bg)
+          && !/url\s*\(|[;{}'"\\]/i.test(bg);
+        if (isSafeColorOrGradient) {
+          this.containerEl.style.backgroundColor = bg.startsWith('linear-') || bg.startsWith('radial-') ? '' : bg;
+          this.containerEl.style.backgroundImage = bg.startsWith('linear-') || bg.startsWith('radial-') ? bg : 'none';
         } else {
-          const url = bg.startsWith('url(') ? bg : `url("${bg}")`;
-          this.containerEl.style.backgroundImage = url;
-          this.containerEl.style.backgroundSize = 'cover';
-          this.containerEl.style.backgroundPosition = 'center';
-          this.containerEl.style.backgroundRepeat = 'no-repeat';
+          let rawBgPath = bg;
+          const urlMatch = rawBgPath.match(/^url\(\s*['"]?([^'"]+)['"]?\s*\)$/i);
+          if (urlMatch) rawBgPath = urlMatch[1].trim();
+          const hasUnsafeScheme = /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|\/\/)/.test(rawBgPath);
+          const hasTraversalOrCssBreak = /(?:^|\/)\.\.(?:\/|$)|['"();{}\r\n\\]/.test(rawBgPath);
+          const isLocalSafePath = rawBgPath !== '' && !hasUnsafeScheme && !hasTraversalOrCssBreak
+            && /^[a-zA-Z0-9_./~ -]+(?:\?[a-zA-Z0-9_=&%.+-]+)?$/.test(rawBgPath);
+          if (isLocalSafePath) {
+            this.containerEl.style.backgroundImage = `url("${rawBgPath}")`;
+            this.containerEl.style.backgroundSize = 'cover';
+            this.containerEl.style.backgroundPosition = 'center';
+            this.containerEl.style.backgroundRepeat = 'no-repeat';
+          } else {
+            this.containerEl.style.backgroundImage = '';
+            this.containerEl.style.backgroundColor = '';
+          }
         }
       } else {
         this.containerEl.style.backgroundImage = '';
@@ -2390,9 +2404,29 @@
         });
 
         window.EventBus.on('e2ee:locked', () => {
+          // Security (SEC-2026-L05): Cancel in-flight E2EE thumbnail hydrations, revoke decrypted blob: URLs,
+          // purge DOM thumbnails/previews, invalidate dir cache, and re-render locked placeholders.
           this.instances.forEach(inst => {
-            if (inst && inst.state && Array.isArray(inst.state.filteredFiles) && typeof inst.renderGallery === 'function') {
-              inst.renderGallery();
+            if (!inst) return;
+            inst._renderGeneration = (inst._renderGeneration || 0) + 1;
+            if (typeof inst.invalidateDirCache === 'function') {
+              inst.invalidateDirCache();
+            }
+            if (inst.containerEl && typeof inst.containerEl.querySelectorAll === 'function') {
+              inst.containerEl.querySelectorAll('img[src^="blob:"], video[src^="blob:"]').forEach((mediaEl) => {
+                try {
+                  if (window.URL && typeof window.URL.revokeObjectURL === 'function') {
+                    window.URL.revokeObjectURL(mediaEl.src);
+                  }
+                } catch (_e) {}
+                mediaEl.removeAttribute('src');
+              });
+            }
+            if (typeof inst._clearMediaView === 'function') {
+              inst._clearMediaView();
+            }
+            if (inst.state && Array.isArray(inst.state.filteredFiles) && typeof inst.applyFilterAndRender === 'function') {
+              inst.applyFilterAndRender();
             }
           });
         });

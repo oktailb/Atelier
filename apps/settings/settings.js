@@ -153,7 +153,7 @@
             btn.type = 'button';
             btn.className = `webos-tab-item ${section.id === this.currentTab ? 'active' : ''}`;
             btn.dataset.tab = section.id;
-            btn.innerHTML = `${section.icon ? `<span>${section.icon}</span>` : ''}<span>${this.escapeHtml(this.t(section.title))}</span>`;
+            btn.innerHTML = `${section.icon ? `<span>${this.escapeHtml(section.icon)}</span>` : ''}<span>${this.escapeHtml(this.t(section.title))}</span>`;
             tabRow.appendChild(btn);
           }
         }
@@ -767,14 +767,14 @@
           ${sortedApps.map(app => {
         const cfg = getAppCfg(app.id);
         return `
-              <div class="autostart-app-row" data-app-id="${app.id}" style="display:flex; align-items:center; justify-content:space-between; padding:12px 14px; border-bottom:1px solid var(--border-color, rgba(255,255,255,0.06)); gap:12px;">
+              <div class="autostart-app-row" data-app-id="${this.escapeHtml(app.id)}" style="display:flex; align-items:center; justify-content:space-between; padding:12px 14px; border-bottom:1px solid var(--border-color, rgba(255,255,255,0.06)); gap:12px;">
                 <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
-                  <button type="button" class="sysmon-action-btn autostart-move-up" data-app-id="${app.id}" title="${this.t('autostart.move_up')}" ${this.isAdmin ? '' : 'disabled'} style="padding:4px 8px; font-size:0.75rem;">▲</button>
-                  <button type="button" class="sysmon-action-btn autostart-move-down" data-app-id="${app.id}" title="${this.t('autostart.move_down')}" ${this.isAdmin ? '' : 'disabled'} style="padding:4px 8px; font-size:0.75rem;">▼</button>
+                  <button type="button" class="sysmon-action-btn autostart-move-up" data-app-id="${this.escapeHtml(app.id)}" title="${this.escapeHtml(this.t('autostart.move_up'))}" ${this.isAdmin ? '' : 'disabled'} style="padding:4px 8px; font-size:0.75rem;">▲</button>
+                  <button type="button" class="sysmon-action-btn autostart-move-down" data-app-id="${this.escapeHtml(app.id)}" title="${this.escapeHtml(this.t('autostart.move_down'))}" ${this.isAdmin ? '' : 'disabled'} style="padding:4px 8px; font-size:0.75rem;">▼</button>
                 </div>
 
                 <div style="display:flex; align-items:center; gap:12px; flex:1; min-width:0;">
-                  <span style="font-size:1.4rem; flex-shrink:0;">${app.icon || '🗔'}</span>
+                  <span style="font-size:1.4rem; flex-shrink:0;">${(window.IconHelper && typeof window.IconHelper.renderAppIcon === 'function') ? window.IconHelper.renderAppIcon(app, app.icon || '🗔') : this.escapeHtml(app.icon || '🗔')}</span>
                   <div style="min-width:0;">
                     <div style="font-weight:600; color:var(--text-main); font-size:0.9rem;">${this.escapeHtml(app.name || app.id)}</div>
                     <div style="font-size:0.75rem; color:var(--text-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${this.escapeHtml(app.description || '')}</div>

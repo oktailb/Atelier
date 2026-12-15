@@ -8162,6 +8162,32 @@ try {
           m16BrowserOk && m16MapsOk && m16HitlOk,
           `browser=${m16BrowserOk},maps=${m16MapsOk},hitl=${m16HitlOk}`
         );
+
+        // SEC-2026-L05: Explorer e2ee:locked DOM/blob purge (fixes nonexistent renderGallery), .bg external URL block & icon escaping in Settings/CommandPalette
+        const l05ExpSrc = fs.readFileSync(path.join(appsDir, 'explorer', 'explorer.js'), 'utf8');
+        const l05SetSrc = fs.readFileSync(path.join(appsDir, 'settings', 'settings.js'), 'utf8');
+        const l05UsrSrc = fs.readFileSync(path.join(appsDir, 'settings', 'users-panel.js'), 'utf8');
+        const l05PalSrc = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'services', 'CommandPaletteService.js'), 'utf8');
+
+        const l05ExpLockOk = !l05ExpSrc.includes('inst.renderGallery(')
+          && l05ExpSrc.includes("window.EventBus.on('e2ee:locked'")
+          && l05ExpSrc.includes('revokeObjectURL(mediaEl.src)')
+          && l05ExpSrc.includes('inst._clearMediaView()')
+          && l05ExpSrc.includes('inst.applyFilterAndRender()');
+        const l05BgOk = l05ExpSrc.includes('const hasUnsafeScheme =')
+          && l05ExpSrc.includes('const hasTraversalOrCssBreak =')
+          && l05ExpSrc.includes('const isLocalSafePath =');
+        const l05IconsOk = l05SetSrc.includes('this.escapeHtml(section.icon)')
+          && !l05SetSrc.includes('${app.icon || \'🗔\'}')
+          && l05UsrSrc.includes("${esc(u.icon || '💽')}")
+          && l05UsrSrc.includes("${esc(dc.icon || '')}")
+          && l05PalSrc.includes("IconHelper.renderAppIcon(item.icon || '⚡')")
+          && !l05PalSrc.includes("${item.icon || '⚡'}");
+
+        assert("SEC-2026-L05 (Purge DOM/blob sur e2ee:locked Explorer, filtrage .bg anti-URL externe/CSS injection & échappement icônes Settings/CommandPalette)",
+          l05ExpLockOk && l05BgOk && l05IconsOk,
+          `lock=${l05ExpLockOk},bg=${l05BgOk},icons=${l05IconsOk}`
+        );
       }
     }
   }

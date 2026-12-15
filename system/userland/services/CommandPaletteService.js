@@ -564,9 +564,12 @@
           html += `<div class="cmd-palette-cat">${esc(item.category)}</div>`;
         }
         const activeCls = idx === this.selectedIndex ? ' active' : '';
+        const iconHtml = (window.IconHelper && typeof window.IconHelper.renderAppIcon === 'function')
+          ? window.IconHelper.renderAppIcon(item.icon || '⚡')
+          : esc(item.icon || '⚡');
         html += `
           <button type="button" class="cmd-palette-item${activeCls}" data-idx="${idx}" role="option" aria-selected="${idx === this.selectedIndex ? 'true' : 'false'}">
-            <span class="cmd-palette-item-icon">${item.icon || '⚡'}</span>
+            <span class="cmd-palette-item-icon">${iconHtml}</span>
             <span class="cmd-palette-item-main">
               <span class="cmd-palette-item-title">${esc(item.title)}</span>
               ${item.subtitle ? `<span class="cmd-palette-item-sub">${esc(item.subtitle)}</span>` : ''}

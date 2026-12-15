@@ -162,7 +162,7 @@
         ? Object.keys(ov).length
         : (scoped[u.id] ? Object.keys(scoped[u.id]).length : 0);
       const suffix = cnt > 0 ? ` (${cnt})` : '';
-      return `<option value="${esc(u.id)}">${u.icon || '💽'} ${esc(u.label)}${suffix}</option>`;
+      return `<option value="${esc(u.id)}">${esc(u.icon || '💽')} ${esc(u.label)}${suffix}</option>`;
     }).join('')}
             </select>
           </div>
@@ -1677,7 +1677,7 @@
               ${driverCards.map((dc, idx) => `
                 <button type="button" class="ext-driver-card" data-driver="${dc.id}" style="text-align:left;padding:10px 12px;border-radius:10px;border:2px solid ${idx === 0 ? 'var(--accent-primary,#6366f1)' : 'var(--border-color)'};background:${idx === 0 ? 'rgba(99,102,241,0.1)' : 'var(--bg-card)'};cursor:pointer;display:flex;flex-direction:column;gap:3px;transition:border-color 0.15s,background 0.15s;">
                   <div style="font-size:0.86rem;font-weight:700;color:var(--text-main);display:flex;align-items:center;gap:6px;">
-                    <span>${dc.icon}</span><span>${esc(dc.title)}</span>
+                    <span>${esc(dc.icon || '')}</span><span>${esc(dc.title)}</span>
                   </div>
                   <div style="font-size:0.71rem;color:var(--text-muted);line-height:1.3;">${esc(dc.sub)}</div>
                 </button>
