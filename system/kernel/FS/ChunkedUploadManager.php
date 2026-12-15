@@ -21,6 +21,8 @@ class ChunkedUploadManager {
     public const MAX_CHUNKS = 5000;
     public const MAX_CHUNK_BYTES = 52428800; // 50 MB max per chunk
     public const MAX_SESSION_BYTES = 4294967296; // 4 GB max total session size
+    public const MAX_ACTIVE_SESSIONS_PER_ACTOR = 8; // SEC-2026-M07: Prevent parallel chunked upload quota multiplication
+    public const MAX_GLOBAL_ACTIVE_SESSIONS = 100;
 
     public static function getChunksRoot(string $projectRoot): string {
         $dir = rtrim(str_replace('\\', '/', ConfigStore::getStorageDir($projectRoot)), '/') . '/chunks';
@@ -82,6 +84,70 @@ class ChunkedUploadManager {
         return AuthManager::isAdminLoggedIn() ? 'admin' : 'guest';
     }
 
+    /**
+     * Counts active chunked upload sessions globally and for an actor, plus cumulative bytes
+     * across active sessions belonging to the actor or targeting the same quota home (SEC-2026-M07).
+     *
+     * @return array{global_count: int, actor_count: int, actor_bytes: int, owner_bytes: int}
+     */
+    private static function getActiveSessionsStats(
+        string $projectRoot,
+        string $actorScope,
+        string $excludeUploadId = '',
+        string $quotaOwnerUsername = ''
+    ): array {
+        $root = self::getChunksRoot($projectRoot);
+        $globalCount = 0;
+        $actorCount = 0;
+        $actorBytes = 0;
+        $ownerBytes = 0;
+        $ownerLower = strtolower($quotaOwnerUsername);
+
+        foreach (@scandir($root) ?: [] as $entry) {
+            if ($entry === '.' || $entry === '..' || $entry === '.htaccess') continue;
+            $abs = $root . '/' . $entry;
+            if (!is_dir($abs)) continue;
+            $globalCount++;
+            $metaPath = $abs . '/meta.json';
+            $meta = is_file($metaPath) ? @json_decode((string)@file_get_contents($metaPath), true) : null;
+            if (!is_array($meta)) continue;
+            $sameActor = (($meta['actor_scope'] ?? '') === $actorScope);
+            if ($sameActor) {
+                $actorCount++;
+            }
+            if ($excludeUploadId !== '' && $entry === $excludeUploadId) {
+                continue;
+            }
+            $matchesOwner = false;
+            if ($ownerLower !== '') {
+                $mDir = trim(str_replace('\\', '/', (string)($meta['dir'] ?? '')), '/');
+                if (preg_match('#^users/([^/]+)(?:/|$)#i', $mDir, $mm) && strtolower($mm[1]) === $ownerLower) {
+                    $matchesOwner = true;
+                }
+            }
+            if ($sameActor || $matchesOwner) {
+                $sessBytes = 0;
+                foreach (@scandir($abs) ?: [] as $f) {
+                    if (substr($f, -5) === '.part') {
+                        $sessBytes += max(0, (int)@filesize($abs . '/' . $f));
+                    }
+                }
+                if ($sameActor) {
+                    $actorBytes += $sessBytes;
+                }
+                if ($matchesOwner || $sameActor) {
+                    $ownerBytes += $sessBytes;
+                }
+            }
+        }
+        return [
+            'global_count' => $globalCount,
+            'actor_count'  => $actorCount,
+            'actor_bytes'  => $actorBytes,
+            'owner_bytes'  => $ownerBytes
+        ];
+    }
+
     public static function initUpload(
         string $projectRoot,
         string $mediaDir,
@@ -111,6 +177,16 @@ class ChunkedUploadManager {
             return ['success' => false, 'status' => 400, 'error' => 'File format not allowed for upload.'];
         }
 
+        $actorScope = self::getCurrentActorScope();
+        $quotaOwnerForStats = self::resolveQuotaOwner($projectRoot, $dirParam);
+        $quotaOwnerUsername = is_array($quotaOwnerForStats) ? (string)($quotaOwnerForStats['username'] ?? '') : '';
+        $sessStats = self::getActiveSessionsStats($projectRoot, $actorScope, '', $quotaOwnerUsername);
+        if (!AuthManager::isAdminLoggedIn()) {
+            if ($sessStats['actor_count'] >= self::MAX_ACTIVE_SESSIONS_PER_ACTOR || $sessStats['global_count'] >= self::MAX_GLOBAL_ACTIVE_SESSIONS) {
+                return ['success' => false, 'status' => 429, 'error' => 'Too many concurrent chunked upload sessions. Complete or cancel an existing upload first.'];
+            }
+        }
+
         $extParsed = ExternalMountManager::parseExternalPath($dirParam);
         if ($extParsed !== null) {
             $resolved = ExternalMountManager::resolveMountForCurrentUser($projectRoot, $extParsed['mount_id']);
@@ -133,11 +209,11 @@ class ChunkedUploadManager {
             if ($overwrite && !AuthManager::isAdminLoggedIn() && \Atelier\Kernel\Auth\ShareManager::isUploadOnlyWithoutOverwrite($relTargetDir, $mediaDir)) {
                 $overwrite = false;
             }
-            // Enforce disk quota for the target home owner (or uploader when outside `users/<owner>`), SEC-AUD-23
-            $quotaOwner = self::resolveQuotaOwner($projectRoot, $dirParam);
+            // Enforce disk quota for the target home owner (or uploader when outside `users/<owner>`), SEC-AUD-23 + SEC-2026-M07
+            $quotaOwner = $quotaOwnerForStats;
             if ($quotaOwner && !AuthManager::isAdminLoggedIn()) {
                 $quota = UserManager::getUserQuotaInfo($projectRoot, $mediaDir, $quotaOwner);
-                if (!empty($quota['is_limited']) && ($quota['used_bytes'] + $totalSize) > $quota['quota_bytes']) {
+                if (!empty($quota['is_limited']) && ((int)$quota['used_bytes'] + $sessStats['owner_bytes'] + $totalSize) > (int)$quota['quota_bytes']) {
                     return ['success' => false, 'status' => 413, 'error' => 'Disk quota exceeded.'];
                 }
             }
@@ -224,14 +300,20 @@ class ChunkedUploadManager {
             return ['success' => false, 'status' => 413, 'error' => 'Upload exceeds maximum allowed session size.'];
         }
 
-        // Enforce live user disk quota on every chunk for target home owner (prevents lying about `total_size` or bypassing shared-home quotas)
+        // Enforce live user disk quota on every chunk across ALL active sessions (SEC-2026-M07)
         $dirParam = (string)($sess['meta']['dir'] ?? '');
         $quotaOwner = ($mediaDir !== '' && ExternalMountManager::parseExternalPath($dirParam) === null)
             ? self::resolveQuotaOwner($projectRoot, $dirParam)
             : null;
         if ($quotaOwner && !AuthManager::isAdminLoggedIn()) {
+            $otherStats = self::getActiveSessionsStats(
+                $projectRoot,
+                (string)($sess['meta']['actor_scope'] ?? self::getCurrentActorScope()),
+                (string)($sess['meta']['upload_id'] ?? $uploadId),
+                (string)($quotaOwner['username'] ?? '')
+            );
             $quota = UserManager::getUserQuotaInfo($projectRoot, $mediaDir, $quotaOwner);
-            if (!empty($quota['is_limited']) && ((int)$quota['used_bytes'] + $projectedSessionBytes) > (int)$quota['quota_bytes']) {
+            if (!empty($quota['is_limited']) && ((int)$quota['used_bytes'] + $otherStats['owner_bytes'] + $projectedSessionBytes) > (int)$quota['quota_bytes']) {
                 return ['success' => false, 'status' => 413, 'error' => 'Disk quota exceeded.'];
             }
         }

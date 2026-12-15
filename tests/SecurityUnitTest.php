@@ -157,6 +157,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026M04FullSessionWipeOnLogout();
         $this->testSec2026M05MaxDownloadsEnforcementAndPollMetadataPrivacy();
         $this->testSec2026M06GitAndOneDriveDriverHardening();
+        $this->testSec2026M07ZipBombQuotaAndGdPixelFlood();
 
         $_SESSION = $saved_session;
 
@@ -12606,6 +12607,141 @@ PHP;
             "SEC-2026-M06: GitRemoteStorageDriver (rejet '..' repo, filtrage download_url & isolation PAT) et OneDriveStorageDriver (sans FOLLOWLOCATION, validation uploadUrl + DNS pinning + streaming putFile)",
             $slugOk && $travThrows && empty($travTestConn['success']) && $dlUrlOk && $odUrlOk && $invariantsOk
         );
+    }
+
+    /**
+     * SEC-2026-M07:
+     *   1. ArchiveImportService: bounded `readBoundedZipEntry()` via `getStream()` (zero `getFromIndex`),
+     *      and user disk quota enforced on archive imports (413 when exceeded).
+     *   2. ArchiveEngine: directory inode creation capped via `$max_dirs` (empty-dir ZIP bomb blocked).
+     *   3. ChunkedUploadManager: caps parallel active sessions per actor (429) and aggregates active-session
+     *      bytes in quota enforcement (blocks parallel-session quota multiplication).
+     *   4. MediaBinaryGuard::isSafeRasterBytes()/isSafeRasterDimensions() blocks 20000x20000 GD pixel floods
+     *      and is wired into thumb.php, DeliveryGalleryService & JobQueueManager.
+     *   5. thumb.php ignores `$_GET['v']` in `ext_cache` key and prunes `ext_cache` by TTL/LRU.
+     */
+    private function testSec2026M07ZipBombQuotaAndGdPixelFlood(): void {
+        echo "\n🧪 [SEC-2026-M07] Zip-Bomb RAM, plafond inodes ZIP, quotas parallèles/importateurs & GD Pixel Flood...\n";
+
+        $savedSess = $_SESSION;
+        $tmpRoot = sys_get_temp_dir() . '/atelier_m07_' . bin2hex(random_bytes(4));
+        $tmpMedia = $tmpRoot . '/storage/media';
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpMedia, 0755, true);
+        @mkdir($tmpRoot . '/storage/users', 0755, true);
+
+        try {
+            // 1. ArchiveImportService::readBoundedZipEntry() + ArchiveEngine max_dirs cap
+            $zipPath = $tmpRoot . '/test_m07.zip';
+            $z = new \ZipArchive();
+            $z->open($zipPath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+            $z->addFromString('sidecar.json', str_repeat('A', 2048));
+            for ($d = 0; $d < 10; $d++) {
+                $z->addEmptyDir('empty_dir_' . $d);
+            }
+            $z->close();
+
+            $z2 = new \ZipArchive();
+            $z2->open($zipPath);
+            $boundedFail = \Atelier\Kernel\FS\ArchiveImportService::readBoundedZipEntry($z2, 'sidecar.json', 1024);
+            $boundedOk = \Atelier\Kernel\FS\ArchiveImportService::readBoundedZipEntry($z2, 'sidecar.json', 4096);
+            $z2->close();
+            $streamBoundOk = ($boundedFail === null && is_string($boundedOk) && strlen($boundedOk) === 2048);
+
+            $extractDir = $tmpRoot . '/extracted_dirs';
+            $exRes = \Atelier\Kernel\FS\ArchiveEngine::extractZipEntries($zipPath, $extractDir, [], 200, 52428800, null, 3);
+            $createdSubdirs = 0;
+            foreach (@scandir($extractDir) ?: [] as $en) {
+                if (strpos($en, 'empty_dir_') === 0 && is_dir($extractDir . '/' . $en)) {
+                    $createdSubdirs++;
+                }
+            }
+            $skippedMaxDirs = 0;
+            foreach ((array)($exRes['skipped'] ?? []) as $sk) {
+                if (($sk['reason'] ?? '') === 'max_dirs_limit') {
+                    $skippedMaxDirs++;
+                }
+            }
+            $dirCapOk = !empty($exRes['success']) && $createdSubdirs === 3 && $skippedMaxDirs === 7;
+
+            // 2. ChunkedUploadManager parallel session cap + aggregate quota + ArchiveImportService quota
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            $uBob = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'm07_bob', 'password' => 'BobPassM07!@#', 'role' => 'user',
+                'email' => 'm07_bob@example.test', 'quota_mb' => 1
+            ]);
+            $bob = $uBob['user'];
+            \Atelier\Kernel\Data\AtelierStore::forRoot($tmpRoot)->update('users', ['quota_bytes' => 5000], ['id' => (int)$bob['id']]);
+            $bob = \Atelier\Kernel\Auth\UserManager::findById($tmpRoot, (int)$bob['id']);
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($bob, $tmpRoot);
+            $mediaTypes = ['image' => ['jpg', 'png'], 'document' => ['txt']];
+
+            // Parallel quota test: 2 sessions uploading 3000 bytes each > 5000 quota_bytes
+            $s1 = \Atelier\Kernel\FS\ChunkedUploadManager::initUpload($tmpRoot, $tmpMedia, $mediaTypes, [
+                'dir' => 'users/m07_bob', 'filename' => 'a.txt', 'total_size' => 100, 'total_chunks' => 1
+            ]);
+            $s2 = \Atelier\Kernel\FS\ChunkedUploadManager::initUpload($tmpRoot, $tmpMedia, $mediaTypes, [
+                'dir' => 'users/m07_bob', 'filename' => 'b.txt', 'total_size' => 100, 'total_chunks' => 1
+            ]);
+            $c1 = \Atelier\Kernel\FS\ChunkedUploadManager::storeChunk($tmpRoot, (string)$s1['upload_id'], 0, null, str_repeat('x', 3000), $tmpMedia);
+            $c2 = \Atelier\Kernel\FS\ChunkedUploadManager::storeChunk($tmpRoot, (string)$s2['upload_id'], 0, null, str_repeat('y', 3000), $tmpMedia);
+            $parallelQuotaOk = !empty($c1['success']) && empty($c2['success']) && (int)($c2['status'] ?? 0) === 413;
+
+            // Fill up to MAX_ACTIVE_SESSIONS_PER_ACTOR (8) then verify 9th gets 429
+            $lastInit = null;
+            for ($k = 2; $k <= \Atelier\Kernel\FS\ChunkedUploadManager::MAX_ACTIVE_SESSIONS_PER_ACTOR; $k++) {
+                $lastInit = \Atelier\Kernel\FS\ChunkedUploadManager::initUpload($tmpRoot, $tmpMedia, $mediaTypes, [
+                    'dir' => 'users/m07_bob', 'filename' => 'f' . $k . '.txt', 'total_size' => 10, 'total_chunks' => 1
+                ]);
+            }
+            $parallelCapOk = is_array($lastInit) && empty($lastInit['success']) && (int)($lastInit['status'] ?? 0) === 429;
+
+            // ArchiveImportService quota check: fill Bob's home past 5000 bytes -> importArchive returns 413
+            $bobHome = \Atelier\Kernel\Security\PathValidator::getUsersRoot($tmpMedia) . '/m07_bob';
+            @file_put_contents($bobHome . '/existing.txt', str_repeat('Z', 5100));
+            $impQuotaRes = \Atelier\Kernel\FS\ArchiveImportService::importArchive($tmpRoot, $tmpMedia, $zipPath, 'users/m07_bob', [
+                'actor_is_admin' => false, 'actor_user_id' => (int)$bob['id']
+            ]);
+            $importQuotaOk = empty($impQuotaRes['success']) && (int)($impQuotaRes['status'] ?? 0) === 413;
+
+            // 3. GD Pixel Flood check (forged 20000x20000 PNG IHDR vs valid 1x1 PNG)
+            $ihdrData = pack('NNCCCCC', 20000, 20000, 8, 2, 0, 0, 0);
+            $fakeHugePng = "\x89PNG\r\n\x1a\n" . pack('N', 13) . 'IHDR' . $ihdrData . pack('N', crc32('IHDR' . $ihdrData));
+            $tinyPng = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=');
+            $hugePngPath = $tmpRoot . '/pixel_flood.png';
+            $tinyPngPath = $tmpRoot . '/tiny.png';
+            @file_put_contents($hugePngPath, $fakeHugePng);
+            @file_put_contents($tinyPngPath, $tinyPng);
+            $pixelFloodOk = \Atelier\Kernel\Security\MediaBinaryGuard::isSafeRasterBytes($fakeHugePng) === false
+                && \Atelier\Kernel\Security\MediaBinaryGuard::isSafeRasterDimensions($hugePngPath) === false
+                && \Atelier\Kernel\Security\MediaBinaryGuard::isSafeRasterBytes($tinyPng) === true
+                && \Atelier\Kernel\Security\MediaBinaryGuard::isSafeRasterDimensions($tinyPngPath) === true;
+
+            // 4. Static invariants on ArchiveImportService, thumb.php, DeliveryGalleryService, JobQueueManager & GooglePickerService
+            $impSrc = (string)@file_get_contents($this->base_dir . '/system/kernel/FS/ArchiveImportService.php');
+            $thumbSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/thumb.php');
+            $delivSvcSrc = (string)@file_get_contents($this->base_dir . '/system/kernel/Media/DeliveryGalleryService.php');
+            $jobSrc = (string)@file_get_contents($this->base_dir . '/system/kernel/Jobs/JobQueueManager.php');
+            $gpSrc = (string)@file_get_contents($this->base_dir . '/system/kernel/Storage/GooglePickerService.php');
+
+            $staticOk = strpos($impSrc, '$zip->getFromIndex(') === false
+                && strpos($thumbSrc, '$ver_tag') === false
+                && strpos($thumbSrc, '$prune_ext_cache') !== false
+                && strpos($thumbSrc, 'MediaBinaryGuard::isSafeRasterDimensions(') !== false
+                && strpos($thumbSrc, 'MediaBinaryGuard::isSafeRasterBytes(') !== false
+                && strpos($delivSvcSrc, 'MediaBinaryGuard::isSafeRasterDimensions(') !== false
+                && strpos($jobSrc, 'MediaBinaryGuard::isSafeRasterDimensions(') !== false
+                && strpos($gpSrc, "'quota_exceeded'") !== false;
+
+            $this->assert(
+                "SEC-2026-M07: Zip-Bomb sidecar stream borné, plafond inodes ArchiveEngine, cap sessions/quotas ChunkedUpload & importateurs, ext_cache sans \$_GET['v'] + LRU et anti-Pixel Flood GD",
+                $streamBoundOk && $dirCapOk && $parallelQuotaOk && $parallelCapOk && $importQuotaOk && $pixelFloodOk && $staticOk
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
     }
 }
 

@@ -351,6 +351,9 @@ class DeliveryGalleryService {
             return $cachePath;
         }
 
+        if (!\Atelier\Kernel\Security\MediaBinaryGuard::isSafeRasterDimensions($sourceAbsPath)) {
+            return null;
+        }
         $raw = @file_get_contents($sourceAbsPath);
         if (!is_string($raw) || $raw === '') {
             return null;

@@ -210,6 +210,7 @@ class ArchiveEngine {
      * @param int $max_files Maximum extracted files (default 200)
      * @param int $max_bytes Maximum total extracted bytes (default 50 MB)
      * @param array<int, string>|null $allowed_exts Optional whitelist of allowed file extensions
+     * @param int $max_dirs Maximum created directories (default 200, prevents empty-directory inode exhaustion — SEC-2026-M07)
      * @return array{success: bool, error?: string, extracted?: array<int, string>, skipped?: array<int, array{entry: string, reason: string}>, extracted_count?: int, total_bytes?: int}
      */
     public static function extractZipEntries(
@@ -218,7 +219,8 @@ class ArchiveEngine {
         array $only_entries = [],
         int $max_files = 200,
         int $max_bytes = 52428800,
-        ?array $allowed_exts = null
+        ?array $allowed_exts = null,
+        int $max_dirs = 200
     ): array {
         if (!is_file($zip_path) || !is_readable($zip_path)) {
             return ['success' => false, 'error' => 'Archive file not found or unreadable.'];
@@ -258,6 +260,8 @@ class ArchiveEngine {
         $extracted = [];
         $skipped = [];
         $total_bytes = 0;
+        $max_dirs = max(1, min(2000, $max_dirs));
+        $created_dirs = 0;
         $num = $zip->numFiles;
 
         try {
@@ -322,7 +326,14 @@ class ArchiveEngine {
                 if ($is_dir) {
                     $sub_dir = $real_dest . '/' . $clean_rel;
                     if (!is_dir($sub_dir)) {
-                        @mkdir($sub_dir, 0755, true);
+                        // SEC-2026-M07: Cap directory inode creation during ZIP extraction (prevents empty-dir inode exhaustion)
+                        if ($created_dirs >= $max_dirs) {
+                            $skipped[] = ['entry' => $norm_name, 'reason' => 'max_dirs_limit'];
+                            continue;
+                        }
+                        if (@mkdir($sub_dir, 0755, true)) {
+                            $created_dirs++;
+                        }
                     }
                     continue;
                 }
@@ -348,9 +359,16 @@ class ArchiveEngine {
 
                 $out_path = $real_dest . '/' . $clean_rel;
                 $out_parent = dirname($out_path);
-                if (!is_dir($out_parent) && !@mkdir($out_parent, 0755, true)) {
-                    $skipped[] = ['entry' => $norm_name, 'reason' => 'mkdir_failed'];
-                    continue;
+                if (!is_dir($out_parent)) {
+                    if ($created_dirs >= $max_dirs) {
+                        $skipped[] = ['entry' => $norm_name, 'reason' => 'max_dirs_limit'];
+                        continue;
+                    }
+                    if (!@mkdir($out_parent, 0755, true)) {
+                        $skipped[] = ['entry' => $norm_name, 'reason' => 'mkdir_failed'];
+                        continue;
+                    }
+                    $created_dirs++;
                 }
                 $real_parent = realpath($out_parent);
                 if (!$real_parent) {

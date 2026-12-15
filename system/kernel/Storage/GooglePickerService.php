@@ -280,6 +280,33 @@ class GooglePickerService {
             return ['success' => false, 'status' => 403, 'error' => 'Target directory escapes media root.'];
         }
 
+        // SEC-2026-M07: Enforce target home owner / actor disk quota on Google Photos imports
+        $quotaRemainingBytes = null;
+        if (!$actorIsAdmin) {
+            $quotaOwner = null;
+            if (preg_match('#^users/([^/]+)(?:/|$)#i', $targetRel, $qm)) {
+                $quotaOwner = \Atelier\Kernel\Auth\UserManager::findByUsername($projectRoot, $qm[1]);
+            }
+            if (!$quotaOwner && $actorUserId !== null) {
+                $quotaOwner = \Atelier\Kernel\Auth\UserManager::findById($projectRoot, $actorUserId);
+            }
+            if (!$quotaOwner) {
+                $curUser = \Atelier\Kernel\Auth\AuthManager::getCurrentUser();
+                if ($curUser) {
+                    $quotaOwner = !empty($curUser['id']) ? (\Atelier\Kernel\Auth\UserManager::findById($projectRoot, (int)$curUser['id']) ?: $curUser) : $curUser;
+                }
+            }
+            if (is_array($quotaOwner)) {
+                $quota = \Atelier\Kernel\Auth\UserManager::getUserQuotaInfo($projectRoot, $mediaDir, $quotaOwner);
+                if (!empty($quota['is_limited'])) {
+                    $quotaRemainingBytes = max(0, (int)$quota['quota_bytes'] - (int)$quota['used_bytes']);
+                    if ($quotaRemainingBytes <= 0) {
+                        return ['success' => false, 'status' => 413, 'error' => 'Disk quota exceeded.'];
+                    }
+                }
+            }
+        }
+
         $slice = array_slice($items, 0, self::MAX_ITEMS_PER_IMPORT);
         $total = count($slice);
         $imported = [];
@@ -339,6 +366,18 @@ class GooglePickerService {
 
             $writtenBytes = 0;
             $sizeOverflow = false;
+            $quotaOverflow = false;
+            $fileByteCap = self::MAX_SINGLE_FILE_BYTES;
+            if ($quotaRemainingBytes !== null) {
+                $left = max(0, $quotaRemainingBytes - $totalBytes);
+                if ($left <= 0) {
+                    fclose($fp);
+                    @unlink($outAbs);
+                    $skipped[] = ['id' => (string)($item['id'] ?? ''), 'reason' => 'quota_exceeded'];
+                    continue;
+                }
+                $fileByteCap = min($fileByteCap, $left);
+            }
             $ch = curl_init($dlUrl);
             curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
             curl_setopt($ch, CURLOPT_TIMEOUT, 60);
@@ -352,10 +391,14 @@ class GooglePickerService {
             if (!empty($val['curl_resolve'])) {
                 curl_setopt($ch, CURLOPT_RESOLVE, [$val['curl_resolve']]);
             }
-            curl_setopt($ch, CURLOPT_WRITEFUNCTION, static function ($chRef, $chunk) use ($fp, &$writtenBytes, &$sizeOverflow) {
+            curl_setopt($ch, CURLOPT_WRITEFUNCTION, static function ($chRef, $chunk) use ($fp, &$writtenBytes, &$sizeOverflow, &$quotaOverflow, $fileByteCap, $quotaRemainingBytes, $totalBytes) {
                 $len = strlen($chunk);
-                if (($writtenBytes + $len) > self::MAX_SINGLE_FILE_BYTES) {
-                    $sizeOverflow = true;
+                if (($writtenBytes + $len) > $fileByteCap) {
+                    if ($quotaRemainingBytes !== null && ($totalBytes + $writtenBytes + $len) > $quotaRemainingBytes) {
+                        $quotaOverflow = true;
+                    } else {
+                        $sizeOverflow = true;
+                    }
                     return 0;
                 }
                 $w = fwrite($fp, $chunk);
@@ -371,9 +414,10 @@ class GooglePickerService {
             fclose($fp);
 
             $sz = is_file($outAbs) ? (int)@filesize($outAbs) : 0;
-            if ($sizeOverflow || $code < 200 || $code >= 300 || $sz <= 0 || $sz > self::MAX_SINGLE_FILE_BYTES) {
+            if ($quotaOverflow || $sizeOverflow || $code < 200 || $code >= 300 || $sz <= 0 || $sz > $fileByteCap) {
                 @unlink($outAbs);
-                $skipped[] = ['id' => (string)($item['id'] ?? ''), 'reason' => $sizeOverflow ? 'file_too_large' : ('download_failed_http_' . $code)];
+                $reason = $quotaOverflow ? 'quota_exceeded' : ($sizeOverflow ? 'file_too_large' : ('download_failed_http_' . $code));
+                $skipped[] = ['id' => (string)($item['id'] ?? ''), 'reason' => $reason];
                 continue;
             }
             if ($ext === 'svg') {

@@ -308,7 +308,7 @@ class ArchiveImportService {
         }
         $realSandbox = rtrim(str_replace('\\', '/', (string)$vt['sandbox']), '/');
         $destAbs = rtrim(str_replace('\\', '/', (string)$vt['abs']), '/');
-        $isUsersNs = !empty($vt['is_users']);
+        $isUsersNs = ($targetRel === 'users' || stripos($targetRel, 'users/') === 0);
 
         // Walk existing prefix from sandbox root to detect symlinks & find nearest existing ancestor
         $subRel = ($destAbs === $realSandbox) ? '' : ltrim(substr($destAbs, strlen($realSandbox)), '/');
@@ -482,6 +482,33 @@ class ArchiveImportService {
             }
         }
 
+        // SEC-2026-M07: Enforce target home owner / actor disk quota on archive imports (never bypassed by non-admins)
+        $quotaRemainingBytes = null;
+        if (!$actorIsAdmin) {
+            $quotaOwner = null;
+            if (preg_match('#^users/([^/]+)(?:/|$)#i', $targetRel, $qm)) {
+                $quotaOwner = UserManager::findByUsername($projectRoot, $qm[1]);
+            }
+            if (!$quotaOwner && $actorUserId !== null) {
+                $quotaOwner = UserManager::findById($projectRoot, $actorUserId);
+            }
+            if (!$quotaOwner) {
+                $curUser = AuthManager::getCurrentUser();
+                if ($curUser) {
+                    $quotaOwner = !empty($curUser['id']) ? (UserManager::findById($projectRoot, (int)$curUser['id']) ?: $curUser) : $curUser;
+                }
+            }
+            if (is_array($quotaOwner)) {
+                $quota = UserManager::getUserQuotaInfo($projectRoot, $mediaDir, $quotaOwner);
+                if (!empty($quota['is_limited'])) {
+                    $quotaRemainingBytes = max(0, (int)$quota['quota_bytes'] - (int)$quota['used_bytes']);
+                    if ($quotaRemainingBytes <= 0) {
+                        return ['success' => false, 'status' => 413, 'error' => 'Disk quota exceeded.'];
+                    }
+                }
+            }
+        }
+
         $zip = new \ZipArchive();
         if ($zip->open($archiveAbsPath) !== true) {
             return ['success' => false, 'status' => 400, 'error' => 'Failed to open ZIP archive (corrupted or unsupported).'];
@@ -490,6 +517,9 @@ class ArchiveImportService {
         $deduplicate = !array_key_exists('deduplicate', $options) || !empty($options['deduplicate']);
         $maxFiles = max(1, min(20000, (int)($options['max_files'] ?? self::DEFAULT_MAX_FILES)));
         $maxBytes = max(1048576, min(10737418240, (int)($options['max_bytes'] ?? self::DEFAULT_MAX_BYTES)));
+        if ($quotaRemainingBytes !== null) {
+            $maxBytes = min($maxBytes, $quotaRemainingBytes);
+        }
         $mediaTypes = is_array($options['media_types'] ?? null) ? $options['media_types'] : [];
         $reqFormat = strtolower(trim((string)($options['format'] ?? 'auto')));
 
@@ -518,11 +548,14 @@ class ArchiveImportService {
             $rawName = ltrim(str_replace('\\', '/', (string)$stat['name']), '/');
             $declaredSize = (int)($stat['size'] ?? 0);
             if (substr($rawName, -1) === '/' || $declaredSize <= 0 || $declaredSize > self::MAX_SIDECAR_BYTES) continue;
-            if (($sidecarTotalBytes + $declaredSize) > $maxSidecarTotalBytes) continue;
+            $remainingBudget = $maxSidecarTotalBytes - $sidecarTotalBytes;
+            if ($remainingBudget <= 0 || $declaredSize > $remainingBudget) continue;
+            $entryCap = min(self::MAX_SIDECAR_BYTES, $remainingBudget);
             $ext = strtolower(pathinfo($rawName, PATHINFO_EXTENSION));
 
             if ($detectedFormat === self::FORMAT_GOOGLE_TAKEOUT && $ext === 'json') {
-                $rawJson = $zip->getFromIndex($i);
+                // SEC-2026-M07: Read sidecar via bounded getStream() (never unbounded getFromIndex() against Zip-Bombs)
+                $rawJson = self::readBoundedZipEntry($zip, (string)$stat['name'], $entryCap);
                 if (!is_string($rawJson)) continue;
                 $sidecarTotalBytes += strlen($rawJson);
                 if ($sidecarTotalBytes > $maxSidecarTotalBytes) break;
@@ -539,14 +572,14 @@ class ArchiveImportService {
                     $takeoutSidecars[$dirKey . '/' . strtolower($stripped)] = $parsed;
                 }
             } elseif ($detectedFormat === self::FORMAT_META && $ext === 'json') {
-                $rawJson = $zip->getFromIndex($i);
+                $rawJson = self::readBoundedZipEntry($zip, (string)$stat['name'], $entryCap);
                 if (is_string($rawJson)) {
                     $sidecarTotalBytes += strlen($rawJson);
                     if ($sidecarTotalBytes > $maxSidecarTotalBytes) break;
                     $metaMap = array_merge($metaMap, self::parseMetaPostsJson($rawJson));
                 }
             } elseif ($detectedFormat === self::FORMAT_APPLE && $ext === 'csv') {
-                $rawCsv = $zip->getFromIndex($i);
+                $rawCsv = self::readBoundedZipEntry($zip, (string)$stat['name'], $entryCap);
                 if (is_string($rawCsv)) {
                     $sidecarTotalBytes += strlen($rawCsv);
                     if ($sidecarTotalBytes > $maxSidecarTotalBytes) break;
@@ -984,5 +1017,41 @@ class ArchiveImportService {
             // Ignore unreadable subdirs during dedup scan
         }
         return $hashes;
+    }
+
+    /**
+     * Streams a ZIP entry into memory with a strict decompressed-byte hard cap
+     * (prevents Zip-Bomb OOM when uncompressed header `size` is spoofed — SEC-2026-M07).
+     */
+    public static function readBoundedZipEntry(\ZipArchive $zip, string $entryName, int $maxBytes): ?string {
+        if ($maxBytes <= 0) {
+            return null;
+        }
+        $stream = $zip->getStream($entryName);
+        if (!$stream) {
+            return null;
+        }
+        $buf = '';
+        $total = 0;
+        try {
+            while (!feof($stream)) {
+                $chunk = fread($stream, 8192);
+                if ($chunk === false) {
+                    return null;
+                }
+                $len = strlen($chunk);
+                if ($len === 0) {
+                    continue;
+                }
+                if (($total + $len) > $maxBytes) {
+                    return null;
+                }
+                $buf .= $chunk;
+                $total += $len;
+            }
+        } finally {
+            @fclose($stream);
+        }
+        return $buf;
     }
 }

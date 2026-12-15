@@ -21,6 +21,57 @@ class MediaBinaryGuard {
     /** Strict allowlist of explicit ImageMagick coders permitted for server-side thumbnailing. */
     public const SAFE_IMAGEMAGICK_CODERS = ['pdf', 'jpeg', 'png', 'webp', 'gif', 'bmp'];
 
+    /** Maximum pixel budget for server-side GD raster decoding (50 MP, prevents GD Pixel Flood OOM — SEC-2026-M07). */
+    public const MAX_RASTER_PIXELS = 50000000;
+    /** Maximum single-axis dimension for server-side GD raster decoding (16384 px). */
+    public const MAX_RASTER_DIM = 16384;
+
+    /**
+     * Checks raster dimensions via getimagesize() BEFORE GD decodes a file into uncompressed RGBA RAM.
+     */
+    public static function isSafeRasterDimensions(
+        string $absPath,
+        int $maxPixels = self::MAX_RASTER_PIXELS,
+        int $maxDim = self::MAX_RASTER_DIM
+    ): bool {
+        if (!self::isSafeLocalRegularFile($absPath)) {
+            return false;
+        }
+        $info = @getimagesize($absPath);
+        if (!is_array($info)) {
+            return false;
+        }
+        $w = (int)$info[0];
+        $h = (int)$info[1];
+        if ($w < 1 || $h < 1 || $w > $maxDim || $h > $maxDim) {
+            return false;
+        }
+        return ((float)$w * (float)$h) <= (float)$maxPixels;
+    }
+
+    /**
+     * Checks raster dimensions via getimagesizefromstring() BEFORE GD decodes in-memory bytes.
+     */
+    public static function isSafeRasterBytes(
+        string $rawBytes,
+        int $maxPixels = self::MAX_RASTER_PIXELS,
+        int $maxDim = self::MAX_RASTER_DIM
+    ): bool {
+        if ($rawBytes === '' || !function_exists('getimagesizefromstring')) {
+            return false;
+        }
+        $info = @getimagesizefromstring($rawBytes);
+        if (!is_array($info)) {
+            return false;
+        }
+        $w = (int)$info[0];
+        $h = (int)$info[1];
+        if ($w < 1 || $h < 1 || $w > $maxDim || $h > $maxDim) {
+            return false;
+        }
+        return ((float)$w * (float)$h) <= (float)$maxPixels;
+    }
+
     /**
      * Validates that a file path is a safe local regular file (non-symlink, no NUL/leading-dash trick).
      */

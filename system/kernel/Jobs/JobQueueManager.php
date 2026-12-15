@@ -278,6 +278,7 @@ class JobQueueManager {
                     $outThumb = $thumbCache . '/job_' . $hash . '.jpg';
                     if (is_file($outThumb)) continue;
 
+                    if (!\Atelier\Kernel\Security\MediaBinaryGuard::isSafeRasterDimensions($abs)) continue;
                     $raw = @file_get_contents($abs);
                     if ($raw === false) continue;
                     $src = @imagecreatefromstring($raw);

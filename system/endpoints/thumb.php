@@ -464,8 +464,38 @@ if ($ext_parsed !== null) {
         @file_put_contents($ext_cache_dir . '/.htaccess', "Order allow,deny\nDeny from all\n");
     }
 
-    $ver_tag = preg_replace('/[^0-9_]/', '', (string)($_GET['v'] ?? ''));
-    $cache_key = sha1("ext|{$mount_id}|{$ext_rel}|{$ver_tag}|v2");
+    // SEC-2026-M07: Deterministic cache key (NEVER incorporate attacker-controlled `$_GET['v']`) + bounded LRU/TTL pruning
+    $cache_key = sha1("ext|{$mount_id}|{$ext_rel}|v2");
+    $prune_ext_cache = static function (string $dir, int $maxFiles = 2000, int $maxBytes = 268435456, int $ttlSeconds = 604800): void {
+        if (!is_dir($dir)) return;
+        $entries = [];
+        $now = time();
+        $totalBytes = 0;
+        foreach (@scandir($dir) ?: [] as $f) {
+            if ($f === '.' || $f === '..' || $f === '.htaccess') continue;
+            $p = $dir . '/' . $f;
+            if (!is_file($p) || is_link($p)) continue;
+            $mt = (int)@filemtime($p);
+            $sz = max(0, (int)@filesize($p));
+            if ($ttlSeconds > 0 && ($now - $mt) > $ttlSeconds) {
+                @unlink($p);
+                continue;
+            }
+            $entries[] = ['path' => $p, 'mtime' => $mt, 'size' => $sz];
+            $totalBytes += $sz;
+        }
+        if (count($entries) <= $maxFiles && $totalBytes <= $maxBytes) {
+            return;
+        }
+        usort($entries, static fn($a, $b) => $a['mtime'] <=> $b['mtime']);
+        $count = count($entries);
+        foreach ($entries as $e) {
+            if ($count <= $maxFiles && $totalBytes <= $maxBytes) break;
+            @unlink($e['path']);
+            $count--;
+            $totalBytes -= $e['size'];
+        }
+    };
 
     $serve_ext_cached = function (string $path, string $mime) {
         $mtime = @filemtime($path) ?: time();
@@ -495,11 +525,12 @@ if ($ext_parsed !== null) {
     foreach (['jpg' => 'image/jpeg', 'png' => 'image/png', 'webp' => 'image/webp', 'svg' => 'image/svg+xml'] as $cext => $cmime) {
         $candidate = $ext_cache_dir . '/' . $cache_key . '.' . $cext;
         if (is_file($candidate) && filesize($candidate) > 0) {
-            if ($ver_tag !== '' || (time() - (int)filemtime($candidate)) < $max_unversioned_age) {
+            if ((time() - (int)filemtime($candidate)) < $max_unversioned_age) {
                 $serve_ext_cached($candidate, $cmime);
             }
         }
     }
+    $prune_ext_cache($ext_cache_dir);
 
     // Attempt A: Driver-native pre-rendered thumbnail (e.g. Google Drive thumbnailLink for PDFs, Docs, Sheets, Videos & Images)
     if (method_exists($driver, 'fetchThumbnail')) {
@@ -540,7 +571,7 @@ if ($ext_parsed !== null) {
                     }
                 }
             }
-            if (function_exists('imagecreatefromstring')) {
+            if (function_exists('imagecreatefromstring') && \Atelier\Kernel\Security\MediaBinaryGuard::isSafeRasterBytes($raw_img)) {
                 $src_im = @imagecreatefromstring($raw_img);
                 if ($src_im !== false) {
                     $ow = imagesx($src_im);
@@ -805,7 +836,10 @@ if ($is_image) {
         send_cached_file($cache_file_jpg, 'image/jpeg', 31536000, $is_restricted);
     }
 
-    // Attempt GD image loading
+    // Attempt GD image loading (SEC-2026-M07: check getimagesize() MP cap before GD decode to prevent Pixel Flood OOM)
+    if (!\Atelier\Kernel\Security\MediaBinaryGuard::isSafeRasterDimensions($file_path)) {
+        serve_direct_file($file_path, $ext, $is_restricted);
+    }
     $src_img = false;
     switch ($ext) {
         case 'jpg':
