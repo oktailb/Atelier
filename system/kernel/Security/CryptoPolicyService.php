@@ -1245,6 +1245,7 @@ class CryptoPolicyService {
             'exists'         => true,
             'folder_path'    => $clean,
             'version'        => (int)($decoded['version'] ?? 1),
+            'aad_version'    => (int)($decoded['aad_version'] ?? 1),
             'ciphertext_b64' => (string)($decoded['ciphertext_b64'] ?? ''),
             'iv_b64'         => (string)($decoded['iv_b64'] ?? ''),
             'updated_at'     => $decoded['updated_at'] ?? null
@@ -1252,7 +1253,7 @@ class CryptoPolicyService {
     }
 
     /**
-     * Atomically saves an encrypted metadata manifest blob (AES-256-GCM ciphertext) with optimistic locking.
+     * Atomically saves an encrypted metadata manifest blob (AES-256-GCM ciphertext) with exclusive flock + optimistic locking.
      */
     public static function saveEncryptedManifest(string $projectRoot, int $actorUserId, array $input): array {
         if (!self::isValidVaultActorId($actorUserId)) {
@@ -1276,50 +1277,68 @@ class CryptoPolicyService {
         }
 
         $path = self::getManifestStoragePath($root, $clean);
-        $curVersion = 0;
-        if (is_file($path)) {
-            $existing = @json_decode((string)@file_get_contents($path), true);
-            if (is_array($existing)) {
-                $curVersion = (int)($existing['version'] ?? 0);
+        // Security (SEC-2026-M10): Serialize manifest version check + atomic rename under exclusive flock
+        $lockPath = $path . '.lock';
+        $lockFp = @fopen($lockPath, 'c+');
+        if ($lockFp === false || !@flock($lockFp, LOCK_EX)) {
+            if ($lockFp !== false) {
+                @fclose($lockFp);
             }
-        }
-        if (array_key_exists('expected_version', $input) && $input['expected_version'] !== null && $input['expected_version'] !== '') {
-            $expVer = (int)$input['expected_version'];
-            if ($expVer !== $curVersion) {
-                return [
-                    'success'         => false,
-                    'status'          => 409,
-                    'code'            => 'manifest_version_conflict',
-                    'current_version' => $curVersion,
-                    'error'           => 'Encrypted manifest was updated concurrently; reload and merge before saving.'
-                ];
-            }
+            return ['success' => false, 'status' => 503, 'error' => 'Unable to acquire manifest write lock.'];
         }
 
-        $nextVersion = $curVersion + 1;
-        $record = [
-            'schema'         => 1,
-            'version'        => $nextVersion,
-            'ciphertext_b64' => $ctB64,
-            'iv_b64'         => $ivB64,
-            'updated_at'     => gmdate('c')
-        ];
-        $tmp = $path . '.tmp.' . bin2hex(random_bytes(4));
-        if (@file_put_contents($tmp, json_encode($record, JSON_UNESCAPED_SLASHES), LOCK_EX) === false) {
-            return ['success' => false, 'status' => 500, 'error' => 'Failed to persist encrypted manifest.'];
-        }
-        @chmod($tmp, 0600);
-        if (!@rename($tmp, $path)) {
-            @unlink($tmp);
-            return ['success' => false, 'status' => 500, 'error' => 'Failed to finalize encrypted manifest write.'];
-        }
+        try {
+            $curVersion = 0;
+            if (is_file($path)) {
+                $existing = @json_decode((string)@file_get_contents($path), true);
+                if (is_array($existing)) {
+                    $curVersion = (int)($existing['version'] ?? 0);
+                }
+            }
+            if (array_key_exists('expected_version', $input) && $input['expected_version'] !== null && $input['expected_version'] !== '') {
+                $expVer = (int)$input['expected_version'];
+                if ($expVer !== $curVersion) {
+                    return [
+                        'success'         => false,
+                        'status'          => 409,
+                        'code'            => 'manifest_version_conflict',
+                        'current_version' => $curVersion,
+                        'error'           => 'Encrypted manifest was updated concurrently; reload and merge before saving.'
+                    ];
+                }
+            }
 
-        return [
-            'success'    => true,
-            'status'     => 200,
-            'version'    => $nextVersion,
-            'updated_at' => $record['updated_at']
-        ];
+            $nextVersion = $curVersion + 1;
+            $aadVersion = max(1, min(2, (int)($input['aad_version'] ?? 1)));
+            $record = [
+                'schema'         => $aadVersion >= 2 ? 2 : 1,
+                'version'        => $nextVersion,
+                'aad_version'    => $aadVersion,
+                'ciphertext_b64' => $ctB64,
+                'iv_b64'         => $ivB64,
+                'updated_at'     => gmdate('c')
+            ];
+            $tmp = $path . '.tmp.' . bin2hex(random_bytes(4));
+            if (@file_put_contents($tmp, json_encode($record, JSON_UNESCAPED_SLASHES), LOCK_EX) === false) {
+                return ['success' => false, 'status' => 500, 'error' => 'Failed to persist encrypted manifest.'];
+            }
+            @chmod($tmp, 0600);
+            if (!@rename($tmp, $path)) {
+                @unlink($tmp);
+                return ['success' => false, 'status' => 500, 'error' => 'Failed to finalize encrypted manifest write.'];
+            }
+
+            return [
+                'success'     => true,
+                'status'      => 200,
+                'version'     => $nextVersion,
+                'aad_version' => $aadVersion,
+                'updated_at'  => $record['updated_at']
+            ];
+        } finally {
+            @flock($lockFp, LOCK_UN);
+            @fclose($lockFp);
+        }
     }
 
     /**

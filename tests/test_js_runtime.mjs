@@ -7979,6 +7979,139 @@ try {
           m09HashStripOk && m09ZipSlipOk && m09ZipNoDotDot && m09MimeOk && m09ZeroizeOk,
           `hash=${m09HashStripOk}(${m09ReplacedUrl}),zipSlip=${m09ZipSlipOk},noDotDot=${m09ZipNoDotDot},mime=${m09MimeOk},zero=${m09ZeroizeOk}`
         );
+
+        // =========================================================================
+        // SEC-2026-M10: MlKem1024 constant-time Barrett + seed validation + E2EE manifest pinning/anti-rollback + Argon2id floor
+        // =========================================================================
+        const m10KemSrc = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'crypto', 'MlKem1024.js'), 'utf8');
+        const m10KemWin = { crypto: globalThis.crypto };
+        new Function('window', m10KemSrc)(m10KemWin);
+        const kem = m10KemWin.AtelierMlKem1024;
+
+        // 1. Seed length validation (must be strictly 32 bytes)
+        let badDThrown = false, badZThrown = false, badMThrown = false;
+        try { kem.keygen(new Uint8Array(16), new Uint8Array(32)); } catch (_) { badDThrown = true; }
+        try { kem.keygen(new Uint8Array(32), new Uint8Array(31)); } catch (_) { badZThrown = true; }
+        const d32 = new Uint8Array(32).fill(0x11);
+        const z32 = new Uint8Array(32).fill(0x22);
+        const m32 = new Uint8Array(32).fill(0x33);
+        const kp10 = kem.keygen(d32, z32);
+        try { kem.encapsulate(kp10.ek, new Uint8Array(33)); } catch (_) { badMThrown = true; }
+        const enc10 = kem.encapsulate(kp10.ek, m32);
+        const ssDec10 = kem.decapsulate(kp10.dk, enc10.ct);
+        const badCt10 = Uint8Array.from(enc10.ct); badCt10[0] ^= 0xff;
+        const ssRej10 = kem.decapsulate(kp10.dk, badCt10);
+        const m10KemMathOk = badDThrown && badZThrown && badMThrown
+          && Buffer.from(enc10.ss).equals(Buffer.from(ssDec10))
+          && !Buffer.from(enc10.ss).equals(Buffer.from(ssRej10));
+        const m10KemCtSrcOk = !m10KemSrc.includes('/ Q')
+          && m10KemSrc.includes('10321340n')
+          && m10KemSrc.includes('20159n')
+          && !m10KemSrc.includes('if ((val >>> b) & 1)')
+          && m10KemSrc.includes('validateSeed32(');
+
+        // 2. Client Argon2id parameter floor (blocks server downgrade to low mem/iter)
+        let capturedArgonOpts = null;
+        const m10E2eeSrc = fs.readFileSync(path.join(rootDir, 'system', 'userland', 'services', 'E2eeCryptoService.js'), 'utf8');
+        const m10Win = {
+          crypto: globalThis.crypto,
+          AtelierMlKem1024: kem,
+          ATELIER_ARGON2_WASM: {
+            hash: async (opts) => { capturedArgonOpts = opts; return new Uint8Array(32).fill(0x55); }
+          },
+          localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+          sys: { api: { get: async () => ({ success: false }), post: async () => ({ success: false }) } }
+        };
+        new Function('window', 'document', m10E2eeSrc)(m10Win, null);
+        const m10ArgonRes = await m10Win.AtelierE2ee.deriveMasterKey('StrongPassM10!', new Uint8Array(16).fill(7), {
+          active_suite_id: 'p384-mlkem1024-aes256gcm-sha384',
+          argon2_memory_kb: 8,
+          argon2_iterations: 1,
+          argon2_parallelism: 0
+        });
+        const m10ArgonFloorOk = capturedArgonOpts !== null
+          && capturedArgonOpts.memoryKiB >= 65536
+          && capturedArgonOpts.iterations >= 3
+          && capturedArgonOpts.parallelism >= 1
+          && m10ArgonRes.kdfParams.memory_kb >= 65536;
+
+        // 3. Opaque manifest HKDF hash pinning across suite switch (SHA-384 -> SHA-512) + version-bound AAD anti-rollback
+        const m10Store = new Map();
+        let m10VaultBundle = null;
+        const m10Policy = { active_suite_id: 'p384-mlkem1024-aes256gcm-sha384', user_storage_mode: 'e2ee_encrypted', opaque_metadata_manifest: true };
+        const m10SvcWin = {
+          crypto: globalThis.crypto,
+          AtelierMlKem1024: kem,
+          ATELIER_CRYPTO_POLICY: m10Policy,
+          ATELIER_CURRENT_USER: { id: 7, username: 'm10user', home_dir: 'users/m10user' },
+          localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+          sys: {
+            shares: { getCurrentUser: () => ({ id: 7, username: 'm10user', home_dir: 'users/m10user' }) },
+            api: {
+              get: async (act, params) => {
+                if (act === 'crypto_get_vault_bundle') {
+                  return { success: true, initialized: Boolean(m10VaultBundle), bundle: m10VaultBundle, policy: m10SvcWin.ATELIER_CRYPTO_POLICY };
+                }
+                if (act === 'crypto_get_manifest') {
+                  const rec = m10Store.get(params.folder_path);
+                  return rec ? Object.assign({ success: true, exists: true }, rec) : { success: true, exists: false, version: 0 };
+                }
+                return { success: false };
+              },
+              post: async (act, body) => {
+                if (act === 'crypto_register_vault' && body && body.vault) {
+                  m10VaultBundle = Object.assign({ owner_user_id: 7, home_dir: 'users/m10user' }, body.vault);
+                  return { success: true, fingerprint: 'uid:7:fp_m10' };
+                }
+                if (act === 'crypto_save_manifest') {
+                  const cur = m10Store.get(body.folder_path);
+                  const curVer = cur ? cur.version : 0;
+                  if (body.expected_version !== undefined && Number(body.expected_version) !== curVer) {
+                    return { success: false, status: 409, code: 'manifest_version_conflict', current_version: curVer };
+                  }
+                  const nextVer = curVer + 1;
+                  const saved = {
+                    version: nextVer,
+                    aad_version: body.aad_version || 1,
+                    ciphertext_b64: body.ciphertext_b64,
+                    iv_b64: body.iv_b64
+                  };
+                  m10Store.set(body.folder_path, saved);
+                  return { success: true, version: nextVer, aad_version: saved.aad_version };
+                }
+                return { success: false };
+              }
+            }
+          }
+        };
+        new Function('window', 'document', m10E2eeSrc)(m10SvcWin, null);
+        const m10Svc = m10SvcWin.AtelierE2ee.service;
+        await m10Svc.initializeUserVault('VaultPassM10!', m10SvcWin.AtelierE2ee.generateRecoveryKey(), true);
+        const saveV1 = await m10Svc.saveFolderManifest('users/m10user/docs', { 'blob1.ate2': { name: 'secret.pdf' } }, 0);
+        const snapV1 = Object.assign({}, m10Store.get('users/m10user/docs'));
+        const saveV2 = await m10Svc.saveFolderManifest('users/m10user/docs', { 'blob1.ate2': { name: 'secret.pdf' }, 'blob2.ate2': { name: 'v2.pdf' } }, 1);
+        // Switch active suite to SHA-512 — manifest saved under SHA-384 MUST STILL DECRYPT!
+        m10SvcWin.ATELIER_CRYPTO_POLICY = Object.assign({}, m10Policy, { active_suite_id: 'p521-mlkem1024-aes256gcm-sha512' });
+        m10Svc._policy = m10SvcWin.ATELIER_CRYPTO_POLICY;
+        const reloadAfterSuiteSwitch = await m10Svc.loadFolderManifest('users/m10user/docs', { force: true });
+        // Simulate server rolling back manifest to v1 -> client MUST detect rollback!
+        m10Store.set('users/m10user/docs', snapV1);
+        const rollbackRes = await m10Svc.loadFolderManifest('users/m10user/docs', { force: true });
+        // Simulate server bumping version number on v1 ciphertext -> version-bound AAD MUST reject decryption!
+        m10Svc._manifestCache.clear();
+        m10Store.set('users/m10user/docs', Object.assign({}, snapV1, { version: 99 }));
+        const tamperedVerRes = await m10Svc.loadFolderManifest('users/m10user/docs', { force: true });
+
+        const m10ManifestOk = Boolean(saveV1.success && saveV1.version === 1 && saveV2.success && saveV2.version === 2)
+          && reloadAfterSuiteSwitch.version === 2
+          && reloadAfterSuiteSwitch.entries['blob2.ate2'] && reloadAfterSuiteSwitch.entries['blob2.ate2'].name === 'v2.pdf'
+          && rollbackRes.rollback_detected === true
+          && Object.keys(tamperedVerRes.entries || {}).length === 0;
+
+        assert("SEC-2026-M10 (MlKem1024 Barrett temps-constant/branchless/seeds 32o/zeroize, plancher Argon2id client & manifestes opaques HKDF épinglé + AAD version anti-rollback)",
+          m10KemMathOk && m10KemCtSrcOk && m10ArgonFloorOk && m10ManifestOk,
+          `kemMath=${m10KemMathOk},kemCt=${m10KemCtSrcOk},argon=${m10ArgonFloorOk},manifest=${m10ManifestOk}`
+        );
       }
     }
   }

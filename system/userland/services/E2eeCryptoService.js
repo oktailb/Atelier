@@ -230,37 +230,43 @@
 
   async function deriveMasterKey(passphrase, saltBytes, policy = {}) {
     const suite = assertAllowedSuite(policy.active_suite_id || 'p384-mlkem1024-aes256gcm-sha384');
-    if (window.ATELIER_ARGON2_WASM && typeof window.ATELIER_ARGON2_WASM.hash === 'function') {
-      const mem = Number(policy.argon2_memory_kb) || 65536;
-      const iter = Number(policy.argon2_iterations) || 3;
-      const par = Number(policy.argon2_parallelism) || 1;
-      const out = await window.ATELIER_ARGON2_WASM.hash({
-        pass: utf8Encode(passphrase),
-        salt: saltBytes,
-        memoryKiB: mem,
-        iterations: iter,
-        parallelism: par,
-        hashLen: 32,
-        type: 'argon2id'
-      });
-      return {
-        keyBytes: new Uint8Array(out),
-        kdfParams: { kdf: 'argon2id', memory_kb: mem, iterations: iter, parallelism: par }
-      };
-    }
+    const passBytes = utf8Encode(passphrase);
+    try {
+      if (window.ATELIER_ARGON2_WASM && typeof window.ATELIER_ARGON2_WASM.hash === 'function') {
+        // Security (SEC-2026-M10): Enforce strict client-side Argon2id floor so a compromised server cannot downgrade KDF
+        const mem = Math.max(65536, Number(policy.argon2_memory_kb) || 65536);
+        const iter = Math.max(3, Number(policy.argon2_iterations) || 3);
+        const par = Math.max(1, Math.min(8, Number(policy.argon2_parallelism) || 1));
+        const out = await window.ATELIER_ARGON2_WASM.hash({
+          pass: passBytes,
+          salt: saltBytes,
+          memoryKiB: mem,
+          iterations: iter,
+          parallelism: par,
+          hashLen: 32,
+          type: 'argon2id'
+        });
+        return {
+          keyBytes: new Uint8Array(out),
+          kdfParams: { kdf: 'argon2id', memory_kb: mem, iterations: iter, parallelism: par }
+        };
+      }
 
-    const iterations = Math.max(300000, Number(policy.pbkdf2_iterations) || 600000);
-    const subtle = getCrypto().subtle;
-    const passKey = await subtle.importKey('raw', utf8Encode(passphrase), 'PBKDF2', false, ['deriveBits']);
-    const bits = await subtle.deriveBits(
-      { name: 'PBKDF2', salt: saltBytes, iterations, hash: suite.hash },
-      passKey,
-      256
-    );
-    return {
-      keyBytes: new Uint8Array(bits),
-      kdfParams: { kdf: `pbkdf2-${suite.hash.toLowerCase()}`, iterations }
-    };
+      const iterations = Math.max(300000, Number(policy.pbkdf2_iterations) || 600000);
+      const subtle = getCrypto().subtle;
+      const passKey = await subtle.importKey('raw', passBytes, 'PBKDF2', false, ['deriveBits']);
+      const bits = await subtle.deriveBits(
+        { name: 'PBKDF2', salt: saltBytes, iterations, hash: suite.hash },
+        passKey,
+        256
+      );
+      return {
+        keyBytes: new Uint8Array(bits),
+        kdfParams: { kdf: `pbkdf2-${suite.hash.toLowerCase()}`, iterations }
+      };
+    } finally {
+      zeroize(passBytes);
+    }
   }
 
   function generateRecoveryKey() {
@@ -2321,12 +2327,14 @@
     // PHASE J LOT 2: ENCRYPTED OPAQUE METADATA MANIFEST (UUID BLOBS + TAGS/NOTES)
     // =========================================================================
 
-    async _deriveManifestKey(folderPath) {
+    // SEC-2026-M10: Pin HKDF hash for opaque folder manifests to 'SHA-384' so switching
+    // active_suite_id (e.g. SHA-384 -> SHA-512) never breaks decryption of existing manifests.
+    async _deriveManifestKey(folderPath, hashAlg = 'SHA-384') {
       const cleanFolder = String(folderPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
       const fk = this.#getFolderKeyForPath(cleanFolder);
       if (!(fk instanceof Uint8Array)) return null;
-      const suite = assertAllowedSuite(this.getPolicy().active_suite_id || 'p384-mlkem1024-aes256gcm-sha384');
-      return hkdfDeriveBytes(fk, utf8Encode('atelier-manifest-v1'), cleanFolder, suite.hash, 32);
+      const pinnedHash = (hashAlg === 'SHA-512') ? 'SHA-512' : 'SHA-384';
+      return hkdfDeriveBytes(fk, utf8Encode('atelier-manifest-v1'), cleanFolder, pinnedHash, 32);
     }
 
     _inferCategoryFromExt(ext) {
@@ -2348,32 +2356,64 @@
       }
       const api = window.sys && window.sys.api;
       if (!api || typeof api.get !== 'function') return { version: 0, entries: {} };
+      const prevCached = this._manifestCache.get(cleanFolder);
+      const minSeenVer = prevCached ? (Number(prevCached.version) || 0) : 0;
       try {
         const res = await api.get('crypto_get_manifest', { folder_path: cleanFolder });
         if (!res || !res.success || !res.exists || !res.ciphertext_b64 || !res.iv_b64) {
+          if (minSeenVer > 0) {
+            return { version: minSeenVer, entries: prevCached ? prevCached.entries : {}, rollback_detected: true };
+          }
           const empty = { version: Number(res && res.version) || 0, entries: {} };
           this._manifestCache.set(cleanFolder, empty);
           return empty;
         }
-        const mKey = await this._deriveManifestKey(cleanFolder);
-        if (!mKey) return { version: 0, entries: {} };
-        try {
-          const plain = await aesGcmDecrypt(
-            mKey,
-            fromBase64(res.iv_b64),
-            fromBase64(res.ciphertext_b64),
-            utf8Encode(`manifest|${cleanFolder}`)
-          );
-          const parsed = JSON.parse(utf8Decode(plain));
-          const loaded = {
-            version: Number(res.version) || 1,
-            entries: (parsed && parsed.entries && typeof parsed.entries === 'object') ? parsed.entries : {}
-          };
-          this._manifestCache.set(cleanFolder, loaded);
-          return loaded;
-        } finally {
-          zeroize(mKey);
+        const serverVer = Number(res.version) || 1;
+        // Security (SEC-2026-M10): Reject silent server rollback below last authenticated version
+        if (minSeenVer > 0 && serverVer < minSeenVer) {
+          return { version: minSeenVer, entries: prevCached ? prevCached.entries : {}, rollback_detected: true };
         }
+        const aadVer = Number(res.aad_version) || 1;
+        const ivBytes = fromBase64(res.iv_b64);
+        const ctBytes = fromBase64(res.ciphertext_b64);
+
+        const tryDecrypt = async (hashAlg) => {
+          const mKey = await this._deriveManifestKey(cleanFolder, hashAlg);
+          if (!mKey) return null;
+          let plain = null;
+          try {
+            // Try version-bound AAD first (SEC-2026-M10), fallback to unversioned AAD only for legacy v1 records
+            try {
+              plain = await aesGcmDecrypt(mKey, ivBytes, ctBytes, utf8Encode(`manifest|${cleanFolder}|v=${serverVer}`));
+            } catch (eVer) {
+              if (aadVer >= 2) throw eVer;
+              plain = await aesGcmDecrypt(mKey, ivBytes, ctBytes, utf8Encode(`manifest|${cleanFolder}`));
+            }
+            return JSON.parse(utf8Decode(plain));
+          } finally {
+            if (plain instanceof Uint8Array) zeroize(plain);
+            zeroize(mKey);
+          }
+        };
+
+        let parsed = null;
+        try {
+          parsed = await tryDecrypt('SHA-384');
+        } catch (ePrimary) {
+          // Legacy fallback only for manifests originally written under a SHA-512 suite before M10 pinning
+          if (aadVer < 2) {
+            parsed = await tryDecrypt('SHA-512');
+          } else {
+            throw ePrimary;
+          }
+        }
+        if (!parsed) return { version: 0, entries: {} };
+        const loaded = {
+          version: serverVer,
+          entries: (parsed && parsed.entries && typeof parsed.entries === 'object') ? parsed.entries : {}
+        };
+        this._manifestCache.set(cleanFolder, loaded);
+        return loaded;
       } catch (e) {
         return { version: 0, entries: {} };
       }
@@ -2385,27 +2425,33 @@
       if (!this.isUnlocked() || !cleanFolder || !this.isUserSpacePath(cleanFolder) || !api || typeof api.post !== 'function') {
         return { success: false };
       }
-      const mKey = await this._deriveManifestKey(cleanFolder);
+      const mKey = await this._deriveManifestKey(cleanFolder, 'SHA-384');
       if (!mKey) return { success: false };
+      const cached = this._manifestCache.get(cleanFolder);
+      const baseVer = (expectedVersion !== null && expectedVersion !== undefined)
+        ? Number(expectedVersion)
+        : (cached ? Number(cached.version) || 0 : 0);
+      const nextVer = baseVer + 1;
+      const payloadBytes = utf8Encode(JSON.stringify({ schema: 2, version: nextVer, entries: entriesObj || {} }));
       try {
-        const payloadBytes = utf8Encode(JSON.stringify({ schema: 1, entries: entriesObj || {} }));
-        const enc = await aesGcmEncrypt(mKey, payloadBytes, utf8Encode(`manifest|${cleanFolder}`));
+        // Security (SEC-2026-M10): Bind monotonic manifest version into AEAD AAD (anti-rollback)
+        const enc = await aesGcmEncrypt(mKey, payloadBytes, utf8Encode(`manifest|${cleanFolder}|v=${nextVer}`));
         const body = {
           folder_path: cleanFolder,
           ciphertext_b64: toBase64(enc.ct),
-          iv_b64: toBase64(enc.iv)
+          iv_b64: toBase64(enc.iv),
+          aad_version: 2,
+          expected_version: baseVer
         };
-        if (expectedVersion !== null && expectedVersion !== undefined) {
-          body.expected_version = Number(expectedVersion);
-        }
         const res = await api.post('crypto_save_manifest', body);
         if (res && res.success) {
-          const nextVer = Number(res.version) || ((Number(expectedVersion) || 0) + 1);
-          this._manifestCache.set(cleanFolder, { version: nextVer, entries: Object.assign({}, entriesObj || {}) });
-          return { success: true, version: nextVer };
+          const finalVer = Number(res.version) || nextVer;
+          this._manifestCache.set(cleanFolder, { version: finalVer, entries: Object.assign({}, entriesObj || {}) });
+          return { success: true, version: finalVer };
         }
         return res || { success: false };
       } finally {
+        zeroize(payloadBytes);
         zeroize(mKey);
       }
     }

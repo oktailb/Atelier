@@ -159,6 +159,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026M06GitAndOneDriveDriverHardening();
         $this->testSec2026M07ZipBombQuotaAndGdPixelFlood();
         $this->testSec2026M08UnifiedWhitelistAndFinfoMagicBytes();
+        $this->testSec2026M10ServerManifestFlockAndAadVersion();
 
         $_SESSION = $saved_session;
 
@@ -12855,6 +12856,57 @@ PHP;
             $_SESSION = $savedSess;
             \Atelier\Kernel\Data\AtelierStore::resetCache();
             \Atelier\Kernel\Media\FormatRegistry::clearCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-M10 (Server side):
+     *   `CryptoPolicyService::saveEncryptedManifest()` serializes version check + atomic rename under `flock(LOCK_EX)`,
+     *   persists and returns `aad_version = 2`, and rejects stale `expected_version` with 409 conflict.
+     */
+    private function testSec2026M10ServerManifestFlockAndAadVersion(): void {
+        echo "\n🧪 [SEC-2026-M10] Verrou flock serveur & aad_version sur manifestes opaques E2EE...\n";
+
+        $savedSess = $_SESSION;
+        $tmpRoot = sys_get_temp_dir() . '/atelier_m10_' . bin2hex(random_bytes(4));
+        $tmpMedia = $tmpRoot . '/storage/media';
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpMedia, 0755, true);
+        @mkdir($tmpRoot . '/storage/users', 0755, true);
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            $uRes = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'm10_user', 'password' => 'UserPassM10!@#', 'role' => 'user', 'email' => 'm10@e.test'
+            ]);
+            $uid = (int)$uRes['user']['id'];
+            $iv = base64_encode(random_bytes(12));
+            $ct = base64_encode(random_bytes(48));
+
+            $s1 = \Atelier\Kernel\Security\CryptoPolicyService::saveEncryptedManifest($tmpRoot, $uid, [
+                'folder_path' => 'users/m10_user/docs', 'ciphertext_b64' => $ct, 'iv_b64' => $iv,
+                'expected_version' => 0, 'aad_version' => 2
+            ]);
+            $stale = \Atelier\Kernel\Security\CryptoPolicyService::saveEncryptedManifest($tmpRoot, $uid, [
+                'folder_path' => 'users/m10_user/docs', 'ciphertext_b64' => $ct, 'iv_b64' => $iv,
+                'expected_version' => 0, 'aad_version' => 2
+            ]);
+            $got = \Atelier\Kernel\Security\CryptoPolicyService::getEncryptedManifest($tmpRoot, $uid, 'users/m10_user/docs');
+
+            $src = (string)@file_get_contents($this->base_dir . '/system/kernel/Security/CryptoPolicyService.php');
+            $flockOk = strpos($src, 'flock($lockFp, LOCK_EX)') !== false;
+
+            $this->assert(
+                "SEC-2026-M10 (PHP): saveEncryptedManifest() sérialise sous flock(LOCK_EX), persiste aad_version=2 et rejette les écritures concurrentes (409)",
+                !empty($s1['success']) && (int)$s1['version'] === 1 && (int)$s1['aad_version'] === 2
+                && empty($stale['success']) && (int)($stale['status'] ?? 0) === 409
+                && !empty($got['exists']) && (int)$got['aad_version'] === 2
+                && $flockOk
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
             if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
         }
     }

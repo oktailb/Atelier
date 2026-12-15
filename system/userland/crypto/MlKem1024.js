@@ -211,9 +211,21 @@
   const DU = 11;
   const DV = 5;
 
+  function zeroize(buf) {
+    if (buf && typeof buf.fill === 'function') {
+      buf.fill(0);
+    }
+  }
+
+  // SEC-2026-M10: Constant-time branchless integer Barrett reduction mod Q=3329 (zero `/` or `%` on secret coefficients)
   function modQ(x) {
-    const r = x % Q;
-    return r < 0 ? r + Q : r;
+    const qEst = Number((BigInt(x) * 20159n) >> 26n);
+    let r = x - Math.imul(qEst, Q);
+    r += Q & (r >> 31);
+    r -= Q & ((Q - 1 - r) >> 31);
+    r += Q & (r >> 31);
+    r -= Q & ((Q - 1 - r) >> 31);
+    return r;
   }
 
   function powMod(base, exp) {
@@ -253,7 +265,7 @@
       for (let start = 0; start < N; start += 2 * len) {
         const zeta = ZETAS[i++];
         for (let j = start; j < start + len; j++) {
-          const t = (zeta * a[j + len]) % Q;
+          const t = modQ(Math.imul(zeta, a[j + len]));
           a[j + len] = modQ(a[j] - t);
           a[j] = modQ(a[j] + t);
         }
@@ -271,12 +283,12 @@
         for (let j = start; j < start + len; j++) {
           const t = a[j];
           a[j] = modQ(t + a[j + len]);
-          a[j + len] = (zeta * modQ(a[j + len] - t)) % Q;
+          a[j + len] = modQ(Math.imul(zeta, modQ(a[j + len] - t)));
         }
       }
     }
     for (let j = 0; j < N; j++) {
-      a[j] = (a[j] * INV_128) % Q;
+      a[j] = modQ(Math.imul(a[j], INV_128));
     }
     return a;
   }
@@ -289,8 +301,8 @@
       const b0 = g[2 * i];
       const b1 = g[2 * i + 1];
       const gamma = BASE_ZETAS[i];
-      h[2 * i] = modQ(a0 * b0 + ((a1 * b1) % Q) * gamma);
-      h[2 * i + 1] = modQ(a0 * b1 + a1 * b0);
+      h[2 * i] = modQ(Math.imul(a0, b0) + Math.imul(modQ(Math.imul(a1, b1)), gamma));
+      h[2 * i + 1] = modQ(Math.imul(a0, b1) + Math.imul(a1, b0));
     }
     return h;
   }
@@ -307,25 +319,26 @@
     return out;
   }
 
+  // SEC-2026-M10 (KyberSlash mitigation): Constant-time integer Barrett compression (zero `/` division on secret data)
+  // Exact for all x in [0, 3328] and all d in {1, 4, 5, 10, 11}: floor(((x << d) + 1664) * 10321340 / 2^35) mod 2^d
   function compress(x, d) {
     const twoD = 1 << d;
-    return Math.floor((x * twoD + (Q >> 1)) / Q) & (twoD - 1);
+    const t = BigInt(((x & 0xfff) << d) + 1664);
+    return Number((t * 10321340n) >> 35n) & (twoD - 1);
   }
 
   function decompress(y, d) {
-    const twoD = 1 << d;
-    return Math.floor((y * Q + (twoD >> 1)) / twoD);
+    return (Math.imul(y, Q) + (1 << (d - 1))) >>> d;
   }
 
+  // SEC-2026-M10: Branchless bit packing (no secret-dependent conditional branch)
   function byteEncode(poly, d) {
     const out = new Uint8Array((N * d) / 8);
     let bitPos = 0;
     for (let i = 0; i < N; i++) {
-      let val = poly[i];
+      const val = poly[i];
       for (let b = 0; b < d; b++) {
-        if ((val >>> b) & 1) {
-          out[bitPos >> 3] |= (1 << (bitPos & 7));
-        }
+        out[bitPos >> 3] |= (((val >>> b) & 1) << (bitPos & 7));
         bitPos++;
       }
     }
@@ -334,7 +347,7 @@
 
   function byteDecode(bytes, d) {
     const poly = new Int32Array(N);
-    const modVal = d === 12 ? Q : (1 << d);
+    const mask = (1 << d) - 1;
     let bitPos = 0;
     for (let i = 0; i < N; i++) {
       let val = 0;
@@ -343,7 +356,7 @@
         val |= (bit << b);
         bitPos++;
       }
-      poly[i] = val % modVal;
+      poly[i] = d === 12 ? modQ(val) : (val & mask);
     }
     return poly;
   }
@@ -421,6 +434,9 @@
     ekParts.push(rho);
     const ekPke = concatBytes(...ekParts);
     const dkPke = concatBytes(...sHat.map(p => byteEncode(p, 12)));
+    // Zeroize secret intermediates (SEC-2026-M10)
+    zeroize(g);
+    for (let i = 0; i < K; i++) { zeroize(sHat[i]); zeroize(eHat[i]); }
     return { ekPke, dkPke };
   }
 
@@ -475,8 +491,11 @@
     const vComp = new Int32Array(N);
     for (let i = 0; i < N; i++) vComp[i] = compress(v[i], DV);
     const c2 = byteEncode(vComp, DV);
-
-    return concatBytes(...c1Parts, c2);
+    const ct = concatBytes(...c1Parts, c2);
+    // Zeroize secret intermediates (SEC-2026-M10)
+    for (let i = 0; i < K; i++) { zeroize(yHat[i]); zeroize(e1[i]); zeroize(u[i]); }
+    zeroize(e2); zeroize(mBits); zeroize(mu); zeroize(tDotY); zeroize(v); zeroize(vComp);
+    return ct;
   }
 
   function kPkeDecrypt(dkPke, c) {
@@ -504,7 +523,23 @@
     const w = polySub(v, invNtt(sDotU));
     const mBits = new Int32Array(N);
     for (let i = 0; i < N; i++) mBits[i] = compress(w[i], 1);
-    return byteEncode(mBits, 1);
+    const msg = byteEncode(mBits, 1);
+    // Zeroize secret intermediates (SEC-2026-M10)
+    for (let i = 0; i < K; i++) { zeroize(sHat[i]); }
+    zeroize(sDotU); zeroize(w); zeroize(mBits);
+    return msg;
+  }
+
+  function validateSeed32(seed, label) {
+    if (seed === null || seed === undefined) {
+      return getRandomBytes(32);
+    }
+    const arr = seed instanceof Uint8Array ? Uint8Array.from(seed) : Uint8Array.from(seed);
+    if (arr.length !== 32) {
+      zeroize(arr);
+      throw new Error(`Invalid ML-KEM-1024 ${label} length (expected 32 bytes).`);
+    }
+    return arr;
   }
 
   function constantTimeEqual(a, b) {
@@ -518,12 +553,18 @@
    * FIPS 203 Algorithm 19: ML-KEM.KeyGen() -> { ek (1568 B), dk (3168 B) }
    */
   function keygen(dSeed = null, zSeed = null) {
-    const d = dSeed ? Uint8Array.from(dSeed) : getRandomBytes(32);
-    const z = zSeed ? Uint8Array.from(zSeed) : getRandomBytes(32);
-    const { ekPke, dkPke } = kPkeKeyGen(d);
-    const hEk = sha3_256(ekPke);
-    const dk = concatBytes(dkPke, ekPke, hEk, z);
-    return { ek: ekPke, dk };
+    const d = validateSeed32(dSeed, 'dSeed');
+    const z = validateSeed32(zSeed, 'zSeed');
+    try {
+      const { ekPke, dkPke } = kPkeKeyGen(d);
+      const hEk = sha3_256(ekPke);
+      const dk = concatBytes(dkPke, ekPke, hEk, z);
+      zeroize(dkPke);
+      return { ek: ekPke, dk };
+    } finally {
+      zeroize(d);
+      zeroize(z);
+    }
   }
 
   /**
@@ -541,12 +582,19 @@
         throw new Error('Invalid ML-KEM-1024 encapsulation key: coefficient >= q.');
       }
     }
-    const m = mSeed ? Uint8Array.from(mSeed) : getRandomBytes(32);
-    const g = sha3_512(concatBytes(m, sha3_256(ek)));
-    const ss = g.subarray(0, 32);
-    const r = g.subarray(32, 64);
-    const ct = kPkeEncrypt(ek, m, r);
-    return { ct, ss: Uint8Array.from(ss) };
+    const m = validateSeed32(mSeed, 'mSeed');
+    const mWithHash = concatBytes(m, sha3_256(ek));
+    const g = sha3_512(mWithHash);
+    try {
+      const ss = Uint8Array.from(g.subarray(0, 32));
+      const r = g.subarray(32, 64);
+      const ct = kPkeEncrypt(ek, m, r);
+      return { ct, ss };
+    } finally {
+      zeroize(m);
+      zeroize(mWithHash);
+      zeroize(g);
+    }
   }
 
   /**
@@ -570,25 +618,34 @@
     }
 
     const mPrime = kPkeDecrypt(dkPke, ct);
-    const gPrime = sha3_512(concatBytes(mPrime, hEk));
-    const kPrime = gPrime.subarray(0, 32);
-    const rPrime = gPrime.subarray(32, 64);
-    const kBar = shake256(concatBytes(z, ct), 32);
-    const cPrime = kPkeEncrypt(ekPke, mPrime, rPrime);
+    const mPrimeHEk = concatBytes(mPrime, hEk);
+    const gPrime = sha3_512(mPrimeHEk);
+    const zCt = concatBytes(z, ct);
+    const kBar = shake256(zCt, 32);
+    let cPrime = null;
+    try {
+      const kPrime = gPrime.subarray(0, 32);
+      const rPrime = gPrime.subarray(32, 64);
+      cPrime = kPkeEncrypt(ekPke, mPrime, rPrime);
 
-    // Constant-time branchless select between kPrime (valid) and kBar (implicit rejection)
-    const match = constantTimeEqual(ct, cPrime);
-    const mask = (-Number(match)) & 0xff;
-    const invMask = (~mask) & 0xff;
-    const out = new Uint8Array(32);
-    for (let i = 0; i < 32; i++) {
-      out[i] = (kPrime[i] & mask) | (kBar[i] & invMask);
+      // Constant-time branchless select between kPrime (valid) and kBar (implicit rejection)
+      const match = constantTimeEqual(ct, cPrime);
+      const mask = (-Number(match)) & 0xff;
+      const invMask = (~mask) & 0xff;
+      const out = new Uint8Array(32);
+      for (let i = 0; i < 32; i++) {
+        out[i] = (kPrime[i] & mask) | (kBar[i] & invMask);
+      }
+      return out;
+    } finally {
+      // Zeroize all intermediate secret buffers (SEC-2026-M10)
+      zeroize(mPrime);
+      zeroize(mPrimeHEk);
+      zeroize(gPrime);
+      zeroize(zCt);
+      zeroize(kBar);
+      if (cPrime) zeroize(cPrime);
     }
-    // Zeroize intermediate secret buffers
-    mPrime.fill(0);
-    gPrime.fill(0);
-    kBar.fill(0);
-    return out;
   }
 
   const api = {
