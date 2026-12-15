@@ -141,6 +141,21 @@ class WebDavServer {
             ];
         }
 
+        // SEC-2026-M14: Enforce Maintenance Mode write-lock inside WebDavServer for all mutating WebDAV verbs
+        if (in_array($method, ['PUT', 'MKCOL', 'DELETE', 'MOVE', 'COPY', 'PROPPATCH', 'LOCK', 'UNLOCK'], true)
+            && class_exists('\Atelier\Kernel\Ops\MaintenanceAndMigrationService')
+            && \Atelier\Kernel\Ops\MaintenanceAndMigrationService::isMaintenanceActive($projectRoot)) {
+            return [
+                'status'    => 503,
+                'headers'   => [
+                    'Retry-After'  => '60',
+                    'Content-Type' => 'text/plain; charset=utf-8'
+                ],
+                'body'      => 'Service Unavailable: instance is currently in maintenance mode.',
+                'file_path' => null
+            ];
+        }
+
         // Temporarily bind authenticated user context for ShareManager / PermissionsManager / DotfileManager checks
         $savedSession = $_SESSION ?? [];
         $user = $auth['user'];

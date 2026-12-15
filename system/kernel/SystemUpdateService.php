@@ -395,15 +395,16 @@ class SystemUpdateService {
                 $gitArg = escapeshellarg($gitBin);
                 $rootArg = escapeshellarg($root);
                 $safeArg = escapeshellarg('safe.directory=' . $root);
+                $noHooksArg = escapeshellarg('core.hooksPath=/dev/null');
 
-                // Probe dubious ownership (without -c safe.directory)
-                $probe = self::runCommand("{$gitArg} -C {$rootArg} rev-parse --is-inside-work-tree", $root, $commandRunner);
+                // Probe dubious ownership (without -c safe.directory, with core.hooksPath=/dev/null)
+                $probe = self::runCommand("{$gitArg} -C {$rootArg} -c {$noHooksArg} rev-parse --is-inside-work-tree", $root, $commandRunner);
                 if ($probe['exit_code'] !== 0 && stripos($probe['stderr'] . $probe['stdout'], 'dubious ownership') !== false) {
                     $env['safe_directory_issue'] = true;
                 }
 
                 // Read HEAD SHA
-                $headCmd = self::runCommand("{$gitArg} -C {$rootArg} -c {$safeArg} rev-parse HEAD", $root, $commandRunner);
+                $headCmd = self::runCommand("{$gitArg} -C {$rootArg} -c {$safeArg} -c {$noHooksArg} rev-parse HEAD", $root, $commandRunner);
                 if ($headCmd['exit_code'] === 0) {
                     $sha = strtolower(trim($headCmd['stdout']));
                     if (self::isValidSha($sha)) {
@@ -412,7 +413,7 @@ class SystemUpdateService {
                 }
 
                 // Read active branch
-                $brCmd = self::runCommand("{$gitArg} -C {$rootArg} -c {$safeArg} rev-parse --abbrev-ref HEAD", $root, $commandRunner);
+                $brCmd = self::runCommand("{$gitArg} -C {$rootArg} -c {$safeArg} -c {$noHooksArg} rev-parse --abbrev-ref HEAD", $root, $commandRunner);
                 if ($brCmd['exit_code'] === 0) {
                     $br = trim($brCmd['stdout']);
                     if ($br !== '' && $br !== 'HEAD' && self::isValidBranch($br)) {
@@ -421,7 +422,7 @@ class SystemUpdateService {
                 }
 
                 // Read origin remote
-                $remCmd = self::runCommand("{$gitArg} -C {$rootArg} -c {$safeArg} remote get-url origin", $root, $commandRunner);
+                $remCmd = self::runCommand("{$gitArg} -C {$rootArg} -c {$safeArg} -c {$noHooksArg} remote get-url origin", $root, $commandRunner);
                 if ($remCmd['exit_code'] === 0) {
                     $parsedRepo = self::parseGitHubRepoFromRemote(trim($remCmd['stdout']));
                     if ($parsedRepo !== null) {
@@ -430,7 +431,7 @@ class SystemUpdateService {
                 }
 
                 // Check tracked working tree modifications (ignore untracked files like storage/ or local notes)
-                $stCmd = self::runCommand("{$gitArg} -C {$rootArg} -c {$safeArg} status --porcelain --untracked-files=no", $root, $commandRunner);
+                $stCmd = self::runCommand("{$gitArg} -C {$rootArg} -c {$safeArg} -c {$noHooksArg} status --porcelain --untracked-files=no", $root, $commandRunner);
                 if ($stCmd['exit_code'] === 0) {
                     $dirty = [];
                     foreach (explode("\n", str_replace("\r", '', $stCmd['stdout'])) as $line) {
@@ -1144,11 +1145,12 @@ class SystemUpdateService {
                 $gitArg = escapeshellarg((string)$env['git_binary']);
                 $rootArg = escapeshellarg($root);
                 $safeArg = escapeshellarg('safe.directory=' . $root);
+                $noHooksArg = escapeshellarg('core.hooksPath=/dev/null');
                 $branch = (string)$publicSettings['branch'];
                 $branchArg = escapeshellarg($branch);
                 $previousSha = (string)$env['local_sha'];
 
-                $fetchRes = self::runCommand("{$gitArg} -C {$rootArg} -c {$safeArg} fetch --quiet origin {$branchArg}", $root, $commandRunner);
+                $fetchRes = self::runCommand("{$gitArg} -C {$rootArg} -c {$safeArg} -c {$noHooksArg} fetch --quiet origin {$branchArg}", $root, $commandRunner);
                 if ($fetchRes['exit_code'] !== 0) {
                     $err = trim($fetchRes['stderr'] !== '' ? $fetchRes['stderr'] : $fetchRes['stdout']);
                     AuditLogger::log($root, 'system_update_apply', $branch, 'error', ['step' => 'fetch', 'error' => substr($err, 0, 300)]);
@@ -1156,7 +1158,7 @@ class SystemUpdateService {
                     return ['success' => false, 'status' => 502, 'error' => 'git fetch failed: ' . substr($err, 0, 400), 'backup_filename' => $backupFilename];
                 }
 
-                $pullRes = self::runCommand("{$gitArg} -C {$rootArg} -c {$safeArg} pull --ff-only origin {$branchArg}", $root, $commandRunner);
+                $pullRes = self::runCommand("{$gitArg} -C {$rootArg} -c {$safeArg} -c {$noHooksArg} pull --ff-only origin {$branchArg}", $root, $commandRunner);
                 if ($pullRes['exit_code'] !== 0) {
                     $err = trim($pullRes['stderr'] !== '' ? $pullRes['stderr'] : $pullRes['stdout']);
                     AuditLogger::log($root, 'system_update_apply', $branch, 'error', ['step' => 'pull', 'error' => substr($err, 0, 300)]);
@@ -1164,7 +1166,7 @@ class SystemUpdateService {
                     return ['success' => false, 'status' => 409, 'error' => 'git pull --ff-only failed: ' . substr($err, 0, 400), 'backup_filename' => $backupFilename];
                 }
 
-                $headRes = self::runCommand("{$gitArg} -C {$rootArg} -c {$safeArg} rev-parse HEAD", $root, $commandRunner);
+                $headRes = self::runCommand("{$gitArg} -C {$rootArg} -c {$safeArg} -c {$noHooksArg} rev-parse HEAD", $root, $commandRunner);
                 $newSha = ($headRes['exit_code'] === 0 && self::isValidSha(trim($headRes['stdout'])))
                     ? strtolower(trim($headRes['stdout']))
                     : $previousSha;
@@ -1320,10 +1322,11 @@ class SystemUpdateService {
             $gitArg = escapeshellarg((string)$env['git_binary']);
             $rootArg = escapeshellarg($root);
             $safeArg = escapeshellarg('safe.directory=' . $root);
+            $noHooksArg = escapeshellarg('core.hooksPath=/dev/null');
             $shaArg = escapeshellarg($targetSha);
 
             // Verify target SHA is an actual local commit object
-            $verify = self::runCommand("{$gitArg} -C {$rootArg} -c {$safeArg} cat-file -t {$shaArg}", $root, $commandRunner);
+            $verify = self::runCommand("{$gitArg} -C {$rootArg} -c {$safeArg} -c {$noHooksArg} cat-file -t {$shaArg}", $root, $commandRunner);
             if ($verify['exit_code'] !== 0 || trim($verify['stdout']) !== 'commit') {
                 return ['success' => false, 'status' => 400, 'error' => 'Recorded rollback commit does not exist in local Git history.'];
             }
@@ -1339,30 +1342,41 @@ class SystemUpdateService {
                 $maintActivatedHere = true;
             }
 
-            $resetRes = self::runCommand("{$gitArg} -C {$rootArg} -c {$safeArg} reset --hard {$shaArg}", $root, $commandRunner);
+            $resetRes = self::runCommand("{$gitArg} -C {$rootArg} -c {$safeArg} -c {$noHooksArg} reset --hard {$shaArg}", $root, $commandRunner);
             if ($resetRes['exit_code'] !== 0) {
                 $err = trim($resetRes['stderr'] !== '' ? $resetRes['stderr'] : $resetRes['stdout']);
                 AuditLogger::log($root, 'system_update_rollback', $targetSha, 'error', ['error' => substr($err, 0, 300)]);
                 return ['success' => false, 'status' => 500, 'error' => 'git reset --hard failed: ' . substr($err, 0, 400)];
             }
 
+            // SEC-2026-M14: Also restore pre-update database/config snapshot when available to prevent schema mismatch
+            $dbRestored = false;
+            $dbRestoreBackup = trim((string)($last['backup_filename'] ?? ''));
+            if ($dbRestoreBackup !== '' && InstanceBackupService::resolveBackupFile($root, $dbRestoreBackup) !== null) {
+                $dbRes = InstanceBackupService::restoreBackup($root, $dbRestoreBackup, false);
+                $dbRestored = !empty($dbRes['success']);
+            }
+
             $previousHead = (string)$env['local_sha'];
             $settings['last_update'] = array_merge($last, [
                 'rolled_back_from' => $previousHead,
                 'rolled_back_at'   => gmdate('c'),
-                'previous_sha'     => '' // prevent accidental double-rollback loop
+                'previous_sha'     => '', // prevent accidental double-rollback loop
+                'db_restored'      => $dbRestored
             ]);
             self::persistSettings($root, $settings);
             self::purgeCachesAfterUpdate($root);
 
             AuditLogger::log($root, 'system_update_rollback', $targetSha, 'ok', [
-                'from_sha' => $previousHead,
-                'to_sha'   => $targetSha
+                'from_sha'    => $previousHead,
+                'to_sha'      => $targetSha,
+                'db_restored' => $dbRestored
             ]);
 
             MaintenanceAndMigrationService::notifyOps($root, 'rollback_completed', [
                 'from_sha'     => $previousHead !== '' ? substr($previousHead, 0, 7) : '',
-                'restored_sha' => substr($targetSha, 0, 7)
+                'restored_sha' => substr($targetSha, 0, 7),
+                'db_restored'  => $dbRestored
             ]);
 
             return [
@@ -1370,6 +1384,7 @@ class SystemUpdateService {
                 'status'             => 200,
                 'restored_sha'       => $targetSha,
                 'from_sha'           => $previousHead,
+                'db_restored'        => $dbRestored,
                 'reload_recommended' => true
             ];
         } finally {

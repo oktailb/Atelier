@@ -67,6 +67,12 @@ if (!$info) {
 $statusMsg = '';
 $statusOk = false;
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
+    // SEC-2026-M14: Block public booking writes during Maintenance Mode (503)
+    if (\Atelier\Kernel\Ops\MaintenanceAndMigrationService::isMaintenanceActive($project_root)) {
+        http_response_code(503);
+        header('Retry-After: 60');
+        $statusMsg = 'Maintenance en cours : les réservations sont temporairement suspendues. Veuillez réessayer dans quelques instants.';
+    } else {
     $rlKey = 'cal_book_' . md5(RateLimiter::getClientIp() . '|' . $bookToken);
     // AUD-J-17: Require valid session CSRF token on public booking submissions
     $submittedCsrf = trim((string)($_POST['csrf_token'] ?? ''));
@@ -87,6 +93,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
             http_response_code((int)($res['status'] ?? 400));
             $statusMsg = (string)($res['error'] ?? 'Impossible de confirmer le rendez-vous.');
         }
+    }
     }
 }
 

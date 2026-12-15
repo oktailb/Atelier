@@ -84,6 +84,14 @@ if ($assetMode !== '') {
     $wmPosition = (string)($link['watermark_position'] ?? 'diagonal');
 
     if ($assetMode === 'zip') {
+        // SEC-2026-M14: Block delivery ZIP generation / slot writes during Maintenance Mode (503)
+        if (\Atelier\Kernel\Ops\MaintenanceAndMigrationService::isMaintenanceActive($project_root)) {
+            http_response_code(503);
+            header('Retry-After: 60');
+            header('Content-Type: application/json; charset=utf-8');
+            echo json_encode(['success' => false, 'code' => 'maintenance_mode', 'error' => 'Instance is in maintenance mode.'], JSON_HEX_TAG);
+            exit;
+        }
         // Security (AUD-2026-20): Require POST + CSRF + rate limit for server-side ZIP generation
         if (strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET')) !== 'POST') {
             http_response_code(405);

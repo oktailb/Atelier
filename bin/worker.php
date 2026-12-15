@@ -41,6 +41,14 @@ if (function_exists('pcntl_async_signals') && function_exists('pcntl_signal')) {
 $processed = 0;
 $lastScheduleTick = 0;
 while ($running) {
+    // SEC-2026-M14: Pause background worker during Maintenance Mode (prevents split-brain DB/file writes during backup restore or migration)
+    if (\Atelier\Kernel\Ops\MaintenanceAndMigrationService::isMaintenanceActive($projectRoot)) {
+        if (!$isDaemon) {
+            break;
+        }
+        sleep($sleepSec);
+        continue;
+    }
     $nowTs = time();
     if ($nowTs - $lastScheduleTick >= 30) {
         $lastScheduleTick = $nowTs;

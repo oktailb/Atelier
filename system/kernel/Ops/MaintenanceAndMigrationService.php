@@ -184,6 +184,14 @@ class MaintenanceAndMigrationService {
     }
 
     /**
+     * Convenience check for non-API endpoints and CLI worker to detect active Maintenance Mode (SEC-2026-M14).
+     */
+    public static function isMaintenanceActive(string $projectRoot): bool {
+        $status = self::getMaintenanceStatus($projectRoot);
+        return !empty($status['active']);
+    }
+
+    /**
      * Checks whether a given API action should be blocked (503) by Maintenance Mode.
      */
     public static function isActionBlockedByMaintenance(string $action, string $projectRoot): bool {
@@ -193,8 +201,7 @@ class MaintenanceAndMigrationService {
         if (!\Atelier\Kernel\Actions\ActionRouter::isMutatingAction($action, $projectRoot)) {
             return false;
         }
-        $status = self::getMaintenanceStatus($projectRoot);
-        return !empty($status['active']);
+        return self::isMaintenanceActive($projectRoot);
     }
 
     // -------------------------------------------------------------------------

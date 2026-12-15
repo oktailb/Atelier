@@ -75,6 +75,12 @@ $statusMsg = '';
 $statusOk = false;
 
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
+    // SEC-2026-M14: Block public form writes during Maintenance Mode (503)
+    if (\Atelier\Kernel\Ops\MaintenanceAndMigrationService::isMaintenanceActive($project_root)) {
+        http_response_code(503);
+        header('Retry-After: 60');
+        $statusMsg = 'Maintenance en cours : les soumissions sont temporairement suspendues. Veuillez réessayer dans quelques instants.';
+    } else {
     $submittedCsrf = trim((string)($_POST['csrf_token'] ?? ''));
     $postAction = trim((string)($_POST['poll_action'] ?? 'submit'));
     if (!CsrfManager::verifyToken($submittedCsrf)) {
@@ -118,6 +124,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                 $statusMsg = (string)($res['error'] ?? 'Impossible d\'enregistrer votre réponse.');
             }
         }
+    }
     }
 }
 

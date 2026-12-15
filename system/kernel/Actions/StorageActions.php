@@ -1568,7 +1568,8 @@ class StorageActions {
         }
 
         if ($action === 'delete_instance_backup') {
-            if (!AuthManager::isAdminLoggedIn()) {
+            // SEC-2026-M14: Restrict backup deletion to SuperAdmin (matches restore_instance_backup RBAC)
+            if (!AuthManager::isSuperAdminLoggedIn()) {
                 return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_admin_required')]];
             }
             $filename = (string)($in['filename'] ?? '');

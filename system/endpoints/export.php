@@ -43,6 +43,17 @@ function format_export_size(int $bytes): string {
 $postNotice = null;
 $postError = null;
 if ($method === 'POST' && ($_POST['action'] ?? '') === 'confirm_receipt') {
+    // SEC-2026-M14: Block export receipt confirmation mutations during Maintenance Mode (503)
+    if (\Atelier\Kernel\Ops\MaintenanceAndMigrationService::isMaintenanceActive($project_root)) {
+        http_response_code(503);
+        header('Retry-After: 60');
+        if ($wantsJson) {
+            header('Content-Type: application/json; charset=utf-8');
+            echo json_encode(['success' => false, 'code' => 'maintenance_mode', 'error' => 'Instance is in maintenance mode.'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+        $postError = 'Maintenance en cours : cette action est temporairement indisponible. Réessayez dans quelques instants.';
+    } else {
     $postedCsrf = (string)($_POST['csrf_token'] ?? $_SERVER['HTTP_X_CSRF_TOKEN'] ?? '');
     if (!CsrfManager::verifyToken($postedCsrf)) {
         if ($wantsJson) {
@@ -69,6 +80,7 @@ if ($method === 'POST' && ($_POST['action'] ?? '') === 'confirm_receipt') {
         } else {
             $postError = (string)($res['error'] ?? 'Impossible de confirmer la réception.');
         }
+    }
     }
 }
 

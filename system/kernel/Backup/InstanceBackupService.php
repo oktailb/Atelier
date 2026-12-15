@@ -14,8 +14,27 @@ namespace Atelier\Kernel\Backup;
 
 use Atelier\Kernel\Auth\AuditLogger;
 use Atelier\Kernel\Config\ConfigStore;
+use Atelier\Kernel\Storage\CredentialVault;
 
 class InstanceBackupService {
+
+    private const MANIFEST_HMAC_PURPOSE = 'instance_backup_manifest';
+
+    /**
+     * Computes canonical HMAC-SHA-384 over the backup manifest metadata & file checksum list (SEC-2026-M14).
+     *
+     * @param array<string, mixed> $manifest
+     */
+    private static function computeManifestSignature(array $manifest, string $hmacKey): string {
+        $canonical = [
+            'format'        => (string)($manifest['format'] ?? ''),
+            'created_at'    => (string)($manifest['created_at'] ?? ''),
+            'include_media' => !empty($manifest['include_media']),
+            'files_count'   => (int)($manifest['files_count'] ?? 0),
+            'files'         => is_array($manifest['files'] ?? null) ? $manifest['files'] : []
+        ];
+        return hash_hmac('sha384', (string)json_encode($canonical, JSON_UNESCAPED_SLASHES), $hmacKey);
+    }
 
     public static function getBackupsDir(string $projectRoot): string {
         $dir = ConfigStore::getStorageDir($projectRoot) . '/backups';
@@ -49,7 +68,10 @@ class InstanceBackupService {
         $zipPath = $backupsDir . '/' . $filename;
 
         $zip = new \ZipArchive();
-        if ($zip->open($zipPath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) !== true) {
+        $oldMask = @umask(0077);
+        $opened = $zip->open($zipPath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+        @umask($oldMask);
+        if ($opened !== true) {
             return ['success' => false, 'status' => 500, 'error' => 'Failed to create backup archive.'];
         }
 
@@ -128,8 +150,14 @@ class InstanceBackupService {
             'files_count'   => $fileCount,
             'files'         => $manifestEntries
         ];
+        // SEC-2026-M14: Sign manifest with HMAC-SHA-384 derived from CredentialVault purpose key
+        $hmacKid = CredentialVault::getActiveKeyId($root);
+        $hmacKey = CredentialVault::derivePurposeKey($root, self::MANIFEST_HMAC_PURPOSE, $hmacKid);
+        $manifest['hmac_kid'] = $hmacKid;
+        $manifest['hmac_sha384'] = self::computeManifestSignature($manifest, $hmacKey);
         $zip->addFromString('backup_manifest.json', json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
         $zip->close();
+        @chmod($zipPath, 0600);
         if ($sqliteSnapPath !== null && file_exists($sqliteSnapPath)) {
             @unlink($sqliteSnapPath);
         }
@@ -236,6 +264,25 @@ class InstanceBackupService {
             return ['success' => false, 'status' => 400, 'error' => 'Invalid or missing backup_manifest.json.'];
         }
 
+        // SEC-2026-M14: Verify HMAC-SHA-384 integrity signature on backup_manifest.json (fail-closed)
+        $manifestHmac = strtolower(trim((string)($manifest['hmac_sha384'] ?? '')));
+        if (!preg_match('/^[a-f0-9]{96}$/', $manifestHmac)) {
+            $zip->close();
+            return ['success' => false, 'status' => 400, 'error' => 'Backup manifest is missing a valid HMAC-SHA-384 signature.'];
+        }
+        $hmacVerified = false;
+        foreach (CredentialVault::deriveAllPurposeKeys($root, self::MANIFEST_HMAC_PURPOSE) as $candKey) {
+            if (hash_equals(self::computeManifestSignature($manifest, $candKey), $manifestHmac)) {
+                $hmacVerified = true;
+                break;
+            }
+        }
+        if (!$hmacVerified) {
+            $zip->close();
+            AuditLogger::log($root, 'instance_backup_restore_rejected', 'storage/backups/' . basename($abs), 'blocked', ['reason' => 'hmac_mismatch']);
+            return ['success' => false, 'status' => 400, 'error' => 'Backup manifest HMAC-SHA-384 verification failed (tampered or foreign archive).'];
+        }
+
         $expectedHashes = [];
         foreach ($manifest['files'] as $entry) {
             if (!is_array($entry) || empty($entry['path'])) continue;
@@ -243,18 +290,23 @@ class InstanceBackupService {
             $expectedHashes[$p] = strtolower(trim((string)($entry['sha256'] ?? '')));
         }
 
-        // Strict allowlist of restorable system state paths (never overwrites PHP code or arbitrary files)
+        // Strict allowlist of restorable system state paths (never overwrites PHP code, dotfiles like .vault_keyring.json, or arbitrary files)
         $isAllowedTarget = static function (string $rel): bool {
             if ($rel === '' || strpos($rel, '..') !== false || strpos($rel, "\0") !== false) {
+                return false;
+            }
+            $bn = basename($rel);
+            // SEC-2026-M14: Explicitly forbid ALL dotfiles (prevents overwriting .vault_keyring.json / .vault_master.key / .htaccess)
+            if ($bn === '' || $bn[0] === '.') {
                 return false;
             }
             if ($rel === 'storage/atelier.sqlite') {
                 return true;
             }
-            if (preg_match('#^storage/atelier_db/[a-zA-Z0-9_.-]+\.json$#', $rel)) {
+            if (preg_match('#^storage/atelier_db/[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.json$#', $rel)) {
                 return true;
             }
-            if (preg_match('#^(?:storage|config)/[a-zA-Z0-9_.-]+\.json$#', $rel)) {
+            if (preg_match('#^(?:storage|config)/[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.json$#', $rel)) {
                 return true;
             }
             return false;
@@ -364,14 +416,22 @@ class InstanceBackupService {
                 if (file_exists($dest . '-shm')) @unlink($dest . '-shm');
             }
             $tmp = $dest . '.restore.' . bin2hex(random_bytes(4));
-            if (@file_put_contents($tmp, $content, LOCK_EX) === false) {
-                return ['success' => false, 'status' => 500, 'error' => "Failed writing restored file: {$rel}"];
-            }
-            if (!@rename($tmp, $dest)) {
-                @unlink($tmp);
-                if (@file_put_contents($dest, $content, LOCK_EX) === false) {
-                    return ['success' => false, 'status' => 500, 'error' => "Failed replacing restored file: {$rel}"];
+            // SEC-2026-M14: Preserve strict 0600 permissions under umask(0077) on all restored DB/config/settings files
+            $oldRestoreMask = @umask(0077);
+            try {
+                if (@file_put_contents($tmp, $content, LOCK_EX) === false) {
+                    return ['success' => false, 'status' => 500, 'error' => "Failed writing restored file: {$rel}"];
                 }
+                @chmod($tmp, 0600);
+                if (!@rename($tmp, $dest)) {
+                    @unlink($tmp);
+                    if (@file_put_contents($dest, $content, LOCK_EX) === false) {
+                        return ['success' => false, 'status' => 500, 'error' => "Failed replacing restored file: {$rel}"];
+                    }
+                }
+                @chmod($dest, 0600);
+            } finally {
+                @umask($oldRestoreMask);
             }
             $restoredFiles[] = $rel;
         }

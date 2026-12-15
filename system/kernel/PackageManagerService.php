@@ -839,11 +839,12 @@ class PackageManagerService {
         ];
         if (class_exists('\Atelier\Kernel\SystemUpdateService')) {
             try {
-                $st = SystemUpdateService::getStatus($root, false);
+                // SEC-2026-M14: Use live checkForUpdates() instead of nonexistent status helper
+                $st = SystemUpdateService::checkForUpdates($root, false);
                 if (is_array($st) && !empty($st['success'])) {
                     $coreSummary = [
-                        'version'          => (string)($st['current']['version'] ?? $env['atelier_version']),
-                        'mode'             => (string)($st['mode'] ?? 'unknown'),
+                        'version'          => (string)($st['environment']['local_version'] ?? $env['atelier_version']),
+                        'mode'             => (string)($st['environment']['mode'] ?? 'unknown'),
                         'update_available' => !empty($st['update_available']),
                         'behind_by'        => (int)($st['behind_by'] ?? 0)
                     ];

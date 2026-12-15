@@ -37,6 +37,7 @@ class SecurityAudit2026P2Suite {
         $this->testSec2026M11WebAuthnCborCoseAndLoginP384();
         $this->testSec2026M12TeeAttestationAndRuntimeEnforcement();
         $this->testSec2026M13CredentialVaultFlockUmaskAadAndAtomicKms();
+        $this->testSec2026M14BackupHmacMaintenanceAndUpdateRollback();
     }
 
     /**
@@ -366,6 +367,128 @@ class SecurityAudit2026P2Suite {
                 $failClosedDefOk && $aadOk && $invOk
             );
         } finally {
+            if (is_dir($tmpRoot)) $this->rrmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-M14:
+     *   1. `InstanceBackupService`: signs `backup_manifest.json` with HMAC-SHA-384, rejects unsigned/forged manifests,
+     *      forbids restoring dotfiles (e.g. `storage/.vault_keyring.json`), and enforces `umask(0077)` + `0600`.
+     *   2. `delete_instance_backup` restricted to SuperAdmin (standard admin gets 403).
+     *   3. Maintenance Mode blocks mutating WebDAV verbs (503) and is wired into `dav.php`, `poll_public.php`,
+     *      `calendar_public.php`, `export.php`, `delivery.php`, and `bin/worker.php`.
+     *   4. `PackageManagerService::getOverview()` uses live `SystemUpdateService::checkForUpdates()` (not dead `getStatus()`),
+     *      and `SystemUpdateService` passes `-c core.hooksPath=/dev/null` to git & restores DB backup on rollback.
+     */
+    public function testSec2026M14BackupHmacMaintenanceAndUpdateRollback(): void {
+        echo "\n🧪 [SEC-2026-M14] InstanceBackupService (HMAC/dotfiles/0600/SuperAdmin), Maintenance hors api.php & SystemUpdateService...\n";
+
+        $savedSess = $_SESSION;
+        $tmpRoot = sys_get_temp_dir() . '/atelier_m14_' . bin2hex(random_bytes(4));
+        $tmpMedia = $tmpRoot . '/storage/media';
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpMedia, 0755, true);
+        @mkdir($tmpRoot . '/storage/users', 0755, true);
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            $uSup = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'm14_sup', 'password' => 'SuperPassM14!@#', 'role' => 'superadmin', 'email' => 'sup14@e.test'
+            ]);
+            $uAdm = \Atelier\Kernel\Auth\UserManager::createUser($tmpRoot, $tmpMedia, [
+                'username' => 'm14_adm', 'password' => 'AdminPassM14!@#', 'role' => 'admin', 'email' => 'adm14@e.test'
+            ]);
+
+            // 1. Signed backup creation & restore + forged unsigned backup rejection + dotfile overwrite block
+            @file_put_contents($tmpRoot . '/storage/custom_cfg.json', json_encode(['hello' => 'world']));
+            $bk = \Atelier\Kernel\Backup\InstanceBackupService::createBackup($tmpRoot, false, 'm14');
+            $bkFile = (string)($bk['backup']['filename'] ?? '');
+            $bkAbs = \Atelier\Kernel\Backup\InstanceBackupService::resolveBackupFile($tmpRoot, $bkFile);
+
+            // Inspect manifest contains 96-hex hmac_sha384
+            $hasHmac = false;
+            if ($bkAbs) {
+                $z = new \ZipArchive();
+                if ($z->open($bkAbs) === true) {
+                    $m = @json_decode((string)$z->getFromName('backup_manifest.json'), true);
+                    $hasHmac = is_array($m) && preg_match('/^[a-f0-9]{96}$/', (string)($m['hmac_sha384'] ?? '')) === 1;
+                    $z->close();
+                }
+            }
+
+            // Valid signed backup restores cleanly
+            $restOk = \Atelier\Kernel\Backup\InstanceBackupService::restoreBackup($tmpRoot, $bkFile, false);
+
+            // Unsigned/forged backup attempting to overwrite storage/.vault_keyring.json MUST be rejected (400)
+            $forgedName = 'atelier_backup_forged_m14.zip';
+            $forgedPath = \Atelier\Kernel\Backup\InstanceBackupService::getBackupsDir($tmpRoot) . '/' . $forgedName;
+            $zf = new \ZipArchive();
+            $zf->open($forgedPath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+            $evilKeyring = '{"active_kid":"k1","keys":{"k1":"00"}}';
+            $zf->addFromString('storage/.vault_keyring.json', $evilKeyring);
+            $zf->addFromString('backup_manifest.json', json_encode([
+                'format' => 'atelier-instance-backup-v1',
+                'files'  => [['path' => 'storage/.vault_keyring.json', 'sha256' => hash('sha256', $evilKeyring)]]
+            ]));
+            $zf->close();
+            $forgedRej = \Atelier\Kernel\Backup\InstanceBackupService::restoreBackup($tmpRoot, $forgedName, false);
+            $origKeyringAfter = (string)@file_get_contents($tmpRoot . '/storage/.vault_keyring.json');
+            $backupHmacOk = !empty($bk['success']) && $hasHmac && !empty($restOk['success'])
+                && empty($forgedRej['success']) && (int)($forgedRej['status'] ?? 0) === 400
+                && $origKeyringAfter !== $evilKeyring;
+
+            // 2. delete_instance_backup restricted to SuperAdmin (standard admin gets 403)
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($uAdm['user'], $tmpRoot);
+            $delAdm = \Atelier\Kernel\Actions\StorageActions::handle('delete_instance_backup', [], [
+                'project_root' => $tmpRoot, 'base_dir' => $tmpMedia, 'raw_body' => ['filename' => $forgedName]
+            ]);
+            \Atelier\Kernel\Auth\AuthManager::loginUserSession($uSup['user'], $tmpRoot);
+            $delSup = \Atelier\Kernel\Actions\StorageActions::handle('delete_instance_backup', [], [
+                'project_root' => $tmpRoot, 'base_dir' => $tmpMedia, 'raw_body' => ['filename' => $forgedName]
+            ]);
+            $rbacOk = ($delAdm['status'] ?? 0) === 403 && ($delSup['status'] ?? 0) === 200;
+
+            // 3. Maintenance Mode blocks WebDAV PUT (503) and is wired into all non-API endpoints + worker
+            $ap = \Atelier\Kernel\Auth\AppPasswordManager::createForUser($tmpRoot, (int)$uAdm['user']['id'], 'M14DAV', 'write');
+            $davSecret = (string)($ap['app_password']['secret'] ?? '');
+            \Atelier\Kernel\Ops\MaintenanceAndMigrationService::enableMaintenance($tmpRoot, 'm14_test', 'Locked', 120, 'test');
+            $davMaint503 = \Atelier\Kernel\Dav\WebDavServer::handleRequest($tmpRoot, $tmpMedia, [
+                'method' => 'PUT', 'dav_path' => 'home/blocked.txt', 'body' => 'nope',
+                'auth_user' => 'm14_adm', 'auth_pass' => $davSecret
+            ]);
+            \Atelier\Kernel\Ops\MaintenanceAndMigrationService::disableMaintenance($tmpRoot, 'test');
+
+            $maintEndpointsOk = ($davMaint503['status'] ?? 0) === 503;
+            foreach ([
+                '/system/endpoints/dav.php',
+                '/system/endpoints/poll_public.php',
+                '/system/endpoints/calendar_public.php',
+                '/system/endpoints/export.php',
+                '/system/endpoints/delivery.php',
+                '/bin/worker.php'
+            ] as $relEp) {
+                $epSrc = (string)@file_get_contents($this->baseDir . $relEp);
+                if (strpos($epSrc, 'MaintenanceAndMigrationService::isMaintenanceActive(') === false) {
+                    $maintEndpointsOk = false;
+                }
+            }
+
+            // 4. PackageManagerService dead getStatus() fixed & SystemUpdateService hooksPath + DB rollback
+            $pkgSrc = (string)@file_get_contents($this->baseDir . '/system/kernel/PackageManagerService.php');
+            $updSrc = (string)@file_get_contents($this->baseDir . '/system/kernel/SystemUpdateService.php');
+            $updOk = strpos($pkgSrc, 'SystemUpdateService::getStatus(') === false
+                && strpos($pkgSrc, 'SystemUpdateService::checkForUpdates(') !== false
+                && strpos($updSrc, "escapeshellarg('core.hooksPath=/dev/null')") !== false
+                && strpos($updSrc, 'InstanceBackupService::restoreBackup(') !== false;
+
+            $this->assert(
+                "SEC-2026-M14: InstanceBackupService (HMAC-SHA-384, rejet dotfiles, 0600, SuperAdmin delete), Maintenance 503 hors api.php & SystemUpdateService (checkForUpdates, hooksPath, DB rollback)",
+                $backupHmacOk && $rbacOk && $maintEndpointsOk && $updOk
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
             if (is_dir($tmpRoot)) $this->rrmdir($tmpRoot);
         }
     }

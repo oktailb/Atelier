@@ -33,6 +33,15 @@ if ($authHeader === '' && function_exists('apache_request_headers')) {
 }
 
 $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+// SEC-2026-M14: Enforce Maintenance Mode write-lock on mutating WebDAV verbs
+if (in_array($method, ['PUT', 'MKCOL', 'DELETE', 'MOVE', 'COPY', 'PROPPATCH', 'LOCK', 'UNLOCK'], true)
+    && \Atelier\Kernel\Ops\MaintenanceAndMigrationService::isMaintenanceActive($projectRoot)) {
+    http_response_code(503);
+    header('Retry-After: 60');
+    header('Content-Type: text/plain; charset=utf-8');
+    echo 'Service Unavailable: instance is currently in maintenance mode.';
+    exit;
+}
 $req = [
     'method'        => $method,
     'dav_path'      => $davPath,
