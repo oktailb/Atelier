@@ -24,9 +24,19 @@ class AuditLogger {
     public const GENESIS_HASH = '000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'; // 96 hex zeros (384 bits)
 
     /**
-     * Masks an IP address for privacy-preserving logging (zeros last IPv4 octet or hashes IPv6).
+     * Derives the instance-scoped HMAC key for log pseudonymization (SEC-2026-H15: never unsalted SHA-256).
      */
-    public static function pseudonymizeIp(string $ip): string {
+    private static function derivePseudonymKey(?string $projectRoot): string {
+        $root = ($projectRoot !== null && trim($projectRoot) !== '')
+            ? ConfigStore::resolveRoot($projectRoot)
+            : ConfigStore::resolveRoot(dirname(__DIR__, 3));
+        return CredentialVault::derivePurposeKey($root, 'audit_pseudonym_v1');
+    }
+
+    /**
+     * Masks an IP address for privacy-preserving logging (zeros last IPv4 octet or keyed HMAC-SHA-256 for IPv6).
+     */
+    public static function pseudonymizeIp(string $ip, ?string $projectRoot = null): string {
         $clean = trim($ip);
         if ($clean === '' || $clean === 'cli' || $clean === 'unknown') return $clean;
         if (filter_var($clean, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
@@ -34,21 +44,27 @@ class AuditLogger {
             $parts[3] = '0';
             return implode('.', $parts);
         }
+        $key = self::derivePseudonymKey($projectRoot);
         if (filter_var($clean, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
-            return 'ipv6:' . substr(hash('sha256', $clean), 0, 12);
+            return 'ipv6:' . substr(hash_hmac('sha256', 'ip:' . strtolower($clean), $key), 0, 12);
         }
-        return substr(hash('sha256', $clean), 0, 12);
+        return substr(hash_hmac('sha256', 'ip:' . $clean, $key), 0, 12);
     }
 
     /**
-     * Redacts user filenames / subpaths under `users/<user>/...` when log pseudonymization is active.
+     * Redacts user filenames / subpaths under `users/<user>/...` with keyed HMAC-SHA-256 when log pseudonymization is active.
      */
-    public static function pseudonymizePath(string $path): string {
+    public static function pseudonymizePath(string $path, ?string $projectRoot = null): string {
         $norm = trim(str_replace('\\', '/', $path), '/');
         if ($norm === '') return '';
         if ($norm === 'users' || strpos($norm, 'users/') === 0) {
             $parts = explode('/', $norm);
-            $userToken = isset($parts[1]) && $parts[1] !== '' ? substr(hash('sha256', $parts[1]), 0, 8) : 'anon';
+            if (isset($parts[1]) && $parts[1] !== '') {
+                $key = self::derivePseudonymKey($projectRoot);
+                $userToken = substr(hash_hmac('sha256', 'user:' . strtolower($parts[1]), $key), 0, 12);
+            } else {
+                $userToken = 'anon';
+            }
             return count($parts) > 2 ? ("users/{$userToken}/[redacted]") : ("users/{$userToken}");
         }
         return $path;
@@ -92,6 +108,94 @@ class AuditLogger {
             }
         }
         return false;
+    }
+
+    private static function getCheckpointPath(string $root): string {
+        return rtrim(str_replace('\\', '/', ConfigStore::getStorageDir($root)), '/') . '/.audit_chain_checkpoint.json';
+    }
+
+    /**
+     * Canonical signing payload for the external HMAC-SHA-384 chain-head checkpoint (SEC-2026-H15).
+     *
+     * @param array<string, mixed> $cp
+     */
+    private static function checkpointSigningInput(array $cp): string {
+        return 'atelier-audit-cp-v2|'
+            . (int)($cp['head_id'] ?? 0) . '|'
+            . (string)($cp['head_hash'] ?? '') . '|'
+            . (int)($cp['entry_count'] ?? 0) . '|'
+            . (int)($cp['first_chained_id'] ?? 0) . '|'
+            . (string)($cp['kid'] ?? '');
+    }
+
+    /**
+     * Reads and verifies the external HMAC-SHA-384 chain-head checkpoint (survives master key rotations).
+     *
+     * @return array{exists: bool, valid: bool, data: ?array<string, mixed>}
+     */
+    private static function readAndVerifyCheckpoint(string $root): array {
+        $path = self::getCheckpointPath($root);
+        if (!is_file($path)) {
+            return ['exists' => false, 'valid' => true, 'data' => null];
+        }
+        $raw = @file_get_contents($path);
+        if (!is_string($raw) || trim($raw) === '') {
+            return ['exists' => true, 'valid' => false, 'data' => null];
+        }
+        $dec = @json_decode($raw, true);
+        if (!is_array($dec) || empty($dec['mac']) || !is_string($dec['mac']) || empty($dec['head_hash'])) {
+            return ['exists' => true, 'valid' => false, 'data' => null];
+        }
+        $input = self::checkpointSigningInput($dec);
+        $recordedMac = $dec['mac'];
+        $kid = isset($dec['kid']) && is_string($dec['kid']) && $dec['kid'] !== '' ? $dec['kid'] : null;
+        if ($kid !== null) {
+            $k = CredentialVault::derivePurposeKey($root, 'audit_chain_checkpoint_v2', $kid);
+            if (hash_equals(hash_hmac('sha384', $input, $k), $recordedMac)) {
+                return ['exists' => true, 'valid' => true, 'data' => $dec];
+            }
+        }
+        foreach (CredentialVault::deriveAllPurposeKeys($root, 'audit_chain_checkpoint_v2') as $k) {
+            if (hash_equals(hash_hmac('sha384', $input, $k), $recordedMac)) {
+                return ['exists' => true, 'valid' => true, 'data' => $dec];
+            }
+        }
+        return ['exists' => true, 'valid' => false, 'data' => null];
+    }
+
+    private static function writeSignedCheckpoint(
+        string $root,
+        int $headId,
+        string $headHash,
+        int $entryCount,
+        int $firstChainedId,
+        string $activeKid
+    ): void {
+        $path = self::getCheckpointPath($root);
+        $cp = [
+            'v'                => 2,
+            'head_id'          => $headId,
+            'head_hash'        => $headHash,
+            'entry_count'      => $entryCount,
+            'first_chained_id' => $firstChainedId,
+            'kid'              => $activeKid,
+            'updated_at'       => time()
+        ];
+        $key = CredentialVault::derivePurposeKey($root, 'audit_chain_checkpoint_v2', $activeKid);
+        $cp['mac'] = hash_hmac('sha384', self::checkpointSigningInput($cp), $key);
+        $json = json_encode($cp, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if (!is_string($json)) {
+            return;
+        }
+        $tmp = $path . '.tmp.' . bin2hex(random_bytes(4));
+        if (@file_put_contents($tmp, $json . "\n", LOCK_EX) !== false) {
+            @chmod($tmp, 0600);
+            if (!@rename($tmp, $path)) {
+                @file_put_contents($path, $json . "\n", LOCK_EX);
+                @unlink($tmp);
+            }
+            @chmod($path, 0600);
+        }
     }
 
     public static function enqueueSiemEvent(string $root, array $rowData): void {
@@ -179,28 +283,33 @@ class AuditLogger {
             $rawUsername = $user ? (string)$user['username'] : (AuthManager::isAdminLoggedIn() ? 'admin' : 'guest');
             $rawIp = RateLimiter::getClientIp();
 
-            $loggedTarget = $pseudo ? self::pseudonymizePath($targetPath) : $targetPath;
-            $loggedIp = $pseudo ? self::pseudonymizeIp($rawIp) : $rawIp;
+            $loggedTarget = $pseudo ? self::pseudonymizePath($targetPath, $root) : $targetPath;
+            $loggedIp = $pseudo ? self::pseudonymizeIp($rawIp, $root) : $rawIp;
             $cleanDetails = $details;
             unset($cleanDetails['_chain']);
             if ($pseudo && !empty($cleanDetails)) {
                 foreach ($cleanDetails as $k => $v) {
                     if (is_string($v) && (stripos((string)$k, 'path') !== false || stripos((string)$k, 'file') !== false || strpos($v, 'users/') === 0)) {
-                        $cleanDetails[$k] = self::pseudonymizePath($v);
+                        $cleanDetails[$k] = self::pseudonymizePath($v, $root);
                     }
                 }
             }
 
-            // Security (AUD-2026-12): Serialize chain-head read + insert under an exclusive flock to prevent concurrent forks
+            // Security (AUD-2026-12 / SEC-2026-H15): Serialize chain-head read + insert + HMAC checkpoint under exclusive flock
             $lockDir = ConfigStore::getStorageDir($root);
             if (!is_dir($lockDir)) {
                 @mkdir($lockDir, 0755, true);
             }
-            $chainLockFp = @fopen($lockDir . '/.audit_chain.lock', 'c+');
+            $chainLockPath = $lockDir . '/.audit_chain.lock';
+            $chainLockFp = @fopen($chainLockPath, 'c+b');
             if ($chainLockFp) {
+                @chmod($chainLockPath, 0600);
                 @flock($chainLockFp, LOCK_EX);
             }
             try {
+                $prevCp = self::readAndVerifyCheckpoint($root);
+                $cpValidData = ($prevCp['exists'] && $prevCp['valid'] && is_array($prevCp['data'])) ? $prevCp['data'] : null;
+
                 // Retrieve previous chain head hash
                 $prevHash = self::GENESIS_HASH;
                 $lastRows = $store->select('audit_logs', [], ['id' => 'DESC'], 1);
@@ -209,6 +318,11 @@ class AuditLogger {
                     if (is_array($prevDecoded) && !empty($prevDecoded['_chain']['entry_hash'])) {
                         $prevHash = (string)$prevDecoded['_chain']['entry_hash'];
                     }
+                }
+                // SEC-2026-H15: If DB was truncated/wiped since last valid checkpoint, anchor new row to checkpoint head hash
+                if ($cpValidData !== null && !empty($cpValidData['head_hash']) && is_string($cpValidData['head_hash'])
+                    && !hash_equals($cpValidData['head_hash'], $prevHash)) {
+                    $prevHash = $cpValidData['head_hash'];
                 }
 
                 $now = time();
@@ -236,8 +350,26 @@ class AuditLogger {
                 ];
 
                 $rowData['details_json'] = json_encode($storedDetails, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '{}';
-                $insertedId = $store->insert('audit_logs', $rowData);
+                $insertedId = (int)$store->insert('audit_logs', $rowData);
                 $rowData['id'] = $insertedId;
+
+                // SEC-2026-H15: Advance HMAC-SHA-384 signed chain-head checkpoint outside audit_logs.
+                // Never overwrite an existing tampered checkpoint so verifyChain() always reports checkpoint_tampered.
+                if (!($prevCp['exists'] && !$prevCp['valid'])) {
+                    if ($cpValidData !== null) {
+                        $prevCount = (int)($cpValidData['entry_count'] ?? 0);
+                        $firstChainedId = (int)($cpValidData['first_chained_id'] ?? 0);
+                        $nextCount = $prevCount > 0 ? ($prevCount + 1) : 0;
+                    } elseif (hash_equals(self::GENESIS_HASH, $prevHash)) {
+                        $nextCount = 1;
+                        $firstChainedId = $insertedId;
+                    } else {
+                        // First checkpoint created on an already-chained pre-upgrade DB: protect head without miscounting legacy rows
+                        $nextCount = 0;
+                        $firstChainedId = 0;
+                    }
+                    self::writeSignedCheckpoint($root, $insertedId, $entryHash, $nextCount, $firstChainedId, $activeKid);
+                }
             } finally {
                 if ($chainLockFp) {
                     @flock($chainLockFp, LOCK_UN);
@@ -263,84 +395,189 @@ class AuditLogger {
     }
 
     /**
-     * Verifies the cryptographic SHA-384 hash-chain & HMAC-SHA-384 signatures of stored audit logs.
+     * Verifies the cryptographic SHA-384 hash-chain, HMAC-SHA-384 signatures, genesis anchor,
+     * and external HMAC-signed chain-head checkpoint (SEC-2026-H15: detects full wipe,
+     * tail/head truncation, >500-row genesis breaks, and `_chain` stripping).
      */
     public static function verifyChain(string $baseOrRoot, int $limit = 500): array {
         $root = ConfigStore::resolveRoot($baseOrRoot);
         $store = AtelierStore::forRoot($baseOrRoot);
         $maxRows = max(1, min($limit, 5000));
-        $rows = array_reverse($store->select('audit_logs', [], ['id' => 'DESC'], $maxRows));
-        $isFullScan = (count($rows) < $maxRows);
 
-        $checked = 0;
-        $legacyUnhashed = 0;
-        $broken = [];
-        $expectedPrev = null;
-        $seenChained = false;
-        $headHash = self::GENESIS_HASH;
-        $firstId = null;
-        $lastId = null;
-
-        foreach ($rows as $row) {
-            $id = (int)($row['id'] ?? 0);
-            if ($firstId === null) $firstId = $id;
-            $lastId = $id;
-
-            $decoded = @json_decode((string)($row['details_json'] ?? '{}'), true);
-            if (!is_array($decoded) || empty($decoded['_chain']) || !is_array($decoded['_chain'])) {
-                $legacyUnhashed++;
-                // Security (AUD-2026-12): An unhashed entry AFTER chained v2 entries indicates tampering/injection
-                if ($seenChained) {
-                    $broken[] = ['id' => $id, 'action' => (string)($row['action'] ?? ''), 'reasons' => ['unhashed_after_chain']];
-                }
-                continue;
-            }
-            $chain = $decoded['_chain'];
-            $cleanDetails = $decoded;
-            unset($cleanDetails['_chain']);
-
-            $checked++;
-            $prevHash = (string)($chain['prev_hash'] ?? '');
-            $recordedHash = (string)($chain['entry_hash'] ?? '');
-            $recordedSig = (string)($chain['sig'] ?? '');
-
-            $reasons = [];
-            if (!$seenChained) {
-                // On a full scan with no prior truncation, the very first chained entry must anchor to GENESIS_HASH
-                if ($isFullScan && !hash_equals(self::GENESIS_HASH, $prevHash)) {
-                    $reasons[] = 'broken_genesis_link';
-                }
-            } elseif ($expectedPrev !== null && !hash_equals($expectedPrev, $prevHash)) {
-                $reasons[] = 'broken_prev_link';
-            }
-            $seenChained = true;
-            $recomputed = self::computeEntryHash($prevHash, $row, $cleanDetails);
-            if (!hash_equals($recomputed, $recordedHash)) {
-                $reasons[] = 'entry_hash_mismatch';
-            }
-            $entryKid = isset($chain['kid']) && is_string($chain['kid']) ? $chain['kid'] : null;
-            if (!self::verifyEntrySignature($root, $recordedHash, $recordedSig, $entryKid)) {
-                $reasons[] = 'hmac_signature_mismatch';
-            }
-            if (!empty($reasons)) {
-                $broken[] = ['id' => $id, 'action' => (string)($row['action'] ?? ''), 'reasons' => $reasons];
-            }
-            $expectedPrev = $recordedHash;
-            $headHash = $recordedHash;
+        $lockDir = ConfigStore::getStorageDir($root);
+        $chainLockFp = is_dir($lockDir) ? @fopen($lockDir . '/.audit_chain.lock', 'c+b') : false;
+        if ($chainLockFp) {
+            @flock($chainLockFp, LOCK_SH);
         }
 
-        return [
-            'success'         => true,
-            'valid'           => empty($broken),
-            'checked'         => $checked,
-            'legacy_unhashed' => $legacyUnhashed,
-            'broken_count'    => count($broken),
-            'broken_entries'  => array_slice($broken, 0, 25),
-            'head_hash'       => $headHash,
-            'first_id'        => $firstId,
-            'last_id'         => $lastId,
-            'algorithm'       => 'SHA-384+HMAC-SHA-384'
-        ];
+        try {
+            $totalRows = $store->count('audit_logs', []);
+            $rows = array_reverse($store->select('audit_logs', [], ['id' => 'DESC'], $maxRows));
+            $isFullScan = ($totalRows <= count($rows));
+            $cpStatus = self::readAndVerifyCheckpoint($root);
+            $cpData = ($cpStatus['exists'] && $cpStatus['valid'] && is_array($cpStatus['data'])) ? $cpStatus['data'] : null;
+            $cpFirstChainedId = $cpData !== null ? (int)($cpData['first_chained_id'] ?? 0) : 0;
+
+            $checked = 0;
+            $legacyUnhashed = 0;
+            $broken = [];
+            $expectedPrev = null;
+            $seenChained = false;
+            $headHash = self::GENESIS_HASH;
+            $firstId = null;
+            $firstChainedId = null;
+            $lastId = null;
+
+            foreach ($rows as $row) {
+                $id = (int)($row['id'] ?? 0);
+                if ($firstId === null) $firstId = $id;
+                $lastId = $id;
+
+                $decoded = @json_decode((string)($row['details_json'] ?? '{}'), true);
+                if (!is_array($decoded) || empty($decoded['_chain']) || !is_array($decoded['_chain'])) {
+                    $legacyUnhashed++;
+                    // Security (AUD-2026-12 / SEC-2026-H15): Flag any unhashed row after chained entries OR at/after anchored first_chained_id
+                    if ($seenChained) {
+                        $broken[] = ['id' => $id, 'action' => (string)($row['action'] ?? ''), 'reasons' => ['unhashed_after_chain']];
+                    } elseif ($cpFirstChainedId > 0 && $id >= $cpFirstChainedId) {
+                        $broken[] = ['id' => $id, 'action' => (string)($row['action'] ?? ''), 'reasons' => ['stripped_chain_entry']];
+                    }
+                    continue;
+                }
+                $chain = $decoded['_chain'];
+                $cleanDetails = $decoded;
+                unset($cleanDetails['_chain']);
+
+                $checked++;
+                if ($firstChainedId === null) {
+                    $firstChainedId = $id;
+                }
+                $prevHash = (string)($chain['prev_hash'] ?? '');
+                $recordedHash = (string)($chain['entry_hash'] ?? '');
+                $recordedSig = (string)($chain['sig'] ?? '');
+
+                $reasons = [];
+                if (!$seenChained) {
+                    // On a full scan (or when this row is the anchored first chained entry), verify GENESIS_HASH
+                    if (($isFullScan || ($cpFirstChainedId > 0 && $id === $cpFirstChainedId))
+                        && !hash_equals(self::GENESIS_HASH, $prevHash)) {
+                        $reasons[] = 'broken_genesis_link';
+                    }
+                } elseif ($expectedPrev !== null && !hash_equals($expectedPrev, $prevHash)) {
+                    $reasons[] = 'broken_prev_link';
+                }
+                $seenChained = true;
+                $recomputed = self::computeEntryHash($prevHash, $row, $cleanDetails);
+                if (!hash_equals($recomputed, $recordedHash)) {
+                    $reasons[] = 'entry_hash_mismatch';
+                }
+                $entryKid = isset($chain['kid']) && is_string($chain['kid']) ? $chain['kid'] : null;
+                if (!self::verifyEntrySignature($root, $recordedHash, $recordedSig, $entryKid)) {
+                    $reasons[] = 'hmac_signature_mismatch';
+                }
+                if (!empty($reasons)) {
+                    $broken[] = ['id' => $id, 'action' => (string)($row['action'] ?? ''), 'reasons' => $reasons];
+                }
+                $expectedPrev = $recordedHash;
+                $headHash = $recordedHash;
+            }
+
+            // SEC-2026-H15: When table exceeds $maxRows (!isFullScan), still verify the earliest chained row's GENESIS_HASH
+            if (!$isFullScan && $totalRows > 0) {
+                $genesisRow = ($cpFirstChainedId > 0)
+                    ? $store->selectOne('audit_logs', ['id' => $cpFirstChainedId])
+                    : null;
+                if ($genesisRow === null && $cpFirstChainedId === 0) {
+                    $earliest = $store->select('audit_logs', [], ['id' => 'ASC'], 1);
+                    $genesisRow = !empty($earliest) && is_array($earliest[0]) ? $earliest[0] : null;
+                }
+                if (!is_array($genesisRow)) {
+                    $broken[] = ['id' => $cpFirstChainedId, 'action' => 'genesis', 'reasons' => ['missing_genesis_entry']];
+                } else {
+                    $gDec = @json_decode((string)($genesisRow['details_json'] ?? '{}'), true);
+                    $gChain = (is_array($gDec) && is_array($gDec['_chain'] ?? null)) ? $gDec['_chain'] : null;
+                    if ($gChain === null) {
+                        if ($cpFirstChainedId > 0) {
+                            $broken[] = ['id' => (int)($genesisRow['id'] ?? 0), 'action' => (string)($genesisRow['action'] ?? ''), 'reasons' => ['stripped_genesis_entry']];
+                        }
+                    } else {
+                        $gPrev = (string)($gChain['prev_hash'] ?? '');
+                        $gHash = (string)($gChain['entry_hash'] ?? '');
+                        $gSig = (string)($gChain['sig'] ?? '');
+                        $gKid = isset($gChain['kid']) && is_string($gChain['kid']) ? $gChain['kid'] : null;
+                        $gClean = $gDec;
+                        unset($gClean['_chain']);
+                        $gReasons = [];
+                        if (!hash_equals(self::GENESIS_HASH, $gPrev)) {
+                            $gReasons[] = 'broken_genesis_link';
+                        }
+                        if (!hash_equals(self::computeEntryHash($gPrev, $genesisRow, $gClean), $gHash)) {
+                            $gReasons[] = 'entry_hash_mismatch';
+                        }
+                        if (!self::verifyEntrySignature($root, $gHash, $gSig, $gKid)) {
+                            $gReasons[] = 'hmac_signature_mismatch';
+                        }
+                        if (!empty($gReasons)) {
+                            $broken[] = ['id' => (int)($genesisRow['id'] ?? 0), 'action' => (string)($genesisRow['action'] ?? ''), 'reasons' => $gReasons];
+                        }
+                    }
+                }
+            }
+
+            // SEC-2026-H15: External HMAC-SHA-384 checkpoint validation (detects wipe, tail rollback, head deletion, stripping)
+            $checkpointVerified = false;
+            if ($cpStatus['exists']) {
+                if (!$cpStatus['valid'] || $cpData === null) {
+                    $broken[] = ['id' => 0, 'action' => 'checkpoint', 'reasons' => ['checkpoint_tampered']];
+                } else {
+                    $cpHeadId = (int)($cpData['head_id'] ?? 0);
+                    $cpHeadHash = (string)($cpData['head_hash'] ?? '');
+                    $cpEntryCount = (int)($cpData['entry_count'] ?? 0);
+                    $cpOk = true;
+                    if ($cpHeadId > 0 && ($totalRows === 0 || $checked === 0)) {
+                        $broken[] = ['id' => 0, 'action' => 'audit_logs', 'reasons' => ['audit_table_wiped_or_stripped']];
+                        $cpOk = false;
+                    } else {
+                        if ($cpHeadId > 0 && ((int)($lastId ?? 0) !== $cpHeadId || !hash_equals($cpHeadHash, $headHash))) {
+                            $broken[] = ['id' => (int)($lastId ?? 0), 'action' => 'audit_logs', 'reasons' => ['head_checkpoint_mismatch']];
+                            $cpOk = false;
+                        }
+                        if ($cpEntryCount > 0 && (($isFullScan && $checked < $cpEntryCount) || (!$isFullScan && $totalRows < $cpEntryCount))) {
+                            $broken[] = ['id' => 0, 'action' => 'audit_logs', 'reasons' => ['entries_deleted_or_stripped']];
+                            $cpOk = false;
+                        }
+                        if ($isFullScan && $cpFirstChainedId > 0 && ($firstChainedId === null || $firstChainedId > $cpFirstChainedId)) {
+                            $broken[] = ['id' => (int)($firstChainedId ?? 0), 'action' => 'audit_logs', 'reasons' => ['head_entries_stripped_or_deleted']];
+                            $cpOk = false;
+                        }
+                    }
+                    $checkpointVerified = $cpOk;
+                }
+            } elseif ($totalRows > 0 && $checked === 0) {
+                // Non-empty audit table with zero chained rows and no checkpoint -> flag unchained/stripped logs
+                $broken[] = ['id' => (int)($firstId ?? 0), 'action' => 'audit_logs', 'reasons' => ['all_entries_unhashed']];
+            }
+
+            return [
+                'success'             => true,
+                'valid'               => empty($broken),
+                'checked'             => $checked,
+                'total_rows'          => $totalRows,
+                'legacy_unhashed'     => $legacyUnhashed,
+                'checkpoint_verified' => $checkpointVerified,
+                'broken_count'        => count($broken),
+                'broken_entries'      => array_slice($broken, 0, 25),
+                'head_hash'           => $headHash,
+                'first_id'            => $firstId,
+                'last_id'             => $lastId,
+                'algorithm'           => 'SHA-384+HMAC-SHA-384'
+            ];
+        } finally {
+            if ($chainLockFp) {
+                @flock($chainLockFp, LOCK_UN);
+                @fclose($chainLockFp);
+            }
+        }
     }
 
     /**

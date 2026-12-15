@@ -149,6 +149,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026H12DockerFpmSocketNonRootReadOnlyHardening();
         $this->testSec2026H13JsonStoreDriverFailClosedAndSetupLock();
         $this->testSec2026H14OidcJwksVerificationAndMfaEnforcement();
+        $this->testSec2026H15SecretOriginPurgeAuditCheckpointAndVaultAtomicRotation();
 
         $_SESSION = $saved_session;
 
@@ -11690,6 +11691,250 @@ PHP;
             $_SESSION = $savedSess;
             \Atelier\Kernel\Data\AtelierStore::resetCache();
             if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-H15:
+     *   1. Purge persisted KMS/SIEM/Docker/Ops webhook secrets whenever endpoint origin (or KMS provider) changes without a new secret.
+     *   2. Keyed HMAC-SHA-256 log pseudonymization + external HMAC-SHA-384 signed audit chain checkpoint blocking wipe/rollback/stripping/window-truncation bypasses.
+     *   3. Atomic `registerUserVaultIdentity()` preventing `users.key_salt`/`public_key` corruption on `409 Conflict`.
+     */
+    private function testSec2026H15SecretOriginPurgeAuditCheckpointAndVaultAtomicRotation(): void {
+        echo "\n🧪 [SEC-2026-H15] Purge des secrets au changement d'origine, checkpoint HMAC AuditLogger & atomicité Vault 409...\n";
+
+        $savedSess = $_SESSION;
+        $tmpBase = sys_get_temp_dir() . '/atelier_h15_' . bin2hex(random_bytes(4));
+        $rootSec = $tmpBase . '/sec';
+        $rootAud1 = $tmpBase . '/aud1';
+        $rootAud2 = $tmpBase . '/aud2';
+        $rootAud3 = $tmpBase . '/aud3';
+        foreach ([$rootSec, $rootAud1, $rootAud2, $rootAud3] as $r) {
+            @mkdir($r . '/config', 0755, true);
+            @mkdir($r . '/storage/media', 0755, true);
+        }
+
+        try {
+            // 1. Secret purge on origin change (HardeningService + SystemUpdateService)
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            $hSave1 = \Atelier\Kernel\Security\HardeningService::savePolicy($rootSec, [
+                'kms_provider'  => 'hashicorp_vault',
+                'kms_endpoint'  => 'https://vault.a.example:8200/v1/transit',
+                'kms_token'     => 'kms-secret-token-1',
+                'siem_endpoint' => 'https://siem.a.example/ingest',
+                'siem_secret'   => 'siem-secret-key-1'
+            ]);
+            // Same-origin path update must PRESERVE secrets
+            $hSaveSame = \Atelier\Kernel\Security\HardeningService::savePolicy($rootSec, [
+                'kms_endpoint'  => 'https://vault.a.example:8200/v2/transit',
+                'siem_endpoint' => 'https://siem.a.example/v2/ingest'
+            ]);
+            $polSame = \Atelier\Kernel\Security\HardeningService::getPolicy($rootSec);
+            $hardSameOk = !empty($hSave1['success']) && !empty($hSaveSame['success'])
+                && !empty($polSame['kms_token_enc']) && !empty($polSame['siem_secret_enc']);
+
+            // Different-origin update without new secret MUST PURGE both secrets
+            $hSaveDiff = \Atelier\Kernel\Security\HardeningService::savePolicy($rootSec, [
+                'kms_endpoint'  => 'https://attacker.example/steal-kms',
+                'siem_endpoint' => 'https://attacker.example/steal-siem'
+            ]);
+            $polDiff = \Atelier\Kernel\Security\HardeningService::getPolicy($rootSec);
+            $hardDiffPurged = !empty($hSaveDiff['success'])
+                && ($polDiff['kms_token_enc'] ?? 'x') === ''
+                && ($polDiff['siem_secret_enc'] ?? 'x') === '';
+
+            // KMS provider switch without new token MUST PURGE kms_token_enc
+            \Atelier\Kernel\Security\HardeningService::savePolicy($rootSec, [
+                'kms_provider' => 'hashicorp_vault',
+                'kms_endpoint' => 'https://vault.a.example:8200/v1/transit',
+                'kms_token'    => 'kms-secret-token-2'
+            ]);
+            \Atelier\Kernel\Security\HardeningService::savePolicy($rootSec, [
+                'kms_provider' => 'cloud_kms'
+            ]);
+            $polProvSw = \Atelier\Kernel\Security\HardeningService::getPolicy($rootSec);
+            $hardProvPurged = ($polProvSw['kms_token_enc'] ?? 'x') === '';
+
+            // SystemUpdateService Docker & Ops webhooks (using public IP literals to avoid DNS dependency)
+            $uSave1 = \Atelier\Kernel\SystemUpdateService::saveSettings($rootSec, [
+                'docker_webhook_url'   => 'https://1.1.1.1/hook-v1',
+                'docker_webhook_token' => 'docker-bearer-secret-1',
+                'ops_webhook_url'      => 'https://1.1.1.1/ops-v1',
+                'ops_webhook_secret'   => 'ops-hmac-secret-1'
+            ]);
+            $uSaveSame = \Atelier\Kernel\SystemUpdateService::saveSettings($rootSec, [
+                'docker_webhook_url' => 'https://1.1.1.1/hook-v2',
+                'ops_webhook_url'    => 'https://1.1.1.1/ops-v2'
+            ]);
+            $updSame = \Atelier\Kernel\SystemUpdateService::loadSettings($rootSec);
+            $updSameOk = !empty($uSave1['success']) && !empty($uSaveSame['success'])
+                && !empty($updSame['docker_webhook_token_enc']) && !empty($updSame['ops_webhook_secret_enc']);
+
+            $uSaveDiff = \Atelier\Kernel\SystemUpdateService::saveSettings($rootSec, [
+                'docker_webhook_url' => 'https://8.8.8.8/steal-docker',
+                'ops_webhook_url'    => 'https://8.8.8.8/steal-ops'
+            ]);
+            $updDiff = \Atelier\Kernel\SystemUpdateService::loadSettings($rootSec);
+            $updDiffPurged = !empty($uSaveDiff['success'])
+                && ($updDiff['docker_webhook_token_enc'] ?? 'x') === ''
+                && ($updDiff['ops_webhook_secret_enc'] ?? 'x') === '';
+
+            // 2. AuditLogger keyed HMAC pseudonymization & verifyChain() checkpoint integrity
+            $unsaltedIp = 'ipv6:' . substr(hash('sha256', '2001:db8::1'), 0, 12);
+            $unsaltedPath = 'users/' . substr(hash('sha256', 'alice'), 0, 8) . '/[redacted]';
+            $pseudoIp1 = \Atelier\Kernel\Auth\AuditLogger::pseudonymizeIp('2001:db8::1', $rootAud1);
+            $pseudoIp2 = \Atelier\Kernel\Auth\AuditLogger::pseudonymizeIp('2001:db8::1', $rootAud2);
+            $pseudoPath1 = \Atelier\Kernel\Auth\AuditLogger::pseudonymizePath('users/alice/doc.pdf', $rootAud1);
+            $pseudoPath2 = \Atelier\Kernel\Auth\AuditLogger::pseudonymizePath('users/alice/doc.pdf', $rootAud2);
+            $pseudoHmacOk = ($pseudoIp1 !== $unsaltedIp)
+                && ($pseudoIp1 !== $pseudoIp2)
+                && strpos($pseudoIp1, 'ipv6:') === 0
+                && ($pseudoPath1 !== $unsaltedPath)
+                && ($pseudoPath1 !== $pseudoPath2)
+                && preg_match('/^users\/[0-9a-f]{12}\/\[redacted\]$/', $pseudoPath1) === 1;
+
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            \Atelier\Kernel\Auth\AuditLogger::log($rootAud1, 'h15_evt_1', 'a', 'ok', ['n' => 1]);
+            \Atelier\Kernel\Auth\AuditLogger::log($rootAud1, 'h15_evt_2', 'b', 'ok', ['n' => 2]);
+            \Atelier\Kernel\Auth\AuditLogger::log($rootAud1, 'h15_evt_3', 'c', 'ok', ['n' => 3]);
+            $vIntact = \Atelier\Kernel\Auth\AuditLogger::verifyChain($rootAud1);
+            $intactOk = !empty($vIntact['valid']) && !empty($vIntact['checkpoint_verified'])
+                && (int)($vIntact['checked'] ?? 0) === 3 && (int)($vIntact['total_rows'] ?? 0) === 3;
+
+            $store1 = \Atelier\Kernel\Data\AtelierStore::forRoot($rootAud1);
+            $rows1 = $store1->select('audit_logs', [], ['id' => 'ASC']);
+            $origRow1Details = (string)($rows1[0]['details_json'] ?? '{}');
+            $row1Id = (int)($rows1[0]['id'] ?? 0);
+            $row3Id = (int)($rows1[2]['id'] ?? 0);
+
+            // 2a. Stripping `_chain` on head row MUST fail verification
+            $store1->update('audit_logs', ['details_json' => '{"n":1}'], ['id' => $row1Id]);
+            $vStripHead = \Atelier\Kernel\Auth\AuditLogger::verifyChain($rootAud1);
+            $store1->update('audit_logs', ['details_json' => $origRow1Details], ['id' => $row1Id]);
+            $stripHeadCaught = ($vStripHead['valid'] ?? true) === false;
+
+            // 2b. Tail rollback (deleting latest row) MUST fail verification
+            $store1->delete('audit_logs', ['id' => $row3Id]);
+            $vTailDel = \Atelier\Kernel\Auth\AuditLogger::verifyChain($rootAud1);
+            $tailDelCaught = ($vTailDel['valid'] ?? true) === false;
+
+            // 2c. Full table wipe MUST fail verification, even if a new event is logged afterward
+            foreach ($store1->select('audit_logs', []) as $rDel) {
+                $store1->delete('audit_logs', ['id' => (int)$rDel['id']]);
+            }
+            $vWiped = \Atelier\Kernel\Auth\AuditLogger::verifyChain($rootAud1);
+            \Atelier\Kernel\Auth\AuditLogger::log($rootAud1, 'h15_post_wipe', 'd', 'ok', ['n' => 4]);
+            $vPostWipe = \Atelier\Kernel\Auth\AuditLogger::verifyChain($rootAud1);
+            $wipeCaught = ($vWiped['valid'] ?? true) === false && ($vPostWipe['valid'] ?? true) === false;
+
+            // 2d. Tampering external checkpoint MUST fail verification & NOT be healed by subsequent log()
+            \Atelier\Kernel\Auth\AuditLogger::log($rootAud2, 'h15_cp_1', 'x', 'ok', []);
+            \Atelier\Kernel\Auth\AuditLogger::log($rootAud2, 'h15_cp_2', 'y', 'ok', []);
+            $cpPath2 = $rootAud2 . '/storage/.audit_chain_checkpoint.json';
+            $cpRaw2 = @json_decode((string)@file_get_contents($cpPath2), true);
+            $cpRaw2['entry_count'] = 999;
+            @file_put_contents($cpPath2, json_encode($cpRaw2));
+            $vCpTamper = \Atelier\Kernel\Auth\AuditLogger::verifyChain($rootAud2);
+            \Atelier\Kernel\Auth\AuditLogger::log($rootAud2, 'h15_cp_3', 'z', 'ok', []);
+            $vCpAfterLog = \Atelier\Kernel\Auth\AuditLogger::verifyChain($rootAud2);
+            $cpTamperCaught = ($vCpTamper['valid'] ?? true) === false && ($vCpAfterLog['valid'] ?? true) === false;
+
+            // 2e. Partial window scan (`limit = 2` on 4 rows) STILL detects broken genesis entry
+            \Atelier\Kernel\Auth\AuditLogger::log($rootAud3, 'h15_w1', '1', 'ok', []);
+            \Atelier\Kernel\Auth\AuditLogger::log($rootAud3, 'h15_w2', '2', 'ok', []);
+            \Atelier\Kernel\Auth\AuditLogger::log($rootAud3, 'h15_w3', '3', 'ok', []);
+            \Atelier\Kernel\Auth\AuditLogger::log($rootAud3, 'h15_w4', '4', 'ok', []);
+            $vWinIntact = \Atelier\Kernel\Auth\AuditLogger::verifyChain($rootAud3, 2);
+            $store3 = \Atelier\Kernel\Data\AtelierStore::forRoot($rootAud3);
+            $rows3 = $store3->select('audit_logs', [], ['id' => 'ASC']);
+            $gDec3 = @json_decode((string)($rows3[0]['details_json'] ?? '{}'), true);
+            $gDec3['_chain']['prev_hash'] = str_repeat('a', 96);
+            $store3->update('audit_logs', ['details_json' => json_encode($gDec3)], ['id' => (int)$rows3[0]['id']]);
+            $vWinBroken = \Atelier\Kernel\Auth\AuditLogger::verifyChain($rootAud3, 2);
+            $windowGenesisCaught = !empty($vWinIntact['valid']) && ($vWinBroken['valid'] ?? true) === false;
+
+            // 3. CryptoPolicyService::registerUserVaultIdentity() atomic 409 check (zero users.key_salt corruption)
+            $uRes = \Atelier\Kernel\Auth\UserManager::createUser($rootSec, $rootSec . '/storage/media', [
+                'username' => 'h15_alice',
+                'password' => 'AlicePassH15!@#',
+                'role'     => 'user',
+                'email'    => 'h15_alice@example.test'
+            ]);
+            $aliceId = (int)($uRes['user']['id'] ?? 0);
+            $mkPub = static function (string $fillByte): array {
+                return [
+                    'mlkem1024_ek_b64' => base64_encode(str_repeat($fillByte, 1568)),
+                    'ecdh_jwk'         => ['kty' => 'EC', 'crv' => 'P-384', 'x' => 'AAAA', 'y' => 'BBBB']
+                ];
+            };
+            $initReg = \Atelier\Kernel\Security\CryptoPolicyService::registerUserVaultIdentity($rootSec, $aliceId, [
+                'suite_id'                => 'p384-mlkem1024-aes256gcm-sha384',
+                'public_key'              => $mkPub("\x11"),
+                'wrapped_private_key'     => 'wrap_priv_v1',
+                'wrapped_recovery_key'    => 'wrap_rec_v1',
+                'wrapped_home_folder_key' => 'wrap_home_v1',
+                'key_salt'                => 'h15_orig_salt_v1',
+                'recovery_confirmed'      => true
+            ]);
+            $initFp = (string)($initReg['fingerprint'] ?? '');
+            $userAfterInit = \Atelier\Kernel\Auth\UserManager::findById($rootSec, $aliceId);
+            $origPubStr = (string)($userAfterInit['public_key'] ?? '');
+
+            // Conflicting rotation (wrong & missing expected_previous_fingerprint) -> 409 AND users row untouched!
+            $conflictWrong = \Atelier\Kernel\Security\CryptoPolicyService::registerUserVaultIdentity($rootSec, $aliceId, [
+                'suite_id'                      => 'p384-mlkem1024-aes256gcm-sha384',
+                'public_key'                    => $mkPub("\x22"),
+                'wrapped_private_key'           => 'wrap_priv_corrupt',
+                'wrapped_recovery_key'          => 'wrap_rec_corrupt',
+                'wrapped_home_folder_key'       => 'wrap_home_corrupt',
+                'key_salt'                      => 'CORRUPTED_SALT_BAD',
+                'recovery_confirmed'            => true,
+                'expected_previous_fingerprint' => 'deadbeef0000'
+            ]);
+            $conflictMissing = \Atelier\Kernel\Security\CryptoPolicyService::registerUserVaultIdentity($rootSec, $aliceId, [
+                'suite_id'                => 'p384-mlkem1024-aes256gcm-sha384',
+                'public_key'              => $mkPub("\x33"),
+                'wrapped_private_key'     => 'wrap_priv_corrupt2',
+                'wrapped_recovery_key'    => 'wrap_rec_corrupt2',
+                'wrapped_home_folder_key' => 'wrap_home_corrupt2',
+                'key_salt'                => 'CORRUPTED_SALT_BAD_2',
+                'recovery_confirmed'      => true
+            ]);
+            $userAfterConflict = \Atelier\Kernel\Auth\UserManager::findById($rootSec, $aliceId);
+            $noCorruptionOn409 = ($initReg['status'] ?? 0) === 200 && $initFp !== ''
+                && ($conflictWrong['status'] ?? 0) === 409
+                && ($conflictMissing['status'] ?? 0) === 409
+                && ($userAfterConflict['key_salt'] ?? '') === 'h15_orig_salt_v1'
+                && ($userAfterConflict['public_key'] ?? '') === $origPubStr;
+
+            // Valid rotation with matching expected_previous_fingerprint -> 200 and updates users + vault_keys
+            $validRot = \Atelier\Kernel\Security\CryptoPolicyService::registerUserVaultIdentity($rootSec, $aliceId, [
+                'suite_id'                      => 'p384-mlkem1024-aes256gcm-sha384',
+                'public_key'                    => $mkPub("\x44"),
+                'wrapped_private_key'           => 'wrap_priv_v2',
+                'wrapped_recovery_key'          => 'wrap_rec_v2',
+                'wrapped_home_folder_key'       => 'wrap_home_v2',
+                'key_salt'                      => 'h15_rotated_salt_v2',
+                'recovery_confirmed'            => true,
+                'expected_previous_fingerprint' => $initFp
+            ]);
+            $userAfterRot = \Atelier\Kernel\Auth\UserManager::findById($rootSec, $aliceId);
+            $validRotOk = ($validRot['status'] ?? 0) === 200
+                && !empty($validRot['success'])
+                && ($userAfterRot['key_salt'] ?? '') === 'h15_rotated_salt_v2'
+                && ($userAfterRot['public_key'] ?? '') !== $origPubStr;
+
+            $this->assert(
+                "SEC-2026-H15: Purge secrets KMS/SIEM/Webhooks au changement d'origine, pseudonymisation HMAC & checkpoint AuditLogger anti-contournement, et atomicité Vault 409",
+                $hardSameOk && $hardDiffPurged && $hardProvPurged
+                && $updSameOk && $updDiffPurged
+                && $pseudoHmacOk && $intactOk && $stripHeadCaught && $tailDelCaught && $wipeCaught && $cpTamperCaught && $windowGenesisCaught
+                && $noCorruptionOn409 && $validRotOk
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpBase)) $this->recursive_rmdir($tmpBase);
         }
     }
 }

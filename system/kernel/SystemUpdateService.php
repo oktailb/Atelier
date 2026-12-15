@@ -806,9 +806,10 @@ class SystemUpdateService {
             ? !empty($input['docker_webhook_allow_lan'])
             : !empty($current['docker_webhook_allow_lan']);
 
+        $curWebhookUrl = trim((string)($current['docker_webhook_url'] ?? ''));
         $webhookUrl = array_key_exists('docker_webhook_url', $input)
             ? trim((string)$input['docker_webhook_url'])
-            : (string)$current['docker_webhook_url'];
+            : $curWebhookUrl;
 
         if ($webhookUrl !== '') {
             $validated = $allowLan
@@ -823,11 +824,17 @@ class SystemUpdateService {
             }
         }
 
+        // SEC-2026-H15: Purge persisted Docker webhook token whenever webhook origin changes without a new token
+        $webhookOriginChanged = array_key_exists('docker_webhook_url', $input)
+            && (\Atelier\Kernel\Security\HardeningService::extractUrlOrigin($webhookUrl)
+                !== \Atelier\Kernel\Security\HardeningService::extractUrlOrigin($curWebhookUrl));
         $tokenEnc = (string)($current['docker_webhook_token_enc'] ?? '');
         if (!empty($input['clear_docker_webhook_token'])) {
             $tokenEnc = '';
         } elseif (isset($input['docker_webhook_token']) && is_string($input['docker_webhook_token']) && trim($input['docker_webhook_token']) !== '') {
             $tokenEnc = CredentialVault::encryptJson($root, ['token' => trim($input['docker_webhook_token'])]);
+        } elseif ($webhookOriginChanged || $webhookUrl === '') {
+            $tokenEnc = '';
         }
 
         // Phase I (Lot 3): Ops notification settings (Email + anti-SSRF HMAC-SHA256 Webhook)
@@ -846,9 +853,10 @@ class SystemUpdateService {
             ? !empty($input['ops_notify_on_update'])
             : !empty($current['ops_notify_on_update']);
 
+        $curOpsWebhookUrl = trim((string)($current['ops_webhook_url'] ?? ''));
         $opsWebhookUrl = array_key_exists('ops_webhook_url', $input)
             ? trim((string)$input['ops_webhook_url'])
-            : (string)($current['ops_webhook_url'] ?? '');
+            : $curOpsWebhookUrl;
         if ($opsWebhookUrl !== '') {
             $opsValidated = UrlValidator::resolveAndValidateUrl($opsWebhookUrl);
             if ($opsValidated === null) {
@@ -860,11 +868,17 @@ class SystemUpdateService {
             }
         }
 
+        // SEC-2026-H15: Purge persisted Ops webhook HMAC secret whenever Ops webhook origin changes without a new secret
+        $opsOriginChanged = array_key_exists('ops_webhook_url', $input)
+            && (\Atelier\Kernel\Security\HardeningService::extractUrlOrigin($opsWebhookUrl)
+                !== \Atelier\Kernel\Security\HardeningService::extractUrlOrigin($curOpsWebhookUrl));
         $opsSecretEnc = (string)($current['ops_webhook_secret_enc'] ?? '');
         if (!empty($input['clear_ops_webhook_secret'])) {
             $opsSecretEnc = '';
         } elseif (isset($input['ops_webhook_secret']) && is_string($input['ops_webhook_secret']) && trim($input['ops_webhook_secret']) !== '') {
             $opsSecretEnc = CredentialVault::encryptJson($root, ['secret' => trim($input['ops_webhook_secret'])]);
+        } elseif ($opsOriginChanged || $opsWebhookUrl === '') {
+            $opsSecretEnc = '';
         }
 
         $updated = array_merge($current, [

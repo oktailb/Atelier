@@ -637,14 +637,6 @@ class CryptoPolicyService {
         }
 
         $now = time();
-        if ($userId > 0) {
-            $store->update('users', [
-                'public_key' => $publicKeyJson,
-                'key_salt'   => $keySalt,
-                'updated_at' => $now
-            ], ['id' => $userId]);
-        }
-
         $bundlePayload = json_encode([
             'kind'                    => 'user_identity_v1',
             'suite_id'                => $suiteId,
@@ -663,79 +655,133 @@ class CryptoPolicyService {
             ]
         ], JSON_UNESCAPED_SLASHES);
 
-        // Upsert primary identity record for this user in vault_keys
-        $existingKeys = $store->select('vault_keys', ['owner_user_id' => $userId]);
-        $identityRow = null;
-        foreach ($existingKeys as $row) {
-            $meta = @json_decode((string)($row['wrapped_key'] ?? ''), true);
-            if (is_array($meta) && ($meta['kind'] ?? '') === 'user_identity_v1') {
-                $identityRow = $row;
-                break;
-            }
+        // SEC-2026-H15: Serialize identity registration/rotation & validate expected_previous_fingerprint
+        // STRICTLY BEFORE any write to `users` or `vault_keys` (inside an atomic DB transaction when SQLite)
+        $lockDir = ConfigStore::getStorageDir($root);
+        if (!is_dir($lockDir)) {
+            @mkdir($lockDir, 0755, true);
         }
-
-        if ($identityRow) {
-            // AUD-J-13 / AUD-2026-29: Mandatory optimistic concurrency guard when overwriting an existing vault identity
-            $expectedPrevFp = trim((string)($input['expected_previous_fingerprint'] ?? ''));
-            $currentFp = (string)($identityRow['key_fingerprint'] ?? '');
-            $currentSuffix = (string)preg_replace('/^uid:-?\d+:/', '', $currentFp);
-            if ($expectedPrevFp === ''
-                || (!hash_equals($currentFp, $expectedPrevFp) && !hash_equals($currentSuffix, $expectedPrevFp))) {
-                return [
-                    'success' => false,
-                    'status'  => 409,
-                    'error'   => 'Vault identity fingerprint mismatch or missing expected_previous_fingerprint (concurrent rotation or stale session detected).'
-                ];
+        $lockPath = $lockDir . '/.vault_identity.lock';
+        $lockFp = @fopen($lockPath, 'c+b');
+        if ($lockFp === false || !@flock($lockFp, LOCK_EX)) {
+            if ($lockFp !== false) {
+                @fclose($lockFp);
             }
-            $store->update('vault_keys', [
-                'key_fingerprint' => 'uid:' . $userId . ':' . substr($fingerprint, 0, 32),
-                'algorithm'       => $suiteId,
-                'wrapped_key'     => $bundlePayload,
-                'kdf_params_json' => json_encode($kdfParams, JSON_UNESCAPED_SLASHES),
-                'rotated_at'      => $now
-            ], ['id' => (int)$identityRow['id']]);
-        } else {
-            $store->insert('vault_keys', [
-                'owner_user_id'   => $userId,
-                'key_fingerprint' => 'uid:' . $userId . ':' . substr($fingerprint, 0, 32),
-                'algorithm'       => $suiteId,
-                'wrapped_key'     => $bundlePayload,
-                'kdf_params_json' => json_encode($kdfParams, JSON_UNESCAPED_SLASHES),
-                'created_at'      => $now,
-                'rotated_at'      => null
-            ]);
+            return ['success' => false, 'status' => 500, 'error' => 'Unable to acquire vault identity lock.'];
         }
+        @chmod($lockPath, 0600);
 
-        // AUD-J-04 + SEC-2026-C03: Atomically re-wrap the actor's OWN existing non-home shared folder keys during PQ identity rotation
+        $pdo = ($store instanceof \Atelier\Kernel\Data\SqliteStoreDriver) ? $store->getPdo() : null;
+        $inTx = false;
         $rewrappedFolderCount = 0;
-        $actorHomeNorm = trim(str_replace('\\', '/', (string)($user['home_dir'] ?? '')), '/');
-        if (isset($input['rewrap_folder_keys']) && is_array($input['rewrap_folder_keys'])) {
-            $existingByPath = [];
-            foreach ($existingKeys as $ekRow) {
-                $ekMeta = @json_decode((string)($ekRow['wrapped_key'] ?? ''), true);
-                if (is_array($ekMeta) && ($ekMeta['kind'] ?? '') === 'folder_key_v1' && !empty($ekMeta['folder_path'])) {
-                    $existingByPath[(string)$ekMeta['folder_path']] = ['row' => $ekRow, 'meta' => $ekMeta];
+
+        try {
+            if ($pdo !== null && !$pdo->inTransaction()) {
+                $pdo->beginTransaction();
+                $inTx = true;
+            }
+
+            // Read existing vault_keys and check optimistic concurrency BEFORE mutating `users.key_salt` / `users.public_key`!
+            $existingKeys = $store->select('vault_keys', ['owner_user_id' => $userId]);
+            $identityRow = null;
+            foreach ($existingKeys as $row) {
+                $meta = @json_decode((string)($row['wrapped_key'] ?? ''), true);
+                if (is_array($meta) && ($meta['kind'] ?? '') === 'user_identity_v1') {
+                    $identityRow = $row;
+                    break;
                 }
             }
-            foreach (array_slice($input['rewrap_folder_keys'], 0, 200) as $rfk) {
-                if (!is_array($rfk)) continue;
-                $rPath = trim(str_replace('\\', '/', (string)($rfk['folder_path'] ?? '')), '/');
-                $rWrapped = trim((string)($rfk['wrapped_folder_key'] ?? ''));
-                if ($rPath === '' || $rPath === 'users' || $rWrapped === '' || !isset($existingByPath[$rPath])) continue;
-                if ($actorHomeNorm !== '' && ($rPath === $actorHomeNorm || strpos($rPath, $actorHomeNorm . '/') === 0 || strpos($actorHomeNorm, $rPath . '/') === 0)) continue;
-                if (self::containsForbiddenWeakCurve($rWrapped)) continue;
-                $curRow = $existingByPath[$rPath]['row'];
-                $curMeta = $existingByPath[$rPath]['meta'];
-                $curMeta['suite_id'] = $suiteId;
-                $curMeta['key_version'] = max(1, (int)($curMeta['key_version'] ?? 1)) + 1;
-                $curMeta['wrapped_folder_key'] = $rWrapped;
-                $store->update('vault_keys', [
-                    'algorithm'   => $suiteId,
-                    'wrapped_key' => json_encode($curMeta, JSON_UNESCAPED_SLASHES),
-                    'rotated_at'  => $now
-                ], ['id' => (int)$curRow['id']]);
-                $rewrappedFolderCount++;
+
+            if ($identityRow) {
+                // AUD-J-13 / AUD-2026-29 / SEC-2026-H15: Reject conflict BEFORE any write so users.key_salt is never corrupted
+                $expectedPrevFp = trim((string)($input['expected_previous_fingerprint'] ?? ''));
+                $currentFp = (string)($identityRow['key_fingerprint'] ?? '');
+                $currentSuffix = (string)preg_replace('/^uid:-?\d+:/', '', $currentFp);
+                if ($expectedPrevFp === ''
+                    || (!hash_equals($currentFp, $expectedPrevFp) && !hash_equals($currentSuffix, $expectedPrevFp))) {
+                    if ($inTx && $pdo !== null && $pdo->inTransaction()) {
+                        $pdo->rollBack();
+                    }
+                    return [
+                        'success' => false,
+                        'status'  => 409,
+                        'error'   => 'Vault identity fingerprint mismatch or missing expected_previous_fingerprint (concurrent rotation or stale session detected).'
+                    ];
+                }
             }
+
+            // Validation passed: commit `users` + `vault_keys` + folder-key rewraps atomically
+            if ($userId > 0) {
+                $store->update('users', [
+                    'public_key' => $publicKeyJson,
+                    'key_salt'   => $keySalt,
+                    'updated_at' => $now
+                ], ['id' => $userId]);
+            }
+
+            if ($identityRow) {
+                $store->update('vault_keys', [
+                    'key_fingerprint' => 'uid:' . $userId . ':' . substr($fingerprint, 0, 32),
+                    'algorithm'       => $suiteId,
+                    'wrapped_key'     => $bundlePayload,
+                    'kdf_params_json' => json_encode($kdfParams, JSON_UNESCAPED_SLASHES),
+                    'rotated_at'      => $now
+                ], ['id' => (int)$identityRow['id']]);
+            } else {
+                $store->insert('vault_keys', [
+                    'owner_user_id'   => $userId,
+                    'key_fingerprint' => 'uid:' . $userId . ':' . substr($fingerprint, 0, 32),
+                    'algorithm'       => $suiteId,
+                    'wrapped_key'     => $bundlePayload,
+                    'kdf_params_json' => json_encode($kdfParams, JSON_UNESCAPED_SLASHES),
+                    'created_at'      => $now,
+                    'rotated_at'      => null
+                ]);
+            }
+
+            // AUD-J-04 + SEC-2026-C03: Atomically re-wrap the actor's OWN existing non-home shared folder keys during PQ identity rotation
+            $actorHomeNorm = trim(str_replace('\\', '/', (string)($user['home_dir'] ?? '')), '/');
+            if (isset($input['rewrap_folder_keys']) && is_array($input['rewrap_folder_keys'])) {
+                $existingByPath = [];
+                foreach ($existingKeys as $ekRow) {
+                    $ekMeta = @json_decode((string)($ekRow['wrapped_key'] ?? ''), true);
+                    if (is_array($ekMeta) && ($ekMeta['kind'] ?? '') === 'folder_key_v1' && !empty($ekMeta['folder_path'])) {
+                        $existingByPath[(string)$ekMeta['folder_path']] = ['row' => $ekRow, 'meta' => $ekMeta];
+                    }
+                }
+                foreach (array_slice($input['rewrap_folder_keys'], 0, 200) as $rfk) {
+                    if (!is_array($rfk)) continue;
+                    $rPath = trim(str_replace('\\', '/', (string)($rfk['folder_path'] ?? '')), '/');
+                    $rWrapped = trim((string)($rfk['wrapped_folder_key'] ?? ''));
+                    if ($rPath === '' || $rPath === 'users' || $rWrapped === '' || !isset($existingByPath[$rPath])) continue;
+                    if ($actorHomeNorm !== '' && ($rPath === $actorHomeNorm || strpos($rPath, $actorHomeNorm . '/') === 0 || strpos($actorHomeNorm, $rPath . '/') === 0)) continue;
+                    if (self::containsForbiddenWeakCurve($rWrapped)) continue;
+                    $curRow = $existingByPath[$rPath]['row'];
+                    $curMeta = $existingByPath[$rPath]['meta'];
+                    $curMeta['suite_id'] = $suiteId;
+                    $curMeta['key_version'] = max(1, (int)($curMeta['key_version'] ?? 1)) + 1;
+                    $curMeta['wrapped_folder_key'] = $rWrapped;
+                    $store->update('vault_keys', [
+                        'algorithm'   => $suiteId,
+                        'wrapped_key' => json_encode($curMeta, JSON_UNESCAPED_SLASHES),
+                        'rotated_at'  => $now
+                    ], ['id' => (int)$curRow['id']]);
+                    $rewrappedFolderCount++;
+                }
+            }
+
+            if ($inTx && $pdo !== null && $pdo->inTransaction()) {
+                $pdo->commit();
+                $inTx = false;
+            }
+        } catch (\Throwable $e) {
+            if ($inTx && $pdo !== null && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            return ['success' => false, 'status' => 500, 'error' => 'Failed to persist vault identity atomically.'];
+        } finally {
+            @flock($lockFp, LOCK_UN);
+            @fclose($lockFp);
         }
 
         AuditLogger::log($root, 'crypto_vault_identity_saved', 'users/' . ($user['username'] ?? $userId), 'ok', [

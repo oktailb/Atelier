@@ -231,6 +231,25 @@ class HardeningService {
         return $scheme . '://' . $host . $port;
     }
 
+    /**
+     * Extracts canonical `scheme://host:port` origin from an arbitrary endpoint URL (SEC-2026-H15).
+     * Returns empty string if URL is empty or lacks scheme/host.
+     */
+    public static function extractUrlOrigin(string $url): string {
+        $clean = trim($url);
+        if ($clean === '') {
+            return '';
+        }
+        $p = @parse_url($clean);
+        if (!is_array($p) || empty($p['scheme']) || empty($p['host'])) {
+            return '';
+        }
+        $scheme = strtolower((string)$p['scheme']);
+        $host = strtolower(trim((string)$p['host'], '[]'));
+        $port = isset($p['port']) ? (int)$p['port'] : ($scheme === 'https' ? 443 : 80);
+        return $scheme . '://' . $host . ':' . $port;
+    }
+
     public static function savePolicy(string $projectRoot, array $input): array {
         $root = self::normalizeRoot($projectRoot);
         $cur = self::getPolicy($root);
@@ -269,17 +288,32 @@ class HardeningService {
             }
         }
 
-        $kmsTokenEnc = $cur['kms_token_enc'];
+        $curKmsEndpoint = trim((string)($cur['kms_endpoint'] ?? ''));
+        $newKmsEndpoint = array_key_exists('kms_endpoint', $input) ? trim((string)$input['kms_endpoint']) : $curKmsEndpoint;
+        $kmsOriginChanged = array_key_exists('kms_endpoint', $input)
+            && (self::extractUrlOrigin($newKmsEndpoint) !== self::extractUrlOrigin($curKmsEndpoint)
+                || (self::extractUrlOrigin($newKmsEndpoint) === '' && $newKmsEndpoint !== $curKmsEndpoint));
+        $kmsProviderChanged = ($kmsProvider !== (string)($cur['kms_provider'] ?? 'local_file'));
+
+        // SEC-2026-H15: Purge persisted KMS secret whenever KMS endpoint origin or provider changes without a new token
+        $kmsTokenEnc = (string)($cur['kms_token_enc'] ?? '');
         if (!empty($input['kms_token']) && is_string($input['kms_token'])) {
             $kmsTokenEnc = CredentialVault::encryptJson($root, ['token' => trim($input['kms_token'])]);
-        } elseif (!empty($input['clear_kms_token'])) {
+        } elseif (!empty($input['clear_kms_token']) || $kmsOriginChanged || $kmsProviderChanged) {
             $kmsTokenEnc = '';
         }
 
-        $siemSecretEnc = $cur['siem_secret_enc'];
+        $curSiemEndpoint = trim((string)($cur['siem_endpoint'] ?? ''));
+        $newSiemEndpoint = array_key_exists('siem_endpoint', $input) ? trim((string)$input['siem_endpoint']) : $curSiemEndpoint;
+        $siemOriginChanged = array_key_exists('siem_endpoint', $input)
+            && (self::extractUrlOrigin($newSiemEndpoint) !== self::extractUrlOrigin($curSiemEndpoint)
+                || (self::extractUrlOrigin($newSiemEndpoint) === '' && $newSiemEndpoint !== $curSiemEndpoint));
+
+        // SEC-2026-H15: Purge persisted SIEM secret whenever SIEM endpoint origin changes without a new secret
+        $siemSecretEnc = (string)($cur['siem_secret_enc'] ?? '');
         if (!empty($input['siem_secret']) && is_string($input['siem_secret'])) {
             $siemSecretEnc = CredentialVault::encryptJson($root, ['secret' => trim($input['siem_secret'])]);
-        } elseif (!empty($input['clear_siem_secret'])) {
+        } elseif (!empty($input['clear_siem_secret']) || $siemOriginChanged) {
             $siemSecretEnc = '';
         }
 
@@ -311,14 +345,14 @@ class HardeningService {
             'webauthn_allowed_aaguids'     => $allowedAaguids,
             'fail_closed_crypto'           => $failClosed,
             'kms_provider'                 => $kmsProvider,
-            'kms_endpoint'                 => array_key_exists('kms_endpoint', $input) ? trim((string)$input['kms_endpoint']) : $cur['kms_endpoint'],
+            'kms_endpoint'                 => $newKmsEndpoint,
             'kms_allow_lan'                => array_key_exists('kms_allow_lan', $input) ? !empty($input['kms_allow_lan']) : $cur['kms_allow_lan'],
             'kms_token_enc'                => $kmsTokenEnc,
             'kms_key_generation'           => (int)$cur['kms_key_generation'],
             'kms_last_rotated_at'          => $cur['kms_last_rotated_at'],
             'siem_enabled'                 => array_key_exists('siem_enabled', $input) ? !empty($input['siem_enabled']) : $cur['siem_enabled'],
             'siem_format'                  => $siemFmt,
-            'siem_endpoint'                => array_key_exists('siem_endpoint', $input) ? trim((string)$input['siem_endpoint']) : $cur['siem_endpoint'],
+            'siem_endpoint'                => $newSiemEndpoint,
             'siem_allow_lan'               => array_key_exists('siem_allow_lan', $input) ? !empty($input['siem_allow_lan']) : $cur['siem_allow_lan'],
             'siem_secret_enc'              => $siemSecretEnc,
             'updated_at'                   => gmdate('c')
