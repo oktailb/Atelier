@@ -4,6 +4,13 @@ parameters:
     paths:
         - system/kernel/Security
         - system/kernel/Auth
+        - system/kernel/Backup
+        - system/kernel/Ops
+        - system/kernel/Dav
+        - system/kernel/Config
+        - system/kernel/Api
+        - system/kernel/Data
+        - system/kernel/Setup
         - system/kernel/Storage/CredentialVault.php
     scanDirectories:
         - system/kernel

@@ -115,7 +115,7 @@ class JsonStoreDriver implements AtelierStoreInterface {
     private function writeTable(string $table, array $payload): bool {
         $path = $this->tablePath($table);
         $json = json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        if (!is_string($json) || $json === '' || json_last_error() !== JSON_ERROR_NONE) {
+        if ($json === false || json_last_error() !== JSON_ERROR_NONE) {
             throw new \RuntimeException("Failed to JSON-encode table '{$table}': " . json_last_error_msg());
         }
 
@@ -214,6 +214,9 @@ class JsonStoreDriver implements AtelierStoreInterface {
         return $rows[0] ?? null;
     }
 
+    /**
+     * @return mixed
+     */
     private function withTableLock(string $table, int $lockMode, callable $fn) {
         $lockPath = $this->tablePath($table) . '.lock';
         $fp = @fopen($lockPath, 'c+b');
@@ -233,6 +236,9 @@ class JsonStoreDriver implements AtelierStoreInterface {
         }
     }
 
+    /**
+     * @return int|string|false
+     */
     public function insert(string $table, array $data) {
         return $this->withTableLock($table, LOCK_EX, function () use ($table, $data) {
             $tbl = $this->readTable($table);

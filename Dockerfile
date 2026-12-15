@@ -1,7 +1,8 @@
 # Atelier by GallusTech — Production Multi-Stage Docker Image (Phase C)
 # Includes PHP 8.3-FPM, Nginx, Supervisor (with background worker), GD/WebP, EXIF, Zip, SQLite, cURL & FFmpeg
 
-FROM php:8.3-fpm-alpine AS runtime
+# SEC-2026-M15: Pin official multi-arch php:8.3-fpm-alpine manifest list digest
+FROM php:8.3-fpm-alpine@sha256:549babadcc4a570e04a84c3741723277968ee5430a38b9e8bf09616aea09e6da AS runtime
 
 # AUD-J-16 & Phase B.3: Separate runtime libs from temporary .build-deps; enable libsodium, ext-ftp & ext-ssh2
 RUN apk add --no-cache \

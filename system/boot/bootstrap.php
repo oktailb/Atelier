@@ -81,8 +81,9 @@ if (!file_exists($storage_cache_dir)) {
     @mkdir($storage_cache_dir, 0755, true);
 }
 if (!file_exists($storage_session_dir)) {
-    @mkdir($storage_session_dir, 0755, true);
+    @mkdir($storage_session_dir, 0700, true);
 }
+@chmod($storage_session_dir, 0700);
 
 // Resolve configured media storage directory (handle relative vs absolute paths)
 $raw_media_dir = $storage_media_dir ?? 'storage/media';

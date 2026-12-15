@@ -185,10 +185,8 @@ class SetupWizard {
                 'user'    => $created['user'] ?? null
             ];
         } finally {
-            if ($lockFp) {
-                @flock($lockFp, LOCK_UN);
-                @fclose($lockFp);
-            }
+            @flock($lockFp, LOCK_UN);
+            @fclose($lockFp);
         }
     }
 }

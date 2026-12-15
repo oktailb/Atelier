@@ -21,6 +21,8 @@ interface AtelierStoreInterface {
 
     /**
      * Insert a new row and return its numeric/string primary key ID
+     *
+     * @return int|string|false
      */
     public function insert(string $table, array $data);
 

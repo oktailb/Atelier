@@ -38,6 +38,7 @@ class SecurityAudit2026P2Suite {
         $this->testSec2026M12TeeAttestationAndRuntimeEnforcement();
         $this->testSec2026M13CredentialVaultFlockUmaskAadAndAtomicKms();
         $this->testSec2026M14BackupHmacMaintenanceAndUpdateRollback();
+        $this->testSec2026M15InfraParityPermissionsAndCicd();
     }
 
     /**
@@ -491,6 +492,65 @@ class SecurityAudit2026P2Suite {
             \Atelier\Kernel\Data\AtelierStore::resetCache();
             if (is_dir($tmpRoot)) $this->rrmdir($tmpRoot);
         }
+    }
+
+    /**
+     * SEC-2026-M15:
+     *   1. Apache `.htaccess` removes `dav_path=$1` query injection and `dav.php` parses `REQUEST_URI` directly.
+     *   2. Defense-in-depth `.htaccess` deny files exist in `config/`, `bin/`, and `system/kernel/`.
+     *   3. `storage/session` uses `0700` and SQLite DB + WAL/SHM use `umask(0077)` + `0600`.
+     *   4. `.dockerignore` excludes `.env`/`.key`/`.pem`; `Dockerfile` pins base image by `@sha256:` digest.
+     *   5. CI workflows: `docker-publish.yml` splits `docker-pr` (`contents: read`) from `docker` & never cancels non-PR pushes;
+     *      `security-sdlc.yml` scans `js` + advisory WARNING; `phpstan.neon` covers expanded kernel subsystems.
+     */
+    public function testSec2026M15InfraParityPermissionsAndCicd(): void {
+        echo "\n🧪 [SEC-2026-M15] Parité Apache/WebDAV, .htaccess locaux, perms 0700/0600, Dockerfile digest & CI/SAST...\n";
+
+        $htRoot = (string)@file_get_contents($this->baseDir . '/.htaccess');
+        $davEp  = (string)@file_get_contents($this->baseDir . '/system/endpoints/dav.php');
+        $davOk  = strpos($htRoot, 'dav_path=$1') === false
+            && strpos($htRoot, 'RewriteRule ^dav(?:/.*)?$ system/endpoints/dav.php [L,QSA]') !== false
+            && strpos($davEp, '$_GET') === false
+            && strpos($davEp, 'REQUEST_URI') !== false;
+
+        $denyOk = true;
+        foreach (['/config/.htaccess', '/bin/.htaccess', '/system/kernel/.htaccess'] as $relHt) {
+            $c = (string)@file_get_contents($this->baseDir . $relHt);
+            if (strpos($c, 'Require all denied') === false || strpos($c, 'Deny from all') === false) {
+                $denyOk = false;
+            }
+        }
+
+        $bootSrc = (string)@file_get_contents($this->baseDir . '/system/boot/bootstrap.php');
+        $sqlSrc  = (string)@file_get_contents($this->baseDir . '/system/kernel/Data/SqliteStoreDriver.php');
+        $permOk  = strpos($bootSrc, '@mkdir($storage_session_dir, 0700, true)') !== false
+            && strpos($bootSrc, '@chmod($storage_session_dir, 0700)') !== false
+            && strpos($sqlSrc, '@umask(0077)') !== false
+            && strpos($sqlSrc, '@chmod($dbPath, 0600)') !== false;
+
+        $dign = (string)@file_get_contents($this->baseDir . '/.dockerignore');
+        $df   = (string)@file_get_contents($this->baseDir . '/Dockerfile');
+        $dockerOk = strpos($dign, '.env') !== false
+            && strpos($dign, '*.pem') !== false
+            && strpos($dign, '*.key') !== false
+            && preg_match('/^FROM\s+php:8\.3-fpm-alpine@sha256:[a-f0-9]{64}/m', $df) === 1;
+
+        $dpYml   = (string)@file_get_contents($this->baseDir . '/.github/workflows/docker-publish.yml');
+        $sdlcYml = (string)@file_get_contents($this->baseDir . '/.github/workflows/security-sdlc.yml');
+        $neon    = (string)@file_get_contents($this->baseDir . '/phpstan.neon');
+        $ciOk    = strpos($dpYml, "cancel-in-progress: \${{ github.event_name == 'pull_request' }}") !== false
+            && strpos($dpYml, 'docker-pr:') !== false
+            && strpos($dpYml, "if: github.event_name != 'pull_request'") !== false
+            && strpos($sdlcYml, 'index.php js system/kernel') !== false
+            && strpos($sdlcYml, '--severity WARNING') !== false
+            && strpos($neon, 'system/kernel/Backup') !== false
+            && strpos($neon, 'system/kernel/Data') !== false
+            && strpos($neon, 'system/kernel/Setup') !== false;
+
+        $this->assert(
+            "SEC-2026-M15: Parité WebDAV (.htaccess/dav.php), .htaccess défense-en-profondeur, perms 0700/0600, Dockerfile @sha256 & CI/SAST durcis",
+            $davOk && $denyOk && $permOk && $dockerOk && $ciOk
+        );
     }
 }
 

@@ -18,7 +18,11 @@ Thumbs.db
 .DS_Store
 desktop.ini
 
-# Runtime storage, secrets, local config & user data (created fresh via volumes — AUD-2026-17)
+# Runtime storage, secrets, local config & user data (created fresh via volumes — AUD-2026-17 / SEC-2026-M15)
+.env
+.env.*
+*.pem
+*.key
 .admin_password_hash
 .permissions.json
 .thumbnails

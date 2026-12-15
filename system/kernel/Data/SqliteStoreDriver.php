@@ -56,16 +56,25 @@ class SqliteStoreDriver implements AtelierStoreInterface {
             @mkdir($dir, 0755, true);
         }
 
-        $this->pdo = new PDO('sqlite:' . $dbPath, null, null, [
-            PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
-            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-            PDO::ATTR_EMULATE_PREPARES   => false
-        ]);
+        $oldMask = @umask(0077);
+        try {
+            $this->pdo = new PDO('sqlite:' . $dbPath, null, null, [
+                PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                PDO::ATTR_EMULATE_PREPARES   => false
+            ]);
 
-        $this->pdo->exec('PRAGMA journal_mode = WAL;');
-        $this->pdo->exec('PRAGMA synchronous = NORMAL;');
-        $this->pdo->exec('PRAGMA foreign_keys = ON;');
-        $this->pdo->exec('PRAGMA busy_timeout = 5000;');
+            $this->pdo->exec('PRAGMA journal_mode = WAL;');
+            $this->pdo->exec('PRAGMA synchronous = NORMAL;');
+            $this->pdo->exec('PRAGMA foreign_keys = ON;');
+            $this->pdo->exec('PRAGMA busy_timeout = 5000;');
+        } finally {
+            @umask($oldMask);
+        }
+        // SEC-2026-M15: Restrict SQLite database & WAL sidecar permissions to owner only (0600)
+        if (is_file($dbPath)) @chmod($dbPath, 0600);
+        if (is_file($dbPath . '-wal')) @chmod($dbPath . '-wal', 0600);
+        if (is_file($dbPath . '-shm')) @chmod($dbPath . '-shm', 0600);
 
         $this->migrate();
     }
@@ -79,7 +88,7 @@ class SqliteStoreDriver implements AtelierStoreInterface {
     }
 
     public function close(): void {
-        $this->pdo = null;
+        unset($this->pdo);
     }
 
     private function assertIdentifier(string $name, bool $isTable = false): string {
@@ -878,6 +887,9 @@ class SqliteStoreDriver implements AtelierStoreInterface {
         return $rows[0] ?? null;
     }
 
+    /**
+     * @return int|string|false
+     */
     public function insert(string $table, array $data) {
         $safeTable = $this->assertIdentifier($table, true);
         $cols = [];

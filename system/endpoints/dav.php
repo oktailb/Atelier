@@ -14,7 +14,20 @@ $scriptName = str_replace('\\', '/', (string)($_SERVER['SCRIPT_NAME'] ?? '/syste
 $siteBase = rtrim((string)preg_replace('#/system/endpoints/dav\.php$#i', '', $scriptName), '/');
 $davBaseUrl = ($siteBase !== '' ? $siteBase : '') . '/dav';
 
-$davPath = isset($_GET['dav_path']) ? (string)$_GET['dav_path'] : '';
+// Security (AUD-2026-31 / SEC-2026-M15): Derive $davPath directly from REQUEST_URI (never trust query-string dav_path)
+$davPath = '';
+$reqUri = (string)($_SERVER['REQUEST_URI'] ?? '');
+$reqPath = (string)(parse_url($reqUri, PHP_URL_PATH) ?: '');
+if ($reqPath !== '') {
+    $davPrefix = $davBaseUrl . '/';
+    if ($reqPath === $davBaseUrl || $reqPath === $davPrefix) {
+        $davPath = '';
+    } elseif (strpos($reqPath, $davPrefix) === 0) {
+        $davPath = rawurldecode(substr($reqPath, strlen($davPrefix)));
+    } elseif (preg_match('#^/dav(?:/(.*))?$#', $reqPath, $dm)) {
+        $davPath = isset($dm[1]) ? rawurldecode($dm[1]) : '';
+    }
+}
 if ($davPath === '' && !empty($_SERVER['PATH_INFO'])) {
     $davPath = ltrim((string)$_SERVER['PATH_INFO'], '/');
 }

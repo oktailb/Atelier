@@ -36,9 +36,8 @@ Options -Indexes
     # Pass Authorization header through CGI/FastCGI/PHP-FPM for WebDAV Basic Auth
     RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
 
-    # Native OS WebDAV Gateway (/dav/... -> system/endpoints/dav.php)
-    RewriteRule ^dav/?$ system/endpoints/dav.php?dav_path= [L,QSA]
-    RewriteRule ^dav/(.+)$ system/endpoints/dav.php?dav_path=$1 [L,QSA]
+    # Native OS WebDAV Gateway (/dav/... -> system/endpoints/dav.php; dav.php parses REQUEST_URI directly — AUD-2026-31 / SEC-2026-M15)
+    RewriteRule ^dav(?:/.*)?$ system/endpoints/dav.php [L,QSA]
 
     # Short signed share link route (/s/<token> -> index.php?share=<token>)
     RewriteRule ^s/([A-Za-z0-9_-]{12,128})/?$ index.php?share=$1 [L,QSA]
