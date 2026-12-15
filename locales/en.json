@@ -1065,6 +1065,7 @@
     "copilot.e2ee_banner_hybrid": "Hybrid AI mode: cloud LLM allowed for OS & apps, reading encrypted E2EE vault files is blocked.",
     "copilot.e2ee_banner_cloud_warn": "Warning: third-party cloud LLM active in E2EE mode (assumed risk). Sent content leaves the Zero-Knowledge boundary.",
     "copilot.e2ee_attachment_blocked": "{count} E2EE file(s) excluded from context (hybrid AI mode active).",
+    "copilot.e2ee_tainted_cloud_blocked": "This conversation contains E2EE vault context and cannot be routed to a third-party cloud LLM under cloud_no_e2ee_context policy. Switch back to a sovereign/local model or start a new conversation.",
     "palette.trigger_title": "Command Palette (Ctrl+Shift+P)",
     "palette.title": "Command Palette",
     "palette.placeholder": "Search files, launch apps, switch theme or Explorer view…",

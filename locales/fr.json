@@ -1065,6 +1065,7 @@
     "copilot.e2ee_banner_hybrid": "Mode IA hybride : LLM cloud autorisé pour l'OS et les apps, lecture des fichiers chiffrés E2EE bloquée.",
     "copilot.e2ee_banner_cloud_warn": "Attention : LLM cloud tiers actif en mode E2EE (risque assumé). Les textes envoyés quittent la frontière Zero-Knowledge.",
     "copilot.e2ee_attachment_blocked": "{count} fichier(s) E2EE exclu(s) du contexte (mode IA hybride actif).",
+    "copilot.e2ee_tainted_cloud_blocked": "Cette discussion contient un contexte de coffre E2EE et ne peut pas être routée vers un modèle cloud tiers sous la politique cloud_no_e2ee_context. Revenez à un modèle souverain/local ou démarrez une nouvelle discussion.",
     "palette.trigger_title": "Palette de commandes (Ctrl+Shift+P)",
     "palette.title": "Palette de commandes",
     "palette.placeholder": "Rechercher un fichier, lancer une app, changer de thème ou de vue…",

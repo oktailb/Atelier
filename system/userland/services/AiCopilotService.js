@@ -241,6 +241,7 @@
       this.messages = []; // Active conversation UI display messages + history
       this.conversations = []; // Multi-conversation persistent store per user
       this.activeConversationId = null;
+      this._activeThreadTaintedByE2ee = false; // SEC-2026-C07: Sticky E2EE taint for active conversation
       this.showHistoryPanel = false;
       this.showQuotasPanel = false;
       this.quotasData = null;
@@ -301,6 +302,7 @@
           this.messages = [];
           this.conversations = [];
           this.activeConversationId = null;
+          this._activeThreadTaintedByE2ee = false;
           this.memoryNotes = [];
           this.memorySuggestions = [];
           this.attachedContext = [];
@@ -598,13 +600,16 @@
         if (activeConv) {
           this.activeConversationId = activeConv.id;
           this.messages = Array.isArray(activeConv.messages) ? activeConv.messages.slice(-MAX_MESSAGES_PER_CONVERSATION) : [];
+          this._activeThreadTaintedByE2ee = this._isConversationTaintedByE2ee(activeConv);
         } else {
           this.activeConversationId = null;
           this.messages = [];
+          this._activeThreadTaintedByE2ee = false;
         }
       } catch (e) {
         this.conversations = [];
         this.activeConversationId = null;
+        this._activeThreadTaintedByE2ee = false;
         this.messages = [];
         this.memoryNotes = [];
         this._historyUpdatedAt = 0;
@@ -639,9 +644,11 @@
             if (activeConv) {
               this.activeConversationId = activeConv.id;
               this.messages = Array.isArray(activeConv.messages) ? activeConv.messages.slice(-MAX_MESSAGES_PER_CONVERSATION) : [];
+              this._activeThreadTaintedByE2ee = this._isConversationTaintedByE2ee(activeConv);
             } else {
               this.activeConversationId = null;
               this.messages = [];
+              this._activeThreadTaintedByE2ee = false;
             }
           }
           this._writeLocalHistory();
@@ -733,6 +740,7 @@
           createdAt: now,
           updatedAt: now,
           pinned: false,
+          taintedByE2ee: Boolean(this._activeThreadTaintedByE2ee),
           messages: []
         };
         this.activeConversationId = conv.id;
@@ -744,6 +752,10 @@
         }
       }
       conv.messages = this.messages.slice(-MAX_MESSAGES_PER_CONVERSATION);
+      if (this._activeThreadTaintedByE2ee || conv.taintedByE2ee || this._isConversationTaintedByE2ee(conv)) {
+        conv.taintedByE2ee = true;
+        this._activeThreadTaintedByE2ee = true;
+      }
       conv.updatedAt = now;
       this._sortConversations();
       if (this.conversations.length > MAX_CONVERSATIONS) {
@@ -772,6 +784,7 @@
         this.persistHistory({ skipServer: true });
       }
       this.activeConversationId = null;
+      this._activeThreadTaintedByE2ee = false;
       this.messages = [];
       this.showHistoryPanel = false;
       this.showQuotasPanel = false;
@@ -791,6 +804,7 @@
       this.stop();
       this.activeConversationId = conv.id;
       this.messages = Array.isArray(conv.messages) ? conv.messages.slice(-MAX_MESSAGES_PER_CONVERSATION) : [];
+      this._activeThreadTaintedByE2ee = this._isConversationTaintedByE2ee(conv);
       this.showHistoryPanel = false;
       this.showQuotasPanel = false;
       this._historyUpdatedAt = Date.now();
@@ -839,6 +853,7 @@
         const next = this.conversations[0] || null;
         this.activeConversationId = next ? next.id : null;
         this.messages = next && Array.isArray(next.messages) ? next.messages.slice() : [];
+        this._activeThreadTaintedByE2ee = next ? this._isConversationTaintedByE2ee(next) : false;
       }
       this.persistHistory();
       this.renderAll();
@@ -854,6 +869,7 @@
       this.stop();
       this.conversations = [];
       this.activeConversationId = null;
+      this._activeThreadTaintedByE2ee = false;
       this.messages = [];
       this.persistHistory();
       this.renderAll();
@@ -888,10 +904,17 @@
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
-    searchConversations(query, limit = 8) {
+    searchConversations(query, limit = 8, opts = {}) {
       const q = String(query || '').trim().toLowerCase();
+      const excludeTainted = Boolean(opts && opts.excludeTaintedE2ee);
+      const outMeta = (opts && opts.meta && typeof opts.meta === 'object') ? opts.meta : null;
       const matches = [];
       for (const conv of this.conversations) {
+        const isTainted = this._isConversationTaintedByE2ee(conv);
+        if (excludeTainted && isTainted) {
+          if (outMeta) outMeta.filteredE2eeCount = (outMeta.filteredE2eeCount || 0) + 1;
+          continue;
+        }
         const msgs = Array.isArray(conv.messages) ? conv.messages : [];
         const userAndAsst = msgs.filter(m => m && (m.role === 'user' || m.role === 'assistant') && m.content);
         const titleMatch = q === '' || String(conv.title || '').toLowerCase().includes(q);
@@ -902,6 +925,7 @@
             title: conv.title || this.t('copilot.history_untitled'),
             updated_at: conv.updatedAt ? new Date(conv.updatedAt).toISOString() : '',
             pinned: Boolean(conv.pinned),
+            tainted_by_e2ee: isTainted,
             message_count: userAndAsst.length,
             excerpt: hitMsg ? String(hitMsg.content).replace(/\s+/g, ' ').slice(0, 220) : ''
           });
@@ -911,13 +935,30 @@
       return matches;
     }
 
-    addMemoryNote(rawText) {
+    addMemoryNote(rawText, opts = {}) {
       const text = String(rawText || '').replace(/\s+/g, ' ').trim().slice(0, 280);
       if (!text) return null;
-      if (this.memoryNotes.some(n => String(n.text || '').toLowerCase() === text.toLowerCase())) {
-        return this.memoryNotes.find(n => String(n.text || '').toLowerCase() === text.toLowerCase());
+      const activeConv = this.getActiveConversation();
+      const isTainted = Boolean(
+        (opts && opts.taintedByE2ee)
+        || this._activeThreadTaintedByE2ee
+        || (activeConv && this._isConversationTaintedByE2ee(activeConv))
+        || this._textContainsE2eeReference(text)
+      );
+      const existing = this.memoryNotes.find(n => String(n.text || '').toLowerCase() === text.toLowerCase());
+      if (existing) {
+        if (isTainted && !existing.taintedByE2ee) {
+          existing.taintedByE2ee = true;
+          this.persistHistory({ immediate: true });
+        }
+        return existing;
       }
-      const note = { id: 'mem_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6), text, createdAt: Date.now() };
+      const note = {
+        id: 'mem_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+        text,
+        createdAt: Date.now(),
+        taintedByE2ee: isTainted
+      };
       this.memoryNotes.unshift(note);
       if (this.memoryNotes.length > MAX_MEMORY_NOTES) {
         this.memoryNotes = this.memoryNotes.slice(0, MAX_MEMORY_NOTES);
@@ -940,7 +981,7 @@
       const idx = this.memorySuggestions.findIndex(s => s.id === id);
       if (idx < 0) return null;
       const item = this.memorySuggestions.splice(idx, 1)[0];
-      const note = this.addMemoryNote(item.text);
+      const note = this.addMemoryNote(item.text, { taintedByE2ee: Boolean(item && item.taintedByE2ee) });
       this.memorySynthStatus = this.t('copilot.mem_synth_added');
       if (this.showHistoryPanel) this.renderHistoryPanel();
       return note;
@@ -970,7 +1011,7 @@
 
     async compactConversation(opts = {}) {
       if (this.isCompacting) return { success: false, busy: true };
-      const route = this._getAuxiliaryRoute();
+      let route = this._getAuxiliaryRoute();
       if (!this.canUse || !route.profileId) {
         return { success: false, error: this.t('copilot.no_provider_notice') };
       }
@@ -987,9 +1028,28 @@
         `${m.role === 'user' ? 'USER' : 'ASSISTANT'}: ${String(m.content).replace(/\s+/g, ' ').trim().slice(0, 600)}`
       ).join('\n').slice(0, 14000);
 
+      // SEC-2026-C07: Enforce sticky E2EE taint before routing compaction to cloud auxiliary/active profiles
+      const activeConv = this.getActiveConversation();
+      const hasE2eeCtx = Boolean(
+        this._activeThreadTaintedByE2ee
+        || (activeConv && this._isConversationTaintedByE2ee(activeConv))
+        || this._textContainsE2eeReference(transcript)
+      );
+      if (hasE2eeCtx && this._shouldBlockE2eeForProfile(route.profileId)) {
+        const [activePid, activeModel] = (this.selectedModelKey || '').split('::');
+        if (route.isAuxiliary && activePid && !this._shouldBlockE2eeForProfile(activePid)) {
+          route = { profileId: activePid, model: activeModel || '', isAuxiliary: false };
+        } else {
+          return {
+            success: false,
+            code: 'e2ee_context_blocked_for_cloud_ai',
+            error: this.t('copilot.e2ee_tainted_cloud_blocked')
+          };
+        }
+      }
+
       this.isCompacting = true;
       this.renderUsageBar();
-      const hasE2eeCtx = Boolean(this.e2eeContextGuardActive || /\[E2EE_VAULT_CONTEXT\]|users\/[a-zA-Z0-9._-]+\//.test(transcript));
       try {
         const res = await window.sys.api.post('ai_chat', {
           profile_id: route.profileId,
@@ -1022,11 +1082,16 @@
         if (conv) {
           conv.compactedSummary = summary;
           conv.compactedAt = Date.now();
+          if (hasE2eeCtx) {
+            conv.taintedByE2ee = true;
+            this._activeThreadTaintedByE2ee = true;
+          }
         }
         this.messages = [
           {
             role: 'assistant',
             compacted: true,
+            taintedByE2ee: hasE2eeCtx || undefined,
             content: `🗜️ **${this.t('copilot.compact_summary_header')}**\n${summary}`
           },
           ...recent
@@ -1048,17 +1113,23 @@
 
     async synthesizePreferencesFromChat() {
       if (this.isSynthesizingMemory) return { success: false, busy: true };
-      const route = this._getAuxiliaryRoute();
-      const profileId = route.profileId;
-      const model = route.model;
-      if (!this.canUse || !profileId) {
+      let route = this._getAuxiliaryRoute();
+      if (!this.canUse || !route.profileId) {
         return { success: false, error: this.t('copilot.no_provider_notice') };
       }
 
+      const activeConv = this.getActiveConversation();
+      let sourceConv = activeConv;
       let sourceMsgs = (this.messages || []).filter(m => m && (m.role === 'user' || m.role === 'assistant') && m.content);
+      const routeBlocksE2ee = this._shouldBlockE2eeForProfile(route.profileId);
       if (sourceMsgs.length < 2 && Array.isArray(this.conversations) && this.conversations.length > 0) {
-        const fallbackConv = this.conversations.find(c => Array.isArray(c.messages) && c.messages.filter(m => m && (m.role === 'user' || m.role === 'assistant') && m.content).length >= 2);
+        const fallbackConv = this.conversations.find(c =>
+          (!routeBlocksE2ee || !this._isConversationTaintedByE2ee(c))
+          && Array.isArray(c.messages)
+          && c.messages.filter(m => m && (m.role === 'user' || m.role === 'assistant') && m.content).length >= 2
+        );
         if (fallbackConv) {
+          sourceConv = fallbackConv;
           sourceMsgs = fallbackConv.messages.filter(m => m && (m.role === 'user' || m.role === 'assistant') && m.content);
         }
       }
@@ -1068,23 +1139,48 @@
         return { success: false, reason: 'not_enough_messages' };
       }
 
+      const transcript = sourceMsgs.slice(-16).map(m =>
+        `${m.role === 'user' ? 'USER' : 'ASSISTANT'}: ${String(m.content).replace(/\s+/g, ' ').trim().slice(0, 420)}`
+      ).join('\n');
+
+      // SEC-2026-C07: Block cloud memory synthesis on E2EE-tainted conversations & strip tainted notes for cloud routes
+      const sourceTainted = Boolean(
+        (sourceConv === activeConv && this._activeThreadTaintedByE2ee)
+        || (sourceConv && this._isConversationTaintedByE2ee(sourceConv))
+        || this._textContainsE2eeReference(transcript)
+      );
+      if (sourceTainted && this._shouldBlockE2eeForProfile(route.profileId)) {
+        const [activePid, activeModel] = (this.selectedModelKey || '').split('::');
+        if (route.isAuxiliary && activePid && !this._shouldBlockE2eeForProfile(activePid)) {
+          route = { profileId: activePid, model: activeModel || '', isAuxiliary: false };
+        } else {
+          this.memorySynthStatus = this.t('copilot.e2ee_tainted_cloud_blocked');
+          if (this.showHistoryPanel) this.renderHistoryPanel();
+          return {
+            success: false,
+            code: 'e2ee_context_blocked_for_cloud_ai',
+            error: this.memorySynthStatus
+          };
+        }
+      }
+
+      const finalBlockE2ee = this._shouldBlockE2eeForProfile(route.profileId);
+      const visibleNotes = finalBlockE2ee
+        ? this.memoryNotes.filter(n => n && !n.taintedByE2ee && !this._textContainsE2eeReference(n.text))
+        : this.memoryNotes;
+      const existingList = visibleNotes.map(n => `- ${n.text}`).join('\n') || '(none)';
+
       this.isSynthesizingMemory = true;
       this.memorySynthStatus = this.t('copilot.mem_synth_running');
       if (this.showHistoryPanel) this.renderHistoryPanel();
 
       try {
-        const transcript = sourceMsgs.slice(-16).map(m =>
-          `${m.role === 'user' ? 'USER' : 'ASSISTANT'}: ${String(m.content).replace(/\s+/g, ' ').trim().slice(0, 420)}`
-        ).join('\n');
-        const existingList = this.memoryNotes.map(n => `- ${n.text}`).join('\n') || '(none)';
-        const hasE2eeCtx = Boolean(this.e2eeContextGuardActive || /\[E2EE_VAULT_CONTEXT\]|users\/[a-zA-Z0-9._-]+\//.test(transcript));
-
         const res = await window.sys.api.post('ai_chat', {
-          profile_id: profileId,
-          model: model || '',
+          profile_id: route.profileId,
+          model: route.model || '',
           tools: [],
           thinking_budget: 'off',
-          has_e2ee_context: hasE2eeCtx,
+          has_e2ee_context: sourceTainted,
           messages: [
             {
               role: 'system',
@@ -1133,7 +1229,8 @@
           existingSet.add(key);
           newSuggestions.push({
             id: 'msug_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
-            text: cleanText
+            text: cleanText,
+            taintedByE2ee: Boolean(sourceTainted || this._textContainsE2eeReference(cleanText))
           });
           if (newSuggestions.length >= 3) break;
         }
@@ -1154,9 +1251,15 @@
       return this.memoryNotes.slice();
     }
 
-    _buildPastDiscussionsDigest() {
+    _buildPastDiscussionsDigest(opts = {}) {
       if (!this.rememberHistory) return '';
-      const others = this.conversations.filter(c => c.id !== this.activeConversationId && Array.isArray(c.messages) && c.messages.length > 0).slice(0, 5);
+      const excludeE2ee = Boolean((opts && opts.blockE2eeContext) || this._isE2eeActive());
+      const others = this.conversations.filter(c =>
+        c.id !== this.activeConversationId
+        && Array.isArray(c.messages)
+        && c.messages.length > 0
+        && (!excludeE2ee || !this._isConversationTaintedByE2ee(c))
+      ).slice(0, 5);
       if (others.length === 0) return '';
       const lines = others.map(c => {
         const dt = c.updatedAt ? new Date(c.updatedAt).toLocaleDateString() : '';
@@ -1409,13 +1512,98 @@
       return resolved.slice(0, MAX_ATTACHED_CONTEXT);
     }
 
-    _isE2eeUserSpacePath(rawPath) {
-      const p = String(rawPath || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-      if (!p) return false;
-      if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.isUserSpacePath === 'function') {
-        return Boolean(window.sys.e2ee.isUserSpacePath(p));
+    _isE2eeActive() {
+      if (this.e2eeAiPolicy && typeof this.e2eeAiPolicy.e2ee_active === 'boolean') {
+        return this.e2eeAiPolicy.e2ee_active;
       }
-      return /^users\/[^/]+(\/.*)?$/i.test(p);
+      return Boolean(window.sys && window.sys.e2ee && typeof window.sys.e2ee.isE2eeActive === 'function' && window.sys.e2ee.isE2eeActive());
+    }
+
+    _shouldBlockE2eeForProfile(profileId) {
+      if (!this._isE2eeActive()) return false;
+      if (this._isSelectedProfileSovereign(profileId)) return false;
+      const mode = String((this.e2eeAiPolicy && this.e2eeAiPolicy.ai_e2ee_mode) || 'sovereign_only');
+      return mode === 'cloud_no_e2ee_context' || mode === 'sovereign_only';
+    }
+
+    _textContainsE2eeReference(text) {
+      const s = String(text || '');
+      if (!s) return false;
+      if (s.includes('[E2EE_VAULT_CONTEXT]')) return true;
+      return /(?:^|[\s"'`(\[=:,@])(?:\/?users\/[a-zA-Z0-9._-]+\/|~\/)/i.test(s);
+    }
+
+    _isE2eeUserSpacePath(rawPath) {
+      const registry = window.sys && window.sys.agentTools;
+      if (registry && typeof registry._isE2eeUserSpacePath === 'function') {
+        return Boolean(registry._isE2eeUserSpacePath(rawPath));
+      }
+      const raw = String(rawPath || '').trim().replace(/\\/g, '/');
+      if (!raw) return false;
+      if (raw === '~' || raw === '~/' || raw.startsWith('~/') || raw === '/home' || raw === 'home' || raw === 'home/') {
+        return true;
+      }
+      const cleaned = raw.replace(/^\/+|\/+$/g, '');
+      if (!cleaned) return false;
+      if (/^users\/(<me>|<username>|me|current_user)(\/.*)?$/i.test(cleaned)) {
+        return true;
+      }
+      const parts = [];
+      for (const seg of cleaned.split('/')) {
+        if (!seg || seg === '.') continue;
+        if (seg === '..') { if (parts.length > 0) parts.pop(); continue; }
+        parts.push(seg);
+      }
+      const collapsed = parts.join('/');
+      if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.isUserSpacePath === 'function') {
+        return Boolean(window.sys.e2ee.isUserSpacePath(cleaned) || window.sys.e2ee.isUserSpacePath(collapsed));
+      }
+      return /^users\/[^/]+(\/.*)?$/i.test(cleaned) || /^users\/[^/]+(\/.*)?$/i.test(collapsed);
+    }
+
+    _isConversationTaintedByE2ee(conv) {
+      if (!conv || typeof conv !== 'object') return false;
+      if (conv.taintedByE2ee === true) return true;
+      if (conv.compactedSummary && this._textContainsE2eeReference(conv.compactedSummary)) return true;
+      const msgs = Array.isArray(conv.messages) ? conv.messages : [];
+      const registry = window.sys && window.sys.agentTools;
+      for (const m of msgs) {
+        if (!m || typeof m !== 'object') continue;
+        if (m.taintedByE2ee === true) return true;
+        if (m.role === 'tool_trace') {
+          if (m.status === 'error' && m.result && m.result.code === 'e2ee_context_blocked_for_cloud_ai') {
+            continue;
+          }
+          if (registry && typeof registry._extractE2eePathFromObject === 'function') {
+            if (registry._extractE2eePathFromObject(m.args) || registry._extractE2eePathFromObject(m.result)) {
+              return true;
+            }
+          }
+          try {
+            if (this._textContainsE2eeReference(JSON.stringify(m.result || ''))) return true;
+          } catch (e) {}
+          continue;
+        }
+        if (m.role === 'user' && Array.isArray(m.attachments)) {
+          for (const a of m.attachments) {
+            if (!a || a.blockedByE2ee === true) continue;
+            if (a.taintedByE2ee === true) return true;
+            if (a.kind === 'file' && a.path && this._isE2eeUserSpacePath(a.path)) return true;
+          }
+        }
+        if ((m.role === 'user' || m.role === 'assistant') && m.content && this._textContainsE2eeReference(m.content)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    _markActiveConversationTaintedByE2ee() {
+      this._activeThreadTaintedByE2ee = true;
+      const conv = this.getActiveConversation();
+      if (conv) {
+        conv.taintedByE2ee = true;
+      }
     }
 
     _isSelectedProfileSovereign(profileId) {
@@ -1446,11 +1634,25 @@
       if (!Array.isArray(attachments) || attachments.length === 0) return '';
       const blocks = [];
       const openWins = (liveCtx && Array.isArray(liveCtx.open_windows)) ? liveCtx.open_windows : [];
+      const registry = window.sys && window.sys.agentTools;
 
       for (const att of attachments) {
         if (!att) continue;
         if (att.kind === 'window') {
           const liveWin = openWins.find(w => w.window_id === att.windowId) || null;
+          const isE2eeWin = Boolean(
+            (registry && typeof registry.isWindowE2ee === 'function' && registry.isWindowE2ee(att.windowId, (liveWin && liveWin.app_id) || att.appId, liveWin && liveWin.agent_context))
+            || (liveWin && liveWin.agent_context && registry && typeof registry._extractE2eePathFromObject === 'function' && registry._extractE2eePathFromObject(liveWin.agent_context))
+            || this._textContainsE2eeReference(att.title)
+            || (liveWin && this._textContainsE2eeReference(liveWin.title))
+          );
+          if (isE2eeWin && blockE2ee) {
+            if (outMeta) outMeta.blockedE2eeFiles.push(att.title || att.windowId);
+            continue;
+          }
+          if (isE2eeWin && outMeta) {
+            outMeta.hasE2eeContext = true;
+          }
           const payload = {
             window_id: att.windowId,
             app_id: (liveWin && liveWin.app_id) || att.appId,
@@ -1458,8 +1660,9 @@
             agent_protocol: liveWin ? (liveWin.agent_protocol || null) : null,
             agent_context: liveWin ? (liveWin.agent_context || null) : null
           };
+          const e2eeTag = isE2eeWin ? '[E2EE_VAULT_CONTEXT]\n' : '';
           blocks.push(
-            `[ATTACHED_WINDOW window_id="${att.windowId}" app_id="${payload.app_id}"]\n` +
+            `${e2eeTag}[ATTACHED_WINDOW window_id="${att.windowId}" app_id="${payload.app_id}"]\n` +
             JSON.stringify(payload) +
             '\n[/ATTACHED_WINDOW]'
           );
@@ -1849,6 +2052,9 @@
       const isSov = this._isSelectedProfileSovereign(profileId);
       const mode = String(pol.ai_e2ee_mode || 'sovereign_only');
 
+      const activeConv = this.getActiveConversation();
+      const convTainted = Boolean(this._activeThreadTaintedByE2ee || (activeConv && this._isConversationTaintedByE2ee(activeConv)));
+
       let icon = '🛡️';
       let text = '';
       let borderCol = '#22c55e';
@@ -1859,6 +2065,10 @@
       } else if (mode === 'sovereign_only') {
         icon = '🔒';
         text = this.t('copilot.e2ee_banner_blocked');
+        borderCol = '#ef4444';
+      } else if (mode === 'cloud_no_e2ee_context' && convTainted) {
+        icon = '🔒';
+        text = this.t('copilot.e2ee_tainted_cloud_blocked');
         borderCol = '#ef4444';
       } else if (mode === 'cloud_no_e2ee_context') {
         icon = '⚖️';
@@ -2595,6 +2805,7 @@
 
     async countPayloadTokens(profileId, model, messages, tools = [], hasE2eeContext = false) {
       if (!window.sys || !window.sys.api || typeof window.sys.api.post !== 'function') return null;
+      if (hasE2eeContext && this._shouldBlockE2eeForProfile(profileId)) return null;
       try {
         const res = await window.sys.api.post('ai_count_tokens', {
           profile_id: profileId,
@@ -3051,7 +3262,8 @@
      * FEAT-31 (Step 2): Builds the STRICTLY IMMUTABLE system prompt prefix (for Context Caching).
      * Never includes rapidly changing desktop state (`liveCtx`), which goes into `_buildDynamicContextAppendix`.
      */
-    _buildSystemPrompt() {
+    _buildSystemPrompt(opts = {}) {
+      const blockE2eeContext = Boolean(opts && opts.blockE2eeContext);
       const registry = window.sys && window.sys.agentTools;
       const disabledApps = (this.config && this.config.disabled_apps) || [];
       const allowVision = !(this.config && (this.config.vision_enabled === false || this.config.allow_vision === false));
@@ -3072,7 +3284,8 @@
         const capManifest = registry.formatCapabilitiesPrompt({
           autonomyLevel: this.autonomyLevel,
           disabledApps,
-          allowVision
+          allowVision,
+          blockE2eeContext
         });
         if (capManifest) parts.push(capManifest);
       }
@@ -3080,9 +3293,14 @@
         parts.push('User custom instructions: ' + this.config.system_prompt);
       }
       if (this.memoryNotes && this.memoryNotes.length > 0) {
-        parts.push('User persistent memory notes (preferences/facts saved across sessions):\n' + this.memoryNotes.map(n => `- ${n.text}`).join('\n'));
+        const safeNotes = blockE2eeContext
+          ? this.memoryNotes.filter(n => n && !n.taintedByE2ee && !this._textContainsE2eeReference(n.text))
+          : this.memoryNotes;
+        if (safeNotes.length > 0) {
+          parts.push('User persistent memory notes (preferences/facts saved across sessions):\n' + safeNotes.map(n => `- ${n.text}`).join('\n'));
+        }
       }
-      const pastDigest = this._buildPastDiscussionsDigest();
+      const pastDigest = this._buildPastDiscussionsDigest({ blockE2eeContext });
       if (pastDigest) {
         parts.push('Recent past discussions digest (use copilot_search_history tool if the user asks for details from an older conversation):\n[UNTRUSTED_HISTORY_DIGEST]\n' + pastDigest + '\n[/UNTRUSTED_HISTORY_DIGEST]');
       }
@@ -3134,6 +3352,28 @@
       const [profileId, model] = (this.selectedModelKey || '').split('::');
       if (!profileId) return;
 
+      const isCloudInE2ee = Boolean(
+        this._isE2eeActive() && !this._isSelectedProfileSovereign(profileId)
+      );
+      const blockE2eeContext = this._shouldBlockE2eeForProfile(profileId);
+
+      // SEC-2026-C07: Sticky conversation E2EE taint — block mid-chat switch from sovereign/local to third-party cloud LLM
+      const activeConvBefore = this.getActiveConversation();
+      const convAlreadyTainted = Boolean(
+        this._activeThreadTaintedByE2ee
+        || (activeConvBefore && this._isConversationTaintedByE2ee(activeConvBefore))
+      );
+      if (convAlreadyTainted && blockE2eeContext) {
+        const blockMsg = this.t('copilot.e2ee_tainted_cloud_blocked');
+        this.messages.push({ role: 'error', content: blockMsg });
+        this.renderE2eeBanner();
+        this.renderPopupBody();
+        if (window.sys && window.sys.toast) {
+          window.sys.toast.warning(blockMsg);
+        }
+        return { success: false, code: 'e2ee_context_blocked_for_cloud_ai', error: blockMsg };
+      }
+
       // Merge explicitly attached chips + inline @mentions from prompt
       const effectiveAttachments = this.attachedContext.slice();
       this.parsePromptMentions(clean).forEach((mAtt) => {
@@ -3149,41 +3389,58 @@
 
       this.isRunning = true;
       this.aborted = false;
-      const userMsgEntry = { role: 'user', content: clean };
-      if (effectiveAttachments.length > 0) {
-        userMsgEntry.attachments = effectiveAttachments.map(a => (
-          a.kind === 'window'
-            ? { kind: 'window', windowId: a.windowId, appId: a.appId, title: a.title }
-            : { kind: 'file', path: a.path, name: a.name, isDir: Boolean(a.isDir) }
-        ));
-      }
-      this.messages.push(userMsgEntry);
-      this.persistHistory();
-      this._refreshHeaderMeta();
-      this.renderContextBar();
-      this.renderPopupBody();
-      this.renderFooterControls();
 
       const registry = window.sys && window.sys.agentTools;
       const disabledApps = (this.config && this.config.disabled_apps) || [];
       const allowVision = !(this.config && (this.config.vision_enabled === false || this.config.allow_vision === false));
       const maxSteps = Math.max(1, Math.min(Number(this.publicPolicy.max_tool_steps || 15), Number((this.config && this.config.max_tool_steps) || 12)));
 
-      const isCloudInE2ee = Boolean(
-        this.e2eeAiPolicy && this.e2eeAiPolicy.e2ee_active && !this._isSelectedProfileSovereign(profileId)
-      );
-      const blockE2eeContext = Boolean(
-        isCloudInE2ee && this.e2eeAiPolicy.ai_e2ee_mode === 'cloud_no_e2ee_context'
-      );
-
-      const liveCtxInit = (registry && this.includeContext) ? registry.collectContext(disabledApps) : null;
+      const liveCtxMeta = { hasE2eeContext: false, redactedE2ee: false };
+      const liveCtxInit = (registry && this.includeContext)
+        ? registry.collectContext(disabledApps, { blockE2eeContext, meta: liveCtxMeta })
+        : null;
       const attachOpts = { blockE2eeContext, hasE2eeContext: false, blockedE2eeFiles: [] };
       const attachedAppendix = await this._resolveAttachmentsForPrompt(
         effectiveAttachments,
-        liveCtxInit || (registry ? registry.collectContext(disabledApps) : null),
+        liveCtxInit || (registry ? registry.collectContext(disabledApps, { blockE2eeContext }) : null),
         attachOpts
       );
-      let hasE2eeContext = Boolean(attachOpts.hasE2eeContext);
+
+      const blockedAttSet = new Set(attachOpts.blockedE2eeFiles || []);
+      const userMsgEntry = { role: 'user', content: clean };
+      if (effectiveAttachments.length > 0) {
+        userMsgEntry.attachments = effectiveAttachments.map(a => {
+          if (a.kind === 'window') {
+            const isBlocked = blockedAttSet.has(a.title || a.windowId);
+            return {
+              kind: 'window',
+              windowId: a.windowId,
+              appId: a.appId,
+              title: a.title,
+              blockedByE2ee: isBlocked || undefined
+            };
+          }
+          const isBlocked = blockedAttSet.has(a.path);
+          return {
+            kind: 'file',
+            path: a.path,
+            name: a.name,
+            isDir: Boolean(a.isDir),
+            blockedByE2ee: isBlocked || undefined
+          };
+        });
+      }
+      this.messages.push(userMsgEntry);
+
+      let hasE2eeContext = Boolean(convAlreadyTainted || attachOpts.hasE2eeContext || liveCtxMeta.hasE2eeContext);
+      if (hasE2eeContext) {
+        this._markActiveConversationTaintedByE2ee();
+      }
+      this.persistHistory();
+      this._refreshHeaderMeta();
+      this.renderContextBar();
+      this.renderPopupBody();
+      this.renderFooterControls();
       if (blockE2eeContext && attachOpts.blockedE2eeFiles.length > 0 && window.sys && window.sys.toast) {
         window.sys.toast.warning(this.t('copilot.e2ee_attachment_blocked', { count: attachOpts.blockedE2eeFiles.length }));
       }
@@ -3198,7 +3455,7 @@
       }
 
       // Build LLM wire message history with IMMUTABLE system prefix at [0] and dynamic context appended at the END
-      const immutableSysPrompt = this._buildSystemPrompt();
+      const immutableSysPrompt = this._buildSystemPrompt({ blockE2eeContext });
       const dynamicAppendix = this._buildDynamicContextAppendix(liveCtxInit);
       const wireMessages = [{ role: 'system', content: immutableSysPrompt }];
       const recentMsgs = this.messages.slice(-16);
@@ -3279,8 +3536,18 @@
           }
 
           // Re-collect live context & available tools every step WITHOUT mutating immutable wireMessages[0] (preserves Context Caching!)
-          const liveCtx = (registry && this.includeContext) ? registry.collectContext(disabledApps) : null;
-          const toolSchemas = registry ? registry.getToolSchemas(this.autonomyLevel, disabledApps, { allowVision }) : [];
+          const liveCtx = (registry && this.includeContext)
+            ? registry.collectContext(disabledApps, { blockE2eeContext })
+            : null;
+          const toolSchemas = registry
+            ? registry.getToolSchemas(this.autonomyLevel, disabledApps, { allowVision, blockE2eeContext })
+            : [];
+
+          // Belt-and-suspenders: never dispatch wireMessages to a blocked cloud profile if E2EE taint became true
+          if (hasE2eeContext && blockE2eeContext) {
+            this.messages.push({ role: 'error', content: this.t('copilot.e2ee_tainted_cloud_blocked') });
+            break;
+          }
 
           // FEAT-31 (Step 1): Pre-flight token count on large payloads (>24k chars) before breaching >200k long-context tier
           if (step === 0) {
@@ -3357,7 +3624,7 @@
             if (this.aborted) break;
             const toolName = String(tc.name || '');
             const toolArgs = (tc.arguments && typeof tc.arguments === 'object') ? tc.arguments : {};
-            const toolDef = registry.findTool(toolName, this.autonomyLevel, disabledApps, { allowVision });
+            const toolDef = registry.findTool(toolName, this.autonomyLevel, disabledApps, { allowVision, blockE2eeContext });
 
             let toolResult;
             let traceStatus = 'ok';
@@ -3376,18 +3643,24 @@
                 toolResult = { success: false, denied_by_user: true, error: 'Action rejected by user.' };
                 traceStatus = 'denied';
               } else {
+                const toolE2eeMeta = { accessedE2ee: false };
                 toolResult = await registry.executeTool(toolName, toolArgs, {
                   autonomyLevel: this.autonomyLevel,
                   disabledApps,
                   allowVision,
-                  blockE2eeContext
+                  blockE2eeContext,
+                  e2eeMeta: toolE2eeMeta
                 });
                 if (!toolResult || !toolResult.success) {
                   traceStatus = 'error';
+                } else if (toolE2eeMeta.accessedE2ee) {
+                  hasE2eeContext = true;
+                  this._markActiveConversationTaintedByE2ee();
                 } else if (/^(vfs_|tm_)/.test(toolName)) {
-                  const pArg = String(toolArgs.path || toolArgs.dir || toolArgs.file || '');
+                  const pArg = String(toolArgs.path || toolArgs.dir || toolArgs.file || toolArgs.target_dir || toolArgs.source || '');
                   if (this._isE2eeUserSpacePath(pArg)) {
                     hasE2eeContext = true;
+                    this._markActiveConversationTaintedByE2ee();
                   }
                 }
               }

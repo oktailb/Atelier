@@ -777,9 +777,10 @@ class AiSettings {
                 $id = preg_replace('/[^a-zA-Z0-9_-]/', '', (string)($rawNote['id'] ?? ''));
                 if ($id === '') $id = 'mem_' . bin2hex(random_bytes(4));
                 $cleanNotes[] = [
-                    'id'        => mb_substr($id, 0, 64),
-                    'text'      => $text,
-                    'createdAt' => max(0, (int)($rawNote['createdAt'] ?? (time() * 1000)))
+                    'id'            => mb_substr($id, 0, 64),
+                    'text'          => $text,
+                    'createdAt'     => max(0, (int)($rawNote['createdAt'] ?? (time() * 1000))),
+                    'taintedByE2ee' => !empty($rawNote['taintedByE2ee'])
                 ];
                 if (count($cleanNotes) >= self::MAX_COPILOT_MEMORY_NOTES) break;
             }
@@ -827,20 +828,23 @@ class AiSettings {
                                     if (!is_array($att)) continue;
                                     $kind = (($att['kind'] ?? '') === 'window') ? 'window' : 'file';
                                     if ($kind === 'window') {
-                                        $atts[] = [
+                                        $attOut = [
                                             'kind'     => 'window',
                                             'windowId' => mb_substr((string)($att['windowId'] ?? ''), 0, 80),
                                             'appId'    => mb_substr((string)($att['appId'] ?? ''), 0, 64),
                                             'title'    => mb_substr((string)($att['title'] ?? ''), 0, 120)
                                         ];
                                     } else {
-                                        $atts[] = [
+                                        $attOut = [
                                             'kind'  => 'file',
                                             'path'  => mb_substr((string)($att['path'] ?? ''), 0, 300),
                                             'name'  => mb_substr((string)($att['name'] ?? ''), 0, 120),
                                             'isDir' => !empty($att['isDir'])
                                         ];
                                     }
+                                    if (!empty($att['blockedByE2ee'])) $attOut['blockedByE2ee'] = true;
+                                    if (!empty($att['taintedByE2ee'])) $attOut['taintedByE2ee'] = true;
+                                    $atts[] = $attOut;
                                 }
                                 if (!empty($atts)) $entry['attachments'] = $atts;
                             }
@@ -850,12 +854,13 @@ class AiSettings {
                 }
 
                 $cleanConvs[] = [
-                    'id'        => $cid,
-                    'title'     => mb_substr(trim((string)($rawConv['title'] ?? 'Discussion')) ?: 'Discussion', 0, 120),
-                    'createdAt' => max(0, (int)($rawConv['createdAt'] ?? (time() * 1000))),
-                    'updatedAt' => max(0, (int)($rawConv['updatedAt'] ?? (time() * 1000))),
-                    'pinned'    => !empty($rawConv['pinned']),
-                    'messages'  => $msgsOut
+                    'id'            => $cid,
+                    'title'         => mb_substr(trim((string)($rawConv['title'] ?? 'Discussion')) ?: 'Discussion', 0, 120),
+                    'createdAt'     => max(0, (int)($rawConv['createdAt'] ?? (time() * 1000))),
+                    'updatedAt'     => max(0, (int)($rawConv['updatedAt'] ?? (time() * 1000))),
+                    'pinned'        => !empty($rawConv['pinned']),
+                    'taintedByE2ee' => !empty($rawConv['taintedByE2ee']),
+                    'messages'      => $msgsOut
                 ];
                 if (count($cleanConvs) >= self::MAX_COPILOT_CONVERSATIONS) break;
             }

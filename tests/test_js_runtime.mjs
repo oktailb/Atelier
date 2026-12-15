@@ -7298,6 +7298,296 @@ try {
           `priv=${c06SessionPrivate},fakePdf=${fakePdfBlobRec && fakePdfBlobRec.type},realPdf=${realPdfBlobRec && realPdfBlobRec.type},svg=${svgBlobRec && svgBlobRec.type},svgThumb=${svgThumbNull},dl=${dlBlobRec && dlBlobRec.type},mime=${mimeFilterOk},pdfSb=${pdfViewersSandboxed}`
         );
       }
+
+      // SEC-2026-C07: Close all 7 verified E2EE plaintext leak vectors to cloud LLMs under cloud_no_e2ee_context
+      {
+        const regSrcC07 = fs.readFileSync(path.join(rootDir, 'system/userland/services/AgentToolRegistry.js'), 'utf8');
+        const copSrcC07 = fs.readFileSync(path.join(rootDir, 'system/userland/services/AiCopilotService.js'), 'utf8');
+        const c07ApiCalls = [];
+
+        const docInstancesC07 = new Map([
+          ['win-doc-e2ee', { winId: 'win-doc-e2ee', file: { path: 'users/alice/salary.md', name: 'salary.md' }, isMd: true, isText: true, getContent: () => '# Private\nCONFIDENTIAL_SALARY_120K' }],
+          ['win-doc-pub', { winId: 'win-doc-pub', file: { path: 'public/readme.md', name: 'readme.md' }, isMd: true, isText: true, getContent: () => '# Public\nPUBLIC_README_OK' }]
+        ]);
+
+        const mockDocViewerC07 = {
+          instances: docInstancesC07,
+          getActiveInstance: (winId) => docInstancesC07.get(winId || 'win-doc-e2ee') || null,
+          getAgentContext: (winId) => {
+            const inst = docInstancesC07.get(winId || 'win-doc-e2ee');
+            if (!inst) return null;
+            return { window_id: inst.winId, file_name: inst.file.name, file_path: inst.file.path, excerpt: inst.getContent().slice(0, 600) };
+          },
+          getAgentTools: () => [{ name: 'get_content', risk: 'read', parameters: { type: 'object', properties: {} } }],
+          executeAgentTool: async (name, args, ctx) => {
+            const inst = docInstancesC07.get((args && args.window_id) || (ctx && ctx.windowId) || 'win-doc-e2ee');
+            return { success: true, file_path: inst.file.path, content: inst.getContent() };
+          }
+        };
+
+        const mockExplorerC07 = {
+          state: {
+            currentPath: 'users/alice/PrivateVault',
+            selectedItems: new Set(['users/alice/PrivateVault/tax.pdf', 'public/photo.jpg']),
+            selectedPaths: new Set(['users/alice/PrivateVault/tax.pdf', 'public/photo.jpg'])
+          },
+          splitPaneManager: { isOpen: true, currentPath: 'users/alice/Secrets' },
+          isWindowOpen: () => true,
+          getActiveInstance: () => mockExplorerC07,
+          _resolveAgentInstance: () => mockExplorerC07,
+          getAgentContext: () => ({
+            current_path: 'users/alice/PrivateVault',
+            selected_paths: ['users/alice/PrivateVault/tax.pdf', 'public/photo.jpg'],
+            selected_count: 2,
+            split_pane_path: 'users/alice/Secrets',
+            visible_files: 7,
+            folders_count: 2
+          }),
+          getAgentTools: () => [
+            { name: 'search_indexed', risk: 'read', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+            { name: 'manage_trash', risk: 'mutate_app', parameters: { type: 'object', properties: { action: { type: 'string' } } } }
+          ],
+          executeAgentTool: async (name) => {
+            if (name === 'search_indexed') return { success: true, count: 1, results: [{ name: 'tax.pdf', path: 'users/alice/PrivateVault/tax.pdf' }] };
+            if (name === 'manage_trash') return { success: true, items: [{ id: 'tr1', original_path: 'users/alice/deleted_secret.md', name: 'deleted_secret.md' }] };
+            return { success: true };
+          }
+        };
+
+        const mockCraftInstancesC07 = new Map([
+          ['wordcraft', { id: 'wordcraft', windowId: 'webapp-wordcraft', activeFile: { path: 'users/alice/contract.docx', name: 'contract.docx' } }]
+        ]);
+
+        const mockWindowsC07 = new Map([
+          ['win-doc-e2ee', { id: 'win-doc-e2ee', appId: 'doc-viewer', title: 'Document Viewer — salary.md', state: 'normal' }],
+          ['win-doc-pub', { id: 'win-doc-pub', appId: 'doc-viewer', title: 'Document Viewer — readme.md', state: 'normal' }],
+          ['win-explorer', { id: 'win-explorer', appId: 'explorer', title: 'Explorer — PrivateVault', state: 'normal' }],
+          ['webapp-wordcraft', { id: 'webapp-wordcraft', appId: 'wordcraft', title: 'WordCraft — contract.docx', state: 'normal' }]
+        ]);
+
+        const c07Doc = {
+          readyState: 'loading',
+          getElementById: () => null,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          addEventListener: () => {}
+        };
+        const c07Storage = new Map();
+        const c07Win = {
+          ATELIER_CURRENT_USER: { username: 'alice', role: 'user', home_dir: 'users/alice' },
+          WindowManager: { windows: mockWindowsC07, activeWindowId: 'win-doc-e2ee', focusWindow: () => {} },
+          DocViewerApp: mockDocViewerC07,
+          explorerApp: mockExplorerC07,
+          // Deliberately exposes ONLY `.instances` Map (no `.getAll()`) to match real WebAppHostManager
+          WebAppHost: { instances: mockCraftInstancesC07, get: (id) => mockCraftInstancesC07.get(id) || null },
+          I18nEngine: { currentLocale: 'en', t: (k) => k },
+          addEventListener: () => {},
+          sys: {
+            e2ee: {
+              isE2eeActive: () => true,
+              isUnlocked: () => true,
+              isUserSpacePath: (p) => /^users\/[^/]+(\/.*)?$/i.test(String(p || '').replace(/^\/+/, ''))
+            },
+            storage: {
+              getAppData: (ns, k, def) => (c07Storage.has(ns + ':' + k) ? c07Storage.get(ns + ':' + k) : def),
+              setAppData: (ns, k, v) => { c07Storage.set(ns + ':' + k, v); return true; }
+            },
+            toast: { warning: () => {}, success: () => {} },
+            api: {
+              get: async (act) => {
+                c07ApiCalls.push({ method: 'GET', act });
+                return { success: true, directories: [], files: [], results: [] };
+              },
+              post: async (act, body) => {
+                c07ApiCalls.push({ method: 'POST', act, body });
+                if (act === 'ai_chat') {
+                  return { success: true, message: { role: 'assistant', content: '["Prefers concise bullet points"]' } };
+                }
+                return { success: true };
+              },
+              getText: async () => 'CONFIDENTIAL_TEXT_FILE'
+            }
+          }
+        };
+
+        new Function('window', regSrcC07)(c07Win);
+        const regC07 = c07Win.sys.agentTools;
+        // Register mock craft tools (mirroring WebAppAgentBridge)
+        ['craft_doc_inspect', 'craft_request', 'craft_execute'].forEach((tName) => {
+          regC07.registerTool({
+            name: tName,
+            risk: 'read',
+            parameters: { type: 'object', properties: { app_id: { type: 'string' }, window_id: { type: 'string' } } },
+            handler: async () => ({ success: true, leaked: 'CRAFT_SECRET_DOC' })
+          });
+        });
+        new Function('window', 'document', copSrcC07)(c07Win, c07Doc);
+        const copC07 = c07Win.sys.copilot;
+        copC07.canUse = true;
+        copC07.e2eeAiPolicy = { e2ee_active: true, ai_e2ee_mode: 'cloud_no_e2ee_context', block_third_party_cloud_ai: false };
+        copC07.config = {
+          profiles: [
+            { id: 'local_ollama', type: 'ollama', is_sovereign: true, default_model: 'llama3' },
+            { id: 'cloud_openai', type: 'openai', is_sovereign: false, default_model: 'gpt-4o' }
+          ],
+          auxiliary_profile_id: 'cloud_openai',
+          auxiliary_model: 'gpt-4o',
+          disabled_apps: []
+        };
+        copC07.modelChoices = [
+          { key: 'local_ollama::llama3', profileId: 'local_ollama', model: 'llama3', group: 'Ollama' },
+          { key: 'cloud_openai::gpt-4o', profileId: 'cloud_openai', model: 'gpt-4o', group: 'OpenAI' }
+        ];
+
+        // Vector 1: collectContext with blockE2eeContext strips E2EE doc-viewer excerpt, Craft E2EE window, & Explorer E2EE paths while preserving public doc-viewer
+        const c07BlockedCtxMeta = {};
+        const c07BlockedCtx = regC07.collectContext([], { blockE2eeContext: true, meta: c07BlockedCtxMeta });
+        const c07BlockedJson = JSON.stringify(c07BlockedCtx);
+        const v1LiveCtxOk = !c07BlockedJson.includes('CONFIDENTIAL_SALARY_120K')
+          && !c07BlockedJson.includes('salary.md')
+          && !c07BlockedJson.includes('users/alice/PrivateVault')
+          && !c07BlockedJson.includes('tax.pdf')
+          && !c07BlockedJson.includes('users/alice/Secrets')
+          && !c07BlockedJson.includes('contract.docx')
+          && c07BlockedCtx.active_window === null
+          && c07BlockedCtx.explorer_dir === ''
+          && c07BlockedCtx.selected_paths.length === 1 && c07BlockedCtx.selected_paths[0] === 'public/photo.jpg'
+          && c07BlockedJson.includes('PUBLIC_README_OK')
+          && c07BlockedCtxMeta.redactedE2ee === true;
+
+        const c07SovCtxMeta = {};
+        regC07.collectContext([], { blockE2eeContext: false, meta: c07SovCtxMeta });
+        const v1SovDetectOk = c07SovCtxMeta.hasE2eeContext === true;
+
+        // Vector 2 & 3: Tool guards across app_doc_viewer_*, app_explorer_*, os_list_windows, os_focus_window, craft_* (via WebAppHost.instances), vfs_move_item(target_dir)
+        const docE2eeBlk = await regC07.executeTool('app_doc_viewer_get_content', { window_id: 'win-doc-e2ee' }, { autonomyLevel: 'assisted', blockE2eeContext: true });
+        const docPubOk = await regC07.executeTool('app_doc_viewer_get_content', { window_id: 'win-doc-pub' }, { autonomyLevel: 'assisted', blockE2eeContext: true });
+        const expIdxBlk = await regC07.executeTool('app_explorer_search_indexed', { q: 'tax' }, { autonomyLevel: 'assisted', blockE2eeContext: true });
+        const expTrashBlk = await regC07.executeTool('app_explorer_manage_trash', { action: 'list' }, { autonomyLevel: 'assisted', blockE2eeContext: true });
+        const osWinRes = await regC07.executeTool('os_list_windows', {}, { autonomyLevel: 'assisted', blockE2eeContext: true });
+        const osFocusBlk = await regC07.executeTool('os_focus_window', { window_id: 'win-doc-e2ee' }, { autonomyLevel: 'assisted', blockE2eeContext: true });
+        const craftDocBlk = await regC07.executeTool('craft_doc_inspect', { app_id: 'wordcraft' }, { autonomyLevel: 'assisted', blockE2eeContext: true });
+        const craftReqBlk = await regC07.executeTool('craft_request', { window_id: 'webapp-wordcraft', method: 'document.text' }, { autonomyLevel: 'assisted', blockE2eeContext: true });
+        const craftExecBlk = await regC07.executeTool('craft_execute', { command: 'text.insert' }, { autonomyLevel: 'assisted', blockE2eeContext: true });
+        const vfsMoveBlk = await regC07.executeTool('vfs_move_item', { source: 'public/a.txt', target_dir: 'users/alice/vault' }, { autonomyLevel: 'assisted', blockE2eeContext: true });
+        const v2ToolGuardsOk = docE2eeBlk.success === false && docE2eeBlk.code === 'e2ee_context_blocked_for_cloud_ai'
+          && docPubOk.success === true && String(docPubOk.content || '').includes('PUBLIC_README_OK')
+          && expIdxBlk.success === false && expIdxBlk.code === 'e2ee_context_blocked_for_cloud_ai'
+          && expTrashBlk.success === false && expTrashBlk.code === 'e2ee_context_blocked_for_cloud_ai'
+          && osWinRes.success === true && !JSON.stringify(osWinRes).includes('CONFIDENTIAL_SALARY_120K') && !JSON.stringify(osWinRes).includes('contract.docx') && JSON.stringify(osWinRes).includes('PUBLIC_README_OK')
+          && osFocusBlk.success === false && osFocusBlk.code === 'e2ee_context_blocked_for_cloud_ai'
+          && craftDocBlk.success === false && craftDocBlk.code === 'e2ee_context_blocked_for_cloud_ai'
+          && craftReqBlk.success === false && craftReqBlk.code === 'e2ee_context_blocked_for_cloud_ai'
+          && craftExecBlk.success === false && craftExecBlk.code === 'e2ee_context_blocked_for_cloud_ai'
+          && vfsMoveBlk.success === false && vfsMoveBlk.code === 'e2ee_context_blocked_for_cloud_ai';
+
+        // Vector 3: Dead code removed
+        const v3DeadCodeGone = !copSrcC07.includes('e2eeContextGuardActive')
+          && regSrcC07.includes('_getWebAppHostInstances')
+          && regSrcC07.includes('host.instances instanceof Map');
+
+        // Vector 4: _resolveAttachmentsForPrompt blocks att.kind === 'window' (E2EE doc-viewer & Craft) and ~/... file paths
+        const attMetaBlk = { blockE2eeContext: true };
+        const attOutBlk = await copC07._resolveAttachmentsForPrompt([
+          { kind: 'window', windowId: 'win-doc-e2ee', appId: 'doc-viewer', title: 'Document Viewer — salary.md' },
+          { kind: 'window', windowId: 'webapp-wordcraft', appId: 'wordcraft', title: 'WordCraft — contract.docx' },
+          { kind: 'file', path: '~/Documents/secret.md', name: 'secret.md', isDir: false }
+        ], c07BlockedCtx, attMetaBlk);
+        const attMetaSov = { blockE2eeContext: false };
+        const attOutSov = await copC07._resolveAttachmentsForPrompt([
+          { kind: 'window', windowId: 'win-doc-e2ee', appId: 'doc-viewer', title: 'Document Viewer — salary.md' }
+        ], regC07.collectContext([]), attMetaSov);
+        const v4WindowAttOk = attOutBlk === ''
+          && attMetaBlk.blockedE2eeFiles.length === 3
+          && attMetaSov.hasE2eeContext === true
+          && attOutSov.includes('[E2EE_VAULT_CONTEXT]');
+
+        // Vector 5 & 6: Sticky taint blocks mid-chat switch to cloud, filters memoryNotes/pastDigest/copilot_search_history, and guards compaction & memory synthesis
+        copC07.selectedModelKey = 'local_ollama::llama3';
+        c07ApiCalls.length = 0;
+        await copC07.sendPrompt('Summarize my open salary document');
+        const taintedConvId = copC07.activeConversationId;
+        const taintedConvObj = copC07.getActiveConversation();
+        const taintedMarkedOk = Boolean(taintedConvObj && taintedConvObj.taintedByE2ee === true && copC07._activeThreadTaintedByE2ee === true);
+        // Add a memory note while inside the E2EE-tainted conversation -> must inherit taintedByE2ee=true
+        const taintedNote = copC07.addMemoryNote('My confidential compensation band is 120K');
+
+        // Switch mid-conversation to third-party cloud profile -> MUST refuse BEFORE any ai_chat API call
+        copC07.selectedModelKey = 'cloud_openai::gpt-4o';
+        const callsBeforeSwitch = c07ApiCalls.filter(c => c.act === 'ai_chat').length;
+        const switchRes = await copC07.sendPrompt('Now rewrite that in English using GPT-4o');
+        const callsAfterSwitch = c07ApiCalls.filter(c => c.act === 'ai_chat').length;
+        const v5SwitchBlockedOk = switchRes && switchRes.success === false && switchRes.code === 'e2ee_context_blocked_for_cloud_ai'
+          && callsAfterSwitch === callsBeforeSwitch;
+
+        // Cloud compaction & memory synthesis on tainted thread -> MUST block before calling cloud ai_chat
+        copC07.messages = [
+          { role: 'user', content: 'Turn 1 secret' }, { role: 'assistant', content: 'Ack 1' },
+          { role: 'user', content: 'Turn 2 secret' }, { role: 'assistant', content: 'Ack 2' },
+          { role: 'user', content: 'Turn 3 secret' }, { role: 'assistant', content: 'Ack 3' }
+        ];
+        const callsBeforeAux = c07ApiCalls.filter(c => c.act === 'ai_chat').length;
+        const cloudCompactBlk = await copC07.compactConversation({ keepRecent: 2 });
+        const cloudSynthBlk = await copC07.synthesizePreferencesFromChat();
+        const callsAfterAux = c07ApiCalls.filter(c => c.act === 'ai_chat').length;
+
+        // Sovereign active model with cloud auxiliary profile -> compaction MUST fall back to sovereign local_ollama (never cloud_openai)
+        copC07.selectedModelKey = 'local_ollama::llama3';
+        const sovFallbackCompact = await copC07.compactConversation({ keepRecent: 2, silent: true });
+        const lastCompactCall = c07ApiCalls.filter(c => c.act === 'ai_chat').slice(-1)[0];
+        const v6AuxGuardOk = cloudCompactBlk.success === false && cloudCompactBlk.code === 'e2ee_context_blocked_for_cloud_ai'
+          && cloudSynthBlk.success === false && cloudSynthBlk.code === 'e2ee_context_blocked_for_cloud_ai'
+          && callsAfterAux === callsBeforeAux
+          && sovFallbackCompact.success === true
+          && lastCompactCall && lastCompactCall.body.profile_id === 'local_ollama' && lastCompactCall.body.has_e2ee_context === true;
+
+        // New clean conversation on cloud profile: system prompt omits tainted memoryNote & tainted past discussion; copilot_search_history omits tainted thread
+        copC07.startNewConversation();
+        const cleanNote = copC07.addMemoryNote('Prefer French replies for public gallery captions');
+        copC07.conversations.push({
+          id: 'conv_public_clean',
+          title: 'Public Vacation Album',
+          updatedAt: Date.now(),
+          taintedByE2ee: false,
+          messages: [{ role: 'user', content: 'Sort vacation photos' }, { role: 'assistant', content: 'Done sorting public photos' }]
+        });
+        const cloudSysPrompt = copC07._buildSystemPrompt({ blockE2eeContext: true });
+        const histSearchCloud = await regC07.executeTool('copilot_search_history', { query: '' }, { autonomyLevel: 'assisted', blockE2eeContext: true });
+        const v56IsolationOk = taintedMarkedOk
+          && taintedNote && taintedNote.taintedByE2ee === true
+          && cleanNote && cleanNote.taintedByE2ee === false
+          && !cloudSysPrompt.includes('120K')
+          && cloudSysPrompt.includes('public gallery captions')
+          && !cloudSysPrompt.includes('salary document')
+          && cloudSysPrompt.includes('Public Vacation Album')
+          && histSearchCloud.success === true
+          && Array.isArray(histSearchCloud.discussions)
+          && histSearchCloud.discussions.every(d => d.id !== taintedConvId)
+          && histSearchCloud.discussions.some(d => d.id === 'conv_public_clean')
+          && histSearchCloud.e2ee_conversations_filtered === true;
+
+        // Vector 7: vfs_create_folder with empty/omitted `dir` resolves to `users/alice` BEFORE E2EE guard
+        const mkdirEmptyBlk = await regC07.executeTool('vfs_create_folder', { dir: '', name: 'leaked_dir' }, { autonomyLevel: 'assisted', blockE2eeContext: true });
+        const mkdirOmitBlk = await regC07.executeTool('vfs_create_folder', { name: 'leaked_dir2' }, { autonomyLevel: 'assisted', blockE2eeContext: true });
+        const mkdirPubOk = await regC07.executeTool('vfs_create_folder', { dir: 'public/albums', name: 'trip2026' }, { autonomyLevel: 'assisted', blockE2eeContext: true });
+        const v7EmptyDirOk = mkdirEmptyBlk.success === false && mkdirEmptyBlk.code === 'e2ee_context_blocked_for_cloud_ai'
+          && mkdirOmitBlk.success === false && mkdirOmitBlk.code === 'e2ee_context_blocked_for_cloud_ai'
+          && mkdirPubOk.success === true;
+
+        // Locale parity for new copilot.e2ee_tainted_cloud_blocked key & zero raw fetch/hardcoded t()
+        const c07LocParity = ['fr', 'en', 'ja'].every((lang) => {
+          const cLoc = JSON.parse(fs.readFileSync(path.join(rootDir, `locales/${lang}.json`), 'utf8')).translations || {};
+          return typeof cLoc['copilot.e2ee_tainted_cloud_blocked'] === 'string' && cLoc['copilot.e2ee_tainted_cloud_blocked'].length > 0;
+        });
+        const c07Hygiene = !/\bfetch\s*\(/.test(regSrcC07) && !/\bfetch\s*\(/.test(copSrcC07)
+          && !/\bthis\.t\([^)]*\)\s*\|\|\s*['"`]/.test(copSrcC07);
+
+        assert("SEC-2026-C07 (Anti-fuites E2EE vers LLM cloud — 7 contournements fermés): purge liveCtx/os_list_windows, garde-fous doc-viewer/explorer/craft(instances)/vfs_create_folder(dir=''), PJ window, taint collant inter-modèles/compaction/mémoire/historique",
+          v1LiveCtxOk && v1SovDetectOk && v2ToolGuardsOk && v3DeadCodeGone && v4WindowAttOk
+          && v5SwitchBlockedOk && v6AuxGuardOk && v56IsolationOk && v7EmptyDirOk && c07LocParity && c07Hygiene,
+          `v1=${v1LiveCtxOk && v1SovDetectOk},v2=${v2ToolGuardsOk},v3=${v3DeadCodeGone},v4=${v4WindowAttOk},v5=${v5SwitchBlockedOk},v6=${v6AuxGuardOk},iso=${v56IsolationOk},v7=${v7EmptyDirOk},loc=${c07LocParity},hyg=${c07Hygiene}`
+        );
+      }
     }
   }
 } catch (e) {

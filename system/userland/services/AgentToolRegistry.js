@@ -116,9 +116,17 @@
     /**
      * Collects live desktop, active window, Explorer folder, and registered app context
      * enriched per open window (Phase H Lot 1 — Multi-Window AI Hub).
+     * SEC-2026-C07: When `opts.blockE2eeContext` is true, strips ALL E2EE windows, excerpts,
+     * and user-space paths; when false, reports `opts.meta.hasE2eeContext` if any E2EE context is present.
      */
-    collectContext(disabledApps = []) {
+    collectContext(disabledApps = [], opts = {}) {
       const disabled = new Set(Array.isArray(disabledApps) ? disabledApps : []);
+      const blockE2ee = Boolean(opts && opts.blockE2eeContext);
+      const outMeta = (opts && opts.meta && typeof opts.meta === 'object') ? opts.meta : null;
+      if (outMeta) {
+        outMeta.hasE2eeContext = false;
+        outMeta.redactedE2ee = false;
+      }
       const wm = window.WindowManager;
       const windows = [];
       let activeWindow = null;
@@ -147,6 +155,8 @@
         explorerDir = String(window.explorerApp.state.currentPath || '');
         if (window.explorerApp.state.selectedItems && typeof window.explorerApp.state.selectedItems.forEach === 'function') {
           window.explorerApp.state.selectedItems.forEach(p => selectedPaths.push(String(p)));
+        } else if (window.explorerApp.state.selectedPaths && typeof window.explorerApp.state.selectedPaths.forEach === 'function') {
+          window.explorerApp.state.selectedPaths.forEach(p => selectedPaths.push(String(p)));
         }
       }
 
@@ -178,6 +188,129 @@
           entry.agent_protocol = ctxForWin.agent_protocol || 'webos-native';
           entry.agent_context = ctxForWin;
         }
+      }
+
+      let detectedE2ee = false;
+      if (this._isE2eeUserSpacePath(explorerDir)) detectedE2ee = true;
+      if (selectedPaths.some(p => this._isE2eeUserSpacePath(p))) detectedE2ee = true;
+
+      if (blockE2ee) {
+        let redactedE2ee = false;
+        if (this._isE2eeUserSpacePath(explorerDir)) {
+          explorerDir = '';
+          redactedE2ee = true;
+        }
+        const safeSelected = selectedPaths.filter(p => !this._isE2eeUserSpacePath(p));
+        if (safeSelected.length !== selectedPaths.length) {
+          redactedE2ee = true;
+        }
+        selectedPaths = safeSelected;
+
+        const safeWindows = [];
+        const safeAppContexts = Object.assign({}, appContexts);
+        const replacementAppCtx = {};
+
+        for (const entry of windows) {
+          const aid = String(entry.app_id || '').toLowerCase();
+          if (aid === 'explorer') {
+            const expSan = this._sanitizeExplorerContextForE2ee(entry.agent_context);
+            if (expSan.redacted) redactedE2ee = true;
+            const winCopy = Object.assign({}, entry);
+            if (expSan.pathWasE2ee) {
+              winCopy.title = 'Explorer';
+            }
+            if (expSan.context) winCopy.agent_context = expSan.context;
+            safeWindows.push(winCopy);
+            if (winCopy.is_active) activeWindow = winCopy;
+            if (expSan.context) replacementAppCtx[entry.app_id] = expSan.context;
+            continue;
+          }
+          if (aid === 'calendar') {
+            const calSan = this._sanitizeCalendarContextForE2ee(entry.agent_context);
+            if (calSan.redacted) redactedE2ee = true;
+            const winCopy = Object.assign({}, entry);
+            if (calSan.context) winCopy.agent_context = calSan.context;
+            safeWindows.push(winCopy);
+            if (winCopy.is_active) activeWindow = winCopy;
+            if (calSan.context) replacementAppCtx[entry.app_id] = calSan.context;
+            continue;
+          }
+          if (this.isWindowE2ee(entry.window_id, entry.app_id, entry.agent_context)) {
+            redactedE2ee = true;
+            if (activeWindow && activeWindow.window_id === entry.window_id) {
+              activeWindow = null;
+            }
+            delete safeAppContexts[entry.app_id];
+            continue;
+          }
+          safeWindows.push(entry);
+          if (entry.agent_context) replacementAppCtx[entry.app_id] = entry.agent_context;
+        }
+
+        // Sanitize or drop remaining app_contexts (covers apps with context but no matching WindowManager entry)
+        const hostInstances = this._getWebAppHostInstances();
+        for (const [aid, ctxObj] of Object.entries(safeAppContexts)) {
+          const low = String(aid || '').toLowerCase();
+          if (low === 'explorer') {
+            const expSan = this._sanitizeExplorerContextForE2ee(ctxObj);
+            if (expSan.redacted) redactedE2ee = true;
+            safeAppContexts[aid] = expSan.context;
+            continue;
+          }
+          if (low === 'calendar') {
+            const calSan = this._sanitizeCalendarContextForE2ee(ctxObj);
+            if (calSan.redacted) redactedE2ee = true;
+            safeAppContexts[aid] = calSan.context;
+            continue;
+          }
+          const matchingHost = hostInstances.find(h => h && String(h.id || '').toLowerCase() === low);
+          const hostHasE2ee = Boolean(matchingHost && matchingHost.activeFile && matchingHost.activeFile.path && this._isE2eeUserSpacePath(matchingHost.activeFile.path));
+          if (hostHasE2ee || this._extractE2eePathFromObject(ctxObj)) {
+            redactedE2ee = true;
+            delete safeAppContexts[aid];
+          }
+        }
+        // Restore non-E2EE sibling window context if another window of the same app is public
+        for (const [aid, ctxObj] of Object.entries(replacementAppCtx)) {
+          if (!safeAppContexts[aid] && ctxObj) {
+            safeAppContexts[aid] = ctxObj;
+          }
+        }
+
+        if (outMeta) {
+          outMeta.hasE2eeContext = false;
+          outMeta.redactedE2ee = redactedE2ee;
+        }
+        return {
+          user: this._getEffectiveUserInfo(),
+          local_time: this._getLocalClockInfo(),
+          active_window: activeWindow,
+          open_windows: safeWindows,
+          explorer_dir: explorerDir,
+          selected_paths: selectedPaths.slice(0, 20),
+          app_contexts: safeAppContexts
+        };
+      }
+
+      // Non-blocked mode (e.g. sovereign/local LLM): report whether liveCtx includes any E2EE data for sticky conversation tainting
+      if (!detectedE2ee) {
+        for (const entry of windows) {
+          if (this.isWindowE2ee(entry.window_id, entry.app_id, entry.agent_context)) {
+            detectedE2ee = true;
+            break;
+          }
+        }
+      }
+      if (!detectedE2ee) {
+        for (const ctxObj of Object.values(appContexts)) {
+          if (this._extractE2eePathFromObject(ctxObj)) {
+            detectedE2ee = true;
+            break;
+          }
+        }
+      }
+      if (outMeta) {
+        outMeta.hasE2eeContext = detectedE2ee;
       }
 
       return {
@@ -280,7 +413,9 @@
         all.push(tool);
       }
 
-      const ctx = this.collectContext(Array.from(disabled));
+      const ctx = this.collectContext(Array.from(disabled), {
+        blockE2eeContext: Boolean(opts && opts.blockE2eeContext)
+      });
       this.dynamicProviders.forEach(prov => {
         try {
           const list = prov.getTools({ autonomyLevel, disabledApps: disabled, context: ctx, allowVision }) || [];
@@ -316,69 +451,396 @@
       return list.find(t => t.name === name) || null;
     }
 
+    _collapseRelativePath(raw) {
+      const parts = String(raw || '').replace(/\\/g, '/').split('/');
+      const out = [];
+      for (const seg of parts) {
+        if (!seg || seg === '.') continue;
+        if (seg === '..') {
+          if (out.length > 0) out.pop();
+          continue;
+        }
+        out.push(seg);
+      }
+      return out.join('/');
+    }
+
     _isE2eeUserSpacePath(rawPath) {
       const norm = this._normalizeVfsPath(rawPath, { defaultToHome: false });
       if (!norm) return false;
-      if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.isUserSpacePath === 'function') {
-        return Boolean(window.sys.e2ee.isUserSpacePath(norm));
+      const collapsed = this._collapseRelativePath(norm);
+      const check = (p) => {
+        if (!p) return false;
+        if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.isUserSpacePath === 'function') {
+          return Boolean(window.sys.e2ee.isUserSpacePath(p));
+        }
+        return /^users\/[^/]+(\/.*)?$/i.test(p);
+      };
+      return check(norm) || check(collapsed);
+    }
+
+    _getWebAppHostInstances() {
+      const host = (window.sys && window.sys.webAppHost) || window.WebAppHost;
+      if (!host) return [];
+      if (host.instances instanceof Map) return Array.from(host.instances.values());
+      if (Array.isArray(host.instances)) return host.instances;
+      if (typeof host.getAll === 'function') {
+        try { return host.getAll() || []; } catch (e) { return []; }
       }
-      return /^users\/[^/]+(\/.*)?$/i.test(norm);
+      return [];
+    }
+
+    _extractE2eePathFromObject(obj, depth = 0, seen = null) {
+      if (!obj || typeof obj !== 'object' || depth > 5) return '';
+      const visited = seen || new Set();
+      if (visited.has(obj)) return '';
+      visited.add(obj);
+
+      const PATH_KEYS = new Set([
+        'path', 'file_path', 'track_path', 'current_path', 'split_pane_path', 'vfs_path',
+        'dir', 'parent_dir', 'source', 'target', 'target_dir', 'dest', 'dest_dir',
+        'destination', 'file', 'folder', 'archive_path', 'original_path', 'restored_path'
+      ]);
+      const PATH_ARRAY_KEYS = new Set(['paths', 'selected_paths']);
+
+      if (Array.isArray(obj)) {
+        for (const item of obj) {
+          if (item && typeof item === 'object') {
+            const hit = this._extractE2eePathFromObject(item, depth + 1, visited);
+            if (hit) return hit;
+          }
+        }
+        return '';
+      }
+
+      for (const [k, v] of Object.entries(obj)) {
+        if (k === 'user' || k === 'home_dir') continue;
+        if (typeof v === 'string') {
+          if (PATH_KEYS.has(k) && v.trim() !== '' && this._isE2eeUserSpacePath(v)) {
+            return v;
+          }
+          if (k === 'template_id' && v.trim() !== '') {
+            const stripped = v.replace(/^custom:/i, '').trim();
+            if (stripped && this._isE2eeUserSpacePath(stripped)) return stripped;
+          }
+        } else if (PATH_ARRAY_KEYS.has(k) && Array.isArray(v)) {
+          for (const entry of v) {
+            if (typeof entry === 'string' && this._isE2eeUserSpacePath(entry)) {
+              return entry;
+            }
+          }
+        } else if (v && typeof v === 'object') {
+          const hit = this._extractE2eePathFromObject(v, depth + 1, visited);
+          if (hit) return hit;
+        }
+      }
+      return '';
+    }
+
+    _sanitizeExplorerContextForE2ee(ctxObj) {
+      if (!ctxObj || typeof ctxObj !== 'object') {
+        return { context: ctxObj || null, redacted: false, pathWasE2ee: false };
+      }
+      const copy = Object.assign({}, ctxObj);
+      let redacted = false;
+      let pathWasE2ee = false;
+      if (typeof copy.current_path === 'string' && this._isE2eeUserSpacePath(copy.current_path)) {
+        copy.current_path = '';
+        copy.visible_files = 0;
+        copy.folders_count = 0;
+        copy.search_query = '';
+        redacted = true;
+        pathWasE2ee = true;
+      }
+      if (typeof copy.split_pane_path === 'string' && this._isE2eeUserSpacePath(copy.split_pane_path)) {
+        copy.split_pane_path = '';
+        redacted = true;
+      }
+      if (Array.isArray(copy.selected_paths)) {
+        const filtered = copy.selected_paths.filter(p => !this._isE2eeUserSpacePath(p));
+        if (filtered.length !== copy.selected_paths.length) {
+          copy.selected_paths = filtered;
+          copy.selected_count = filtered.length;
+          redacted = true;
+        }
+      }
+      return { context: copy, redacted, pathWasE2ee };
+    }
+
+    _sanitizeCalendarContextForE2ee(ctxObj) {
+      if (!ctxObj || typeof ctxObj !== 'object') {
+        return { context: ctxObj || null, redacted: false };
+      }
+      let redacted = false;
+      const sanitizeEvList = (arr) => arr.map((ev) => {
+        if (ev && typeof ev === 'object' && typeof ev.vfs_path === 'string' && this._isE2eeUserSpacePath(ev.vfs_path)) {
+          redacted = true;
+          return Object.assign({}, ev, { vfs_path: '' });
+        }
+        return ev;
+      });
+      const copy = Object.assign({}, ctxObj);
+      for (const k of ['events', 'visible_events', 'upcoming_events']) {
+        if (Array.isArray(copy[k])) {
+          copy[k] = sanitizeEvList(copy[k]);
+        }
+      }
+      return { context: copy, redacted };
+    }
+
+    _resolveExplorerInstance(windowId = null) {
+      const exp = window.explorerApp;
+      if (!exp) return null;
+      if (typeof exp._resolveAgentInstance === 'function') {
+        try {
+          const inst = exp._resolveAgentInstance(windowId || null);
+          if (inst) return inst;
+        } catch (e) {}
+      }
+      if (typeof exp.getActiveInstance === 'function') {
+        try {
+          const inst = exp.getActiveInstance();
+          if (inst) return inst;
+        } catch (e) {}
+      }
+      return exp;
+    }
+
+    /**
+     * SEC-2026-C07: Checks whether an open desktop window (native app or Craft/WebAppHost iframe)
+     * currently holds an E2EE user-space file, directory, selection, or playlist.
+     */
+    isWindowE2ee(windowId, appId = null, preCollectedCtx = null) {
+      const resolvedAppId = String(appId || (windowId ? this.resolveWindowAppId(windowId) : '') || '').trim();
+      const lowApp = resolvedAppId.toLowerCase();
+
+      if (preCollectedCtx && typeof preCollectedCtx === 'object' && lowApp !== 'calendar') {
+        if (this._extractE2eePathFromObject(preCollectedCtx)) return true;
+      }
+
+      // 1. Check WindowManager window entry metadata directly
+      const wm = window.WindowManager;
+      if (wm && wm.windows && windowId) {
+        const w = (wm.windows instanceof Map)
+          ? wm.windows.get(windowId)
+          : Array.from(wm.windows).find(item => item && item.id === windowId);
+        if (w && w.file && w.file.path && this._isE2eeUserSpacePath(w.file.path)) {
+          return true;
+        }
+      }
+
+      // 2. Check mounted WebAppHost (Craft / standalone WASM) instances via `.instances` Map
+      const hosts = this._getWebAppHostInstances();
+      for (const h of hosts) {
+        if (!h) continue;
+        const matchesWin = windowId && h.windowId === windowId;
+        const matchesApp = lowApp && String(h.id || '').toLowerCase() === lowApp;
+        if (matchesWin || matchesApp) {
+          if (h.activeFile && h.activeFile.path && this._isE2eeUserSpacePath(h.activeFile.path)) {
+            return true;
+          }
+        }
+      }
+
+      // 3. Check Explorer live state
+      if (lowApp === 'explorer') {
+        const expInst = this._resolveExplorerInstance(windowId);
+        if (expInst && expInst.state) {
+          if (this._isE2eeUserSpacePath(expInst.state.currentPath || '')) return true;
+          const sel = expInst.state.selectedPaths || expInst.state.selectedItems;
+          if (sel && typeof sel.forEach === 'function') {
+            let selHit = false;
+            sel.forEach(p => { if (this._isE2eeUserSpacePath(p)) selHit = true; });
+            if (selHit) return true;
+          }
+          if (expInst.splitPaneManager && this._isE2eeUserSpacePath(expInst.splitPaneManager.currentPath || '')) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      if (lowApp === 'calendar') {
+        return false;
+      }
+
+      // 4. Check native WebOS app instances (DocViewer, ImageViewer, VideoPlayer, AudioPlayer, ArchiveManager, Maps, AutorunStudio, etc.)
+      if (resolvedAppId) {
+        const apps = this._collectNativeAppInstances();
+        const inst = apps.get(resolvedAppId) || apps.get(lowApp);
+        if (inst) {
+          let sub = null;
+          try {
+            if (typeof inst._resolveAgentInstance === 'function') sub = inst._resolveAgentInstance(windowId || null);
+            else if (typeof inst.getActiveInstance === 'function') sub = inst.getActiveInstance(windowId || null);
+          } catch (e) {}
+          const targetObj = sub || inst;
+          if (targetObj) {
+            if (targetObj.file && targetObj.file.path && this._isE2eeUserSpacePath(targetObj.file.path)) return true;
+            if (typeof targetObj.currentPath === 'string' && this._isE2eeUserSpacePath(targetObj.currentPath)) return true;
+            if (Array.isArray(targetObj.playlist) && targetObj.playlist.some(item => item && this._isE2eeUserSpacePath(item.path || ''))) {
+              return true;
+            }
+          }
+          if (!preCollectedCtx && typeof inst.getAgentContext === 'function') {
+            try {
+              const snap = inst.getAgentContext(windowId || null);
+              if (snap && this._extractE2eePathFromObject(snap)) return true;
+            } catch (e) {}
+          }
+        }
+      }
+
+      return false;
+    }
+
+    _resolveCraftTargetHosts(safeArgs) {
+      const hosts = this._getWebAppHostInstances();
+      if (hosts.length === 0) return [];
+      const reqWinId = safeArgs && safeArgs.window_id ? String(safeArgs.window_id).trim() : '';
+      const reqAppId = safeArgs && safeArgs.app_id ? String(safeArgs.app_id).trim().toLowerCase() : '';
+      if (reqWinId) {
+        return hosts.filter(h => h && h.windowId === reqWinId);
+      }
+      if (reqAppId) {
+        return hosts.filter(h => h && (String(h.id || '').toLowerCase() === reqAppId || String(h.windowId || '').toLowerCase() === reqAppId));
+      }
+      const wm = window.WindowManager;
+      if (wm && wm.activeWindowId) {
+        const activeMatch = hosts.filter(h => h && h.windowId === wm.activeWindowId);
+        if (activeMatch.length > 0) return activeMatch;
+      }
+      // Fail-closed: if no window_id/app_id/active Craft window uniquely identifies the target, inspect all mounted hosts with active files
+      return hosts.filter(h => h && h.activeFile && h.activeFile.path);
     }
 
     async executeTool(name, args = {}, opts = {}) {
       const autonomyLevel = opts.autonomyLevel || 'assisted';
       const disabledApps = Array.isArray(opts.disabledApps) ? opts.disabledApps : [];
       const blockE2eeContext = Boolean(opts.blockE2eeContext);
+      const e2eeMeta = (opts && opts.e2eeMeta && typeof opts.e2eeMeta === 'object') ? opts.e2eeMeta : null;
       const tool = this.findTool(name, autonomyLevel, disabledApps, opts);
       if (!tool) {
         return { success: false, error: `Tool '${name}' is unavailable or disallowed in mode '${autonomyLevel}'.` };
       }
 
       const safeArgs = args && typeof args === 'object' ? args : {};
+      const makeE2eeBlockError = (reason) => ({
+        success: false,
+        code: 'e2ee_context_blocked_for_cloud_ai',
+        error: reason || `Access to E2EE user-space content via '${name}' is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.`
+      });
 
-      // Phase J, Lot 2 + AUD-2026-16/29: Hybrid cloud_no_e2ee_context guard — block VFS/TimeMachine/Craft access to E2EE user spaces (`users/...`)
-      if (blockE2eeContext) {
-        if (/^(vfs_|tm_|craft_save_to_vfs)/.test(name)) {
-          const pathFields = ['path', 'dir', 'source', 'target', 'dest', 'destination', 'file', 'folder'];
-          for (const field of pathFields) {
-            if (typeof safeArgs[field] === 'string' && safeArgs[field].trim() !== '') {
-              if (this._isE2eeUserSpacePath(safeArgs[field])) {
-                return {
-                  success: false,
-                  code: 'e2ee_context_blocked_for_cloud_ai',
-                  error: `Access to E2EE user-space path '${safeArgs[field]}' is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.`
-                };
-              }
-            }
-          }
+      // SEC-2026-C07: Pre-execution E2EE detection & enforcement across ALL tools (VFS, TM, Craft, OS, Explorer, Native Apps, Copilot)
+      let detectedE2eeReason = '';
+
+      // 1. Resolve empty `dir` / `parent_dir` in `vfs_create_folder` to personal home BEFORE E2EE check (Vector 7)
+      if (name === 'vfs_create_folder') {
+        const parentRaw = (safeArgs.dir !== undefined && safeArgs.dir !== null)
+          ? safeArgs.dir
+          : ((safeArgs.parent_dir !== undefined) ? safeArgs.parent_dir : '');
+        const resolvedParent = this._normalizeVfsPath(parentRaw, { defaultToHome: true });
+        if (this._isE2eeUserSpacePath(resolvedParent)) {
+          detectedE2eeReason = `Access to E2EE user-space path '${resolvedParent}' is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.`;
         }
-        if (name === 'craft_execute_batch' && Array.isArray(safeArgs.steps)) {
-          for (const st of safeArgs.steps) {
-            if (st && String(st.command || '').trim().toLowerCase() === 'craft_save_to_vfs' && st.params) {
-              const sp = String(st.params.path || st.params.target || st.params.file || '');
-              if (sp && this._isE2eeUserSpacePath(sp)) {
-                return {
-                  success: false,
-                  code: 'e2ee_context_blocked_for_cloud_ai',
-                  error: `Access to E2EE user-space path '${sp}' is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.`
-                };
-              }
-            }
-          }
+      }
+
+      // 2. Universal path-argument check across ALL tools (including target_dir, parent_dir, dest_dir, paths[], Craft batch steps & automation configs)
+      if (!detectedE2eeReason) {
+        const argE2eePath = this._extractE2eePathFromObject(safeArgs);
+        if (argE2eePath) {
+          detectedE2eeReason = `Access to E2EE user-space path '${argE2eePath}' is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.`;
         }
-        if (/^craft_(doc_inspect|screenshot|execute)/.test(name) && window.WebAppHost && typeof window.WebAppHost.getAll === 'function') {
-          const hosts = window.WebAppHost.getAll() || [];
-          const targetHost = safeArgs.app_id
-            ? hosts.find(h => h && h.id === safeArgs.app_id)
-            : hosts.find(h => h && h.activeFile && h.activeFile.path);
-          const openPath = targetHost && targetHost.activeFile && targetHost.activeFile.path ? String(targetHost.activeFile.path) : '';
+      }
+
+      // 3. Craft WASM & standalone external app tools (`WebAppHost.instances` Map — fixes dead `WebAppHost.getAll()`)
+      if (!detectedE2eeReason && /^craft_(doc_inspect|ui_inspect|screenshot|execute|execute_batch|request|save_to_vfs)$/.test(name)) {
+        const targetHosts = this._resolveCraftTargetHosts(safeArgs);
+        for (const h of targetHosts) {
+          const openPath = h && h.activeFile && h.activeFile.path ? String(h.activeFile.path) : '';
           if (openPath && this._isE2eeUserSpacePath(openPath)) {
-            return {
-              success: false,
-              code: 'e2ee_context_blocked_for_cloud_ai',
-              error: `Inspecting or mutating open E2EE document '${openPath}' is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.`
-            };
+            detectedE2eeReason = `Inspecting or mutating open E2EE document '${openPath}' is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.`;
+            break;
           }
+        }
+      }
+      if (!detectedE2eeReason && tool.appId && !name.startsWith('app_')) {
+        const hosts = this._getWebAppHostInstances();
+        const matchHost = hosts.find(h => h && String(h.id || '').toLowerCase() === String(tool.appId).toLowerCase());
+        const openPath = matchHost && matchHost.activeFile && matchHost.activeFile.path ? String(matchHost.activeFile.path) : '';
+        if (openPath && this._isE2eeUserSpacePath(openPath)) {
+          detectedE2eeReason = `Inspecting or mutating open E2EE document '${openPath}' is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.`;
+        }
+      }
+
+      // 4. OS window control tools (`os_focus_window`, `os_close_window`) on E2EE windows
+      if (!detectedE2eeReason && (name === 'os_focus_window' || name === 'os_close_window')) {
+        const reqWinId = safeArgs.window_id ? String(safeArgs.window_id).trim() : null;
+        const reqAppId = safeArgs.app_id ? String(safeArgs.app_id).trim() : null;
+        if (this.isWindowE2ee(reqWinId, reqAppId)) {
+          detectedE2eeReason = `Interacting with E2EE window '${reqWinId || reqAppId}' is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.`;
+        }
+      }
+
+      // 5. Explorer tools accessing E2EE decrypted search index, E2EE trash, E2EE tabs, panes, or quicklook
+      if (!detectedE2eeReason && name.startsWith('app_explorer_')) {
+        if (name === 'app_explorer_search_indexed') {
+          if (blockE2eeContext) {
+            return makeE2eeBlockError('Explorer indexed search (which queries the client-side decrypted E2EE index) is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy. Use vfs_search for public folders instead.');
+          }
+        } else if (name === 'app_explorer_manage_trash') {
+          if (blockE2eeContext) {
+            return makeE2eeBlockError('Accessing Trash via Explorer is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.');
+          }
+        } else if (name === 'app_explorer_manage_tags' && String(safeArgs.action || '').toLowerCase() === 'filter') {
+          if (blockE2eeContext) {
+            return makeE2eeBlockError('Tag filtering in Explorer (which queries the decrypted E2EE search index) is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.');
+          }
+        } else if (name === 'app_explorer_open_quicklook' && !safeArgs.close) {
+          const expInst = this._resolveExplorerInstance(safeArgs.window_id || null);
+          const curPath = expInst && expInst.state ? String(expInst.state.currentPath || '') : '';
+          if (this._isE2eeUserSpacePath(curPath)) {
+            detectedE2eeReason = `Opening QuickLook inside E2EE directory '${curPath}' is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.`;
+          }
+        } else if (name === 'app_explorer_toggle_split_pane') {
+          const expInst = this._resolveExplorerInstance(safeArgs.window_id || null);
+          const pri = expInst && expInst.state ? String(expInst.state.currentPath || '') : '';
+          const sec = expInst && expInst.splitPaneManager ? String(expInst.splitPaneManager.currentPath || '') : '';
+          if (this._isE2eeUserSpacePath(pri) || this._isE2eeUserSpacePath(sec)) {
+            detectedE2eeReason = 'Manipulating Explorer split pane containing an E2EE directory is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.';
+          }
+        } else if (name === 'app_explorer_manage_tabs') {
+          const expInst = this._resolveExplorerInstance(safeArgs.window_id || null);
+          const act = String(safeArgs.action || 'list').toLowerCase();
+          if (act === 'create' && safeArgs.dir === undefined) {
+            const curPath = expInst && expInst.state ? String(expInst.state.currentPath || '') : '';
+            if (this._isE2eeUserSpacePath(curPath)) {
+              detectedE2eeReason = `Creating a tab from E2EE directory '${curPath}' is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.`;
+            }
+          } else if ((act === 'switch' || act === 'close') && expInst && expInst.navigationManager && Array.isArray(expInst.navigationManager.tabs)) {
+            const tid = safeArgs.tab_id ? String(safeArgs.tab_id) : expInst.navigationManager.activeTabId;
+            const tab = expInst.navigationManager.tabs.find(t => t && t.id === tid);
+            if (tab && this._isE2eeUserSpacePath(tab.path || '')) {
+              detectedE2eeReason = `Accessing Explorer tab pointing to E2EE directory '${tab.path}' is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.`;
+            }
+          }
+        }
+      }
+
+      // 6. Native file/media app tools (`app_doc_viewer_*`, `app_image_viewer_*`, `app_video_player_*`, `app_audio_player_*`, `app_archive_manager_*`, `app_maps_*`, `app_autorun_editor_*`, etc.)
+      if (!detectedE2eeReason && name.startsWith('app_') && tool.appId && tool.appId !== 'explorer' && tool.appId !== 'calendar') {
+        const isPureExternalLoader = (name === 'app_video_player_load_videos' || name === 'app_audio_player_load_tracks' || name === 'app_archive_manager_create_archive');
+        if (!isPureExternalLoader && this.isWindowE2ee(safeArgs.window_id || null, tool.appId)) {
+          detectedE2eeReason = `Accessing open E2EE document/media in '${tool.appId}' via '${name}' is blocked for third-party cloud LLM profiles under cloud_no_e2ee_context policy.`;
+        }
+      }
+
+      if (detectedE2eeReason) {
+        if (blockE2eeContext) {
+          return makeE2eeBlockError(detectedE2eeReason);
+        }
+        if (e2eeMeta) {
+          e2eeMeta.accessedE2ee = true;
         }
       }
 
@@ -389,16 +851,103 @@
           blockE2eeContext,
           api: window.sys && window.sys.api ? window.sys.api : null
         });
-        // Strip E2EE user-space hits from root-level search results when cloud_no_e2ee_context is active
-        if (blockE2eeContext && (name === 'vfs_search' || name === 'vfs_search_files') && res && Array.isArray(res.results)) {
-          const filtered = res.results.filter(r => !r || !this._isE2eeUserSpacePath(r.path || ''));
-          return Object.assign({}, res, {
-            results: filtered,
-            count: filtered.length,
-            e2ee_results_filtered: filtered.length !== res.results.length
-          });
+        const normalized = (res && typeof res === 'object') ? res : { success: true, result: res };
+
+        if (blockE2eeContext) {
+          // Strip E2EE user-space hits from root-level search & listing results when cloud_no_e2ee_context is active
+          if ((name === 'vfs_search' || name === 'vfs_search_files') && Array.isArray(normalized.results)) {
+            const filtered = normalized.results.filter(r => !r || !this._isE2eeUserSpacePath(r.path || ''));
+            return Object.assign({}, normalized, {
+              results: filtered,
+              count: filtered.length,
+              e2ee_results_filtered: filtered.length !== normalized.results.length
+            });
+          }
+          if (name === 'vfs_list_dir' && (Array.isArray(normalized.directories) || Array.isArray(normalized.files))) {
+            const dirs = Array.isArray(normalized.directories)
+              ? normalized.directories.filter(d => !d || !this._isE2eeUserSpacePath(d.path || ''))
+              : [];
+            const files = Array.isArray(normalized.files)
+              ? normalized.files.filter(f => !f || !this._isE2eeUserSpacePath(f.path || ''))
+              : [];
+            const stripped = (Array.isArray(normalized.directories) && dirs.length !== normalized.directories.length)
+              || (Array.isArray(normalized.files) && files.length !== normalized.files.length);
+            return Object.assign({}, normalized, {
+              directories: dirs,
+              files,
+              total_dirs: dirs.length,
+              total_files: files.length,
+              e2ee_results_filtered: stripped || undefined
+            });
+          }
+          if (name === 'tm_list_versions') {
+            const snaps = Array.isArray(normalized.snapshots)
+              ? normalized.snapshots.filter(s => !s || !this._extractE2eePathFromObject(s))
+              : [];
+            const vers = Array.isArray(normalized.versions)
+              ? normalized.versions.filter(v => !v || !this._extractE2eePathFromObject(v))
+              : [];
+            return Object.assign({}, normalized, { snapshots: snaps, versions: vers });
+          }
+          if (name === 'vfs_list_templates' && Array.isArray(normalized.templates)) {
+            const tpls = normalized.templates.filter(t => !t || !this._extractE2eePathFromObject(t));
+            return Object.assign({}, normalized, { templates: tpls });
+          }
+          if (name === 'automation_list') {
+            const rules = Array.isArray(normalized.rules)
+              ? normalized.rules.filter(r => !r || !this._extractE2eePathFromObject(r))
+              : [];
+            const runs = Array.isArray(normalized.recent_runs)
+              ? normalized.recent_runs.filter(r => !r || !this._extractE2eePathFromObject(r))
+              : [];
+            return Object.assign({}, normalized, { rules, recent_runs: runs });
+          }
+          if (name === 'calendar_list_events' && Array.isArray(normalized.events)) {
+            const calSan = this._sanitizeCalendarContextForE2ee({ events: normalized.events });
+            const safeEvents = calSan.context.events;
+            return Object.assign({}, normalized, {
+              events: safeEvents,
+              events_wrapped: `[UNTRUSTED_CALENDAR_EVENTS]\n${JSON.stringify(safeEvents)}\n[/UNTRUSTED_CALENDAR_EVENTS]`
+            });
+          }
+          if (name === 'app_explorer_manage_tabs' && Array.isArray(normalized.tabs)) {
+            const safeTabs = normalized.tabs.filter(t => !t || !this._isE2eeUserSpacePath(t.path || ''));
+            const activeStillOk = safeTabs.some(t => t && t.id === normalized.active_tab_id);
+            return Object.assign({}, normalized, {
+              tabs: safeTabs,
+              active_tab_id: activeStillOk ? normalized.active_tab_id : null
+            });
+          }
+          if (name === 'copilot_search_history' && Array.isArray(normalized.discussions)) {
+            const safeDisc = normalized.discussions.filter(d => !d || !d.tainted_by_e2ee);
+            return Object.assign({}, normalized, {
+              discussions: safeDisc,
+              e2ee_conversations_filtered: safeDisc.length !== normalized.discussions.length || Boolean(normalized.e2ee_conversations_filtered)
+            });
+          }
+          // Final fail-closed check: never leak an unredacted E2EE path or [E2EE_VAULT_CONTEXT] marker to cloud AI
+          if (name !== 'os_list_windows') {
+            const leakedPath = this._extractE2eePathFromObject(normalized);
+            let hasMarker = false;
+            try { hasMarker = JSON.stringify(normalized).includes('[E2EE_VAULT_CONTEXT]'); } catch (e) {}
+            if (leakedPath || hasMarker) {
+              return makeE2eeBlockError(`Tool '${name}' returned E2EE user-space data which is blocked under cloud_no_e2ee_context policy.`);
+            }
+          }
+        } else if (e2eeMeta && normalized.success !== false) {
+          // Sovereign/local mode: propagate E2EE taint whenever a tool returns E2EE paths, tainted history, or E2EE windows
+          if (this._extractE2eePathFromObject(normalized)) {
+            e2eeMeta.accessedE2ee = true;
+          } else if (name === 'copilot_search_history' && Array.isArray(normalized.discussions) && normalized.discussions.some(d => d && d.tainted_by_e2ee)) {
+            e2eeMeta.accessedE2ee = true;
+          } else if (name === 'os_list_windows' && Array.isArray(normalized.windows)) {
+            if (normalized.windows.some(w => w && this.isWindowE2ee(w.window_id, w.app_id, w.agent_context))) {
+              e2eeMeta.accessedE2ee = true;
+            }
+          }
         }
-        return res && typeof res === 'object' ? res : { success: true, result: res };
+
+        return normalized;
       } catch (err) {
         return { success: false, error: err && err.message ? err.message : String(err) };
       }
@@ -409,11 +958,12 @@
     // -------------------------------------------------------------------------
     _registerCoreOsTools() {
       const listWindowsHandler = (args, ctx) => {
-        const live = this.collectContext(Array.from(ctx.disabledApps));
+        const blockE2ee = Boolean(ctx && ctx.blockE2eeContext);
+        const live = this.collectContext(Array.from(ctx.disabledApps), { blockE2eeContext: blockE2ee });
         const includeCtx = !(args && args.include_context === false);
         const filterWinId = args && args.window_id ? String(args.window_id).trim() : '';
         const filterAppId = args && args.app_id ? String(args.app_id).trim().toLowerCase() : '';
-        const allTools = this.getAvailableTools(ctx.autonomyLevel || 'assisted', Array.from(ctx.disabledApps || []));
+        const allTools = this.getAvailableTools(ctx.autonomyLevel || 'assisted', Array.from(ctx.disabledApps || []), { blockE2eeContext: blockE2ee });
 
         let wins = live.open_windows.map(w => {
           const appTools = allTools
@@ -600,7 +1150,7 @@
             }
           }
           // Report any native WebOSApp agent tools exposed by the launched app
-          const nativeTools = this.getAvailableTools(ctx.autonomyLevel || 'assisted', Array.from(ctx.disabledApps || []))
+          const nativeTools = this.getAvailableTools(ctx.autonomyLevel || 'assisted', Array.from(ctx.disabledApps || []), { blockE2eeContext: Boolean(ctx && ctx.blockE2eeContext) })
             .filter(t => t.appId === appId)
             .map(t => t.name);
           if (nativeTools.length > 0) {
@@ -862,15 +1412,22 @@
             limit: { type: 'number', description: 'Max discussions to return (1-15, default 6)' }
           }
         },
-        handler: (args) => {
+        handler: (args, ctx) => {
           const cop = window.sys && window.sys.copilot;
           if (!cop || typeof cop.searchConversations !== 'function') {
             return { success: false, error: 'Copilot history unavailable.' };
           }
           const lim = Math.max(1, Math.min(15, Number(args.limit) || 6));
+          const excludeTainted = Boolean(ctx && ctx.blockE2eeContext);
+          const meta = { filteredE2eeCount: 0 };
+          const discussions = cop.searchConversations(String(args.query || ''), lim, {
+            excludeTaintedE2ee: excludeTainted,
+            meta
+          });
           return {
             success: true,
-            discussions: cop.searchConversations(String(args.query || ''), lim)
+            discussions,
+            e2ee_conversations_filtered: meta.filteredE2eeCount > 0 ? true : undefined
           };
         }
       });
@@ -1105,7 +1662,10 @@
         } catch (e) {}
       }
 
-      const activeTools = this.getAvailableTools(autonomyLevel, disabledApps, { allowVision }).map(t => t.name);
+      const activeTools = this.getAvailableTools(autonomyLevel, disabledApps, {
+        allowVision,
+        blockE2eeContext: Boolean(opts && opts.blockE2eeContext)
+      }).map(t => t.name);
       return {
         autonomy_level: autonomyLevel,
         vision_enabled: allowVision,

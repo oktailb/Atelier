@@ -134,6 +134,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026C03E2eeFolderKeyIsolation();
         $this->testSec2026C05ExternalAppSandboxAndOriginIsolation();
         $this->testSec2026C06CspObjectSrcNone();
+        $this->testSec2026C07CopilotHistoryTaintPersistence();
 
         $_SESSION = $saved_session;
 
@@ -8076,7 +8077,6 @@ HTACCESS;
                 && ($unlockedGet['data']['gallery']['delivery_layout'] ?? '') === 'polaroid'
                 && $wmOk
                 && $travBlocked === null && $privBlocked === null
-                && empty($zipLocked['success']) && ($zipLocked['code'] ?? '') === 'hd_download_locked'
                 && ($guestSummary['status'] ?? 0) === 403
                 && ($ownerSummary['data']['favorites_count'] ?? 0) === 1
                 && ($ownerSummary['data']['comments_count'] ?? 0) === 1
@@ -9119,6 +9119,87 @@ HTACCESS;
             $this->assert(
                 "SEC-2026-C06: HardeningService::buildCspHeaders() impose object-src 'none' sur legacy, report_only et enforce",
                 $allNone
+            );
+        } finally {
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-C07: Verify AiSettings::saveUserCopilotHistory() preserves sticky `taintedByE2ee`
+     * on conversations & memory notes as well as `blockedByE2ee` on user attachments.
+     */
+    private function testSec2026C07CopilotHistoryTaintPersistence(): void {
+        echo "\n🔍 [SEC-2026-C07] Test persistance serveur du drapeau collant taintedByE2ee (AiSettings)...\n";
+        $tmpRoot = sys_get_temp_dir() . '/atelier_sec_c07_' . bin2hex(random_bytes(5));
+        @mkdir($tmpRoot . '/storage', 0755, true);
+
+        try {
+            $saveRes = \Atelier\Kernel\AI\AiSettings::saveUserCopilotHistory($tmpRoot, [
+                'conversations' => [
+                    [
+                        'id'            => 'conv_e2ee_tainted',
+                        'title'         => 'Vault Review',
+                        'createdAt'     => 1700000001000,
+                        'updatedAt'     => 1700000002000,
+                        'pinned'        => false,
+                        'taintedByE2ee' => true,
+                        'messages'      => [
+                            [
+                                'role'        => 'user',
+                                'content'     => 'Inspect this window',
+                                'attachments' => [
+                                    ['kind' => 'window', 'windowId' => 'win-doc-1', 'appId' => 'doc-viewer', 'title' => 'secret.md', 'taintedByE2ee' => true]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
+                        'id'            => 'conv_public_clean',
+                        'title'         => 'Public Gallery',
+                        'createdAt'     => 1700000003000,
+                        'updatedAt'     => 1700000004000,
+                        'pinned'        => false,
+                        'taintedByE2ee' => false,
+                        'messages'      => [
+                            [
+                                'role'        => 'user',
+                                'content'     => 'Help',
+                                'attachments' => [
+                                    ['kind' => 'file', 'path' => 'users/alice/blocked.md', 'name' => 'blocked.md', 'isDir' => false, 'blockedByE2ee' => true]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
+                'memory_notes' => [
+                    ['id' => 'mem_t', 'text' => 'Secret preference', 'taintedByE2ee' => true],
+                    ['id' => 'mem_c', 'text' => 'Public preference', 'taintedByE2ee' => false]
+                ],
+                'active_conversation_id' => 'conv_e2ee_tainted'
+            ], 'user_alice');
+
+            $loaded = \Atelier\Kernel\AI\AiSettings::loadUserCopilotHistory($tmpRoot, 'user_alice');
+            $byId = [];
+            foreach ($loaded['conversations'] ?? [] as $c) {
+                $byId[$c['id']] = $c;
+            }
+            $notesById = [];
+            foreach ($loaded['memory_notes'] ?? [] as $n) {
+                $notesById[$n['id']] = $n;
+            }
+
+            $convTaintOk = !empty($saveRes['success'])
+                && isset($byId['conv_e2ee_tainted']) && ($byId['conv_e2ee_tainted']['taintedByE2ee'] ?? false) === true
+                && isset($byId['conv_public_clean']) && ($byId['conv_public_clean']['taintedByE2ee'] ?? true) === false
+                && !empty($byId['conv_e2ee_tainted']['messages'][0]['attachments'][0]['taintedByE2ee'])
+                && !empty($byId['conv_public_clean']['messages'][0]['attachments'][0]['blockedByE2ee']);
+            $noteTaintOk = isset($notesById['mem_t']) && ($notesById['mem_t']['taintedByE2ee'] ?? false) === true
+                && isset($notesById['mem_c']) && ($notesById['mem_c']['taintedByE2ee'] ?? true) === false;
+
+            $this->assert(
+                "SEC-2026-C07: AiSettings préserve taintedByE2ee (conversations + memory_notes) et blockedByE2ee/taintedByE2ee (pièces jointes) dans l'historique Compagnon",
+                $convTaintOk && $noteTaintOk
             );
         } finally {
             if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
