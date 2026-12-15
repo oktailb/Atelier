@@ -141,6 +141,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026H04PollSubmitPasswordAndRateLimit();
         $this->testSec2026H05FtpSsrfPasvDnsRebindingAndReadCap();
         $this->testSec2026H06SftpDnsRebindingOracleAndReadCap();
+        $this->testSec2026H07FfmpegFfprobeProtocolWhitelistAndImageMagick();
 
         $_SESSION = $saved_session;
 
@@ -3207,12 +3208,14 @@ HTACCESS;
         // 4. SEC-AUD-04 & SEC-AUD-13: DotfileManager preserves requires_auth=true on private homes & thumb.php hardens active MIME
         $home_eff = \Atelier\Kernel\FS\DotfileManager::getEffectiveAccessInfo($alice_home, $aud_media);
         $thumb_src = (string)@file_get_contents($this->base_dir . '/system/endpoints/thumb.php');
+        $mbg_src = (string)@file_get_contents($this->base_dir . '/system/kernel/Security/MediaBinaryGuard.php');
         $this->assert("SEC-AUD-04 & SEC-AUD-13: Home privé conserve requires_auth=true & thumb.php neutralise XML/HTML/SVG (attachment + sandbox + nosniff)",
             !empty($home_eff['is_accessible']) &&
             !empty($home_eff['requires_auth']) &&
             strpos($thumb_src, "default-src 'none'; sandbox;") !== false &&
             strpos($thumb_src, "script-src 'none'; sandbox;") !== false &&
-            strpos($thumb_src, "escapeshellarg(\$file_path . '[0]')") !== false
+            strpos($thumb_src, 'MediaBinaryGuard::buildImageMagickConvertCmd') !== false &&
+            strpos($mbg_src, "escapeshellarg(\$coder . ':' . \$inputAbs . '[0]')") !== false
         );
 
         // 5. SEC-AUD-06 & SEC-AUD-16: Host Header poisoning ignored from untrusted IP; secrets encrypted at rest
@@ -10300,6 +10303,151 @@ PHPCODE;
                 \Atelier\Kernel\Security\RateLimiter::reset($k);
             }
             if ($savedRemote === null) unset($_SERVER['REMOTE_ADDR']); else $_SERVER['REMOTE_ADDR'] = $savedRemote;
+            $_SESSION = $savedSess;
+            $_POST = $savedPost;
+            $_GET = $savedGet;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-H07: FFmpeg/FFprobe `-protocol_whitelist file`, video magic-byte & finfo validation,
+     * `video_preview` job validation, and ImageMagick explicit coder prefix + resource limits.
+     */
+    private function testSec2026H07FfmpegFfprobeProtocolWhitelistAndImageMagick(): void {
+        echo "\n[Test SEC-2026-H07] FFmpeg/FFprobe (-protocol_whitelist file), magic bytes & ImageMagick durci...\n";
+
+        $tmpRoot = sys_get_temp_dir() . '/atelier_sec_h07_' . bin2hex(random_bytes(5));
+        @mkdir($tmpRoot . '/storage/users', 0777, true);
+        @mkdir($tmpRoot . '/config', 0777, true);
+
+        $savedSess = $_SESSION;
+        $savedPost = $_POST;
+        $savedGet = $_GET;
+
+        try {
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            $_POST = [];
+            $_GET = [];
+
+            // Create spoofed & legitimate media fixtures
+            $hlsMp4 = $tmpRoot . '/hls.mp4';
+            file_put_contents($hlsMp4, "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:10.0,\nhttp://169.254.169.254/latest/meta-data/\n");
+
+            $concatMp4 = $tmpRoot . '/concat.mp4';
+            file_put_contents($concatMp4, "ffconcat version 1.0\nfile 'http://127.0.0.1:6379/'\n");
+
+            $e2eeMp4 = $tmpRoot . '/enc.mp4';
+            file_put_contents($e2eeMp4, "ATE2\x01" . str_repeat("\xAB", 64));
+
+            $plainTxt = $tmpRoot . '/note.txt';
+            file_put_contents($plainTxt, 'Plain text file, not a video');
+
+            $mvgPdf = $tmpRoot . '/mvg_evil.pdf';
+            file_put_contents($mvgPdf, "push graphic-context\nviewbox 0 0 640 480\nimage over 0,0 0,0 'https://169.254.169.254/'\npop graphic-context\n");
+
+            $psPdf = $tmpRoot . '/ps_evil.pdf';
+            file_put_contents($psPdf, "%!PS-Adobe-3.0\n/Title (Evil)\n");
+
+            $svgPng = $tmpRoot . '/evil.png';
+            file_put_contents($svgPng, '<svg xmlns="http://www.w3.org/2000/svg"><image href="http://127.0.0.1/ssrf"/></svg>');
+
+            // Valid ISO BMFF MP4 header (ftypisom)
+            $validMp4 = $tmpRoot . '/valid.mp4';
+            file_put_contents($validMp4, "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2mp41" . str_repeat("\x00", 32));
+
+            // Valid WebM EBML header
+            $validWebm = $tmpRoot . '/valid.webm';
+            file_put_contents($validWebm, "\x1A\x45\xDF\xA3\x9F\x42\x86\x81\x01\x42\xF7\x81\x01\x42\xF2\x81\x04");
+
+            // Valid PDF header
+            $validPdf = $tmpRoot . '/valid.pdf';
+            file_put_contents($validPdf, "%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n");
+
+            // Valid JPEG header
+            $validJpg = $tmpRoot . '/valid.jpg';
+            file_put_contents($validJpg, "\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xFF\xD9");
+
+            // 1. Video magic-byte & playlist rejection
+            $videoGuardOk = \Atelier\Kernel\Security\MediaBinaryGuard::isSafeVideoFile($hlsMp4) === false
+                && \Atelier\Kernel\Security\MediaBinaryGuard::isSafeVideoFile($concatMp4) === false
+                && \Atelier\Kernel\Security\MediaBinaryGuard::isSafeVideoFile($e2eeMp4) === false
+                && \Atelier\Kernel\Security\MediaBinaryGuard::isSafeVideoFile($plainTxt) === false
+                && \Atelier\Kernel\Security\MediaBinaryGuard::isSafeVideoFile($validMp4) === true
+                && \Atelier\Kernel\Security\MediaBinaryGuard::isSafeVideoFile($validWebm) === true;
+
+            // 2. FFmpeg / FFprobe command hardening (-protocol_whitelist file + rejection of spoofed inputs)
+            $frameRej = \Atelier\Kernel\Security\MediaBinaryGuard::buildFfmpegFrameCmd('/usr/bin/ffmpeg', $hlsMp4, $tmpRoot . '/o.jpg');
+            $prevRej = \Atelier\Kernel\Security\MediaBinaryGuard::buildFfmpegPreviewCmd('/usr/bin/ffmpeg', $concatMp4, $tmpRoot . '/p.mp4');
+            $probeRej = \Atelier\Kernel\Security\MediaBinaryGuard::buildFfprobeCmd('/usr/bin/ffprobe', $hlsMp4);
+
+            $frameOk = \Atelier\Kernel\Security\MediaBinaryGuard::buildFfmpegFrameCmd('/usr/bin/ffmpeg', $validMp4, $tmpRoot . '/o.jpg');
+            $prevOk = \Atelier\Kernel\Security\MediaBinaryGuard::buildFfmpegPreviewCmd('/usr/bin/ffmpeg', $validMp4, $tmpRoot . '/p.mp4');
+            $probeOk = \Atelier\Kernel\Security\MediaBinaryGuard::buildFfprobeCmd('/usr/bin/ffprobe', $validMp4);
+
+            $ffmpegCmdsOk = $frameRej === null && $prevRej === null && $probeRej === null
+                && is_string($frameOk) && strpos($frameOk, '-protocol_whitelist file') !== false && strpos($frameOk, '-nostdin') !== false
+                && is_string($prevOk) && strpos($prevOk, '-protocol_whitelist file') !== false && strpos($prevOk, '-t 30') !== false
+                && is_string($probeOk) && strpos($probeOk, '-protocol_whitelist file') !== false;
+
+            // 3. video_preview enqueue rejects HLS playlist / plain text (400), and worker fails cleanly if forged in DB
+            $_SESSION = ['is_admin' => true, 'atelier_admin_logged' => true, 'user_role' => 'superadmin'];
+            $ctx = ['base_dir' => $tmpRoot, 'project_root' => $tmpRoot];
+            $enqHls = \Atelier\Kernel\Actions\StorageActions::handle('enqueue_job', [], array_merge($ctx, [
+                'raw_body' => ['job_type' => 'video_preview', 'payload' => ['file' => 'hls.mp4']]
+            ]));
+            $enqTxt = \Atelier\Kernel\Actions\StorageActions::handle('enqueue_job', [], array_merge($ctx, [
+                'raw_body' => ['job_type' => 'video_preview', 'payload' => ['file' => 'note.txt']]
+            ]));
+            // Direct JobQueueManager execution on forged video_preview job MUST fail without invoking FFmpeg
+            \Atelier\Kernel\Jobs\JobQueueManager::enqueue($tmpRoot, 'video_preview', ['file' => 'hls.mp4'], 0, 10);
+            $ranJob = \Atelier\Kernel\Jobs\JobQueueManager::runNextJob($tmpRoot, $tmpRoot, ['video' => ['mp4']]);
+            $jobGuardOk = ($enqHls['status'] ?? 0) === 400
+                && strpos((string)($enqHls['data']['error'] ?? ''), 'video') !== false
+                && ($enqTxt['status'] ?? 0) === 400
+                && strpos((string)($enqTxt['data']['error'] ?? ''), 'video') !== false
+                && is_array($ranJob)
+                && strpos((string)($ranJob['last_error'] ?? ''), 'Unsupported or invalid video file') !== false;
+
+            // 4. ImageMagick coder allowlist & resource limits (blocks MVG, PostScript, SVG, and videos!)
+            $imRejMvg = \Atelier\Kernel\Security\MediaBinaryGuard::resolveSafeImageMagickCoder($mvgPdf);
+            $imRejPs = \Atelier\Kernel\Security\MediaBinaryGuard::resolveSafeImageMagickCoder($psPdf);
+            $imRejSvg = \Atelier\Kernel\Security\MediaBinaryGuard::resolveSafeImageMagickCoder($svgPng);
+            $imRejVid = \Atelier\Kernel\Security\MediaBinaryGuard::resolveSafeImageMagickCoder($validMp4);
+            $imOkPdf = \Atelier\Kernel\Security\MediaBinaryGuard::resolveSafeImageMagickCoder($validPdf);
+            $imOkJpg = \Atelier\Kernel\Security\MediaBinaryGuard::resolveSafeImageMagickCoder($validJpg);
+
+            $convRej = \Atelier\Kernel\Security\MediaBinaryGuard::buildImageMagickConvertCmd('/usr/bin/convert', $mvgPdf, $tmpRoot . '/m.jpg');
+            $convPdf = \Atelier\Kernel\Security\MediaBinaryGuard::buildImageMagickConvertCmd('/usr/bin/convert', $validPdf, $tmpRoot . '/p.jpg', 360, 360, 85);
+            $imOk = $imRejMvg === null && $imRejPs === null && $imRejSvg === null && $imRejVid === null
+                && $imOkPdf === 'pdf' && $imOkJpg === 'jpeg'
+                && $convRej === null
+                && is_string($convPdf)
+                && strpos($convPdf, '-limit memory 128MiB') !== false
+                && strpos($convPdf, '-limit time 15') !== false
+                && strpos($convPdf, '-limit area 64MP') !== false
+                && strpos($convPdf, '-strip') !== false
+                && strpos($convPdf, 'pdf:') !== false
+                && strpos($convPdf, 'jpeg:') !== false;
+
+            // 5. Static call-site audit (zero raw unhardened ffmpeg/ffprobe/Imagick readImage remaining)
+            $thumbSrc = (string)file_get_contents($this->base_dir . '/system/endpoints/thumb.php');
+            $jqSrc = (string)file_get_contents($this->base_dir . '/system/kernel/Jobs/JobQueueManager.php');
+            $vmSrc = (string)file_get_contents($this->base_dir . '/system/kernel/Metadata/VideoMetadata.php');
+            $sitesOk = strpos($thumbSrc, 'MediaBinaryGuard::buildFfmpegFrameCmd') !== false
+                && strpos($thumbSrc, 'MediaBinaryGuard::resolveSafeImageMagickCoder') !== false
+                && strpos($thumbSrc, 'MediaBinaryGuard::applyImagickLimits') !== false
+                && strpos($thumbSrc, '$im->readImage($file_path') === false
+                && strpos($jqSrc, 'MediaBinaryGuard::buildFfmpegPreviewCmd') !== false
+                && strpos($jqSrc, "'ffmpeg -y -i '") === false
+                && strpos($vmSrc, 'MediaBinaryGuard::buildFfprobeCmd') !== false;
+
+            $this->assert(
+                "SEC-2026-H07: FFmpeg/FFprobe verrouillés sur -protocol_whitelist file + magic bytes vidéo (HLS/concat/ATE2/txt rejetés), video_preview durci (400/failed) & ImageMagick borné par codeur explicite + -limit",
+                $videoGuardOk && $ffmpegCmdsOk && $jobGuardOk && $imOk && $sitesOk
+            );
+        } finally {
             $_SESSION = $savedSess;
             $_POST = $savedPost;
             $_GET = $savedGet;

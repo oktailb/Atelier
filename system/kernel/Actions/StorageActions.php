@@ -1473,6 +1473,10 @@ class StorageActions {
                 if (!$isAdmin && !DotfileManager::isDirAccessible(dirname($targetFile), $base_dir)) {
                     return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_access_denied')]];
                 }
+                // SEC-2026-H07: Reject non-video or spoofed playlist/text files before enqueueing FFmpeg job
+                if (!\Atelier\Kernel\Security\MediaBinaryGuard::isSafeVideoFile($targetFile)) {
+                    return ['status' => 400, 'data' => ['success' => false, 'error' => 'Unsupported or invalid video file for preview transcoding.']];
+                }
                 $payload['file'] = PathValidator::getRelativePath($targetFile, $base_dir);
             }
 

@@ -227,15 +227,18 @@ function parse_avi_riff_pure_php(string $file_path): ?array {
 function probe_video_with_cli_tool(string $file_path): ?array {
     if (!function_exists('find_binary_executable')) return null;
 
+    // SEC-2026-H07: Validate binary video magic bytes and lock FFprobe to `-protocol_whitelist file`
     $ffprobe = find_binary_executable('ffprobe');
     if ($ffprobe) {
-        $cmd = sprintf(
-            '%s -v quiet -print_format json -show_format -show_streams %s 2>&1',
-            escapeshellarg($ffprobe),
-            escapeshellarg($file_path)
-        );
-        $output = @exec($cmd);
-        if ($output) {
+        $cmd = \Atelier\Kernel\Security\MediaBinaryGuard::buildFfprobeCmd($ffprobe, $file_path);
+        if ($cmd === null) {
+            return null;
+        }
+        $lines = [];
+        $code = 1;
+        @exec($cmd, $lines, $code);
+        $output = ($code === 0 && !empty($lines)) ? implode("\n", $lines) : '';
+        if ($output !== '') {
             $json = @json_decode($output, true);
             if ($json && !empty($json['streams'])) {
                 $vid_stream = null;

@@ -294,40 +294,52 @@ SVG;
 
 
 function generate_imagemagick_frame_thumbnail(string $file_path, string $output_file, int $thumb_w = 360, int $thumb_h = 360, int $thumb_q = 85): bool {
-    // 1. Try PHP Imagick extension if loaded
+    // SEC-2026-H07: Require explicit validated coder prefix (blocks MVG/MSL/SVG/PS/video delegates & spoofed inputs)
+    $coder = \Atelier\Kernel\Security\MediaBinaryGuard::resolveSafeImageMagickCoder($file_path);
+    if ($coder === null) {
+        return false;
+    }
+    $safe_w = max(32, min(2048, (int)$thumb_w));
+    $safe_h = max(32, min(2048, (int)$thumb_h));
+    $safe_q = max(30, min(95, (int)$thumb_q));
+
+    // 1. Try PHP Imagick extension if loaded (with strict memory/area/time/dimension limits & explicit coder)
     if (class_exists('Imagick')) {
         try {
+            \Atelier\Kernel\Security\MediaBinaryGuard::applyImagickLimits();
             $im = new Imagick();
-            $im->readImage($file_path . '[0]');
+            $im->readImage($coder . ':' . $file_path . '[0]');
+            $im->stripImage();
             $im->setImageFormat('jpeg');
-            $im->thumbnailImage($thumb_w, $thumb_h, true);
-            $im->setImageCompressionQuality($thumb_q);
-            $im->writeImage($output_file);
+            $im->thumbnailImage($safe_w, $safe_h, true);
+            $im->setImageCompressionQuality($safe_q);
+            $im->writeImage('jpeg:' . $output_file);
             $im->clear();
             $im->destroy();
             if (file_exists($output_file) && filesize($output_file) > 0) {
                 return true;
             }
         } catch (Throwable $e) {
-            // Fallback to CLI convert
+            // Fallback to hardened CLI convert
         }
     }
 
-    // 2. Try ImageMagick CLI (convert / magick)
+    // 2. Try ImageMagick CLI (convert / magick) with strict -limit caps & explicit coder prefixes
     $convert = find_convert_binary();
     if ($convert) {
-        $cmd = sprintf(
-            '%s %s -thumbnail %dx%d -quality %d %s 2>&1',
-            escapeshellarg($convert),
-            escapeshellarg($file_path . '[0]'),
-            (int)$thumb_w,
-            (int)$thumb_h,
-            (int)$thumb_q,
-            escapeshellarg($output_file)
+        $cmd = \Atelier\Kernel\Security\MediaBinaryGuard::buildImageMagickConvertCmd(
+            $convert,
+            $file_path,
+            $output_file,
+            $safe_w,
+            $safe_h,
+            $safe_q
         );
-        @exec($cmd);
-        if (file_exists($output_file) && filesize($output_file) > 0) {
-            return true;
+        if ($cmd !== null) {
+            @exec($cmd);
+            if (file_exists($output_file) && filesize($output_file) > 0) {
+                return true;
+            }
         }
     }
 
@@ -686,25 +698,19 @@ if ($is_video) {
         }
     }
 
-    // Attempt 3: Try FFmpeg frame extraction
+    // Attempt 3: Try FFmpeg frame extraction (SEC-2026-H07: strict magic-byte check + `-protocol_whitelist file`)
     $ffmpeg = find_ffmpeg_binary();
-    if ($ffmpeg) {
-        $cmd1 = sprintf(
-            '%s -y -ss 00:00:01 -i %s -vframes 1 -f image2 -pix_fmt yuv420p -q:v 3 -vf "scale=360:-2" %s 2>&1',
-            escapeshellarg($ffmpeg),
-            escapeshellarg($file_path),
-            escapeshellarg($video_cache_file)
-        );
-        @exec($cmd1);
+    if ($ffmpeg && \Atelier\Kernel\Security\MediaBinaryGuard::isSafeVideoFile($file_path)) {
+        $cmd1 = \Atelier\Kernel\Security\MediaBinaryGuard::buildFfmpegFrameCmd($ffmpeg, $file_path, $video_cache_file, '00:00:01', true);
+        if ($cmd1 !== null) {
+            @exec($cmd1);
+        }
 
         if (!file_exists($video_cache_file) || filesize($video_cache_file) === 0) {
-            $cmd2 = sprintf(
-                '%s -y -i %s -ss 00:00:00.5 -vframes 1 -f image2 -pix_fmt yuv420p -q:v 3 -vf "scale=360:-2" %s 2>&1',
-                escapeshellarg($ffmpeg),
-                escapeshellarg($file_path),
-                escapeshellarg($video_cache_file)
-            );
-            @exec($cmd2);
+            $cmd2 = \Atelier\Kernel\Security\MediaBinaryGuard::buildFfmpegFrameCmd($ffmpeg, $file_path, $video_cache_file, '00:00:00.5', false);
+            if ($cmd2 !== null) {
+                @exec($cmd2);
+            }
         }
 
         if (file_exists($video_cache_file) && filesize($video_cache_file) > 0) {
@@ -712,12 +718,7 @@ if ($is_video) {
         }
     }
 
-    // Attempt 4: ImageMagick (Imagick extension or convert CLI for IONOS / shared hosting)
-    if (generate_imagemagick_frame_thumbnail($file_path, $video_cache_file, $thumb_width, $thumb_height, $thumb_quality)) {
-        send_cached_file($video_cache_file, 'image/jpeg', 31536000, $is_restricted);
-    }
-
-    // Fallback if none of the above are available or supported
+    // Fallback if none of the above are available or supported (never delegate videos to ImageMagick!)
     render_svg_placeholder('video', $ext, $file_path);
 }
 

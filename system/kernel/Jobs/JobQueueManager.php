@@ -362,20 +362,21 @@ class JobQueueManager {
                 if (!$abs || !is_file($abs)) {
                     throw new \RuntimeException('Video file not found.');
                 }
-                $hasFfmpeg = false;
-                if (function_exists('exec')) {
-                    @exec('ffmpeg -version 2>&1', $ffOut, $ffCode);
-                    $hasFfmpeg = ($ffCode === 0);
+                // SEC-2026-H07: Enforce strict video extension + magic bytes (blocks HLS/concat playlists & non-video inputs)
+                if (!\Atelier\Kernel\Security\MediaBinaryGuard::isSafeVideoFile($abs)) {
+                    throw new \RuntimeException('Unsupported or invalid video file for FFmpeg preview.');
                 }
-                if (!$hasFfmpeg) {
+                $ffmpegBin = \Atelier\Kernel\Media\BinaryLocator::find('ffmpeg');
+                if (!$ffmpegBin || !function_exists('exec')) {
                     return ['file' => $relFile, 'skipped' => true, 'reason' => 'ffmpeg_unavailable'];
                 }
                 $outDir = ConfigStore::getStorageDir($projectRoot) . '/.thumbnails/previews';
                 if (!is_dir($outDir)) @mkdir($outDir, 0755, true);
                 $outFile = $outDir . '/' . md5($abs) . '_preview.mp4';
-                $cmd = 'ffmpeg -y -i ' . escapeshellarg($abs)
-                    . ' -vf "scale=\'min(854,iw)\':-2" -c:v libx264 -preset fast -crf 28 -movflags +faststart -an '
-                    . escapeshellarg($outFile) . ' 2>&1';
+                $cmd = \Atelier\Kernel\Security\MediaBinaryGuard::buildFfmpegPreviewCmd($ffmpegBin, $abs, $outFile);
+                if ($cmd === null) {
+                    throw new \RuntimeException('Unsupported or invalid video file for FFmpeg preview.');
+                }
                 @exec($cmd, $outLines, $exitCode);
                 if ($exitCode !== 0 || !is_file($outFile)) {
                     throw new \RuntimeException('FFmpeg transcoding failed (exit ' . $exitCode . ').');
