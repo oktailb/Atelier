@@ -94,10 +94,15 @@ Options -Indexes
     Header always set X-Content-Type-Options "nosniff"
     Header always setifempty X-Frame-Options "SAMEORIGIN"
     Header always set Referrer-Policy "strict-origin-when-cross-origin"
-    <FilesMatch "(?i)\.(svg|svgz)$">
+    <FilesMatch "(?i)\.svg$">
         Header always set Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; sandbox;"
         Header always set X-Content-Type-Options "nosniff"
         Header always set Content-Disposition "inline"
+    </FilesMatch>
+    <FilesMatch "(?i)\.svgz$">
+        Header always set Content-Security-Policy "default-src 'none'; sandbox;"
+        Header always set X-Content-Type-Options "nosniff"
+        Header always set Content-Disposition "attachment"
     </FilesMatch>
 </IfModule>
 

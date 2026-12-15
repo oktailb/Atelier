@@ -44,22 +44,22 @@ if (empty($resolved['ok'])) {
 $link = $resolved['link'];
 $unlocked = DeliveryGalleryService::isUnlockedForSession($link);
 
-// Security (AUD-2026-04): Emit sandboxed CSP & force attachment on active web/XML types
+// Security (AUD-2026-04 / SEC-2026-H10): Emit sandboxed CSP & force attachment on active web/XML/SVGZ types
 $emitSafeAssetHeaders = static function (string $ext, string $mime, string $disposition, string $filename): void {
     $e = strtolower($ext);
-    $activeForceDownload = ['xml', 'xhtml', 'html', 'htm', 'xsl', 'xslt', 'mhtml', 'mht', 'swf', 'js', 'mjs', 'cjs', 'css'];
+    $activeForceDownload = ['svgz', 'xml', 'xhtml', 'html', 'htm', 'xsl', 'xslt', 'mhtml', 'mht', 'swf', 'js', 'mjs', 'cjs', 'css'];
     header('X-Content-Type-Options: nosniff');
     header('Referrer-Policy: no-referrer');
-    if (in_array($e, ['svg', 'svgz'], true) || stripos($mime, 'svg') !== false) {
-        header('Content-Type: image/svg+xml');
-        header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; sandbox;");
-        header('Content-Disposition: ' . $disposition . '; filename="' . rawurlencode($filename) . '"');
-        return;
-    }
     if (in_array($e, $activeForceDownload, true) || preg_match('#(?:text/html|application/xhtml|application/xml|text/xml|javascript)#i', $mime)) {
         header('Content-Type: application/octet-stream');
         header("Content-Security-Policy: default-src 'none'; sandbox;");
         header('Content-Disposition: attachment; filename="' . rawurlencode($filename) . '"');
+        return;
+    }
+    if ($e === 'svg' || stripos($mime, 'svg') !== false) {
+        header('Content-Type: image/svg+xml');
+        header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; sandbox;");
+        header('Content-Disposition: ' . $disposition . '; filename="' . rawurlencode($filename) . '"');
         return;
     }
     header('Content-Type: ' . $mime);

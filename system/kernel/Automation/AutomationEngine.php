@@ -718,8 +718,28 @@ class AutomationEngine {
             $destAbs = $realDestDir . '/' . $newName;
         }
 
+        // SEC-2026-H10: Fail-closed SVG sanitization when moving/renaming into `.svg` (e.g. `.txt` -> `.svg`)
+        $cleanSvgPayload = null;
+        if ($newExt === 'svg' && \Atelier\Kernel\Security\CryptoPolicyService::parseAte2HeaderFromFile($srcAbs) === null) {
+            $srcSz = @filesize($srcAbs);
+            if ($srcSz === false || $srcSz <= 0 || $srcSz > \Atelier\Kernel\Security\SecurityManager::MAX_SVG_BYTES) {
+                return ['success' => false, 'status' => 'failed', 'error' => 'Invalid or unsafe SVG content rejected.'];
+            }
+            $srcRaw = @file_get_contents($srcAbs);
+            $cleanSvgPayload = is_string($srcRaw)
+                ? \Atelier\Kernel\Security\SecurityManager::sanitizeSvgString($srcRaw)
+                : null;
+            if ($cleanSvgPayload === null) {
+                return ['success' => false, 'status' => 'failed', 'error' => 'Invalid or unsafe SVG content rejected.'];
+            }
+        }
+
         if (!@rename($srcAbs, $destAbs)) {
             return ['success' => false, 'status' => 'failed', 'error' => 'Failed to move/rename file.'];
+        }
+        if ($cleanSvgPayload !== null && @file_put_contents($destAbs, $cleanSvgPayload, LOCK_EX) === false) {
+            @rename($destAbs, $srcAbs);
+            return ['success' => false, 'status' => 'failed', 'error' => 'Failed to write sanitized SVG content.'];
         }
 
         $newRel = ($destDirRel !== '' ? ($destDirRel . '/') : '') . $newName;

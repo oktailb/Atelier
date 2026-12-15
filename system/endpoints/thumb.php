@@ -68,16 +68,20 @@ function serve_raw_file(string $file_path, string $ext, bool $as_attachment = fa
     $ext_lower = strtolower($ext);
     $content_type = get_full_mime_type($ext_lower);
     $is_text_doc = in_array($ext_lower, ['txt', 'md', 'markdown', 'json', 'csv', 'xml', 'html', 'htm', 'xhtml', 'css', 'js', 'mjs', 'cjs', 'log', 'ini', 'sql', 'yaml', 'yml'], true);
-    $is_svg = in_array($ext_lower, ['svg', 'svgz'], true) || stripos($content_type, 'image/svg') === 0;
-    // Active web/script MIME types must NEVER render inline in the Atelier origin (SEC-AUD-04)
-    $is_active_web = !$is_svg && (
+    $is_svgz = ($ext_lower === 'svgz');
+    $is_ate2_svg = ($ext_lower === 'svg' && \Atelier\Kernel\Security\CryptoPolicyService::parseAte2HeaderFromFile($file_path) !== null);
+    $is_svg = !$is_svgz && !$is_ate2_svg && ($ext_lower === 'svg' || stripos($content_type, 'image/svg') === 0);
+    // Active web/script MIME types & gzipped .svgz must NEVER render inline in the Atelier origin (SEC-AUD-04 / SEC-2026-H10)
+    $is_active_web = $is_svgz || (!$is_svg && (
         in_array($ext_lower, ['html', 'htm', 'xhtml', 'xht', 'xml', 'xsl', 'xslt', 'js', 'mjs', 'cjs'], true)
         || preg_match('#\b(html|xhtml|xml|javascript|ecmascript)\b#i', $content_type)
-    );
+    ));
 
     if ($is_active_web) {
         $content_type = 'application/octet-stream';
         $as_attachment = true;
+    } elseif ($is_ate2_svg) {
+        $content_type = 'application/octet-stream';
     }
 
     header('Content-Type: ' . $content_type);
@@ -102,7 +106,7 @@ function serve_raw_file(string $file_path, string $ext, bool $as_attachment = fa
 
     if ($is_svg) {
         header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; sandbox;");
-    } elseif ($is_active_web) {
+    } elseif ($is_active_web || $is_ate2_svg) {
         header("Content-Security-Policy: default-src 'none'; sandbox;");
     }
 
@@ -163,7 +167,7 @@ function serve_direct_file(string $file_path, string $ext, bool $is_restricted =
 function render_svg_placeholder(string $category, string $ext, string $filename): void {
     header('Content-Type: image/svg+xml');
     header('Cache-Control: public, max-age=86400');
-    header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'none';");
+    header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; sandbox;");
     header("X-Content-Type-Options: nosniff");
 
     $ext_lower = strtolower($ext);
@@ -411,20 +415,41 @@ if ($ext_parsed !== null) {
         if ($content_type === '' || $content_type === 'application/octet-stream') {
             $content_type = get_full_mime_type($effective_ext);
         }
-        $is_active_web_mime = (bool)preg_match('/^\s*(text\/html|application\/xhtml\+xml|text\/javascript|application\/(?:x-)?javascript|text\/xml|application\/xml)/i', $content_type);
+        $is_active_web_mime = ($effective_ext === 'svgz')
+            || (bool)preg_match('/^\s*(text\/html|application\/xhtml\+xml|text\/javascript|application\/(?:x-)?javascript|text\/xml|application\/xml)/i', $content_type);
+        $ext_svg_csp = null;
         if ($is_active_web_mime) {
-            // Never render untrusted remote HTML/JS/XML inline on Atelier's origin (prevents Stored XSS via shared cloud files)
+            // Never render untrusted remote HTML/JS/XML/SVGZ inline on Atelier's origin (prevents Stored XSS via shared cloud files)
             $content_type = 'application/octet-stream';
             $is_dl = true;
-            header("Content-Security-Policy: default-src 'none'; sandbox;");
+            $ext_svg_csp = "default-src 'none'; sandbox;";
+        } elseif ($effective_ext === 'svg' || stripos($content_type, 'svg') !== false) {
+            // SEC-2026-H10: Sanitize remote external-mount SVGs before inline display (fail closed to attachment/octet-stream)
+            if (strncmp($content, 'ATE2', 4) === 0) {
+                $content_type = 'application/octet-stream';
+                $ext_svg_csp = "default-src 'none'; sandbox;";
+            } elseif (!$is_dl) {
+                $cleanExtSvg = \Atelier\Kernel\Security\SecurityManager::sanitizeSvgString($content);
+                if ($cleanExtSvg !== null) {
+                    $content = $cleanExtSvg;
+                    $content_type = 'image/svg+xml';
+                    $ext_svg_csp = "default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; sandbox;";
+                } else {
+                    $content_type = 'application/octet-stream';
+                    $is_dl = true;
+                    $ext_svg_csp = "default-src 'none'; sandbox;";
+                }
+            } else {
+                $ext_svg_csp = "default-src 'none'; sandbox;";
+            }
         }
         header('Content-Type: ' . $content_type);
         header('Content-Disposition: ' . ($is_dl ? 'attachment' : 'inline') . '; filename="' . rawurlencode($dl_name) . '"');
         header('Content-Length: ' . strlen($content));
         header('Cache-Control: private, no-store, max-age=0');
         header('X-Content-Type-Options: nosniff');
-        if ($effective_ext === 'svg' || stripos($content_type, 'svg') !== false) {
-            header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; sandbox;");
+        if ($ext_svg_csp !== null) {
+            header('Content-Security-Policy: ' . $ext_svg_csp);
         }
         // Binary remote mount stream (active web MIME types forced to attachment + sandbox CSP above)
         // nosemgrep: php.lang.security.injection.echoed-request.echoed-request
@@ -452,7 +477,7 @@ if ($ext_parsed !== null) {
         header('Last-Modified: ' . gmdate('D, d M Y H:i:s', $mtime) . ' GMT');
         header('X-Content-Type-Options: nosniff');
         if (stripos($mime, 'svg') !== false) {
-            header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'none';");
+            header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; sandbox;");
         }
         $inm = isset($_SERVER['HTTP_IF_NONE_MATCH']) ? trim($_SERVER['HTTP_IF_NONE_MATCH']) : null;
         $ims = isset($_SERVER['HTTP_IF_MODIFIED_SINCE']) ? strtotime($_SERVER['HTTP_IF_MODIFIED_SINCE']) : null;
@@ -482,10 +507,11 @@ if ($ext_parsed !== null) {
         if (is_array($remote_thumb) && !empty($remote_thumb['data'])) {
             $rmime = (string)($remote_thumb['mime'] ?? 'image/jpeg');
             $rext = (stripos($rmime, 'png') !== false) ? 'png' : ((stripos($rmime, 'webp') !== false) ? 'webp' : 'jpg');
+            $safe_rmime = ($rext === 'png') ? 'image/png' : (($rext === 'webp') ? 'image/webp' : 'image/jpeg');
             $dest = $ext_cache_dir . '/' . $cache_key . '.' . $rext;
             @file_put_contents($dest, $remote_thumb['data'], LOCK_EX);
             if (is_file($dest) && filesize($dest) > 0) {
-                $serve_ext_cached($dest, $rmime);
+                $serve_ext_cached($dest, $safe_rmime);
             }
         }
     }
@@ -505,10 +531,13 @@ if ($ext_parsed !== null) {
         $raw_img = $driver->readContent($ext_rel);
         if ($raw_img !== null && $raw_img !== '') {
             if ($effective_ext === 'svg') {
-                $dest = $ext_cache_dir . '/' . $cache_key . '.svg';
-                @file_put_contents($dest, $raw_img, LOCK_EX);
-                if (is_file($dest) && filesize($dest) > 0) {
-                    $serve_ext_cached($dest, 'image/svg+xml');
+                $cleanRemoteSvg = \Atelier\Kernel\Security\SecurityManager::sanitizeSvgString($raw_img);
+                if ($cleanRemoteSvg !== null) {
+                    $dest = $ext_cache_dir . '/' . $cache_key . '.svg';
+                    @file_put_contents($dest, $cleanRemoteSvg, LOCK_EX);
+                    if (is_file($dest) && filesize($dest) > 0) {
+                        $serve_ext_cached($dest, 'image/svg+xml');
+                    }
                 }
             }
             if (function_exists('imagecreatefromstring')) {

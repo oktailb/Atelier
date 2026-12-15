@@ -657,7 +657,7 @@ class WebDavServer {
         if (!$written) {
             return self::textResponse(500, 'Failed to write file.');
         }
-        if ($ext === 'svg') {
+        if ($ext === 'svg' && \Atelier\Kernel\Security\CryptoPolicyService::parseAte2HeaderFromFile($abs) === null) {
             if (!SecurityManager::sanitizeSvgContent($abs)) {
                 @unlink($abs);
                 return self::textResponse(400, 'Invalid or unsafe SVG payload rejected.');
@@ -808,10 +808,11 @@ class WebDavServer {
             if (!@rename($src['abs_target'], $dst['abs_target'])) {
                 return self::textResponse(500, 'Move operation failed.');
             }
-            // Security (AUD-2026-19): Sanitize SVG after MOVE/rename as well as PUT/COPY
-            if (is_file($dst['abs_target']) && $destExt === 'svg') {
+            // Security (AUD-2026-19 / SEC-2026-H10): Fail-closed SVG sanitization on MOVE/rename
+            if (is_file($dst['abs_target']) && $destExt === 'svg'
+                && \Atelier\Kernel\Security\CryptoPolicyService::parseAte2HeaderFromFile($dst['abs_target']) === null) {
                 if (!SecurityManager::sanitizeSvgContent($dst['abs_target'])) {
-                    @unlink($dst['abs_target']);
+                    @rename($dst['abs_target'], $src['abs_target']);
                     return self::textResponse(400, 'Unsafe SVG content rejected.');
                 }
             }
@@ -823,7 +824,8 @@ class WebDavServer {
                 if (!@copy($src['abs_target'], $dst['abs_target'])) {
                     return self::textResponse(500, 'Copy operation failed.');
                 }
-                if ($destExt === 'svg') {
+                if ($destExt === 'svg'
+                    && \Atelier\Kernel\Security\CryptoPolicyService::parseAte2HeaderFromFile($dst['abs_target']) === null) {
                     if (!SecurityManager::sanitizeSvgContent($dst['abs_target'])) {
                         @unlink($dst['abs_target']);
                         return self::textResponse(400, 'Unsafe SVG content rejected.');
@@ -929,8 +931,15 @@ class WebDavServer {
                 }
                 self::rcopy($sp, $dp, $mediaDir, $enforceAcl);
             } else {
-                if (@copy($sp, $dp) && strtolower(pathinfo($dp, PATHINFO_EXTENSION)) === 'svg') {
-                    SecurityManager::sanitizeSvgContent($dp);
+                $childExt = strtolower(pathinfo($dp, PATHINFO_EXTENSION));
+                if (FormatRegistry::isForbiddenExtension($childExt) || FormatRegistry::hasForbiddenDoubleExtension($item)) {
+                    continue;
+                }
+                if (@copy($sp, $dp) && $childExt === 'svg'
+                    && \Atelier\Kernel\Security\CryptoPolicyService::parseAte2HeaderFromFile($dp) === null) {
+                    if (!SecurityManager::sanitizeSvgContent($dp)) {
+                        @unlink($dp);
+                    }
                 }
             }
         }

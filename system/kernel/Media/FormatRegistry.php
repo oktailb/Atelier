@@ -27,7 +27,7 @@ class FormatRegistry {
         'php', 'phtml', 'php3', 'php4', 'php5', 'php7', 'php8', 'phps', 'phar', 'inc', 'pht', 'shtml',
         'asp', 'aspx', 'jsp', 'jspx', 'war', 'cgi', 'pl', 'py', 'rb',
         // Active web / XSS vectors
-        'js', 'mjs', 'cjs', 'css', 'html', 'htm', 'xhtml',
+        'js', 'mjs', 'cjs', 'css', 'html', 'htm', 'xhtml', 'svgz',
         // Server / environment config files
         'htaccess', 'htpasswd', 'env',
         // OS scripts & native executables

@@ -206,11 +206,21 @@ if ($assetRel !== '') {
         exit;
     }
 
+    if ($ext === 'svgz') {
+        header('Content-Type: application/octet-stream');
+        header('Content-Disposition: attachment; filename="' . rawurlencode(basename($absAsset)) . '"');
+        header('X-Content-Type-Options: nosniff');
+        header('Referrer-Policy: no-referrer');
+        header("Content-Security-Policy: default-src 'none'; sandbox;");
+        readfile($absAsset);
+        exit;
+    }
+
     $mime = $mimeMap[$ext] ?? 'application/octet-stream';
     header('Content-Type: ' . $mime);
     header('X-Content-Type-Options: nosniff');
     header('Referrer-Policy: no-referrer');
-    if ($ext === 'svg' || $ext === 'svgz') {
+    if ($ext === 'svg') {
         header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; sandbox;");
     }
     // Allow opaque-origin sandboxed iframes (`Origin: null`) to load static ES modules / WASM / assets without credentials

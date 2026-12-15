@@ -266,10 +266,34 @@ class FileActions {
                     }
                     $destRel = $ext_up['rel_path'] === '' ? $safe_n : ($ext_up['rel_path'] . '/' . $safe_n);
                     $mime = FormatRegistry::getHttpContentType($ext, $project_root, $media_types);
-                    if ($resolved['driver']->putFile($destRel, $tmp_n, $mime)) {
-                        $uploaded[] = ['original_name' => $raw_n, 'saved_name' => $safe_n, 'renamed' => false];
-                    } else {
-                        $errs[] = "External mount write failed for '{$raw_n}'.";
+                    $uploadSrc = $tmp_n;
+                    $sanitizedTmp = null;
+                    if ($ext === 'svg') {
+                        $svgPrep = self::prepareSvgFromFile($tmp_n);
+                        if (!$svgPrep['ok']) {
+                            $errs[] = "Sécurité : Contenu SVG invalide ou dangereux rejeté pour '{$raw_n}'.";
+                            continue;
+                        }
+                        if (!$svgPrep['is_e2ee'] && $svgPrep['clean'] !== null) {
+                            $sanitizedTmp = @tempnam(sys_get_temp_dir(), 'at_svg_');
+                            if (!is_string($sanitizedTmp) || @file_put_contents($sanitizedTmp, $svgPrep['clean'], LOCK_EX) === false) {
+                                if (is_string($sanitizedTmp)) { @unlink($sanitizedTmp); }
+                                $errs[] = "SVG sanitization buffer failed for '{$raw_n}'.";
+                                continue;
+                            }
+                            $uploadSrc = $sanitizedTmp;
+                        }
+                    }
+                    try {
+                        if ($resolved['driver']->putFile($destRel, $uploadSrc, $mime)) {
+                            $uploaded[] = ['original_name' => $raw_n, 'saved_name' => $safe_n, 'renamed' => false];
+                        } else {
+                            $errs[] = "External mount write failed for '{$raw_n}'.";
+                        }
+                    } finally {
+                        if (is_string($sanitizedTmp) && file_exists($sanitizedTmp)) {
+                            @unlink($sanitizedTmp);
+                        }
                     }
                 }
                 $ok = !empty($uploaded);
@@ -389,9 +413,20 @@ class FileActions {
                 }
 
                 $isIncomingE2ee = false;
-                $tmpMagic = @file_get_contents($tmp_name, false, null, 0, 4);
-                if ($tmpMagic === 'ATE2') {
-                    $isIncomingE2ee = true;
+                $svgCleanContent = null;
+                if ($ext === 'svg') {
+                    $svgPrep = self::prepareSvgFromFile($tmp_name);
+                    if (!$svgPrep['ok']) {
+                        $errors[] = "Sécurité : Contenu SVG invalide ou dangereux rejeté pour '{$raw_name}'.";
+                        continue;
+                    }
+                    $isIncomingE2ee = $svgPrep['is_e2ee'];
+                    $svgCleanContent = $svgPrep['clean'];
+                } else {
+                    $tmpMagic = @file_get_contents($tmp_name, false, null, 0, 4);
+                    if ($tmpMagic === 'ATE2') {
+                        $isIncomingE2ee = true;
+                    }
                 }
 
                 if (file_exists($dest_path) && $overwrite) {
@@ -408,7 +443,11 @@ class FileActions {
                 if (@move_uploaded_file($tmp_name, $dest_path)) {
                     @chmod($dest_path, 0644);
                     if ($ext === 'svg' && !$isIncomingE2ee) {
-                        SecurityManager::sanitizeSvgContent($dest_path);
+                        if ($svgCleanContent === null || @file_put_contents($dest_path, $svgCleanContent, LOCK_EX) === false) {
+                            @unlink($dest_path);
+                            $errors[] = "Sécurité : Contenu SVG invalide ou dangereux rejeté pour '{$raw_name}'.";
+                            continue;
+                        }
                     }
                     \Atelier\Kernel\FS\FileIndexManager::upsertFile($project_root, $base_dir, $dest_path, $media_types);
                     $uploaded_rel = PathValidator::getRelativePath($dest_path, $base_dir);
@@ -583,9 +622,20 @@ class FileActions {
                     return ['status' => 409, 'data' => ['success' => false, 'error' => __t('api.err_destination_exists')]];
                 }
 
+                $svgPrepMove = null;
+                if (is_file($source_full) && strtolower(pathinfo($destination, PATHINFO_EXTENSION)) === 'svg') {
+                    $svgPrepMove = self::prepareSvgFromFile($source_full);
+                    if (!$svgPrepMove['ok']) {
+                        return ['status' => 400, 'data' => ['success' => false, 'error' => 'Invalid or unsafe SVG content rejected.']];
+                    }
+                }
+
                 if (@rename($source_full, $destination)) {
-                    if (is_file($destination) && strtolower(pathinfo($destination, PATHINFO_EXTENSION)) === 'svg') {
-                        SecurityManager::sanitizeSvgContent($destination);
+                    if ($svgPrepMove !== null && !$svgPrepMove['is_e2ee']) {
+                        if ($svgPrepMove['clean'] === null || @file_put_contents($destination, $svgPrepMove['clean'], LOCK_EX) === false) {
+                            @rename($destination, $source_full);
+                            return ['status' => 400, 'data' => ['success' => false, 'error' => 'Invalid or unsafe SVG content rejected.']];
+                        }
                     }
                     CacheManager::invalidateDirCache(dirname($source_full), $base_dir, $thumb_dir_name);
                     CacheManager::invalidateDirCache($target_dir_full, $base_dir, $thumb_dir_name);
@@ -672,12 +722,24 @@ class FileActions {
                     $errors[] = basename($src_item) . ' (existe déjà dans la destination)';
                     continue;
                 }
+                $svgPrepBatch = null;
+                if (is_file($source_full) && strtolower(pathinfo($destination, PATHINFO_EXTENSION)) === 'svg') {
+                    $svgPrepBatch = self::prepareSvgFromFile($source_full);
+                    if (!$svgPrepBatch['ok']) {
+                        $errors[] = basename($src_item) . ' (contenu SVG invalide ou dangereux)';
+                        continue;
+                    }
+                }
                 if (@rename($source_full, $destination)) {
+                    if ($svgPrepBatch !== null && !$svgPrepBatch['is_e2ee']) {
+                        if ($svgPrepBatch['clean'] === null || @file_put_contents($destination, $svgPrepBatch['clean'], LOCK_EX) === false) {
+                            @rename($destination, $source_full);
+                            $errors[] = basename($src_item) . ' (contenu SVG invalide ou dangereux)';
+                            continue;
+                        }
+                    }
                     if ($batch_quota_limit > 0 && $batch_target_username !== null && !preg_match('#^users/' . preg_quote($batch_target_username, '#') . '(?:/|$)#i', $src_rel)) {
                         $batch_quota_used += is_dir($destination) ? self::computePathBytes($destination) : max(0, (int)@filesize($destination));
-                    }
-                    if (is_file($destination) && strtolower(pathinfo($destination, PATHINFO_EXTENSION)) === 'svg') {
-                        SecurityManager::sanitizeSvgContent($destination);
                     }
                     \Atelier\Kernel\FS\FileIndexManager::removePath($project_root, $src_rel);
                     if (is_file($destination)) {
@@ -739,16 +801,35 @@ class FileActions {
 
                 $stat = method_exists($driver, 'stat') ? $driver->stat($srcRel) : null;
                 $isDir = is_array($stat) && !empty($stat['is_dir']);
+                $extSvgClean = null;
                 if (!$isDir) {
                     $ext = strtolower(pathinfo($new_name_raw, PATHINFO_EXTENSION));
                     if (FormatRegistry::isForbiddenExtension($ext) || FormatRegistry::hasForbiddenDoubleExtension($new_name_raw)) {
                         return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_forbidden_file_type')]];
+                    }
+                    if ($ext === 'svg' && method_exists($driver, 'readContent')) {
+                        $rawExtSvg = $driver->readContent($srcRel);
+                        if (!is_string($rawExtSvg)) {
+                            return ['status' => 400, 'data' => ['success' => false, 'error' => 'Invalid or unsafe SVG content rejected.']];
+                        }
+                        if (!self::isValidAte2Buffer($rawExtSvg)) {
+                            $extSvgClean = SecurityManager::sanitizeSvgString($rawExtSvg);
+                            if ($extSvgClean === null) {
+                                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Invalid or unsafe SVG content rejected.']];
+                            }
+                        }
                     }
                 }
                 if (method_exists($driver, 'stat') && $driver->stat($dstRel) !== null) {
                     return ['status' => 409, 'data' => ['success' => false, 'error' => __t('api.err_destination_exists')]];
                 }
                 if (method_exists($driver, 'move') && $driver->move($srcRel, $dstRel)) {
+                    if ($extSvgClean !== null) {
+                        if (!method_exists($driver, 'putContent') || !$driver->putContent($dstRel, $extSvgClean, 'image/svg+xml')) {
+                            $driver->move($dstRel, $srcRel);
+                            return ['status' => 500, 'data' => ['success' => false, 'error' => __t('api.err_move_failed')]];
+                        }
+                    }
                     return ['status' => 200, 'data' => [
                         'success'  => true,
                         'new_path' => 'ext://' . (int)$ext_src['mount_id'] . '/' . $dstRel,
@@ -794,9 +875,20 @@ class FileActions {
                 return ['status' => 409, 'data' => ['success' => false, 'error' => __t('api.err_destination_exists')]];
             }
 
+            $svgPrepRename = null;
+            if (is_file($source_full) && strtolower(pathinfo($destination, PATHINFO_EXTENSION)) === 'svg') {
+                $svgPrepRename = self::prepareSvgFromFile($source_full);
+                if (!$svgPrepRename['ok']) {
+                    return ['status' => 400, 'data' => ['success' => false, 'error' => 'Invalid or unsafe SVG content rejected.']];
+                }
+            }
+
             if (@rename($source_full, $destination)) {
-                if (is_file($destination) && strtolower(pathinfo($destination, PATHINFO_EXTENSION)) === 'svg') {
-                    SecurityManager::sanitizeSvgContent($destination);
+                if ($svgPrepRename !== null && !$svgPrepRename['is_e2ee']) {
+                    if ($svgPrepRename['clean'] === null || @file_put_contents($destination, $svgPrepRename['clean'], LOCK_EX) === false) {
+                        @rename($destination, $source_full);
+                        return ['status' => 400, 'data' => ['success' => false, 'error' => 'Invalid or unsafe SVG content rejected.']];
+                    }
                 }
                 $new_rel = PathValidator::getRelativePath($destination, $base_dir);
                 \Atelier\Kernel\FS\FileIndexManager::removePath($project_root, $source_rel);
@@ -849,6 +941,12 @@ class FileActions {
                 if (FormatRegistry::isForbiddenExtension($dest_ext) || FormatRegistry::hasForbiddenDoubleExtension($dest_name)) {
                     return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_forbidden_file_type')]];
                 }
+                if ($dest_ext === 'svg') {
+                    $svgPrepCopy = self::prepareSvgFromFile($source_full);
+                    if (!$svgPrepCopy['ok']) {
+                        return ['status' => 400, 'data' => ['success' => false, 'error' => 'Invalid or unsafe SVG content rejected.']];
+                    }
+                }
             }
 
             // Enforce personal disk quota when copying inside `users/<username>`
@@ -893,21 +991,28 @@ class FileActions {
                         if (is_dir($childSrc) && !DotfileManager::isDirAccessible($childSrc, $base_dir)) {
                             continue;
                         }
+                        if (!is_dir($childSrc)) {
+                            $childExt = strtolower(pathinfo($file, PATHINFO_EXTENSION));
+                            if (FormatRegistry::isForbiddenExtension($childExt) || FormatRegistry::hasForbiddenDoubleExtension($file)) {
+                                continue;
+                            }
+                        }
                         if (!$copy_recursive($childSrc, $dst . '/' . $file)) return false;
                     }
                     return true;
                 }
                 $copied = @copy($src, $dst);
-                if ($copied && strtolower(pathinfo($dst, PATHINFO_EXTENSION)) === 'svg') {
-                    SecurityManager::sanitizeSvgContent($dst);
+                if ($copied && strtolower(pathinfo($dst, PATHINFO_EXTENSION)) === 'svg'
+                    && \Atelier\Kernel\Security\CryptoPolicyService::parseAte2HeaderFromFile($dst) === null) {
+                    if (!SecurityManager::sanitizeSvgContent($dst)) {
+                        @unlink($dst);
+                        return false;
+                    }
                 }
                 return $copied;
             };
 
             if ($copy_recursive($source_full, $destination)) {
-                if (is_file($destination) && strtolower(pathinfo($destination, PATHINFO_EXTENSION)) === 'svg') {
-                    SecurityManager::sanitizeSvgContent($destination);
-                }
                 CacheManager::invalidateDirCache($target_dir_full, $base_dir, $thumb_dir_name);
                 return ['status' => 200, 'data' => [
                     'success'     => true,
@@ -1144,8 +1249,16 @@ class FileActions {
                 if ($ext_bn === '' || $ext_bn[0] === '.' || FormatRegistry::isForbiddenExtension($ext) || FormatRegistry::hasForbiddenDoubleExtension($ext_bn)) {
                     return ['status' => 403, 'data' => ['success' => false, 'error' => __t('api.err_forbidden_file_type')]];
                 }
+                $extPayload = (string)$content;
+                if ($ext === 'svg') {
+                    $cleanExtSvg = SecurityManager::sanitizeSvgString($extPayload);
+                    if ($cleanExtSvg === null) {
+                        return ['status' => 400, 'data' => ['success' => false, 'error' => 'Invalid or unsafe SVG content rejected.']];
+                    }
+                    $extPayload = $cleanExtSvg;
+                }
                 $mime = FormatRegistry::getHttpContentType($ext, $project_root, $media_types);
-                if ($resolved['driver']->putContent($ext_save['rel_path'], (string)$content, $mime)) {
+                if ($resolved['driver']->putContent($ext_save['rel_path'], $extPayload, $mime)) {
                     return ['status' => 200, 'data' => ['success' => true, 'message' => __t('api.msg_file_saved')]];
                 }
                 return ['status' => 500, 'data' => ['success' => false, 'error' => __t('api.err_file_save_failed')]];
@@ -1201,15 +1314,21 @@ class FileActions {
                 }
             }
 
+            $payloadToWrite = (string)$content;
+            if ($ext === 'svg') {
+                $cleanSvg = SecurityManager::sanitizeSvgString($payloadToWrite);
+                if ($cleanSvg === null) {
+                    return ['status' => 400, 'data' => ['success' => false, 'error' => 'Invalid or unsafe SVG content rejected.']];
+                }
+                $payloadToWrite = $cleanSvg;
+            }
+
             if (is_file($file_full)) {
                 $rel_v = PathValidator::getRelativePath($file_full, $base_dir);
                 \Atelier\Kernel\FS\TrashAndVersioningManager::snapshotBeforeOverwrite($project_root, $file_full, $rel_v);
             }
 
-            if (@file_put_contents($file_full, (string)$content, LOCK_EX) !== false) {
-                if ($ext === 'svg') {
-                    SecurityManager::sanitizeSvgContent($file_full);
-                }
+            if (@file_put_contents($file_full, $payloadToWrite, LOCK_EX) !== false) {
                 \Atelier\Kernel\FS\FileIndexManager::upsertFile($project_root, $base_dir, $file_full, $media_types);
                 if ($is_allowed_dotfile) {
                     $dir = dirname($file_full);
@@ -1358,6 +1477,50 @@ class FileActions {
             }
         }
         return false;
+    }
+
+    /**
+     * Pre-validates and sanitizes an SVG file on disk (fail-closed, SEC-2026-H10).
+     * Preserves genuine `ATE2` Zero-Knowledge E2EE envelopes without corrupting ciphertext.
+     *
+     * @return array{ok: bool, is_e2ee: bool, clean: ?string}
+     */
+    private static function prepareSvgFromFile(string $absPath): array {
+        if (!is_file($absPath) || is_link($absPath) || !is_readable($absPath)) {
+            return ['ok' => false, 'is_e2ee' => false, 'clean' => null];
+        }
+        if (\Atelier\Kernel\Security\CryptoPolicyService::parseAte2HeaderFromFile($absPath) !== null) {
+            return ['ok' => true, 'is_e2ee' => true, 'clean' => null];
+        }
+        $sz = @filesize($absPath);
+        if ($sz === false || $sz <= 0 || $sz > SecurityManager::MAX_SVG_BYTES) {
+            return ['ok' => false, 'is_e2ee' => false, 'clean' => null];
+        }
+        $raw = @file_get_contents($absPath);
+        if (!is_string($raw)) {
+            return ['ok' => false, 'is_e2ee' => false, 'clean' => null];
+        }
+        $clean = SecurityManager::sanitizeSvgString($raw);
+        if ($clean === null) {
+            return ['ok' => false, 'is_e2ee' => false, 'clean' => null];
+        }
+        return ['ok' => true, 'is_e2ee' => false, 'clean' => $clean];
+    }
+
+    /**
+     * Checks whether an in-memory buffer carries a structurally valid `ATE2` v1 E2EE framing header.
+     */
+    private static function isValidAte2Buffer(string $buf): bool {
+        if (strlen($buf) < 10 || substr($buf, 0, 4) !== 'ATE2' || ord($buf[4]) !== 1) {
+            return false;
+        }
+        $unpacked = @unpack('Nlen', substr($buf, 5, 4));
+        $hLen = is_array($unpacked) ? (int)($unpacked['len'] ?? 0) : 0;
+        if ($hLen <= 0 || $hLen > 65536 || strlen($buf) < (9 + $hLen)) {
+            return false;
+        }
+        $hdr = @json_decode(substr($buf, 9, $hLen), true);
+        return is_array($hdr);
     }
 
     /**

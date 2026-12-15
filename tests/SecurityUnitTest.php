@@ -144,6 +144,7 @@ class SecurityUnitTestSuite {
         $this->testSec2026H07FfmpegFfprobeProtocolWhitelistAndImageMagick();
         $this->testSec2026H08CloudImporterPrivateDotDirAndSha256Oracle();
         $this->testSec2026H09DeliveryGalleryImplicitPrivateSubfolderIsolation();
+        $this->testSec2026H10SvgSanitizerFailClosedAndBypassClosures();
 
         $_SESSION = $saved_session;
 
@@ -8074,6 +8075,9 @@ HTACCESS;
                 $za = new \ZipArchive();
                 if ($za->open($zipOkRes['zip_path']) === true) {
                     $zipContainsOnlyFav = ($za->numFiles === 1 && $za->locateName('DSC_0001.jpg') !== false && $za->locateName('DSC_0002.jpg') === false);
+                    $za->close();
+                }
+                @unlink($zipOkRes['zip_path']);
             }
 
             $this->assert(
@@ -8438,7 +8442,7 @@ HTACCESS;
             $wipedKey = (string)($loadedAfterOriginChange['profiles'][0]['api_key_enc'] ?? ($loadedAfterOriginChange['profiles'][0]['api_key'] ?? ''));
 
             $svgTmp = $tmpRoot . '/smil_test.svg';
-            file_put_contents($svgTmp, '<svg xmlns="http://www.w3.org/2000/svg"><a href="data:text/html,<script>alert(1)</script>"><rect width="10" height="10"/></a><animate attributeName="href" to="javascript:alert(1)"/></svg>');
+            file_put_contents($svgTmp, '<svg xmlns="http://www.w3.org/2000/svg"><a href="data:text/html,&lt;script&gt;alert(1)&lt;/script&gt;"><rect width="10" height="10"/></a><animate attributeName="href" to="javascript:alert(1)"/></svg>');
             \Atelier\Kernel\Security\SecurityManager::sanitizeSvgContent($svgTmp);
             $svgClean = (string)@file_get_contents($svgTmp);
 
@@ -10743,6 +10747,197 @@ PHPCODE;
                 && $resolveOk
                 && ($zipPrivRej['status'] ?? 0) === 400
                 && $zipCleanOk
+            );
+        } finally {
+            $_SESSION = $savedSess;
+            \Atelier\Kernel\Data\AtelierStore::resetCache();
+            if (is_dir($tmpRoot)) $this->recursive_rmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-H10: Fail-closed allowlist SVG sanitizer, `<style>`/`<feImage>`/DTD stripping,
+     * `.svgz` upload/inline block, FileActions/AutomationEngine enforcement, & `sandbox;` CSP.
+     */
+    private function testSec2026H10SvgSanitizerFailClosedAndBypassClosures(): void {
+        echo "\n🧪 [SEC-2026-H10] Sanitiseur SVG fail-closed, liste blanche, .svgz & CSP sandbox...\n";
+
+        $savedSess = $_SESSION;
+        $tmpRoot = sys_get_temp_dir() . '/atelier_h10_' . bin2hex(random_bytes(4));
+        @mkdir($tmpRoot . '/config', 0755, true);
+        @mkdir($tmpRoot . '/storage', 0755, true);
+        @mkdir($tmpRoot . '/docs', 0755, true);
+
+        try {
+            // 1. Fail-closed on malformed XML, unclosed DOCTYPE, non-SVG root, and gzipped .svgz bytes
+            $malformed = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" <script>alert(1)</script></svg>';
+            $unclosedDtd = '<!DOCTYPE svg [ <!ENTITY x "1"><svg xmlns="http://www.w3.org/2000/svg"/>';
+            $nonSvgRoot = '<html xmlns="http://www.w3.org/1999/xhtml"><script>alert(1)</script></html>';
+            $gzippedSvg = function_exists('gzencode')
+                ? (string)gzencode('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+                : "\x1F\x8B\x08\x00fakegzip";
+
+            $failClosedOk = \Atelier\Kernel\Security\SecurityManager::sanitizeSvgString($malformed) === null
+                && \Atelier\Kernel\Security\SecurityManager::sanitizeSvgString($unclosedDtd) === null
+                && \Atelier\Kernel\Security\SecurityManager::sanitizeSvgString($nonSvgRoot) === null
+                && \Atelier\Kernel\Security\SecurityManager::sanitizeSvgString($gzippedSvg) === null;
+
+            $badDiskFile = $tmpRoot . '/bad_malformed.svg';
+            file_put_contents($badDiskFile, $malformed);
+            $failClosedDiskOk = \Atelier\Kernel\Security\SecurityManager::sanitizeSvgContent($badDiskFile) === false;
+
+            // 2. Stateful DTD subset with nested `>` / quoted `"]>"` + strict allowlist (strips <style>, <feImage>, CSS escapes, external hrefs, PI)
+            $trickySvg = <<<'SVG'
+<?xml version="1.0" encoding="UTF-8"?>
+<?xml-stylesheet type="text/xsl" href="https://evil.test/x.xsl"?>
+<!DOCTYPE svg [
+  <!ENTITY q "]>">
+  <!ENTITY xxe SYSTEM "file:///etc/passwd">
+]>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 100 100" onload="alert(1)">
+  <style>@import url(https://evil.test/leak.css); rect { fill: url(https://evil.test/s); }</style>
+  <defs>
+    <linearGradient id="g1"><stop offset="0%" stop-color="#112233"/></linearGradient>
+    <filter id="f1"><feImage href="http://169.254.169.254/latest/meta-data/"/><feGaussianBlur stdDeviation="2"/></filter>
+  </defs>
+  <rect id="r1" width="50" height="50" fill="url(#g1)" style="fill: url(https://evil.test/css); opacity: 0.75;"/>
+  <circle cx="20" cy="20" r="10" style="fill:\75rl(https://evil.test/esc)"/>
+  <image href="https://evil.test/pixel.png" width="10" height="10"/>
+  <image href="data:image/svg+xml;base64,PHN2Zz48c2NyaXB0PmFsZXJ0KDEpPC9zY3JpcHQ+PC9zdmc+" width="10" height="10"/>
+  <image href="data:image/png;base64,iVBORw0KGgo=" width="10" height="10"/>
+  <use xlink:href="https://evil.test/ext.svg#a"/>
+  <use xlink:href="#r1"/>
+  <a xlink:href="javascript:alert(1)"><text x="5" y="15">&xxe;Hello</text></a>
+  <foreignObject><div xmlns="http://www.w3.org/1999/xhtml"><script>alert(2)</script></div></foreignObject>
+  <animate attributeName="href" to="javascript:alert(3)"/>
+</svg>
+SVG;
+            $cleanTricky = \Atelier\Kernel\Security\SecurityManager::sanitizeSvgString($trickySvg);
+            $allowlistOk = is_string($cleanTricky)
+                && stripos($cleanTricky, '<style') === false
+                && stripos($cleanTricky, '@import') === false
+                && stripos($cleanTricky, '<feimage') === false
+                && stripos($cleanTricky, '169.254.169.254') === false
+                && stripos($cleanTricky, 'evil.test') === false
+                && stripos($cleanTricky, 'xml-stylesheet') === false
+                && stripos($cleanTricky, '<!DOCTYPE') === false
+                && stripos($cleanTricky, '<!ENTITY') === false
+                && stripos($cleanTricky, 'javascript:') === false
+                && stripos($cleanTricky, 'data:image/svg+xml') === false
+                && stripos($cleanTricky, 'onload') === false
+                && stripos($cleanTricky, '<foreignobject') === false
+                && stripos($cleanTricky, '<animate') === false
+                && stripos($cleanTricky, '<script') === false
+                && stripos($cleanTricky, 'url(#g1)') !== false
+                && stripos($cleanTricky, 'data:image/png;base64,iVBORw0KGgo=') !== false
+                && stripos($cleanTricky, 'href="#r1"') !== false
+                && stripos($cleanTricky, '<fegaussianblur') !== false;
+
+            // 3. `.svgz` forbidden in FormatRegistry + FileActions save/rename/copy fail-closed
+            $svgzForbiddenOk = \Atelier\Kernel\Media\FormatRegistry::isForbiddenExtension('svgz') === true;
+
+            $_SESSION = ['is_admin' => true, 'atelier_admin_logged' => true, 'user_role' => 'superadmin'];
+            $ctx = [
+                'base_dir'      => $tmpRoot,
+                'project_root'  => $tmpRoot,
+                'ignore_list'   => [],
+                'media_types'   => [],
+                'thumbnail_dir' => '.thumbnails'
+            ];
+
+            $saveSvgzRes = \Atelier\Kernel\Actions\FileActions::handle('save_text_file', [
+                'file'    => 'docs/vector.svgz',
+                'content' => $gzippedSvg
+            ], $ctx);
+            $saveBadSvgRes = \Atelier\Kernel\Actions\FileActions::handle('save_text_file', [
+                'file'    => 'docs/broken.svg',
+                'content' => $malformed
+            ], $ctx);
+            $saveGoodSvgRes = \Atelier\Kernel\Actions\FileActions::handle('save_text_file', [
+                'file'    => 'docs/clean.svg',
+                'content' => '<svg xmlns="http://www.w3.org/2000/svg"><style>@import url(https://evil.test/a.css);</style><rect width="12" height="12"/></svg>'
+            ], $ctx);
+            $savedCleanSvg = is_file($tmpRoot . '/docs/clean.svg') ? (string)@file_get_contents($tmpRoot . '/docs/clean.svg') : '';
+
+            // Rename & copy of malformed .txt -> .svg MUST fail closed (400) without touching source or creating .svg
+            file_put_contents($tmpRoot . '/docs/payload.txt', $malformed);
+            $renBadRes = \Atelier\Kernel\Actions\FileActions::handle('rename_item', [
+                'source'   => 'docs/payload.txt',
+                'new_name' => 'payload.svg'
+            ], $ctx);
+            $renSvgzRes = \Atelier\Kernel\Actions\FileActions::handle('rename_item', [
+                'source'   => 'docs/payload.txt',
+                'new_name' => 'payload.svgz'
+            ], $ctx);
+            $copyBadRes = \Atelier\Kernel\Actions\FileActions::handle('copy_item', [
+                'source'     => 'docs/payload.txt',
+                'target_dir' => 'docs',
+                'new_name'   => 'copied_bad.svg'
+            ], $ctx);
+
+            $fileActionsOk = ($saveSvgzRes['status'] ?? 0) === 403
+                && !file_exists($tmpRoot . '/docs/vector.svgz')
+                && ($saveBadSvgRes['status'] ?? 0) === 400
+                && !file_exists($tmpRoot . '/docs/broken.svg')
+                && ($saveGoodSvgRes['status'] ?? 0) === 200
+                && stripos($savedCleanSvg, '<style') === false
+                && stripos($savedCleanSvg, '<rect') !== false
+                && ($renBadRes['status'] ?? 0) === 400
+                && file_exists($tmpRoot . '/docs/payload.txt')
+                && !file_exists($tmpRoot . '/docs/payload.svg')
+                && ($renSvgzRes['status'] ?? 0) === 403
+                && ($copyBadRes['status'] ?? 0) === 400
+                && !file_exists($tmpRoot . '/docs/copied_bad.svg');
+
+            // 4. AutomationEngine::runActionMoveRename fail-closed on .txt -> .svg / .svgz
+            $refAuto = new \ReflectionMethod(\Atelier\Kernel\Automation\AutomationEngine::class, 'runActionMoveRename');
+            if (PHP_VERSION_ID < 80100) {
+                $refAuto->setAccessible(true);
+            }
+            $autoBadRes = $refAuto->invoke(null, $tmpRoot, $tmpRoot, null, 'docs/payload.txt', ['rename_template' => '{stem}.svg']);
+            $autoSvgzRes = $refAuto->invoke(null, $tmpRoot, $tmpRoot, null, 'docs/payload.txt', ['rename_template' => '{stem}.svgz']);
+
+            file_put_contents($tmpRoot . '/docs/dirty_auto.txt', '<svg xmlns="http://www.w3.org/2000/svg"><style>body{background:red}</style><script>alert(1)</script><circle r="5"/></svg>');
+            $autoSanRes = $refAuto->invoke(null, $tmpRoot, $tmpRoot, null, 'docs/dirty_auto.txt', ['rename_template' => '{stem}.svg']);
+            $autoSanDisk = is_file($tmpRoot . '/docs/dirty_auto.svg') ? (string)@file_get_contents($tmpRoot . '/docs/dirty_auto.svg') : '';
+            $automationOk = empty($autoBadRes['success'])
+                && !file_exists($tmpRoot . '/docs/payload.svg')
+                && empty($autoSvgzRes['success'])
+                && !file_exists($tmpRoot . '/docs/payload.svgz')
+                && !empty($autoSanRes['success'])
+                && stripos($autoSanDisk, '<style') === false
+                && stripos($autoSanDisk, '<script') === false
+                && stripos($autoSanDisk, '<circle') !== false;
+
+            // 5. Endpoint & server CSP/svgz invariants
+            $thumbSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/thumb.php');
+            $deliverySrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/delivery.php');
+            $webappSrc = (string)@file_get_contents($this->base_dir . '/system/endpoints/webapp.php');
+
+            // Every literal Content-Security-Policy string in thumb.php (direct headers & $ext_svg_csp) must include `sandbox;`
+            preg_match_all('/(?:Content-Security-Policy:\s*|\$ext_svg_csp\s*=\s*")([^"\r\n]+)/i', $thumbSrc, $thumbCsps);
+            $literalCsps = array_filter($thumbCsps[1] ?? [], static fn(string $v): bool => stripos($v, '$ext_svg_csp') === false);
+            $allThumbCspsSandboxed = !empty($literalCsps);
+            foreach ($literalCsps as $cspVal) {
+                if (stripos($cspVal, 'sandbox') === false) {
+                    $allThumbCspsSandboxed = false;
+                }
+            }
+            $endpointsOk = $allThumbCspsSandboxed
+                && strpos($thumbSrc, 'SecurityManager::sanitizeSvgString') !== false
+                && strpos($thumbSrc, '$is_svgz = ($ext_lower === \'svgz\')') !== false
+                && strpos($deliverySrc, "'svgz', 'xml'") !== false
+                && strpos($webappSrc, "if (\$ext === 'svgz')") !== false;
+
+            $this->assert(
+                "SEC-2026-H10: Sanitiseur SVG fail-closed + liste blanche stricte (<style>/<feImage>/DTD/CSS), blocage .svgz, garde-fous FileActions/AutomationEngine & CSP sandbox;",
+                $failClosedOk
+                && $failClosedDiskOk
+                && $allowlistOk
+                && $svgzForbiddenOk
+                && $fileActionsOk
+                && $automationOk
+                && $endpointsOk
             );
         } finally {
             $_SESSION = $savedSess;
