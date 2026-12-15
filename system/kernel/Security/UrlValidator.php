@@ -152,6 +152,21 @@ class UrlValidator {
      * Validates a URL when admin explicitly allows private LAN services (e.g. Ollama, MinIO, NAS),
      * while STILL blocking cloud metadata hosts/IPs (IPv4+IPv6+mapped+NAT64) and pinning DNS IPs.
      */
+    /**
+     * SEC-2026-L01: Detects non-canonical IPv4 literal notations accepted by libc/cURL
+     * (single-label decimal/hex/octal like 2130706433 or 0x7f000001, short dotted forms
+     * like 127.1 / 127.0.1, octal-prefixed octets like 0177.0.0.1, or hex octets like 0x7f.0.0.1).
+     */
+    private static function isNonCanonicalIpv4Literal(string $hostLower): bool {
+        if (preg_match('/^(0x[0-9a-f]+|\d+)$/i', $hostLower)) {
+            return true;
+        }
+        if (preg_match('/^(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){1,3}$/i', $hostLower)) {
+            return true;
+        }
+        return false;
+    }
+
     public static function resolveAndValidateLanUrl(string $url): ?array {
         if ($url === '' || preg_match('/[\x00-\x1f\x7f]/', $url) || !filter_var($url, FILTER_VALIDATE_URL)) {
             return null;
@@ -178,7 +193,7 @@ class UrlValidator {
             return ['url' => $url, 'scheme' => $scheme, 'host' => $rawHost, 'port' => $port, 'ips' => [$rawHost]];
         }
 
-        if (preg_match('/^(0x[0-9a-f]+|\d+)$/i', $hostLower)) {
+        if (self::isNonCanonicalIpv4Literal($hostLower)) {
             return null;
         }
 
@@ -276,8 +291,8 @@ class UrlValidator {
             ];
         }
 
-        // Reject non-standard integer/octal/hex IP representations (e.g. 2130706433, 0x7f000001)
-        if (preg_match('/^(0x[0-9a-f]+|\d+)$/i', $host_lower)) {
+        // Reject non-standard integer/octal/hex/short IPv4 representations (e.g. 2130706433, 0x7f000001, 0177.0.0.1, 127.1)
+        if (self::isNonCanonicalIpv4Literal($host_lower)) {
             return null;
         }
 
@@ -365,7 +380,8 @@ class UrlValidator {
         $port = (int)($resolved['port'] ?? 443);
         $ips = is_array($resolved['ips'] ?? null) ? $resolved['ips'] : [];
         $pinnedIp = !empty($ips) ? (string)$ips[0] : '';
-        $curlResolve = ($host !== '' && $port > 0 && $pinnedIp !== '')
+        // SEC-2026-L01: Never emit CURLOPT_RESOLVE when $host is already a direct IP literal
+        $curlResolve = ($host !== '' && !filter_var($host, FILTER_VALIDATE_IP) && $port > 0 && $pinnedIp !== '')
             ? ($host . ':' . $port . ':' . (strpos($pinnedIp, ':') !== false ? '[' . $pinnedIp . ']' : $pinnedIp))
             : '';
 

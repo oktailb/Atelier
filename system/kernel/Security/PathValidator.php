@@ -130,7 +130,23 @@ class PathValidator {
         if ($filename === '.' || $filename === '..' || empty($filename)) {
             return null;
         }
-        return $resolved_parent_clean . '/' . $filename;
+        $candidate = $resolved_parent_clean . '/' . $filename;
+        // Security (SEC-2026-L01): Reject existing or dangling leaf symlinks even when $must_exist is false
+        if (@is_link($candidate)) {
+            return null;
+        }
+        if (file_exists($candidate)) {
+            $real_cand = realpath($candidate);
+            if ($real_cand === false) {
+                return null;
+            }
+            $real_cand_clean = str_replace('\\', '/', $real_cand);
+            if (strpos($real_cand_clean, $real_root . '/') !== 0) {
+                return null;
+            }
+            return $real_cand_clean;
+        }
+        return $candidate;
     }
 
     /**

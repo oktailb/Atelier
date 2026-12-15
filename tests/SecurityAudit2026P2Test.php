@@ -39,6 +39,7 @@ class SecurityAudit2026P2Suite {
         $this->testSec2026M13CredentialVaultFlockUmaskAadAndAtomicKms();
         $this->testSec2026M14BackupHmacMaintenanceAndUpdateRollback();
         $this->testSec2026M15InfraParityPermissionsAndCicd();
+        $this->testSec2026L01PathSymlinkAndNonCanonicalIpv4();
     }
 
     /**
@@ -550,6 +551,63 @@ class SecurityAudit2026P2Suite {
         $this->assert(
             "SEC-2026-M15: Parité WebDAV (.htaccess/dav.php), .htaccess défense-en-profondeur, perms 0700/0600, Dockerfile @sha256 & CI/SAST durcis",
             $davOk && $denyOk && $permOk && $dockerOk && $ciOk
+        );
+    }
+
+    /**
+     * SEC-2026-L01:
+     *   1. `PathValidator::canonicalize(..., must_exist=false)` rejects leaf symlinks (`is_link($candidate)`).
+     *   2. `UrlValidator` explicitly rejects octal/hex/short IPv4 literals (`0177.0.0.1`, `127.1`, `127.0.1`, `0x7f.0.0.1`)
+     *      in both public and LAN validators, and omits `CURLOPT_RESOLVE` (`curl_resolve === ''`) for direct IP literals.
+     */
+    public function testSec2026L01PathSymlinkAndNonCanonicalIpv4(): void {
+        echo "\n🧪 [SEC-2026-L01] PathValidator (feuille symlink must_exist=false) & UrlValidator (IPv4 octales/courtes & CURLOPT_RESOLVE)...\n";
+
+        $pvSrc = (string)@file_get_contents($this->baseDir . '/system/kernel/Security/PathValidator.php');
+        $pvGuardOk = strpos($pvSrc, '@is_link($candidate)') !== false;
+
+        // Runtime symlink test (when OS permits symlink creation)
+        $tmpRoot = sys_get_temp_dir() . '/atelier_l01_' . bin2hex(random_bytes(4));
+        $tmpMedia = $tmpRoot . '/storage/media';
+        @mkdir($tmpMedia, 0755, true);
+        $outsideFile = $tmpRoot . '/outside_secret.txt';
+        @file_put_contents($outsideFile, 'SECRET');
+        $symlinkRtOk = true;
+        try {
+            if (@symlink($outsideFile, $tmpMedia . '/escape_link.txt')) {
+                $res = \Atelier\Kernel\Security\PathValidator::canonicalize('escape_link.txt', $tmpMedia, false, false);
+                $symlinkRtOk = ($res === null);
+            }
+            $normalNew = \Atelier\Kernel\Security\PathValidator::canonicalize('fresh_file.txt', $tmpMedia, false, false);
+            $symlinkRtOk = $symlinkRtOk && is_string($normalNew) && substr($normalNew, -14) === 'fresh_file.txt';
+        } finally {
+            if (is_dir($tmpRoot)) $this->rrmdir($tmpRoot);
+        }
+
+        // UrlValidator non-canonical IPv4 literals rejected in BOTH public & LAN resolvers
+        $badUrls = [
+            'http://0177.0.0.1/',
+            'http://127.1/',
+            'http://127.0.1/',
+            'http://0x7f.0.0.1/',
+            'http://0177.0000.0000.0001/',
+            'http://2130706433/'
+        ];
+        $urlBadOk = true;
+        foreach ($badUrls as $bu) {
+            if (\Atelier\Kernel\Security\UrlValidator::resolveAndValidateUrl($bu) !== null) $urlBadOk = false;
+            if (\Atelier\Kernel\Security\UrlValidator::resolveAndValidateLanUrl($bu) !== null) $urlBadOk = false;
+        }
+
+        // Direct public IP literal: accepted, and curl_resolve MUST be empty (no CURLOPT_RESOLVE for IP literals)
+        $ipLit = \Atelier\Kernel\Security\UrlValidator::validateExternalUrl('https://1.1.1.1/', false);
+        $lanIpLit = \Atelier\Kernel\Security\UrlValidator::validateExternalUrl('http://192.168.1.10:11434/', true);
+        $resolveOk = !empty($ipLit['valid']) && ($ipLit['curl_resolve'] ?? 'nonempty') === ''
+            && !empty($lanIpLit['valid']) && ($lanIpLit['curl_resolve'] ?? 'nonempty') === '';
+
+        $this->assert(
+            "SEC-2026-L01: PathValidator bloque les feuilles symlinks (must_exist=false) & UrlValidator rejette IPv4 octales/courtes et omet CURLOPT_RESOLVE sur IP littérale",
+            $pvGuardOk && $symlinkRtOk && $urlBadOk && $resolveOk
         );
     }
 }
