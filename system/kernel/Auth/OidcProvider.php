@@ -203,7 +203,8 @@ class OidcProvider {
                 'quota_bytes'       => max(0, (int)($cfg['default_quota_mb'] ?? 0)) * 1024 * 1024,
                 'is_active'         => 1,
                 'approval_status'   => 'approved',
-                'email_verified_at' => time(),
+                // SEC-2026-L03: Only mark email_verified_at when the IdP explicitly asserts email_verified === true
+                'email_verified_at' => (($claims['email_verified'] ?? null) === true) ? time() : null,
                 'create_home'       => true
             ]);
             if (empty($created['success'])) {

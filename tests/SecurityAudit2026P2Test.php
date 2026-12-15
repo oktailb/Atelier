@@ -41,6 +41,7 @@ class SecurityAudit2026P2Suite {
         $this->testSec2026M15InfraParityPermissionsAndCicd();
         $this->testSec2026L01PathSymlinkAndNonCanonicalIpv4();
         $this->testSec2026L02TrustedProxyHeaderGating();
+        $this->testSec2026L03ActivePathAndOidcEmailVerified();
     }
 
     /**
@@ -688,6 +689,44 @@ class SecurityAudit2026P2Suite {
         } finally {
             $_SERVER = $savedServer;
             if (is_dir($tmpRoot)) $this->rrmdir($tmpRoot);
+        }
+    }
+
+    /**
+     * SEC-2026-L03:
+     *   1. `apps/explorer/template.php` hides `$storage_status['active_path']` unless `AuthManager::isAdminLoggedIn()`.
+     *   2. `OidcProvider.php` only populates `email_verified_at` when `($claims['email_verified'] ?? null) === true`.
+     */
+    public function testSec2026L03ActivePathAndOidcEmailVerified(): void {
+        echo "\n🧪 [SEC-2026-L03] Masquage active_path (Explorer) & email_verified_at strict (OidcProvider)...\n";
+
+        $savedSess = $_SESSION;
+        try {
+            // Render Explorer template as anonymous vs admin
+            $storage_status = ['active_path' => '/var/secret/internal/storage/media'];
+            $_SESSION = [];
+            ob_start();
+            include $this->baseDir . '/apps/explorer/template.php';
+            $anonHtml = (string)ob_get_clean();
+
+            $_SESSION = ['atelier_admin_logged' => true, 'is_admin' => true];
+            ob_start();
+            include $this->baseDir . '/apps/explorer/template.php';
+            $adminHtml = (string)ob_get_clean();
+
+            $pathHiddenForAnon = strpos($anonHtml, '/var/secret/internal/storage/media') === false;
+            $pathShownForAdmin = strpos($adminHtml, '/var/secret/internal/storage/media') !== false;
+
+            $oidcSrc = (string)@file_get_contents($this->baseDir . '/system/kernel/Auth/OidcProvider.php');
+            $oidcOk = strpos($oidcSrc, "'email_verified_at' => ((\$claims['email_verified'] ?? null) === true) ? time() : null") !== false
+                && strpos($oidcSrc, "'email_verified_at' => time(),") === false;
+
+            $this->assert(
+                "SEC-2026-L03: active_path masqué aux anonymes dans Explorer & email_verified_at OIDC conditionné à email_verified === true",
+                $pathHiddenForAnon && $pathShownForAdmin && $oidcOk
+            );
+        } finally {
+            $_SESSION = $savedSess;
         }
     }
 }
