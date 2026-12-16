@@ -208,6 +208,23 @@
       return;
     }
 
+    if (msg.type === 'webos:craft-probe') {
+      const found = findCraftApi();
+      postToParent({
+        type: 'webos:craft-ready',
+        callId: msg.callId || null,
+        found: Boolean(found),
+        prefix: found ? found.prefix : '',
+        methods: found ? found.methods : {}
+      });
+      return;
+    }
+
+    if (msg.type === 'webos:craft-rpc' && msg.callId) {
+      handleCraftRpc(msg);
+      return;
+    }
+
     if (msg.requestId && pending.has(msg.requestId)) {
       const entry = pending.get(msg.requestId);
       pending.delete(msg.requestId);
@@ -480,11 +497,209 @@
     };
   } catch (_e) {}
 
+  // 9. Zero-privilege Craft Agent RPC bridge (`craft-web-api` over postMessage for opaque/cross-origin sandboxes)
+  function isCraftHandle(obj) {
+    return Boolean(obj && typeof obj === 'object' && typeof obj.commands === 'function' && typeof obj.execute === 'function');
+  }
+
+  function describeCraftMethods(api) {
+    return {
+      commands: typeof api.commands === 'function',
+      execute: typeof api.execute === 'function',
+      docInspect: typeof api.docInspect === 'function',
+      uiInspect: typeof api.uiInspect === 'function',
+      screenshot: typeof api.screenshot === 'function',
+      request: typeof api.request === 'function'
+    };
+  }
+
+  function findCraftApi() {
+    const candidates = [];
+    if (initCfg.craftPrefix) candidates.push(String(initCfg.craftPrefix));
+    if (initCfg.appId) {
+      candidates.push(String(initCfg.appId));
+      candidates.push(String(initCfg.appId).replace(/[^a-z0-9]/gi, '').toLowerCase());
+    }
+    for (let i = 0; i < candidates.length; i++) {
+      const key = candidates[i];
+      if (!key) continue;
+      try {
+        if (isCraftHandle(window[key])) {
+          return { prefix: key, api: window[key], methods: describeCraftMethods(window[key]) };
+        }
+      } catch (_e) {}
+    }
+    try {
+      const keys = Object.keys(window);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if (!/craft/i.test(key)) continue;
+        try {
+          if (isCraftHandle(window[key])) {
+            return { prefix: key, api: window[key], methods: describeCraftMethods(window[key]) };
+          }
+        } catch (_e) {}
+      }
+    } catch (_e) {}
+    return null;
+  }
+
+  function findBackstageCloseBtn() {
+    if (!window.document || typeof window.document.querySelectorAll !== 'function') return null;
+    try {
+      const direct = window.document.querySelector('[data-backstage-close], [data-action="close-backstage"], .backstage-back, .backstage-close');
+      if (direct && typeof direct.click === 'function') return direct;
+      const buttons = window.document.querySelectorAll('button, [role="button"]');
+      for (let i = 0; i < buttons.length; i++) {
+        const btn = buttons[i];
+        if (!btn || typeof btn.click !== 'function') continue;
+        const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(btn) : null;
+        if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) continue;
+        const txt = String(btn.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt && /^[\s<←‹\u2039\u2190]*((?:revenir|retour)\s+[àa]|back\s+to)(?=\s|$)/i.test(txt)) {
+          return btn;
+        }
+      }
+    } catch (_e) {}
+    return null;
+  }
+
+  async function handleCraftRpc(msg) {
+    const callId = String(msg.callId || '');
+    const method = String(msg.method || '');
+    const args = (msg.args && typeof msg.args === 'object') ? msg.args : {};
+    try {
+      if (method === 'domAction') {
+        const act = String(args.action || '');
+        if (act === 'hasBackstageClose') {
+          postToParent({ type: 'webos:craft-rpc-result', callId, ok: true, result: Boolean(findBackstageCloseBtn()) });
+          return;
+        }
+        if (act === 'clickBackstageClose') {
+          const btn = findBackstageCloseBtn();
+          if (btn) {
+            btn.click();
+            postToParent({ type: 'webos:craft-rpc-result', callId, ok: true, result: true });
+          } else {
+            postToParent({ type: 'webos:craft-rpc-result', callId, ok: true, result: false });
+          }
+          return;
+        }
+        if (act === 'dispatchEscape') {
+          const doc = window.document;
+          const canvas = doc && typeof doc.querySelector === 'function' ? doc.querySelector('canvas') : null;
+          if (typeof window.KeyboardEvent === 'function') {
+            const mkEsc = (t) => new window.KeyboardEvent(t, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true });
+            if (typeof window.focus === 'function') window.focus();
+            if (canvas && typeof canvas.focus === 'function') canvas.focus();
+            [window, doc, canvas].filter(Boolean).forEach((el) => {
+              if (typeof el.dispatchEvent === 'function') {
+                el.dispatchEvent(mkEsc('keydown'));
+                el.dispatchEvent(mkEsc('keyup'));
+              }
+            });
+          }
+          postToParent({ type: 'webos:craft-rpc-result', callId, ok: true, result: true });
+          return;
+        }
+        if (act === 'repaintCanvas') {
+          const doc = window.document;
+          const canvas = doc && typeof doc.querySelector === 'function' ? doc.querySelector('canvas') : null;
+          if (canvas && typeof canvas.dispatchEvent === 'function') {
+            if (typeof window.PointerEvent === 'function') {
+              canvas.dispatchEvent(new window.PointerEvent('pointermove', { clientX: 20, clientY: 20, bubbles: true }));
+            } else if (typeof window.MouseEvent === 'function') {
+              canvas.dispatchEvent(new window.MouseEvent('mousemove', { clientX: 20, clientY: 20, bubbles: true }));
+            }
+          }
+          if (typeof window.Event === 'function' && typeof window.dispatchEvent === 'function') {
+            window.dispatchEvent(new window.Event('resize'));
+          }
+          postToParent({ type: 'webos:craft-rpc-result', callId, ok: true, result: true });
+          return;
+        }
+        postToParent({ type: 'webos:craft-rpc-result', callId, ok: false, error: `Unknown domAction '${act}'.` });
+        return;
+      }
+
+      const found = findCraftApi();
+      if (!found || !found.api) {
+        postToParent({ type: 'webos:craft-rpc-result', callId, ok: false, error: 'Craft API not yet available in iframe.' });
+        return;
+      }
+      const api = found.api;
+      let res;
+      if (method === 'commands') {
+        res = await api.commands();
+      } else if (method === 'execute') {
+        res = await api.execute(String(args.cmd || ''), args.params || {});
+      } else if (method === 'docInspect') {
+        if (typeof api.docInspect !== 'function') throw new Error('docInspect() not supported.');
+        res = await api.docInspect(args.params || {});
+      } else if (method === 'uiInspect') {
+        if (typeof api.uiInspect !== 'function') throw new Error('uiInspect() not supported.');
+        res = await api.uiInspect(args.params || {});
+      } else if (method === 'request') {
+        if (typeof api.request !== 'function') throw new Error('request() not supported.');
+        res = await api.request(String(args.rpcMethod || ''), args.params || {});
+      } else if (method === 'screenshot') {
+        if (typeof api.screenshot === 'function') {
+          try { res = await api.screenshot(args.params || {}); } catch (_e) { res = null; }
+        }
+        if (!res && window.document && typeof window.document.querySelector === 'function') {
+          const canvas = window.document.querySelector('canvas');
+          if (canvas && typeof canvas.toDataURL === 'function' && canvas.width > 0 && canvas.height > 0) {
+            res = canvas.toDataURL('image/png');
+          }
+        }
+      } else {
+        throw new Error(`Unsupported Craft RPC method '${method}'.`);
+      }
+      postToParent({ type: 'webos:craft-rpc-result', callId, ok: true, result: res });
+    } catch (err) {
+      postToParent({
+        type: 'webos:craft-rpc-result',
+        callId,
+        ok: false,
+        error: (err && err.message) ? err.message : String(err || 'Craft RPC failed.')
+      });
+    }
+  }
+
+  let craftAnnounced = false;
+  function tryAnnounceCraftReady() {
+    if (craftAnnounced) return true;
+    const found = findCraftApi();
+    if (!found) return false;
+    craftAnnounced = true;
+    postToParent({
+      type: 'webos:craft-ready',
+      found: true,
+      prefix: found.prefix,
+      methods: found.methods
+    });
+    return true;
+  }
+
   // 8. Forward WASM boot lifecycle & runtime errors to Atelier boot overlay
   try {
     window.addEventListener('TrunkApplicationStarted', () => {
       postToParent({ type: 'webos:boot-ready' });
+      if (!tryAnnounceCraftReady()) {
+        let tries = 0;
+        const t = setInterval(() => {
+          tries += 1;
+          if (tryAnnounceCraftReady() || tries >= 40) clearInterval(t);
+        }, 250);
+      }
     });
+    if (!tryAnnounceCraftReady() && typeof setInterval === 'function') {
+      let pollTicks = 0;
+      const pollTimer = setInterval(() => {
+        pollTicks += 1;
+        if (tryAnnounceCraftReady() || pollTicks >= 120) clearInterval(pollTimer);
+      }, 250);
+    }
     window.addEventListener('error', (evt) => {
       const msg = (evt && (evt.message || (evt.error && evt.error.message))) || 'Runtime error';
       postToParent({ type: 'webos:boot-error', message: String(msg) });

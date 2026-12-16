@@ -267,7 +267,19 @@ if (is_file($shimFile)) {
     $shimCode = (string)@file_get_contents($shimFile);
     if ($shimCode !== '') {
         $vfsDecl = $manifest['vfsBridge'] ?? true;
-        $shimCfg = ['enabled' => true, 'hookOpen' => true, 'hookSave' => true];
+        $craftPrefix = '';
+        if (isset($manifest['hostBridge']['prefix']) && is_string($manifest['hostBridge']['prefix'])) {
+            $craftPrefix = trim($manifest['hostBridge']['prefix']);
+        } elseif (isset($manifest['craftApiPrefix']) && is_string($manifest['craftApiPrefix'])) {
+            $craftPrefix = trim($manifest['craftApiPrefix']);
+        }
+        $shimCfg = [
+            'enabled'     => true,
+            'hookOpen'    => true,
+            'hookSave'    => true,
+            'appId'       => $appId,
+            'craftPrefix' => $craftPrefix
+        ];
         if ($vfsDecl === false) {
             $shimCfg = ['enabled' => false, 'hookOpen' => false, 'hookSave' => false];
         } elseif (is_array($vfsDecl)) {

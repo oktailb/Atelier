@@ -8301,6 +8301,111 @@ try {
           regIconOk && regOpaquePolicyOk && regShimFlowOk,
           `icon=${regIconOk},opaque=${regOpaquePolicyOk},shim=${regShimFlowOk}`
         );
+
+        // REG-C05-AGENT: Full Craft AI Copilot RPC (`craft_commands`, `craft_execute_batch`, `craft_doc_inspect`, `craft_screenshot`)
+        // over opaque ('null') sandboxed iframe via webapp-vfs-shim.js + WebAppAgentBridge
+        const regAgentSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppAgentBridge.js'), 'utf8');
+        const parentMsgListeners = [];
+        const agentHostWin = {
+          location: { origin: 'https://atelier.local', href: 'https://atelier.local/' },
+          ATELIER_HARDENING_POLICY: { external_apps_origin: '' },
+          addEventListener: (t, fn) => { if (t === 'message') parentMsgListeners.push(fn); },
+          removeEventListener: () => {},
+          sys: {}
+        };
+        new Function('window', regHostSrc)(agentHostWin);
+        new Function('window', regAgentSrc)(agentHostWin);
+        const wcInst = new agentHostWin.StandaloneWebAppInstance({
+          id: 'wordcraft',
+          name: 'WordCraft',
+          html_entry: 'apps/external/wordcraft/index.html',
+          manifest: { id: 'wordcraft', source: 'external', entry: { html: 'apps/external/wordcraft/index.html' } }
+        });
+        agentHostWin.sys.webAppHost = {
+          instances: new Map([['wordcraft', wcInst]]),
+          get: (id) => (id === 'wordcraft' ? wcInst : null)
+        };
+        agentHostWin.sys.webAppAgentBridge.init();
+
+        const wcLog = [];
+        let wcDocText = '';
+        const wcIframeListeners = [];
+        const wcCanvas = { width: 800, height: 600, toDataURL: () => 'data:image/png;base64,' + 'A'.repeat(96), dispatchEvent: () => {} };
+        const wcIframeWin = {
+          __ATELIER_VFS_SHIM_CFG__: { enabled: true, hookOpen: true, hookSave: true, appId: 'wordcraft', craftPrefix: 'wordcraft' },
+          get location() { throw new Error('SecurityError: Blocked a frame with origin from accessing a cross-origin frame.'); },
+          document: { querySelector: (sel) => (sel === 'canvas' ? wcCanvas : null), querySelectorAll: () => [], addEventListener: () => {} },
+          Event,
+          wordcraft: {
+            commands: async () => ({
+              ok: true,
+              result: [
+                { id: 'file.new', label: 'New Document', enabled: true, params: { template: 'blank' } },
+                { id: 'text.insert', label: 'Insert Text', enabled: true, params: { text: 'string' } }
+              ]
+            }),
+            execute: async (cmd, params) => {
+              wcLog.push({ cmd, params });
+              if (cmd === 'text.insert') wcDocText += String((params && params.text) || '');
+              return { ok: true, result: { applied: cmd } };
+            },
+            docInspect: async () => ({ ok: true, result: { text: wcDocText, paragraphs: 1 } }),
+            uiInspect: async () => ({ ok: true, result: { backstage_open: false } })
+          },
+          addEventListener: (t, fn) => { if (t === 'message') wcIframeListeners.push(fn); },
+          postMessage: (data) => {
+            wcIframeListeners.forEach((fn) => fn({ source: wcIframeWin.parent, origin: 'https://atelier.local', data }));
+          }
+        };
+        wcInst.getIframeElement = () => ({ contentWindow: wcIframeWin });
+        wcIframeWin.parent = {
+          postMessage: (data) => {
+            parentMsgListeners.forEach((fn) => fn({ source: wcIframeWin, origin: 'null', data }));
+          }
+        };
+
+        // Load shim inside simulated opaque WordCraft iframe -> automatically announces webos:craft-ready!
+        new Function('window', regShimSrc)(wcIframeWin);
+
+        const extCtxs = agentHostWin.sys.webAppAgentBridge.collectExternalContexts();
+        const dynTools = agentHostWin.sys.webAppAgentBridge.getDynamicTools('autonomous_app', new Set());
+        const findTool = (name) => dynTools.find((t) => t.name === name);
+        const tCmds = findTool('craft_commands');
+        const tBatch = findTool('craft_execute_batch');
+        const tInspect = findTool('craft_doc_inspect');
+        const tShot = findTool('craft_screenshot');
+
+        const cmdsRes = tCmds ? await tCmds.handler({ app_id: 'wordcraft', filter: 'file,text' }, { disabledApps: new Set() }) : null;
+        const batchRes = tBatch ? await tBatch.handler({
+          app_id: 'wordcraft',
+          steps: [
+            { command: 'file.new', params: { template: 'blank' } },
+            { command: 'text.insert', params: { text: 'Atelier WebOS Overview' } }
+          ]
+        }, { disabledApps: new Set() }) : null;
+        const inspectRes = tInspect ? await tInspect.handler({ app_id: 'wordcraft' }, { disabledApps: new Set() }) : null;
+        const shotRes = tShot ? await tShot.handler({ app_id: 'wordcraft' }, { disabledApps: new Set() }) : null;
+
+        // Spoofed event.source MUST NOT register a fake Craft app
+        parentMsgListeners.forEach((fn) => fn({
+          source: {},
+          origin: 'null',
+          data: { type: 'webos:craft-ready', found: true, prefix: 'evilcraft', methods: { commands: true, execute: true } }
+        }));
+        const spoofBlocked = !agentHostWin.sys.webAppAgentBridge.remoteCraftByApp.has('evilcraft');
+
+        const regAgentCraftOk = extCtxs.wordcraft && extCtxs.wordcraft.agent_protocol === 'craft-web-api'
+          && Boolean(tCmds && tBatch && tInspect && tShot)
+          && Boolean(cmdsRes && cmdsRes.success && cmdsRes.returned === 2)
+          && Boolean(batchRes && batchRes.success && wcLog.some((e) => e.cmd === 'file.new') && wcLog.some((e) => e.cmd === 'text.insert'))
+          && Boolean(inspectRes && inspectRes.success && inspectRes.document && inspectRes.document.text === 'Atelier WebOS Overview')
+          && Boolean(shotRes && shotRes.success && shotRes._vision_image && shotRes._vision_image.data.length === 96)
+          && spoofBlocked;
+
+        assert("REG-C05-AGENT (Compagnon IA -> WordCraft/Craft API via postMessage sur sandbox opaque 'null': craft_commands, craft_execute_batch, craft_doc_inspect, craft_screenshot + anti-spoof)",
+          regAgentCraftOk,
+          `proto=${extCtxs.wordcraft && extCtxs.wordcraft.agent_protocol},cmds=${cmdsRes && cmdsRes.success},batch=${batchRes && batchRes.success},doc=${inspectRes && inspectRes.document && inspectRes.document.text},shot=${shotRes && shotRes.success},spoof=${spoofBlocked}`
+        );
       }
     }
   }

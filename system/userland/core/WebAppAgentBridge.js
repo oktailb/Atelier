@@ -290,7 +290,8 @@
     constructor() {
       this.pmToolsByApp = new Map();     // appId -> Array<toolDef>
       this.pmContextByApp = new Map();   // appId -> object
-      this.pendingCalls = new Map();     // callId -> { resolve, reject, timer, appId }
+      this.remoteCraftByApp = new Map(); // appId -> { prefix, methods, iframe, inst }
+      this.pendingCalls = new Map();     // callId -> { resolve, reject, timer, appId, isCraftRpc? }
       this._commandsCache = new Map();   // cacheKey -> { ts, list }
       this._callSeq = 0;
       this._bound = false;
@@ -385,6 +386,7 @@
       if (!id) return;
       this.pmToolsByApp.delete(id);
       this.pmContextByApp.delete(id);
+      this.remoteCraftByApp.delete(id);
       for (const k of Array.from(this._commandsCache.keys())) {
         if (k === id || k.startsWith(id + ':')) {
           this._commandsCache.delete(k);
@@ -408,55 +410,141 @@
       return Array.from(host.instances.values());
     }
 
+    _invokeCraftRpc(inst, iframe, method, args = {}) {
+      return new Promise((resolve, reject) => {
+        if (!iframe || !iframe.contentWindow) {
+          reject(new Error(`Iframe for '${(inst && inst.id) || 'craft'}' is not available.`));
+          return;
+        }
+        const appId = String((inst && inst.id) || '');
+        const callId = `crpc_${Date.now()}_${++this._callSeq}`;
+        const timer = setTimeout(() => {
+          this.pendingCalls.delete(callId);
+          reject(new Error(`Craft RPC '${method}' on '${appId}' timed out after ${RPC_TIMEOUT_MS}ms.`));
+        }, RPC_TIMEOUT_MS);
+
+        this.pendingCalls.set(callId, { resolve, reject, timer, appId, isCraftRpc: true });
+        const targetOrigin = (inst && typeof inst.getTargetOrigin === 'function')
+          ? inst.getTargetOrigin()
+          : ((window.location && window.location.origin) ? window.location.origin : '*');
+        try {
+          iframe.contentWindow.postMessage({
+            type: 'webos:craft-rpc',
+            callId,
+            method,
+            args: plainObject(args)
+          }, targetOrigin);
+        } catch (err) {
+          clearTimeout(timer);
+          this.pendingCalls.delete(callId);
+          reject(err);
+        }
+      });
+    }
+
+    _buildRemoteCraftProxy(inst, iframe, info) {
+      const m = (info && info.methods && typeof info.methods === 'object') ? info.methods : {};
+      const proxy = {
+        commands: () => this._invokeCraftRpc(inst, iframe, 'commands', {}),
+        execute: (cmd, params = {}) => this._invokeCraftRpc(inst, iframe, 'execute', { cmd, params: plainObject(params) }),
+        screenshot: (params = {}) => this._invokeCraftRpc(inst, iframe, 'screenshot', { params: plainObject(params) }),
+        _domAction: (action) => this._invokeCraftRpc(inst, iframe, 'domAction', { action })
+      };
+      if (m.docInspect !== false) {
+        proxy.docInspect = (params = {}) => this._invokeCraftRpc(inst, iframe, 'docInspect', { params: plainObject(params) });
+      }
+      if (m.uiInspect !== false) {
+        proxy.uiInspect = (params = {}) => this._invokeCraftRpc(inst, iframe, 'uiInspect', { params: plainObject(params) });
+      }
+      if (m.request !== false) {
+        proxy.request = (rpcMethod, params = {}) => this._invokeCraftRpc(inst, iframe, 'request', { rpcMethod, params: plainObject(params) });
+      }
+      return proxy;
+    }
+
     /**
-     * Detects a live `craft-web-api` handle on a mounted StandaloneWebAppInstance's same-origin iframe.
+     * Detects a live `craft-web-api` handle on a mounted StandaloneWebAppInstance
+     * (direct same-origin access OR zero-privilege postMessage proxy via webapp-vfs-shim.js for opaque/cross-origin sandboxes).
      */
     detectCraftApiForInstance(inst) {
       if (!inst || !inst.id) return null;
       const iframe = typeof inst.getIframeElement === 'function' ? inst.getIframeElement() : null;
       if (!iframe || !iframe.contentWindow) return null;
-      let cw;
+
+      let sameOriginOk = false;
+      let cw = null;
       try {
         cw = iframe.contentWindow;
         // Same-origin probe
         void cw.location && cw.location.origin;
+        sameOriginOk = true;
       } catch (e) {
-        return null;
+        sameOriginOk = false;
       }
 
-      const isCraftHandle = (obj) => Boolean(
-        obj && typeof obj === 'object' &&
-        typeof obj.commands === 'function' &&
-        typeof obj.execute === 'function'
-      );
+      if (sameOriginOk && cw) {
+        const isCraftHandle = (obj) => Boolean(
+          obj && typeof obj === 'object' &&
+          typeof obj.commands === 'function' &&
+          typeof obj.execute === 'function'
+        );
 
-      const candidates = [];
-      if (inst.hostBridge && inst.hostBridge.prefix) candidates.push(String(inst.hostBridge.prefix));
-      if (inst.manifest && inst.manifest.craftApiPrefix) candidates.push(String(inst.manifest.craftApiPrefix));
-      candidates.push(String(inst.id));
-      candidates.push(String(inst.id).replace(/[^a-z0-9]/gi, '').toLowerCase());
+        const candidates = [];
+        if (inst.hostBridge && inst.hostBridge.prefix) candidates.push(String(inst.hostBridge.prefix));
+        if (inst.manifest && inst.manifest.craftApiPrefix) candidates.push(String(inst.manifest.craftApiPrefix));
+        candidates.push(String(inst.id));
+        candidates.push(String(inst.id).replace(/[^a-z0-9]/gi, '').toLowerCase());
 
-      for (const key of candidates) {
-        if (!key) continue;
+        for (const key of candidates) {
+          if (!key) continue;
+          try {
+            if (isCraftHandle(cw[key])) {
+              return { appId: inst.id, windowId: inst.windowId, prefix: key, api: cw[key], iframe, inst, isRemote: false };
+            }
+          } catch (e) {}
+        }
+
+        // Auto-discovery fallback: scan global keys ending with 'craft' or exposing craft-web-api signature
         try {
-          if (isCraftHandle(cw[key])) {
-            return { appId: inst.id, windowId: inst.windowId, prefix: key, api: cw[key], iframe, inst };
+          const keys = Object.keys(cw);
+          for (const key of keys) {
+            if (!/craft/i.test(key)) continue;
+            try {
+              if (isCraftHandle(cw[key])) {
+                return { appId: inst.id, windowId: inst.windowId, prefix: key, api: cw[key], iframe, inst, isRemote: false };
+              }
+            } catch (e) {}
           }
         } catch (e) {}
       }
 
-      // Auto-discovery fallback: scan global keys ending with 'craft' or exposing craft-web-api signature
-      try {
-        const keys = Object.keys(cw);
-        for (const key of keys) {
-          if (!/craft/i.test(key)) continue;
+      // Opaque-sandbox / cross-origin Craft API announced via webapp-vfs-shim.js (`webos:craft-ready`)
+      const remote = this.remoteCraftByApp.get(String(inst.id));
+      if (remote && remote.prefix && (!remote.iframe || remote.iframe === iframe || remote.iframe.contentWindow === iframe.contentWindow)) {
+        return {
+          appId: inst.id,
+          windowId: inst.windowId,
+          prefix: remote.prefix,
+          api: this._buildRemoteCraftProxy(inst, iframe, remote),
+          iframe,
+          inst,
+          isRemote: true
+        };
+      }
+
+      // Throttled passive re-probe in case the iframe booted before WebAppAgentBridge initialized
+      if (!sameOriginOk && iframe.contentWindow && typeof iframe.contentWindow.postMessage === 'function') {
+        const now = Date.now();
+        this._lastProbeAt = this._lastProbeAt || new Map();
+        const prev = this._lastProbeAt.get(String(inst.id)) || 0;
+        if (now - prev >= 1500) {
+          this._lastProbeAt.set(String(inst.id), now);
           try {
-            if (isCraftHandle(cw[key])) {
-              return { appId: inst.id, windowId: inst.windowId, prefix: key, api: cw[key], iframe, inst };
-            }
-          } catch (e) {}
+            const targetOrigin = typeof inst.getTargetOrigin === 'function' ? inst.getTargetOrigin() : '*';
+            iframe.contentWindow.postMessage({ type: 'webos:craft-probe' }, targetOrigin);
+          } catch (_e) {}
         }
-      } catch (e) {}
+      }
 
       return null;
     }
@@ -493,6 +581,14 @@
         if (this.pmToolsByApp.has(id) && this.pmToolsByApp.get(id).length > 0) {
           return { ready: true, protocol: 'webos:agent', tools_count: this.pmToolsByApp.get(id).length };
         }
+        // Actively probe sandboxed/cross-origin iframe shim in case craft-ready fired earlier
+        try {
+          const iframe = typeof inst.getIframeElement === 'function' ? inst.getIframeElement() : null;
+          if (iframe && iframe.contentWindow && typeof iframe.contentWindow.postMessage === 'function') {
+            const targetOrigin = typeof inst.getTargetOrigin === 'function' ? inst.getTargetOrigin() : '*';
+            iframe.contentWindow.postMessage({ type: 'webos:craft-probe' }, targetOrigin);
+          }
+        } catch (_e) {}
         await new Promise((r) => setTimeout(r, 250));
       }
       return { ready: false, protocol: null };
@@ -602,8 +698,17 @@
 
     async _isBackstageOpen(target) {
       if (!target) return false;
-      const doc = target.iframe && target.iframe.contentDocument;
-      if (this._findBackstageCloseButton(doc)) return true;
+      if (target.isRemote && target.api && typeof target.api._domAction === 'function') {
+        try {
+          const hasBtn = await withTimeout(target.api._domAction('hasBackstageClose'), 1500, 'domAction.hasBackstageClose');
+          if (hasBtn) return true;
+        } catch (_e) {}
+      } else {
+        try {
+          const doc = target.iframe && target.iframe.contentDocument;
+          if (this._findBackstageCloseButton(doc)) return true;
+        } catch (_e) {}
+      }
       if (!target.api || typeof target.api.uiInspect !== 'function') return false;
       try {
         const uiRaw = await withTimeout(target.api.uiInspect({}), 2500, `${target.prefix}.uiInspect`);
@@ -619,18 +724,32 @@
 
     async _dismissBackstage(target, forceTryApi = false) {
       if (!target) return false;
-      const cw = target.iframe && target.iframe.contentWindow;
-      const doc = target.iframe && target.iframe.contentDocument;
-      const canvas = doc && doc.querySelector('canvas');
+      let cw = null;
+      let doc = null;
+      let canvas = null;
+      if (!target.isRemote) {
+        try {
+          cw = target.iframe && target.iframe.contentWindow;
+          doc = target.iframe && target.iframe.contentDocument;
+          canvas = doc && doc.querySelector('canvas');
+        } catch (_e) {}
+      }
       let dismissed = false;
 
       // 1. Click visible HTML Backstage "Back to / Revenir à <doc> [Esc]" button if present (e.g. SolidCraft HTML shell)
-      const closeBtn = this._findBackstageCloseButton(doc);
-      if (closeBtn) {
+      if (target.isRemote && target.api && typeof target.api._domAction === 'function') {
         try {
-          closeBtn.click();
-          dismissed = true;
-        } catch (e) {}
+          const clicked = await withTimeout(target.api._domAction('clickBackstageClose'), 1500, 'domAction.clickBackstageClose');
+          if (clicked) dismissed = true;
+        } catch (_e) {}
+      } else {
+        const closeBtn = this._findBackstageCloseButton(doc);
+        if (closeBtn) {
+          try {
+            closeBtn.click();
+            dismissed = true;
+          } catch (e) {}
+        }
       }
 
       const stillOpen = dismissed ? (await this._isBackstageOpen(target)) : (forceTryApi || await this._isBackstageOpen(target));
@@ -659,18 +778,25 @@
       // 3. Dispatch Escape on window + document + canvas when backstage is still open (eframe/SolidCraft listen on window)
       const openBeforeEsc = await this._isBackstageOpen(target);
       if (openBeforeEsc || (forceTryApi && !dismissed)) {
-        try {
-          if (cw && typeof cw.KeyboardEvent === 'function') {
-            const mkEsc = (type) => new cw.KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true });
-            if (typeof cw.focus === 'function') cw.focus();
-            if (canvas && typeof canvas.focus === 'function') canvas.focus();
-            [cw, doc, canvas].filter(Boolean).forEach((el) => {
-              el.dispatchEvent(mkEsc('keydown'));
-              el.dispatchEvent(mkEsc('keyup'));
-            });
+        if (target.isRemote && target.api && typeof target.api._domAction === 'function') {
+          try {
+            await withTimeout(target.api._domAction('dispatchEscape'), 1500, 'domAction.dispatchEscape');
             dismissed = true;
-          }
-        } catch (e) {}
+          } catch (_e) {}
+        } else {
+          try {
+            if (cw && typeof cw.KeyboardEvent === 'function') {
+              const mkEsc = (type) => new cw.KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true });
+              if (typeof cw.focus === 'function') cw.focus();
+              if (canvas && typeof canvas.focus === 'function') canvas.focus();
+              [cw, doc, canvas].filter(Boolean).forEach((el) => {
+                el.dispatchEvent(mkEsc('keydown'));
+                el.dispatchEvent(mkEsc('keyup'));
+              });
+              dismissed = true;
+            }
+          } catch (e) {}
+        }
       }
       return dismissed;
     }
@@ -764,9 +890,16 @@
      */
     async _revealAndRepaintCraftApp(target, ranDocOpen = false, ranSolidOp = false) {
       if (!target) return;
-      const cw = target.iframe && target.iframe.contentWindow;
-      const doc = target.iframe && target.iframe.contentDocument;
-      const canvas = doc && doc.querySelector('canvas');
+      let cw = null;
+      let doc = null;
+      let canvas = null;
+      if (!target.isRemote) {
+        try {
+          cw = target.iframe && target.iframe.contentWindow;
+          doc = target.iframe && target.iframe.contentDocument;
+          canvas = doc && doc.querySelector('canvas');
+        } catch (_e) {}
+      }
 
       if (target.api) {
         if (ranDocOpen) {
@@ -795,18 +928,24 @@
       }
 
       // 3. Wake eframe/egui reactive rendering so the updated canvas repaints immediately
-      try {
-        if (cw && canvas) {
-          if (typeof cw.PointerEvent === 'function') {
-            canvas.dispatchEvent(new cw.PointerEvent('pointermove', { clientX: 20, clientY: 20, bubbles: true }));
-          } else if (typeof cw.MouseEvent === 'function') {
-            canvas.dispatchEvent(new cw.MouseEvent('mousemove', { clientX: 20, clientY: 20, bubbles: true }));
+      if (target.isRemote && target.api && typeof target.api._domAction === 'function') {
+        try {
+          await withTimeout(target.api._domAction('repaintCanvas'), 1500, 'domAction.repaintCanvas');
+        } catch (_e) {}
+      } else {
+        try {
+          if (cw && canvas) {
+            if (typeof cw.PointerEvent === 'function') {
+              canvas.dispatchEvent(new cw.PointerEvent('pointermove', { clientX: 20, clientY: 20, bubbles: true }));
+            } else if (typeof cw.MouseEvent === 'function') {
+              canvas.dispatchEvent(new cw.MouseEvent('mousemove', { clientX: 20, clientY: 20, bubbles: true }));
+            }
+            if (typeof cw.Event === 'function') {
+              cw.dispatchEvent(new cw.Event('resize'));
+            }
           }
-          if (typeof cw.Event === 'function') {
-            cw.dispatchEvent(new cw.Event('resize'));
-          }
-        }
-      } catch (e) {}
+        } catch (e) {}
+      }
     }
 
     /**
@@ -1361,10 +1500,37 @@
       if (!event || !event.data || typeof event.data !== 'object') return;
       const msg = event.data;
       const type = String(msg.type || '');
-      if (!type.startsWith('webos:agent-')) return;
+      const isCraftMsg = (type === 'webos:craft-ready' || type === 'webos:craft-rpc-result');
+      if (!type.startsWith('webos:agent-') && !isCraftMsg) return;
 
       const src = this._resolveSourceApp(event);
       if (!src) return;
+
+      if (type === 'webos:craft-ready') {
+        if (msg.found && msg.prefix) {
+          this.remoteCraftByApp.set(src.appId, {
+            prefix: String(msg.prefix).slice(0, 64),
+            methods: plainObject(msg.methods),
+            iframe: src.iframe,
+            inst: src.inst
+          });
+        }
+        return;
+      }
+
+      if (type === 'webos:craft-rpc-result') {
+        const callId = String(msg.callId || '');
+        const pending = this.pendingCalls.get(callId);
+        if (!pending || !pending.isCraftRpc || pending.appId !== src.appId) return;
+        clearTimeout(pending.timer);
+        this.pendingCalls.delete(callId);
+        if (msg.ok === false) {
+          pending.reject(new Error(String(msg.error || 'Craft RPC failed.')));
+        } else {
+          pending.resolve(msg.result);
+        }
+        return;
+      }
 
       if (type === 'webos:agent-register-tools') {
         const rawTools = Array.isArray(msg.tools) ? msg.tools.slice(0, 40) : [];

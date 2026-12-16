@@ -1260,12 +1260,60 @@
           required: ['path']
         },
         handler: async (args, ctx) => {
-          if (!ctx.api || typeof ctx.api.getText !== 'function') return { success: false, error: 'Syscall API unavailable.' };
+          if (!ctx.api || (typeof ctx.api.getText !== 'function' && typeof ctx.api.getArrayBuffer !== 'function')) {
+            return { success: false, error: 'Syscall API unavailable.' };
+          }
           const path = this._normalizeVfsPath(args && (args.path || args.file || ''));
           if (!path) return { success: false, error: 'File path required.' };
           try {
             const rawUrl = 'system/endpoints/thumb.php?file=' + encodeURIComponent(path) + '&raw=1';
-            const raw = String(await ctx.api.getText(rawUrl) || '');
+            let raw = '';
+            if (typeof ctx.api.getArrayBuffer === 'function') {
+              const ab = await ctx.api.getArrayBuffer(rawUrl);
+              let bytes = new Uint8Array(ab);
+              // Transparently decrypt E2EE ATE2 text files in RAM when vault is unlocked (sovereign/local AI allowed by policy)
+              if (window.AtelierE2ee && typeof window.AtelierE2ee.isEncryptedEnvelope === 'function' && window.AtelierE2ee.isEncryptedEnvelope(bytes)) {
+                if (window.sys && window.sys.e2ee && typeof window.sys.e2ee.decryptBytesForPath === 'function') {
+                  try {
+                    const dec = await window.sys.e2ee.decryptBytesForPath(bytes, path);
+                    if (dec && dec.encrypted && dec.bytes instanceof Uint8Array) {
+                      bytes = dec.bytes;
+                    }
+                  } catch (_e) {
+                    return { success: false, error: 'File is E2EE-encrypted and the vault is locked or key unavailable.' };
+                  }
+                } else {
+                  return { success: false, error: 'File is E2EE-encrypted and cannot be read as plaintext.' };
+                }
+              }
+              // Guard against binary formats (ZIP/DOCX/XLSX/PPTX/ODT, PDF, PNG, JPEG, etc.)
+              const isBinaryMagic = bytes.length >= 4 && (
+                (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) || // ZIP/DOCX/XLSX/PPTX/ODT
+                (bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) || // %PDF
+                (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) || // PNG
+                (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff)                         // JPEG
+              );
+              let nulCount = 0;
+              const probeLen = Math.min(bytes.length, 512);
+              for (let i = 0; i < probeLen; i++) {
+                if (bytes[i] === 0) nulCount++;
+              }
+              if (isBinaryMagic || nulCount > 2) {
+                return {
+                  success: false,
+                  path,
+                  error: 'Binary document (e.g. .docx/.xlsx/.pdf/image) cannot be read with vfs_read_text_file. Open it in its dedicated Craft app or doc-viewer instead.'
+                };
+              }
+              raw = (typeof TextDecoder === 'function')
+                ? new TextDecoder('utf-8').decode(bytes)
+                : String.fromCharCode.apply(null, Array.from(bytes.slice(0, 32768)));
+            } else {
+              raw = String(await ctx.api.getText(rawUrl) || '');
+              if (raw.startsWith('ATE2')) {
+                return { success: false, path, error: 'File is E2EE-encrypted and cannot be read as raw ciphertext.' };
+              }
+            }
             const truncated = raw.length > 32768;
             return {
               success: true,
