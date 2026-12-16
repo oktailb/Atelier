@@ -872,11 +872,23 @@ class StandaloneWebAppManifestSynthesizer {
         string $app_id,
         string $name
     ): ?string {
-        $base_web_prefix = 'apps/' . trim($rel_key, '/') . '/';
+        $norm_rel_key = trim(str_replace('\\', '/', $rel_key), '/');
+        $is_external_rel = (stripos($norm_rel_key, 'external/') === 0);
+        // Route external app icons through webapp.php?app=<id>&asset=<rel> so direct /apps/external/ stays HTTP 403
+        $base_web_prefix = $is_external_rel
+            ? ('system/endpoints/webapp.php?app=' . rawurlencode($app_id) . '&asset=')
+            : ('apps/' . $norm_rel_key . '/');
         $public_base = self::detectHardcodedPublicBase($app_path, $html_content);
+        $encode_asset_rel = static function (string $rel) use ($is_external_rel): string {
+            if (!$is_external_rel) {
+                return $rel;
+            }
+            $parts = array_map('rawurlencode', explode('/', ltrim($rel, '/')));
+            return implode('/', $parts);
+        };
 
         // Helper to validate a local relative path strictly inside $app_path
-        $resolve_local = function (string $rel) use ($app_path, $base_web_prefix, $public_base): ?string {
+        $resolve_local = function (string $rel) use ($app_path, $base_web_prefix, $public_base, $encode_asset_rel): ?string {
             $raw = preg_replace('/[?#].*$/', '', trim($rel));
             $norm = str_replace('\\', '/', $raw);
             if ($public_base !== null && stripos($norm, $public_base) === 0) {
@@ -887,7 +899,7 @@ class StandaloneWebAppManifestSynthesizer {
                 return null;
             }
             if (file_exists($app_path . '/' . $clean) && is_file($app_path . '/' . $clean)) {
-                return $base_web_prefix . $clean;
+                return $base_web_prefix . $encode_asset_rel($clean);
             }
             return null;
         };
@@ -972,7 +984,7 @@ class StandaloneWebAppManifestSynthesizer {
                     }
                 }
                 $rel_cand = ltrim(str_replace('\\', '/', substr($cand, strlen($app_path))), '/');
-                return $base_web_prefix . $rel_cand;
+                return $base_web_prefix . $encode_asset_rel($rel_cand);
             }
         }
 

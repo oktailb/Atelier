@@ -44,6 +44,7 @@ class SecurityAudit2026P2Suite {
         $this->testSec2026L03ActivePathAndOidcEmailVerified();
         $this->testSec2026L04TotpLockDisableAndUserPurge();
         $this->testSec2026L06CliSbomAndDiskHealth();
+        $this->testExternalAppIconsAndVfsShimProxy();
     }
 
     /**
@@ -869,6 +870,59 @@ class SecurityAudit2026P2Suite {
             "SEC-2026-L06: set_admin_password (CLI ligne 1/sans argv[1]/AuditLogger), worker.php (STDERR), SBOM (endpoints/MlKem1024/apps backends) & santé disque 0o=KO",
             $setPwdOk && $workerOk && $sbomOk && $diskOk
         );
+    }
+
+    /**
+     * Regression fix (post SEC-2026-C05):
+     *   1. External app icons are routed through `system/endpoints/webapp.php?app=<id>&asset=<icon>` (never 403 `/apps/external/`).
+     *   2. Builtin standalone app icons keep direct `apps/<id>/...` URLs.
+     *   3. `webapp.php` injects `webapp-vfs-shim.js` (`__ATELIER_VFS_SHIM_CFG__`) while preserving strict opaque CSP sandbox,
+     *      and allows passive static image icons even when `external_apps_origin` is configured.
+     */
+    public function testExternalAppIconsAndVfsShimProxy(): void {
+        echo "\n🧪 [REG-C05] Icônes apps externes via webapp.php & injection shim VFS zero-privilège...\n";
+
+        $tmpRoot = sys_get_temp_dir() . '/atelier_reg_c05_' . bin2hex(random_bytes(4));
+        $extDir = $tmpRoot . '/apps/external/demo-craft-1.0.0';
+        $biDir  = $tmpRoot . '/apps/builtin-demo';
+        @mkdir($extDir . '/icons', 0755, true);
+        @mkdir($biDir, 0755, true);
+
+        try {
+            @file_put_contents($extDir . '/index.html', '<!doctype html><html><head><link rel="icon" href="./icons/logo.svg"></head><body>Demo</body></html>');
+            @file_put_contents($extDir . '/icons/logo.svg', '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+            @file_put_contents($biDir . '/index.html', '<!doctype html><html><head><link rel="icon" href="./icon.png"></head><body>Builtin</body></html>');
+            @file_put_contents($biDir . '/icon.png', "PNGDATA");
+
+            $extIcon = \Atelier\Kernel\StandaloneWebAppManifestSynthesizer::extractIconUrl(
+                $extDir, 'external/demo-craft-1.0.0', [], (string)file_get_contents($extDir . '/index.html'), '', 'demo-craft', 'DemoCraft'
+            );
+            $biIcon = \Atelier\Kernel\StandaloneWebAppManifestSynthesizer::extractIconUrl(
+                $biDir, 'builtin-demo', [], (string)file_get_contents($biDir . '/index.html'), '', 'builtin-demo', 'BuiltinDemo'
+            );
+
+            $disc = \Atelier\Kernel\PluginDiscovery::getDiscoveredApps($tmpRoot, true);
+            $discExtIcon = (string)($disc['demo-craft']['icon_url'] ?? '');
+
+            $webappSrc = (string)@file_get_contents($this->baseDir . '/system/endpoints/webapp.php');
+            $shimExists = is_file($this->baseDir . '/system/userland/core/webapp-vfs-shim.js');
+
+            $ok = $extIcon === 'system/endpoints/webapp.php?app=demo-craft&asset=icons/logo.svg'
+                && $discExtIcon === 'system/endpoints/webapp.php?app=demo-craft&asset=icons/logo.svg'
+                && $biIcon === 'apps/builtin-demo/icon.png'
+                && $shimExists
+                && strpos($webappSrc, 'webapp-vfs-shim.js') !== false
+                && strpos($webappSrc, '__ATELIER_VFS_SHIM_CFG__') !== false
+                && strpos($webappSrc, '$isPassiveImageAsset') !== false
+                && strpos($webappSrc, "sandbox allow-scripts allow-forms allow-downloads allow-modals") !== false;
+
+            $this->assert(
+                "REG-C05: Icônes apps externes via webapp.php (hors 403 /apps/external/), icônes natives préservées & shim VFS injecté sous sandbox opaque",
+                $ok
+            );
+        } finally {
+            if (is_dir($tmpRoot)) $this->rrmdir($tmpRoot);
+        }
     }
 }
 

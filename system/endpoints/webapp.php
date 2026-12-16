@@ -79,10 +79,13 @@ $isExternalApp = (strpos($appDirRel, 'apps/external/') === 0)
     || (($manifest['source'] ?? '') === 'external');
 
 // AUD-J-09 / SEC-2026-C05: Enforce dedicated SOP origin isolation (`external_apps_origin`) on external web apps
+// Note: Passive static image icons (png/svg/webp/ico/jpg/gif/avif) remain loadable via webapp.php?app=<id>&asset=<icon>
+// from the main origin (served with nosniff + sandboxed SVG CSP) so Desktop/Taskbar/Settings show each app's real icon.
+$isPassiveImageAsset = ($assetRel !== '' && preg_match('/\.(png|jpe?g|gif|webp|avif|ico|svg)$/i', $assetRel) === 1);
 $hardPol = HardeningService::getPolicy($projectRoot);
 $extOrigin = trim((string)($hardPol['external_apps_origin'] ?? ''));
 $servedFromDedicatedOrigin = false;
-if ($extOrigin !== '' && $isExternalApp) {
+if ($extOrigin !== '' && $isExternalApp && !$isPassiveImageAsset) {
     $normOrigin = static function (string $url): string {
         $p = @parse_url(trim($url));
         if (!is_array($p) || empty($p['scheme']) || empty($p['host'])) return '';
@@ -254,6 +257,38 @@ if ($publicBase !== '') {
         $htmlContent = preg_replace('/(<head\b[^>]*>)/i', '$1' . $baseTag, $htmlContent, 1);
     } else {
         $htmlContent = $baseTag . $htmlContent;
+    }
+}
+
+// Inject zero-privilege VFS PostMessage Shim synchronously before module/WASM scripts so sandboxed
+// external apps (opaque null origin OR dedicated external_apps_origin) keep full Atelier VFS integration.
+$shimFile = $projectRoot . '/system/userland/core/webapp-vfs-shim.js';
+if (is_file($shimFile)) {
+    $shimCode = (string)@file_get_contents($shimFile);
+    if ($shimCode !== '') {
+        $vfsDecl = $manifest['vfsBridge'] ?? true;
+        $shimCfg = ['enabled' => true, 'hookOpen' => true, 'hookSave' => true];
+        if ($vfsDecl === false) {
+            $shimCfg = ['enabled' => false, 'hookOpen' => false, 'hookSave' => false];
+        } elseif (is_array($vfsDecl)) {
+            if (array_key_exists('enabled', $vfsDecl) && $vfsDecl['enabled'] === false) $shimCfg['enabled'] = false;
+            if (array_key_exists('hookOpen', $vfsDecl) && $vfsDecl['hookOpen'] === false) $shimCfg['hookOpen'] = false;
+            if (array_key_exists('hookSave', $vfsDecl) && $vfsDecl['hookSave'] === false) $shimCfg['hookSave'] = false;
+        }
+        $safeShimCode = str_ireplace('</script', '<\/script', $shimCode);
+        $cfgJson = json_encode($shimCfg, JSON_UNESCAPED_SLASHES) ?: '{}';
+        $shimTag = '<script>window.__ATELIER_VFS_SHIM_CFG__=' . $cfgJson . ";\n" . $safeShimCode . '</script>';
+        if (preg_match('/<base\b[^>]*>/i', $htmlContent)) {
+            $htmlContent = (string)preg_replace_callback('/<base\b[^>]*>/i', static function (array $m) use ($shimTag): string {
+                return $m[0] . $shimTag;
+            }, $htmlContent, 1);
+        } elseif (preg_match('/<head\b[^>]*>/i', $htmlContent)) {
+            $htmlContent = (string)preg_replace_callback('/<head\b[^>]*>/i', static function (array $m) use ($shimTag): string {
+                return $m[0] . $shimTag;
+            }, $htmlContent, 1);
+        } else {
+            $htmlContent = $shimTag . $htmlContent;
+        }
     }
 }
 

@@ -67,6 +67,14 @@
       if (/^(apps|themes|assets|storage)\/[a-zA-Z0-9_./-]+\.(png|svg|webp|ico|jpg|jpeg|gif)$/i.test(s) && !s.includes('..')) {
         return true;
       }
+      // Proxy URLs for external apps served safely via webapp.php (direct /apps/external/ is HTTP 403)
+      if (/^system\/endpoints\/webapp\.php\?app=[a-zA-Z0-9._-]{1,80}&asset=[a-zA-Z0-9_.\/%-]+\.(png|svg|webp|ico|jpg|jpeg|gif)$/i.test(s)
+        && !s.includes('..') && !/%2e/i.test(s)) {
+        return true;
+      }
+      if (/^webapp\/[a-zA-Z0-9._-]{1,80}\/[a-zA-Z0-9_.\/-]+\.(png|svg|webp|ico|jpg|jpeg|gif)$/i.test(s) && !s.includes('..')) {
+        return true;
+      }
       return false;
     }
 

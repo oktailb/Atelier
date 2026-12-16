@@ -107,7 +107,21 @@
       }
     }
 
+    isOpaqueSandboxed() {
+      if (!this.isExternalApp()) return false;
+      const extOrigin = this.getConfiguredExternalOrigin();
+      const selfOrigin = (window.location && window.location.origin && window.location.origin !== 'null')
+        ? window.location.origin
+        : '';
+      return !extOrigin || extOrigin === selfOrigin;
+    }
+
     getTargetOrigin() {
+      if (this.isOpaqueSandboxed()) {
+        // Sandboxed external iframes without allow-same-origin run in opaque 'null' origin;
+        // posting directly to iframe.contentWindow requires targetOrigin '*'.
+        return '*';
+      }
       const extOrigin = this.getConfiguredExternalOrigin();
       if (extOrigin && this.isExternalApp()) {
         return extOrigin;
@@ -118,7 +132,12 @@
     }
 
     isAllowedOrigin(origin) {
-      if (!origin || origin === 'null') return false;
+      if (!origin) return false;
+      if (origin === 'null') {
+        // Accept opaque 'null' origin ONLY for external apps intentionally sandboxed without allow-same-origin
+        // (always paired with strict event.source === iframe.contentWindow identity check).
+        return this.isOpaqueSandboxed();
+      }
       const selfOrigin = (window.location && window.location.origin && window.location.origin !== 'null')
         ? window.location.origin
         : '';
@@ -126,6 +145,23 @@
       const extOrigin = this.getConfiguredExternalOrigin();
       if (extOrigin && this.isExternalApp() && origin === extOrigin) return true;
       return false;
+    }
+
+    syncVfsConfigToIframe() {
+      const iframe = this.getIframeElement();
+      if (!iframe || !iframe.contentWindow) return;
+      const bridge = window.sys && window.sys.webAppVfsBridge;
+      const cfg = (bridge && typeof bridge.getBridgeConfig === 'function')
+        ? bridge.getBridgeConfig(this)
+        : { enabled: true, hookOpen: true, hookSave: true };
+      try {
+        iframe.contentWindow.postMessage({
+          type: 'webos:vfs-config',
+          enabled: Boolean(cfg.enabled),
+          hookOpen: Boolean(cfg.hookOpen),
+          hookSave: Boolean(cfg.hookSave)
+        }, this.getTargetOrigin());
+      } catch (_e) {}
     }
 
     getEffectiveSrc(startupFile = null) {
@@ -243,7 +279,11 @@
       if (this._onHostMessage && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
         window.removeEventListener('message', this._onHostMessage);
       }
+      if (this._onBootMessage && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('message', this._onBootMessage);
+      }
       this._onHostMessage = null;
+      this._onBootMessage = null;
       this.hostReady = false;
     }
 
@@ -476,6 +516,23 @@
       this.hostReady = false;
       this.bindHostBridgeListener(iframe, filePassedViaQuery);
 
+      // Receive boot lifecycle messages forwarded by webapp-vfs-shim.js from opaque/cross-origin iframes
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        this._onBootMessage = (event) => {
+          if (!event || !event.data || typeof event.data !== 'object') return;
+          if (!this.isAllowedOrigin(event.origin)) return;
+          const curIframe = this.getIframeElement();
+          if (!curIframe || !curIframe.contentWindow || event.source !== curIframe.contentWindow) return;
+          const t = String(event.data.type || '');
+          if (t === 'webos:boot-ready') {
+            this.hideBootOverlay();
+          } else if (t === 'webos:boot-error') {
+            this.showBootOverlay(String(event.data.message || 'Runtime error'));
+          }
+        };
+        window.addEventListener('message', this._onBootMessage);
+      }
+
       const overlay = this.getBootOverlayElement();
       const isWasm = Array.isArray(this.manifest.capabilities) && this.manifest.capabilities.includes('wasm');
 
@@ -544,6 +601,7 @@
       this._onIframeLoad = () => {
         this.iframeLoaded = true;
         attachIframeWindowHooks();
+        this.syncVfsConfigToIframe();
 
         if (!isWasm) {
           this.hideBootOverlay();
@@ -640,6 +698,7 @@
           label: bridgeEnabled ? this.t('webapp.vfs_bridge_on') : this.t('webapp.vfs_bridge_off'),
           action: () => {
             bridge.setEnabledForApp(this.id, !bridgeEnabled);
+            this.syncVfsConfigToIframe();
             this.refreshMenus();
             if (window.sys && window.sys.toast && typeof window.sys.toast.info === 'function') {
               window.sys.toast.info(!bridgeEnabled ? this.t('webapp.vfs_bridge_enabled_toast') : this.t('webapp.vfs_bridge_disabled_toast'));
@@ -1178,7 +1237,7 @@
           }, this.getTargetOrigin());
         }
 
-        // 2. Synthetic Drag & Drop File injection (works natively with egui/eframe/WASM & modern web editors)
+        // 2. Synthetic Drag & Drop File injection (same-origin direct OR via webapp-vfs-shim.js postMessage)
         if (doc && typeof window.DataTransfer === 'function' && typeof window.DragEvent === 'function') {
           const dt = new window.DataTransfer();
           dt.items.add(fileObj);
@@ -1194,6 +1253,13 @@
               target.dispatchEvent(evt);
             });
           }
+        } else if (iframe.contentWindow && typeof iframe.contentWindow.postMessage === 'function' && fetched.bytes instanceof ArrayBuffer) {
+          iframe.contentWindow.postMessage({
+            type: 'webos:open-file-bytes',
+            name: fileName,
+            mime,
+            buffer: fetched.bytes
+          }, this.getTargetOrigin(), [fetched.bytes]);
         }
 
         if (window.sys && window.sys.toast && typeof window.sys.toast.success === 'function') {

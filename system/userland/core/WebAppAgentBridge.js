@@ -1315,7 +1315,10 @@
     }
 
     _isAllowedOrigin(origin, inst) {
-      if (!origin || origin === 'null') return false;
+      if (!origin) return false;
+      if (origin === 'null') {
+        return Boolean(inst && typeof inst.isOpaqueSandboxed === 'function' && inst.isOpaqueSandboxed());
+      }
       const selfOrigin = (window.location && window.location.origin && window.location.origin !== 'null')
         ? window.location.origin
         : '';

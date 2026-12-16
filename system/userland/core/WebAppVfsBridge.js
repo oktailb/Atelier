@@ -327,6 +327,27 @@
   class WebAppVfsBridge {
     constructor() {
       this._messageListenerBound = false;
+      this._grantedHandles = new Map();
+      this._handleSeq = 0;
+    }
+
+    _mintGrantedHandle(appId, meta) {
+      this._handleSeq += 1;
+      const rand = (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function')
+        ? Array.from(crypto.getRandomValues(new Uint8Array(12))).map((b) => b.toString(16).padStart(2, '0')).join('')
+        : (Math.random().toString(36).slice(2) + Date.now().toString(36));
+      const handleId = `h_${this._handleSeq}_${rand}`;
+      this._grantedHandles.set(handleId, {
+        appId: String(appId || ''),
+        dir: String((meta && meta.dir) || ''),
+        filename: String((meta && meta.filename) || 'document'),
+        overwrite: meta && meta.overwrite !== false
+      });
+      if (this._grantedHandles.size > 128) {
+        const oldest = this._grantedHandles.keys().next().value;
+        this._grantedHandles.delete(oldest);
+      }
+      return handleId;
     }
 
     getBridgeConfig(appInstance) {
@@ -771,7 +792,13 @@
       const msg = event && event.data;
       if (!msg || typeof msg !== 'object') return;
       const isCloseMsg = (msg.type === 'webos:close' || msg.type === 'webos:quit' || msg.type === 'webos:exit');
-      if (msg.type !== 'webos:vfs-pick' && msg.type !== 'webos:vfs-save' && !isCloseMsg) return;
+      const isVfsMsg = (
+        msg.type === 'webos:vfs-pick'
+        || msg.type === 'webos:vfs-pick-save'
+        || msg.type === 'webos:vfs-save'
+        || msg.type === 'webos:vfs-save-direct'
+      );
+      if (!isVfsMsg && !isCloseMsg) return;
 
       // Match event.source strictly against a known mounted iframe instance
       let matchedInstance = null;
@@ -788,7 +815,9 @@
       }
       if (!matchedInstance || !matchedIframe) return;
 
-      // AUD-J-09: Strictly allow main origin OR configured dedicated `external_apps_origin` for external apps (still pinned to event.source === iframe.contentWindow)
+      // AUD-J-09 / SEC-2026-C05: Allow main origin, configured dedicated `external_apps_origin`,
+      // OR opaque `'null'` origin ONLY when this external iframe is intentionally sandboxed without `allow-same-origin`
+      // (strictly pinned to `event.source === matchedIframe.contentWindow` above).
       const expectedOrigin = (window.location && window.location.origin && window.location.origin !== 'null')
         ? window.location.origin
         : null;
@@ -806,10 +835,14 @@
         ? matchedInstance.isExternalApp()
         : Boolean((matchedInstance.htmlEntry && String(matchedInstance.htmlEntry).includes('apps/external/')) || (matchedInstance.manifest && matchedInstance.manifest.source === 'external'));
       const isDedicatedExtOrigin = Boolean(extOrigin && isExternalInst && event.origin === extOrigin);
-      if (!expectedOrigin || !event.origin || event.origin === 'null' || (event.origin !== expectedOrigin && !isDedicatedExtOrigin)) {
+      const isOpaqueSandboxed = typeof matchedInstance.isOpaqueSandboxed === 'function'
+        ? matchedInstance.isOpaqueSandboxed()
+        : Boolean(isExternalInst && (!extOrigin || extOrigin === expectedOrigin));
+      const isAllowedNullOrigin = Boolean(event.origin === 'null' && isOpaqueSandboxed);
+      if (!expectedOrigin || !event.origin || (!isAllowedNullOrigin && event.origin !== expectedOrigin && !isDedicatedExtOrigin)) {
         return;
       }
-      const targetOrigin = event.origin;
+      const targetOrigin = (event.origin === 'null') ? '*' : event.origin;
 
       if (isCloseMsg) {
         if (typeof matchedInstance.requestCloseFromApp === 'function') {
@@ -830,29 +863,137 @@
           initialPath: msg.initialPath || getCurrentExplorerDir(),
           accept: msg.accept || '*/*',
           multiple: Boolean(msg.multiple),
-          allowLocalFallback: false
+          allowLocalFallback: Boolean(msg.allowLocalFallback)
         });
 
         if (!picked) {
           event.source.postMessage({ type: 'webos:vfs-pick-result', requestId, cancelled: true, files: [] }, targetOrigin);
           return;
         }
+        if (picked.__localFallback) {
+          event.source.postMessage({ type: 'webos:vfs-pick-result', requestId, cancelled: false, localFallback: true, files: [] }, targetOrigin);
+          return;
+        }
 
         const list = Array.isArray(picked) ? picked : [picked];
+        if (list[0]) {
+          matchedInstance.activeFile = list[0];
+          if (typeof matchedInstance.refreshMenus === 'function') matchedInstance.refreshMenus();
+          if (typeof matchedInstance.updateWindowTitle === 'function') matchedInstance.updateWindowTitle();
+        }
         const payloadFiles = [];
+        const transferables = [];
         for (const f of list) {
           try {
             const { blob, mime, fileName, fileUrl } = await fetchVfsFileAsBlob(matchedInstance, f);
             const buffer = typeof blob.arrayBuffer === 'function' ? await blob.arrayBuffer() : null;
-            payloadFiles.push({ name: fileName, path: f.path || '', url: fileUrl, mime, buffer });
+            if (buffer instanceof ArrayBuffer) {
+              transferables.push(buffer);
+            }
+            const split = splitVfsPath(f.path || '');
+            const handleId = split.filename
+              ? this._mintGrantedHandle(matchedInstance.id, { dir: split.dir, filename: split.filename, overwrite: true })
+              : '';
+            payloadFiles.push({ name: fileName, path: f.path || '', url: fileUrl, mime, buffer, handleId });
           } catch (e) {}
         }
 
+        try {
+          if (transferables.length > 0) {
+            event.source.postMessage({
+              type: 'webos:vfs-pick-result',
+              requestId,
+              cancelled: false,
+              files: payloadFiles
+            }, targetOrigin, transferables);
+          } else {
+            event.source.postMessage({
+              type: 'webos:vfs-pick-result',
+              requestId,
+              cancelled: false,
+              files: payloadFiles
+            }, targetOrigin);
+          }
+        } catch (_e) {
+          event.source.postMessage({
+            type: 'webos:vfs-pick-result',
+            requestId,
+            cancelled: false,
+            files: payloadFiles
+          }, targetOrigin);
+        }
+        return;
+      }
+
+      if (msg.type === 'webos:vfs-pick-save') {
+        if (!window.sys || typeof window.sys.pickSaveLocation !== 'function') return;
+        const suggestedName = msg.suggestedName || (matchedInstance.activeFile && matchedInstance.activeFile.name) || 'export.bin';
+        const dest = await window.sys.pickSaveLocation({
+          title: msg.title || translate('vfs.save_for_app', { app: appTitle }),
+          initialPath: resolveDefaultSaveDir(matchedInstance, msg.dir || ''),
+          suggestedName,
+          allowLocalFallback: Boolean(msg.allowLocalFallback)
+        });
+        if (!dest) {
+          event.source.postMessage({ type: 'webos:vfs-pick-save-result', requestId, cancelled: true }, targetOrigin);
+          return;
+        }
+        if (dest.__localFallback) {
+          event.source.postMessage({ type: 'webos:vfs-pick-save-result', requestId, cancelled: false, localFallback: true }, targetOrigin);
+          return;
+        }
+        const handleId = this._mintGrantedHandle(matchedInstance.id, {
+          dir: dest.dir || '',
+          filename: dest.filename || suggestedName,
+          overwrite: dest.overwrite !== false
+        });
         event.source.postMessage({
-          type: 'webos:vfs-pick-result',
+          type: 'webos:vfs-pick-save-result',
           requestId,
           cancelled: false,
-          files: payloadFiles
+          handleId,
+          filename: dest.filename || suggestedName
+        }, targetOrigin);
+        return;
+      }
+
+      if (msg.type === 'webos:vfs-save-direct') {
+        const handleId = String(msg.handleId || '');
+        const grant = handleId ? this._grantedHandles.get(handleId) : null;
+        if (!grant || grant.appId !== String(matchedInstance.id || '')) {
+          event.source.postMessage({
+            type: 'webos:vfs-save-direct-result',
+            requestId,
+            success: false,
+            error: 'Unauthorized or expired VFS file handle.'
+          }, targetOrigin);
+          return;
+        }
+        const mime = msg.mime || 'application/octet-stream';
+        let blob = null;
+        if (msg.data instanceof Blob) {
+          blob = msg.data;
+        } else if (msg.data instanceof ArrayBuffer || ArrayBuffer.isView(msg.data)) {
+          blob = new Blob([msg.data], { type: mime });
+        } else if (typeof msg.data === 'string') {
+          blob = msg.data.startsWith('data:') ? dataUrlToBlob(msg.data) : new Blob([msg.data], { type: mime });
+        }
+        if (!blob) {
+          event.source.postMessage({ type: 'webos:vfs-save-direct-result', requestId, success: false, error: 'Invalid data payload' }, targetOrigin);
+          return;
+        }
+        const res = await uploadBlobToVfs(blob, grant.dir, grant.filename, grant.overwrite);
+        if (res.success) {
+          showToast('success', translate('vfs.saved_to_gallery', { name: grant.filename }));
+        } else {
+          showToast('error', res.error || translate('vfs.save_denied'));
+        }
+        event.source.postMessage({
+          type: 'webos:vfs-save-direct-result',
+          requestId,
+          success: Boolean(res.success),
+          path: res.path || null,
+          error: res.error || null
         }, targetOrigin);
         return;
       }
@@ -879,11 +1020,15 @@
           title: msg.title || translate('vfs.save_for_app', { app: appTitle }),
           initialPath: resolveDefaultSaveDir(matchedInstance, msg.dir || ''),
           suggestedName,
-          allowLocalFallback: false
+          allowLocalFallback: Boolean(msg.allowLocalFallback)
         });
 
         if (!dest) {
           event.source.postMessage({ type: 'webos:vfs-save-result', requestId, cancelled: true, success: false }, targetOrigin);
+          return;
+        }
+        if (dest.__localFallback) {
+          event.source.postMessage({ type: 'webos:vfs-save-result', requestId, cancelled: false, localFallback: true, success: false }, targetOrigin);
           return;
         }
 

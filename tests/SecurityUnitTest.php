@@ -2385,7 +2385,7 @@ HTACCESS;
             $this->assert("Lot 2: Bundle Trunk/GitHub Pages (--public-url /my-reader/) reconnu sain, icône non quotée extraite et HTML relocalisé",
                 !empty($gh_manifest['health']['ok']) &&
                 ($gh_manifest['publicBase'] ?? '') === '/my-reader/' &&
-                ($gh_manifest['icon_url'] ?? '') === 'apps/external/my-reader/logo-123.svg' &&
+                ($gh_manifest['icon_url'] ?? '') === 'system/endpoints/webapp.php?app=my-reader&asset=logo-123.svg' &&
                 in_array('epub', $gh_manifest['extensions'] ?? [], true) &&
                 strpos($gh_rewritten, '/apps/external/my-reader/app_bg.wasm') !== false &&
                 strpos($gh_rewritten, '<base href="/apps/external/my-reader/">') !== false
@@ -2430,7 +2430,7 @@ HTACCESS;
                 ($pwa_discovered['virtual-machine']['distribution'] ?? '') === 'standalone-web' &&
                 ($pwa_discovered['virtual-machine']['html_entry'] ?? '') === 'apps/external/Virtual-machine/index.html' &&
                 ($pwa_discovered['virtual-machine']['name'] ?? '') === 'WebVM Emulator' &&
-                ($pwa_discovered['virtual-machine']['icon_url'] ?? '') === 'apps/external/Virtual-machine/src/assets/pwa-icon.png' &&
+                ($pwa_discovered['virtual-machine']['icon_url'] ?? '') === 'system/endpoints/webapp.php?app=virtual-machine&asset=src/assets/pwa-icon.png' &&
                 !empty($pwa_discovered['virtual-machine']['manifest']['health']['ok']) &&
                 is_array($pwa_listed) &&
                 !empty($pwa_listed['managed']) &&

@@ -274,12 +274,28 @@ class PluginDiscovery {
                 }
             }
 
+            // Route external app icon URLs through system/endpoints/webapp.php so /apps/external/ stays HTTP 403
+            $resolved_icon_url = isset($manifest['icon_url']) && is_string($manifest['icon_url'])
+                ? trim($manifest['icon_url'])
+                : null;
+            if ($is_neutral_container && $resolved_icon_url !== null && $resolved_icon_url !== '') {
+                $ext_prefix = 'apps/' . trim($rel_key, '/') . '/';
+                if (stripos($resolved_icon_url, $ext_prefix) === 0) {
+                    $rel_icon = ltrim(substr($resolved_icon_url, strlen($ext_prefix)), '/');
+                    if ($rel_icon !== '' && strpos($rel_icon, '..') === false) {
+                        $enc_icon = implode('/', array_map('rawurlencode', explode('/', $rel_icon)));
+                        $resolved_icon_url = 'system/endpoints/webapp.php?app=' . rawurlencode($app_id) . '&asset=' . $enc_icon;
+                        $manifest['icon_url'] = $resolved_icon_url;
+                    }
+                }
+            }
+
             $apps[$app_id] = [
                 'id'             => $app_id,
                 'name'           => $manifest['name'] ?? ucfirst($folder),
                 'version'        => $manifest['version'] ?? '1.0.0',
                 'icon'           => $manifest['icon'] ?? '📱',
-                'icon_url'       => $manifest['icon_url'] ?? null,
+                'icon_url'       => $resolved_icon_url,
                 'category'       => $cat,
                 'parent_folder'  => $is_neutral_container ? '' : $parent_dir,
                 'distribution'   => $is_standalone_web ? 'standalone-web' : ($manifest['distribution'] ?? 'native'),

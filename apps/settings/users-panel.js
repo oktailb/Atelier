@@ -3371,7 +3371,7 @@
                 <div style="${rowStyle};flex-direction:column;align-items:stretch;">
                   <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;">
                     <div style="display:flex;align-items:flex-start;gap:10px;min-width:220px;flex:1;">
-                      <div style="margin-top:2px;">${renderAppIconHtml(app.icon)}</div>
+                      <div style="margin-top:2px;">${renderAppIconHtml(app.icon_url || app.icon)}</div>
                       <div>
                         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                           <strong style="font-size:0.88rem;">${esc(app.name)}</strong>

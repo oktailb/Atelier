@@ -8188,6 +8188,119 @@ try {
           l05ExpLockOk && l05BgOk && l05IconsOk,
           `lock=${l05ExpLockOk},bg=${l05BgOk},icons=${l05IconsOk}`
         );
+
+        // REG-C05: Sandboxed opaque-origin external app VFS bridge (webapp-vfs-shim.js + postMessage) & external app icons via webapp.php
+        const regIconSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/IconHelper.js'), 'utf8');
+        const regShimSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/webapp-vfs-shim.js'), 'utf8');
+        const regHostSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppHost.js'), 'utf8');
+        const regBridgeSrc = fs.readFileSync(path.join(rootDir, 'system/userland/core/WebAppVfsBridge.js'), 'utf8');
+
+        const regIconWin = {};
+        new Function('window', regIconSrc)(regIconWin);
+        const regIconOk = regIconWin.IconHelper.isSafeIconUrl('system/endpoints/webapp.php?app=wordcraft&asset=wordcraft-fa59.ico') === true
+          && regIconWin.IconHelper.isSafeIconUrl('webapp/wordcraft/icons/logo.svg') === true
+          && regIconWin.IconHelper.isSafeIconUrl('system/endpoints/webapp.php?app=wordcraft&asset=../secret.png') === false
+          && regIconWin.IconHelper.isSafeIconUrl('system/endpoints/webapp.php?app=wordcraft&asset=%2e%2e/secret.png') === false;
+
+        // End-to-end postMessage simulation between opaque ('null') sandboxed iframe running webapp-vfs-shim.js and Atelier parent
+        const regUploaded = [];
+        const regHostWin = {
+          location: { origin: 'https://atelier.local', href: 'https://atelier.local/' },
+          ATELIER_HARDENING_POLICY: { external_apps_origin: '' },
+          Blob,
+          File,
+          FormData: class FakeFD { constructor() { this.fields = {}; } append(k, v, n) { this.fields[k] = { v, n }; } },
+          fetch: async () => ({ ok: true, blob: async () => new Blob(['HELLO_VFS_DOC'], { type: 'text/plain' }) }),
+          addEventListener: () => {},
+          removeEventListener: () => {},
+          sys: {
+            pickFile: async () => ({ name: 'notes.txt', path: 'docs/notes.txt', file_url: '/raw/notes.txt' }),
+            pickSaveLocation: async (o) => ({ dir: 'exports', filename: o.suggestedName || 'out.txt', overwrite: true }),
+            api: { upload: async (act, fd) => { regUploaded.push({ act, fd }); return { success: true, path: `${fd.fields.dir.v}/${fd.fields.file.n}` }; } }
+          }
+        };
+        new Function('window', regHostSrc)(regHostWin);
+        new Function('window', regBridgeSrc)(regHostWin);
+        const regExtInst = new regHostWin.StandaloneWebAppInstance({
+          id: 'wordcraft',
+          name: 'WordCraft',
+          html_entry: 'apps/external/wordcraft/index.html',
+          manifest: { id: 'wordcraft', source: 'external', entry: { html: 'apps/external/wordcraft/index.html' } }
+        });
+        const regBuiltinInst = new regHostWin.StandaloneWebAppInstance({
+          id: 'calc',
+          name: 'Calc',
+          html_entry: 'apps/calc/index.html',
+          manifest: { id: 'calc', source: 'builtin', entry: { html: 'apps/calc/index.html' } }
+        });
+        const regOpaquePolicyOk = regExtInst.isOpaqueSandboxed() === true
+          && regExtInst.getTargetOrigin() === '*'
+          && regExtInst.isAllowedOrigin('null') === true
+          && regBuiltinInst.isOpaqueSandboxed() === false
+          && regBuiltinInst.isAllowedOrigin('null') === false;
+
+        // Wire bidirectional postMessage between opaque iframe realm and parent WebAppVfsBridge
+        const iframeMsgListeners = [];
+        const iframeWin = {
+          Blob,
+          File,
+          DOMException,
+          Event,
+          URL: { createObjectURL: () => 'blob:fake', revokeObjectURL: () => {} },
+          HTMLInputElement: { prototype: { click: () => {} } },
+          HTMLAnchorElement: { prototype: { click: () => {} } },
+          document: { addEventListener: () => {} },
+          addEventListener: (t, fn) => { if (t === 'message') iframeMsgListeners.push(fn); },
+          postMessage: (data) => {
+            iframeMsgListeners.forEach((fn) => fn({ source: iframeWin.parent, origin: 'https://atelier.local', data }));
+          }
+        };
+        regExtInst.getIframeElement = () => ({ contentWindow: iframeWin });
+        const regMockMgr = { instances: new Map([['wordcraft', regExtInst]]) };
+        iframeWin.parent = {
+          postMessage: (data) => {
+            regHostWin.sys.webAppVfsBridge.handlePostMessage({ source: iframeWin, origin: 'null', data }, regMockMgr);
+          }
+        };
+        new Function('window', regShimSrc)(iframeWin);
+
+        // 1. Open from VFS via showOpenFilePicker inside opaque sandbox & write back in-place via granted handleId
+        const pickedHandles = await iframeWin.showOpenFilePicker();
+        const pickedFile = await pickedHandles[0].getFile();
+        const pickedText = await pickedFile.text();
+        const w1 = await pickedHandles[0].createWritable();
+        await w1.write('UPDATED_IN_SANDBOX');
+        await w1.close();
+
+        // 2. Save As via showSaveFilePicker inside opaque sandbox
+        const saveHandle = await iframeWin.showSaveFilePicker({ suggestedName: 'report.txt' });
+        const w2 = await saveHandle.createWritable();
+        await w2.write('NEW_EXPORT');
+        await w2.close();
+
+        // 3. Forged handleId MUST be rejected by parent WebAppVfsBridge
+        const forgedReplies = [];
+        const forgedSource = iframeWin;
+        const origPost = iframeWin.postMessage;
+        iframeWin.postMessage = (data) => { if (data && data.requestId === 'forged_req') forgedReplies.push(data); origPost(data); };
+        await regHostWin.sys.webAppVfsBridge.handlePostMessage({
+          source: forgedSource,
+          origin: 'null',
+          data: { type: 'webos:vfs-save-direct', requestId: 'forged_req', handleId: 'h_999_forged', data: new TextEncoder().encode('EVIL').buffer }
+        }, regMockMgr);
+
+        const regShimFlowOk = pickedHandles.length === 1
+          && pickedFile.name === 'notes.txt'
+          && pickedText === 'HELLO_VFS_DOC'
+          && regUploaded.length === 2
+          && regUploaded[0].fd.fields.dir.v === 'docs' && regUploaded[0].fd.fields.file.n === 'notes.txt'
+          && regUploaded[1].fd.fields.dir.v === 'exports' && regUploaded[1].fd.fields.file.n === 'report.txt'
+          && forgedReplies.length === 1 && forgedReplies[0].success === false;
+
+        assert("REG-C05 (Pont VFS bidirectionnel sur iframe sandboxée origine opaque 'null' via webapp-vfs-shim.js, rejet handleId forgé & icônes webapp.php)",
+          regIconOk && regOpaquePolicyOk && regShimFlowOk,
+          `icon=${regIconOk},opaque=${regOpaquePolicyOk},shim=${regShimFlowOk}`
+        );
       }
     }
   }
