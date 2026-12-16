@@ -681,6 +681,37 @@
     return true;
   }
 
+  // 8b. Track beforeunload listeners inside sandboxed iframe & mirror dirty state to Atelier host
+  try {
+    if (typeof window.addEventListener === 'function' && typeof window.removeEventListener === 'function') {
+      const origWinAdd = window.addEventListener.bind(window);
+      const origWinRemove = window.removeEventListener.bind(window);
+      const trackedBeforeUnload = new Set();
+      let lastReportedDirty = false;
+      const syncDirtyToParent = () => {
+        const isDirty = trackedBeforeUnload.size > 0 || typeof window.onbeforeunload === 'function';
+        if (isDirty !== lastReportedDirty) {
+          lastReportedDirty = isDirty;
+          postToParent({ type: 'webos:dirty', dirty: isDirty });
+        }
+      };
+      window.addEventListener = function (type, listener, options) {
+        if (String(type).toLowerCase() === 'beforeunload' && listener) {
+          trackedBeforeUnload.add(listener);
+          syncDirtyToParent();
+        }
+        return origWinAdd(type, listener, options);
+      };
+      window.removeEventListener = function (type, listener, options) {
+        if (String(type).toLowerCase() === 'beforeunload' && listener) {
+          trackedBeforeUnload.delete(listener);
+          syncDirtyToParent();
+        }
+        return origWinRemove(type, listener, options);
+      };
+    }
+  } catch (_e) {}
+
   // 8. Forward WASM boot lifecycle & runtime errors to Atelier boot overlay
   try {
     window.addEventListener('TrunkApplicationStarted', () => {

@@ -285,6 +285,7 @@
       this._onHostMessage = null;
       this._onBootMessage = null;
       this.hostReady = false;
+      this._remoteBeforeUnloadDirty = false;
     }
 
     bindHostBridgeListener(iframe, filePassedViaQuery = false) {
@@ -528,6 +529,9 @@
             this.hideBootOverlay();
           } else if (t === 'webos:boot-error') {
             this.showBootOverlay(String(event.data.message || 'Runtime error'));
+          } else if (t === 'webos:dirty') {
+            this._remoteBeforeUnloadDirty = Boolean(event.data.dirty);
+            this.updateWindowTitle();
           }
         };
         window.addEventListener('message', this._onBootMessage);

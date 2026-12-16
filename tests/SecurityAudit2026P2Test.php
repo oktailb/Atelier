@@ -914,7 +914,12 @@ class SecurityAudit2026P2Suite {
                 && strpos($webappSrc, 'webapp-vfs-shim.js') !== false
                 && strpos($webappSrc, '__ATELIER_VFS_SHIM_CFG__') !== false
                 && strpos($webappSrc, '$isPassiveImageAsset') !== false
-                && strpos($webappSrc, "sandbox allow-scripts allow-forms allow-downloads allow-modals") !== false;
+                && strpos($webappSrc, "sandbox allow-scripts allow-forms allow-downloads allow-modals") !== false
+                && \Atelier\Kernel\Media\FormatRegistry::isAllowedWriteFilename($tmpRoot, 'part.sc') === true
+                && \Atelier\Kernel\Media\FormatRegistry::isAllowedWriteFilename($tmpRoot, 'model.step') === true
+                && \Atelier\Kernel\Media\FormatRegistry::isAllowedWriteFilename($tmpRoot, 'layout.dcraft') === true
+                && \Atelier\Kernel\Media\FormatRegistry::isAllowedWriteFilename($tmpRoot, 'ui.fgcraft') === true
+                && \Atelier\Kernel\Media\FormatRegistry::isAllowedWriteFilename($tmpRoot, 'shell.php') === false;
 
             $this->assert(
                 "REG-C05: Icônes apps externes via webapp.php (hors 403 /apps/external/), icônes natives préservées & shim VFS injecté sous sandbox opaque",

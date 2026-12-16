@@ -749,13 +749,21 @@ class StandaloneWebAppManifestSynthesizer {
             '/\bepub\b|e-?book\s+reader/i'                         => ['epub'],
             '/\b(svg|vector\s+illustration|vectorcraft)\b/i'       => ['svg', 'eps'],
             '/\bmarkdown\b/i'                                      => ['md'],
-            '/\b(spreadsheet|workbook|tableur|gridcraft)\b/i'      => ['xlsx', 'xls', 'ods', 'csv'],
-            '/\b(presentation|slides?|deckcraft)\b/i'              => ['pptx', 'odp'],
+            '/\b(spreadsheet|workbook|tableur|gridcraft)\b/i'      => ['xlsx', 'xls', 'ods', 'csv', 'gcraft'],
+            '/\b(presentation|slides?|deckcraft)\b/i'              => ['pptx', 'odp', 'dkcraft'],
             '/\b(word\s+processing|word\s+processor|wordcraft)\b/i'=> ['docx', 'doc', 'odt', 'rtf', 'epub', 'wcraft'],
             '/\b(mail\s+client|email\s+client|mailcraft)\b/i'      => ['eml', 'mbox', 'ics', 'vcf'],
-            '/\b(video\s+edit|film\s+edit|filmcraft)\b/i'          => ['mp4', 'webm', 'mov', 'mkv', 'fcproj', 'prproj'],
-            '/\b(audio\s+edit|audio\s+record|daw|soundcraft)\b/i'  => ['mp3', 'wav', 'ogg', 'flac', 'opus', 'aac'],
-            '/\b(3d\s+cad|parametric\s+3d|cadcraft|stl)\b/i'       => ['obj', 'stl', 'gltf', 'glb', 'dxf']
+            '/\b(video\s+edit|film\s+edit|filmcraft)\b/i'          => ['mp4', 'webm', 'mov', 'mkv', 'fcproj', 'prproj', 'fcraft'],
+            '/\b(audio\s+edit|audio\s+record|daw|soundcraft)\b/i'  => ['mp3', 'wav', 'ogg', 'flac', 'opus', 'aac', 'scraft'],
+            '/\b(solidcraft)\b/i'                                  => ['sc', 'step', 'stp', 'iges', 'igs', 'stl', 'obj', '3mf', 'gltf', 'glb', 'dxf'],
+            '/\b(3d\s+cad|parametric\s+3d|cadcraft|stl)\b/i'       => ['obj', 'stl', 'gltf', 'glb', 'dxf', 'step', 'stp', '3mf'],
+            '/\b(designcraft)\b/i'                                 => ['dcraft', 'pdf', 'svg', 'png', 'idml'],
+            '/\b(figcraft)\b/i'                                    => ['fgcraft', 'fig', 'svg', 'png'],
+            '/\b(lightcraft)\b/i'                                  => ['lcraft', 'dng', 'png', 'jpg', 'webp', 'tiff'],
+            '/\b(materialcraft)\b/i'                               => ['mcraft', 'png', 'exr', 'hdr'],
+            '/\b(texturecraft)\b/i'                                => ['tcraft', 'png', 'webp', 'exr', 'hdr'],
+            '/\b(effectcraft)\b/i'                                 => ['ecraft', 'mp4', 'webm', 'png'],
+            '/\b(notecraft)\b/i'                                   => ['ncraft', 'md', 'txt']
         ];
         foreach ($primary_rules as $pattern => $exts) {
             if (preg_match($pattern, $summary)) {

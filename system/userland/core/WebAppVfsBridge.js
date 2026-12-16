@@ -716,6 +716,9 @@
       if (appInstance && appInstance.isDirty === true) {
         return { dirty: true, source: 'host-bridge', message: '' };
       }
+      if (appInstance && appInstance._remoteBeforeUnloadDirty === true) {
+        return { dirty: true, source: 'beforeunload-shim', message: '' };
+      }
       if (!iframe || !this.isSameOriginIframe(iframe)) {
         return { dirty: false, source: 'none', message: '' };
       }

@@ -8402,9 +8402,26 @@ try {
           && Boolean(shotRes && shotRes.success && shotRes._vision_image && shotRes._vision_image.data.length === 96)
           && spoofBlocked;
 
-        assert("REG-C05-AGENT (Compagnon IA -> WordCraft/Craft API via postMessage sur sandbox opaque 'null': craft_commands, craft_execute_batch, craft_doc_inspect, craft_screenshot + anti-spoof)",
-          regAgentCraftOk,
-          `proto=${extCtxs.wordcraft && extCtxs.wordcraft.agent_protocol},cmds=${cmdsRes && cmdsRes.success},batch=${batchRes && batchRes.success},doc=${inspectRes && inspectRes.document && inspectRes.document.text},shot=${shotRes && shotRes.success},spoof=${spoofBlocked}`
+        // Verify beforeunload dirty mirroring from opaque sandbox -> WebAppVfsBridge.probeUnsavedChanges()
+        const dirtyEvents = [];
+        const dirtyIframeWin = {
+          addEventListener: () => {},
+          removeEventListener: () => {},
+          parent: { postMessage: (d) => dirtyEvents.push(d) }
+        };
+        new Function('window', regShimSrc)(dirtyIframeWin);
+        const onBu = () => {};
+        dirtyIframeWin.addEventListener('beforeunload', onBu);
+        const sawDirtyTrue = dirtyEvents.some((d) => d && d.type === 'webos:dirty' && d.dirty === true);
+        dirtyIframeWin.removeEventListener('beforeunload', onBu);
+        const sawDirtyFalse = dirtyEvents.some((d) => d && d.type === 'webos:dirty' && d.dirty === false);
+        regExtInst._remoteBeforeUnloadDirty = true;
+        const remoteProbe = regHostWin.sys.webAppVfsBridge.probeUnsavedChanges({ contentWindow: null }, regExtInst);
+        const dirtyMirrorOk = sawDirtyTrue && sawDirtyFalse && remoteProbe.dirty === true && remoteProbe.source === 'beforeunload-shim';
+
+        assert("REG-C05-AGENT (Compagnon IA -> WordCraft/Craft API via postMessage sur sandbox opaque 'null': craft_commands, craft_execute_batch, craft_doc_inspect, craft_screenshot + anti-spoof + beforeunload dirty)",
+          regAgentCraftOk && dirtyMirrorOk,
+          `proto=${extCtxs.wordcraft && extCtxs.wordcraft.agent_protocol},cmds=${cmdsRes && cmdsRes.success},batch=${batchRes && batchRes.success},doc=${inspectRes && inspectRes.document && inspectRes.document.text},shot=${shotRes && shotRes.success},spoof=${spoofBlocked},dirty=${dirtyMirrorOk}`
         );
       }
     }
