@@ -206,7 +206,7 @@ class FormatRegistry {
         'image'     => ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp', 'svg', 'ico', 'heic', 'heif', 'tif', 'tiff'],
         'video'     => ['mp4', 'm4v', 'webm', 'ogv', 'mov', 'mkv', 'avi'],
         'audio'     => ['mp3', 'wav', 'ogg', 'opus', 'm4a', 'flac', 'aac'],
-        'doc'       => ['pdf', 'txt', 'md', 'markdown', 'csv', 'tsv', 'json', 'xml', 'yaml', 'yml', 'tex', 'latex', 'rtf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'ods', 'odp', 'odg', 'epub', 'ics', 'vcf', 'eml', 'srt', 'vtt', 'wcraft', 'gcraft', 'dkcraft', 'ncraft', 'sc', 'step', 'stp', 'iges', 'igs', '3mf', 'stl', 'obj', 'gltf', 'glb', 'dxf', 'dcraft', 'fgcraft', 'fig', 'lcraft', 'mcraft', 'tcraft', 'ecraft', 'vcraft', 'scraft', 'pcraft', 'fcraft', 'fcproj', 'prproj'],
+        'doc'       => ['pdf', 'txt', 'md', 'markdown', 'csv', 'tsv', 'json', 'xml', 'yaml', 'yml', 'tex', 'latex', 'rtf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'ods', 'odp', 'odg', 'epub', 'ics', 'vcf', 'eml', 'srt', 'vtt', 'wcraft', 'gcraft', 'dkcraft', 'ncraft', 'sc', 'step', 'stp', 'iges', 'igs', '3mf', 'stl', 'obj', 'gltf', 'glb', 'dxf', 'dcraft', 'fgcraft', 'fig'],
         'archive'   => ['zip', 'tar', 'gz', 'bz2', 'xz', 'rar', '7z'],
         'videowall' => ['vwall', 'videowall']
     ];
